@@ -277,7 +277,56 @@ fn validate_todos(args: &Value) -> std::result::Result<(), String> {
 // input, returns model-readable errors.
 
 pub fn execute(name: &str, args: &Value) -> Result<String> {
+    execute_in(name, args, &std::env::current_dir().unwrap_or_default())
+}
+
+/// Execute with an explicit working directory. Relative `path`
+/// arguments resolve against `cwd`; nothing reads the process-wide
+/// current directory, so sessions in different folders can coexist.
+pub fn execute_in(name: &str, args: &Value, cwd: &std::path::Path) -> Result<String> {
+    execute_in_cancel(name, args, cwd, None)
+}
+
+pub fn execute_in_cancel(
+    name: &str,
+    args: &Value,
+    cwd: &std::path::Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<String> {
     validate(name, args).map_err(|e| anyhow::anyhow!(e))?;
+    let owned;
+    let args = if cwd.as_os_str().is_empty() {
+        args
+    } else {
+        let mut v = args.clone();
+        if let Some(obj) = v.as_object_mut() {
+            for key in ["path", "cwd"] {
+                if let Some(p) = obj.get(key).and_then(|x| x.as_str()) {
+                    let path = std::path::Path::new(p);
+                    if path.is_relative() {
+                        obj.insert(
+                            key.to_string(),
+                            Value::String(cwd.join(path).to_string_lossy().into_owned()),
+                        );
+                    }
+                }
+            }
+            if name == "bash" && !obj.contains_key("cwd") {
+                obj.insert(
+                    "cwd".to_string(),
+                    Value::String(cwd.to_string_lossy().into_owned()),
+                );
+            }
+            if matches!(name, "grep" | "glob" | "ls") && !obj.contains_key("path") {
+                obj.insert(
+                    "path".to_string(),
+                    Value::String(cwd.to_string_lossy().into_owned()),
+                );
+            }
+        }
+        owned = v;
+        &owned
+    };
     match name {
         "read" => read_file(str_arg(args, "path")),
         "write" => write_file(str_arg(args, "path"), str_arg(args, "content")),
@@ -286,7 +335,7 @@ pub fn execute(name: &str, args: &Value) -> Result<String> {
             aliased_arg(args, "oldText", "old_text"),
             aliased_arg(args, "newText", "new_text"),
         ),
-        "bash" => bash(
+        "bash" => bash_cancel(
             str_arg(args, "command"),
             args.get("cwd").and_then(|v| v.as_str()),
             args.get("timeoutMs")
@@ -298,6 +347,7 @@ pub fn execute(name: &str, args: &Value) -> Result<String> {
                     })
                 })
                 .unwrap_or(120_000),
+            cancel,
         ),
         "grep" => search::grep(
             str_arg(args, "pattern"),
@@ -532,7 +582,12 @@ const BASH_DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const BASH_MAX_TIMEOUT_MS: u64 = 600_000;
 static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn bash(command: &str, cwd: Option<&str>, timeout_ms: u64) -> Result<String> {
+fn bash_cancel(
+    command: &str,
+    cwd: Option<&str>,
+    timeout_ms: u64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<String> {
     if let Some(dir) = cwd.filter(|dir| !Path::new(dir).is_dir()) {
         anyhow::bail!("bash: cwd is not a directory: {dir}");
     }
@@ -578,7 +633,14 @@ fn bash(command: &str, cwd: Option<&str>, timeout_ms: u64) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().context("bash: failed to start shell")?;
+    #[cfg(windows)]
+    let _job = assign_job_object(&child);
     // Merge stdout+stderr in arrival order via reader threads.
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     if let Some(pipe) = child.stdout.take() {
@@ -630,9 +692,13 @@ fn bash(command: &str, cwd: Option<&str>, timeout_ms: u64) -> Result<String> {
             drain_briefly(&rx, &mut output);
             break;
         }
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            kill_tree(&mut child);
+            anyhow::bail!("bash cancelled");
+        }
         if started.elapsed() >= timeout {
             timed_out = true;
-            let _ = child.kill();
+            kill_tree(&mut child);
             status = child.wait().ok();
             drain_briefly(&rx, &mut output);
             break;
@@ -729,4 +795,88 @@ fn spill_output(text: &str) -> Option<String> {
     let path = std::env::temp_dir().join(format!("aivora-bash-{}-{}.log", std::process::id(), n));
     std::fs::write(&path, text).ok()?;
     Some(path.to_string_lossy().to_string())
+}
+
+/// Kill the whole process tree, not just the shell: process group
+/// on Unix; on Windows the Job Object (KILL_ON_JOB_CLOSE) reaps
+/// children when its handle drops, and TerminateJobObject via
+/// child.kill() covers the shell itself.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe {
+        libc_kill(-(child.id() as i32), 9);
+    }
+    let _ = child.kill();
+}
+
+#[cfg(unix)]
+unsafe fn libc_kill(pid: i32, sig: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    unsafe { kill(pid, sig) };
+}
+
+/// Assign the child to a Job Object with
+/// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so grandchildren (npm,
+/// cargo, ...) cannot outlive the shell on Windows.
+#[cfg(windows)]
+fn assign_job_object(child: &std::process::Child) -> Option<JobHandle> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+            windows_sys::Win32::Foundation::CloseHandle(job);
+            return None;
+        }
+        Some(JobHandle(job))
+    }
+}
+
+#[cfg(windows)]
+struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod cancel_gate {
+    #[test]
+    fn bash_stops_on_cancel_and_kills_child() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let args = serde_json::json!({"command": "sleep 30", "timeoutMs": 60000});
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let result =
+                super::execute_in_cancel("bash", &args, std::path::Path::new("."), Some(&cancel));
+            assert!(result.is_err());
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
 }
