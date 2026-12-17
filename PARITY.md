@@ -60,7 +60,7 @@ items it is the milestone that delivered them.
 | Exit codes 0 completed / 1 failed-or-incomplete / 2 usage / 130 cancelled | done | M0 | Mirrored in the result object's `exit_code`. |
 | Empty final response with no tool calls is a failure | done | M0 | Exit 1 with an explicit error. |
 | Incomplete stops (token cap, refusal, round cap) exit non-zero | done | M0 | Stop reason names which. |
-| Ctrl+C cancels the turn, exit 130 | done | M0 | REPL and print mode. |
+| Ctrl+C cancels the turn, exit 130 | partial | M0 | Cancels at provider await points; exits the REPL instead of returning to the prompt, and cannot cancel while a tool runs or an approval is pending. |
 | Ask-tier calls denied in print mode without opt-in | done | M0 | Deny reason names the flag/mode that would allow it. |
 | Cost, duration, and turn count in the result object | missing | M1 | Usage tokens only. |
 | Bidirectional stream-json input format | missing | M4 | Arrives with the daemon/wire work. |
