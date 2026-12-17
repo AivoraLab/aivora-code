@@ -108,6 +108,15 @@ closed apart from recorded divergences.
   background shell tasks; parallel tool execution and steering where
   the surface needs them. Pass: daily work happens in the TUI; a
   sandboxed command demonstrably cannot write outside its allowance.
+- **M3.5 — Protocol & Async Backend Gate.** No new TUI features
+  until this passes: `ClientCommand` (prompt/cancel/approval/
+  steer), `InteractionRequested`/`InteractionResolved` events and
+  the `AgentBackend: Send + Sync` trait in `aivora-protocol`;
+  `Agent: Send` with a `CancellationToken` covering stream, tool
+  execution and pending approval; explicit per-session `cwd`
+  (no process-wide `set_current_dir`); tools/hooks non-blocking.
+  REPL and TUI drive the core only through `InProcessBackend`, so
+  M4 swaps the backend, not the surfaces.
 - **M4 — daemon, wire protocol, distribution.** A background daemon
   owning sessions, a socket/HTTP wire API over the same protocol
   events (including bidirectional stream-json input and remote
