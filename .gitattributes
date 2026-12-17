@@ -1,0 +1,22 @@
+# Normalize line endings: text files are LF in the repository.
+* text=auto eol=lf
+
+# PowerShell scripts keep CRLF so they run cleanly on Windows.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.exe binary
+*.dll binary
+*.db binary
+*.sqlite binary

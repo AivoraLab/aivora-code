@@ -1,0 +1,9 @@
+# Default owner for everything in the repository.
+* @KaiyoDev
+
+# CI and repository automation.
+.github/ @KaiyoDev
+
+# Permission gate and shell handling are security-sensitive.
+crates/aivora-gate/ @KaiyoDev
+crates/aivora-tools/ @KaiyoDev
