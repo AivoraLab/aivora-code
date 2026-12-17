@@ -909,6 +909,24 @@ impl Gate {
     /// was marked unavailable, in which case it is denied with an
     /// explanation. Prefer [`Gate::decide_with_approver`] when a
     /// prompt is possible, so the record carries the final outcome.
+    /// Evaluate without recording or asking: lets the async host
+    /// flow know an interaction is needed before it asks.
+    pub fn preview(&self, req: &CallRequest) -> Verdict {
+        self.evaluate(req)
+    }
+
+    /// Record a decision whose approval was resolved asynchronously
+    /// by the host. The gate still owns the final verdict + audit.
+    pub fn decide_resolved(
+        &mut self,
+        req: &CallRequest,
+        approved: bool,
+        log_path: Option<&Path>,
+    ) -> (Verdict, Option<std::io::Error>) {
+        let mut approver = |_: &CallRequest, _: &Verdict| approved;
+        self.decide_audited(req, Some(&mut approver), log_path)
+    }
+
     pub fn decide(&mut self, req: &CallRequest) -> Verdict {
         self.decide_logged(req, None, None)
             .expect("decide without a log path cannot fail")
