@@ -3,13 +3,14 @@ name = "aivora-telemetry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 aivora-protocol = { path = "../aivora-protocol" }
-anyhow = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
-serde_json = "1"
+anyhow.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json.workspace = true
+rusqlite.workspace = true
