@@ -81,12 +81,7 @@ pub fn grep(
                     capped = true;
                     break 'outer;
                 }
-                lines.push(format!(
-                    "{}:{}:{}",
-                    display,
-                    idx + 1,
-                    cut_line(&line)
-                ));
+                lines.push(format!("{}:{}:{}", display, idx + 1, cut_line(&line)));
             }
         }
         if file_matches > 0 && output_mode != "content" {

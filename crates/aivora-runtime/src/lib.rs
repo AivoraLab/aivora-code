@@ -246,10 +246,20 @@ impl SessionStore {
         )?;
         // Additive migration for databases created by older builds.
         ensure_column(&conn, "sessions", "title", "TEXT")?;
-        ensure_column(&conn, "sessions", "title_explicit", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(
+            &conn,
+            "sessions",
+            "title_explicit",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         ensure_column(&conn, "sessions", "updated_at", "INTEGER")?;
         ensure_column(&conn, "sessions", "model", "TEXT")?;
-        ensure_column(&conn, "sessions", "message_count", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(
+            &conn,
+            "sessions",
+            "message_count",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         ensure_column(
             &conn,
             "sessions",
@@ -431,11 +441,7 @@ impl SessionStore {
 
     /// Newest first. `cwd_filter` restricts to one project directory;
     /// `limit` of 0 means the default page of 20.
-    pub fn list_sessions(
-        &self,
-        cwd_filter: Option<&str>,
-        limit: u32,
-    ) -> Result<Vec<SessionInfo>> {
+    pub fn list_sessions(&self, cwd_filter: Option<&str>, limit: u32) -> Result<Vec<SessionInfo>> {
         let limit = if limit == 0 { 20 } else { limit.min(1000) };
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {} FROM sessions
@@ -626,10 +632,7 @@ impl SessionStore {
         }
         match self.lease_info(session)? {
             Some(holder) => Ok(LeaseOutcome::HeldBy(holder)),
-            None => Err(anyhow!(
-                "could not acquire lease for session '{}'",
-                session
-            )),
+            None => Err(anyhow!("could not acquire lease for session '{}'", session)),
         }
     }
 
@@ -663,12 +666,7 @@ impl SessionStore {
             .query_row(
                 "SELECT lease_pid, lease_heartbeat FROM sessions WHERE id = ?1",
                 params![session],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<i64>>(0)?,
-                        row.get::<_, Option<i64>>(1)?,
-                    ))
-                },
+                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
             )
             .optional()?;
         Ok(match row {
@@ -770,24 +768,41 @@ impl SessionStore {
         if version == 0 || version > EXPORT_VERSION as u64 {
             bail!("{}: unsupported export version {}", path.display(), version);
         }
-        let meta = header.get("session").cloned().unwrap_or(serde_json::Value::Null);
-        let title = meta.get("title").and_then(|t| t.as_str()).map(|s| s.to_string());
-        let model = meta.get("model").and_then(|m| m.as_str()).map(|s| s.to_string());
+        let meta = header
+            .get("session")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let title = meta
+            .get("title")
+            .and_then(|t| t.as_str())
+            .map(|s| s.to_string());
+        let model = meta
+            .get("model")
+            .and_then(|m| m.as_str())
+            .map(|s| s.to_string());
 
         let mut messages: Vec<String> = Vec::new();
         let mut events: Vec<(i64, String)> = Vec::new();
         for (n, line) in lines.enumerate() {
-            let value: serde_json::Value = serde_json::from_str(line).map_err(|e| {
-                anyhow!("{}: bad JSON on line {}: {}", path.display(), n + 2, e)
-            })?;
+            let value: serde_json::Value = serde_json::from_str(line)
+                .map_err(|e| anyhow!("{}: bad JSON on line {}: {}", path.display(), n + 2, e))?;
             match value.get("kind").and_then(|k| k.as_str()) {
                 Some("message") => {
-                    let payload = value.get("message").cloned().unwrap_or(serde_json::Value::Null);
+                    let payload = value
+                        .get("message")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
                     messages.push(unembed_json(&payload));
                 }
                 Some("event") => {
-                    let seq = value.get("seq").and_then(|s| s.as_i64()).unwrap_or(events.len() as i64);
-                    let payload = value.get("event").cloned().unwrap_or(serde_json::Value::Null);
+                    let seq = value
+                        .get("seq")
+                        .and_then(|s| s.as_i64())
+                        .unwrap_or(events.len() as i64);
+                    let payload = value
+                        .get("event")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
                     events.push((seq, unembed_json(&payload)));
                 }
                 // Unknown line kinds are skipped for forward
@@ -855,7 +870,10 @@ impl SessionStore {
             writeln!(out)?;
             let value: serde_json::Value =
                 serde_json::from_str(line).unwrap_or(serde_json::Value::Null);
-            let role = value.get("role").and_then(|r| r.as_str()).unwrap_or("message");
+            let role = value
+                .get("role")
+                .and_then(|r| r.as_str())
+                .unwrap_or("message");
             let heading = match role {
                 "user" => "User",
                 "assistant" => "Assistant",
@@ -952,4 +970,3 @@ fn clip_lines(text: &str, max_lines: usize) -> String {
         format!("{}\n… ({} more lines)", kept.join("\n"), rest)
     }
 }
-

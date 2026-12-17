@@ -65,7 +65,11 @@ fn visit(
                 continue;
             }
             let path = entry.path();
-            out.push(WalkEntry { rel: rel.clone(), path: path.clone(), is_dir });
+            out.push(WalkEntry {
+                rel: rel.clone(),
+                path: path.clone(),
+                is_dir,
+            });
             if is_dir {
                 visit(&path, &rel, hidden, rules, out);
             }
@@ -216,7 +220,10 @@ enum Tok {
     Lit(char),
     Star,
     Quest,
-    Class { negated: bool, ranges: Vec<(char, char)> },
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
 }
 
 fn tokenize(pattern: &str) -> Vec<Tok> {
@@ -315,7 +322,9 @@ fn segment_match(pattern: &str, text: &str) -> bool {
                 }
                 Tok::Class { negated, ranges } => {
                     if c < chars.len() {
-                        let inside = ranges.iter().any(|(lo, hi)| *lo <= chars[c] && chars[c] <= *hi);
+                        let inside = ranges
+                            .iter()
+                            .any(|(lo, hi)| *lo <= chars[c] && chars[c] <= *hi);
                         if inside != *negated {
                             dp[t + 1][c + 1] = true;
                         }

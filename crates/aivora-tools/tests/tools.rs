@@ -55,32 +55,75 @@ fn validation_rejects_malformed_calls() {
         ("read", json!({}), "missing required argument"),
         ("read", json!({"path": 42}), "must be a string"),
         ("read", json!({"path": "  "}), "must not be empty"),
-        ("read", json!({"path": "a.rs", "offset": 3}), "unknown argument"),
-        ("write", json!({"path": "a.rs"}), "missing required argument"),
-        ("edit", json!({"path": "a", "oldText": "x"}), "missing required argument"),
+        (
+            "read",
+            json!({"path": "a.rs", "offset": 3}),
+            "unknown argument",
+        ),
+        (
+            "write",
+            json!({"path": "a.rs"}),
+            "missing required argument",
+        ),
+        (
+            "edit",
+            json!({"path": "a", "oldText": "x"}),
+            "missing required argument",
+        ),
         (
             "edit",
             json!({"path": "a", "oldText": "x", "old_text": "y", "newText": "z"}),
             "only one of",
         ),
-        ("bash", json!({"command": "ls", "timeoutMs": 0}), "at least 1"),
-        ("bash", json!({"command": "ls", "timeoutMs": "soon"}), "positive integer"),
-        ("grep", json!({"pattern": "x", "outputMode": "everything"}), "outputMode"),
-        ("grep", json!({"pattern": "x", "hidden": "yes"}), "must be a boolean"),
-        ("todo", json!({"todos": [{"content": "x", "status": "doing"}]}), "status"),
-        ("todo", json!({"todos": [{"content": "", "status": "pending"}]}), "content"),
+        (
+            "bash",
+            json!({"command": "ls", "timeoutMs": 0}),
+            "at least 1",
+        ),
+        (
+            "bash",
+            json!({"command": "ls", "timeoutMs": "soon"}),
+            "positive integer",
+        ),
+        (
+            "grep",
+            json!({"pattern": "x", "outputMode": "everything"}),
+            "outputMode",
+        ),
+        (
+            "grep",
+            json!({"pattern": "x", "hidden": "yes"}),
+            "must be a boolean",
+        ),
+        (
+            "todo",
+            json!({"todos": [{"content": "x", "status": "doing"}]}),
+            "status",
+        ),
+        (
+            "todo",
+            json!({"todos": [{"content": "", "status": "pending"}]}),
+            "content",
+        ),
         ("todo", json!({"todos": "later"}), "must be an array"),
     ];
     for (name, args, needle) in cases {
         let err = validate(name, &args).expect_err(&format!("{name} {args}"));
-        assert!(err.contains(needle), "{name}: {err:?} should mention {needle:?}");
+        assert!(
+            err.contains(needle),
+            "{name}: {err:?} should mention {needle:?}"
+        );
         // execute validates too: no caller can skip it.
         assert!(execute(name, &args).is_err(), "{name} execute must reject");
     }
     // Well-formed calls pass, including legacy edit aliases and
     // empty write content / empty newText (deletion).
     assert!(validate("write", &json!({"path": "a", "content": ""})).is_ok());
-    assert!(validate("edit", &json!({"path": "a", "old_text": "x", "new_text": ""})).is_ok());
+    assert!(validate(
+        "edit",
+        &json!({"path": "a", "old_text": "x", "new_text": ""})
+    )
+    .is_ok());
     assert!(validate("ls", &json!({})).is_ok());
     assert!(validate("bash", &json!({"command": "ls", "timeoutMs": 5000})).is_ok());
 }
@@ -110,7 +153,10 @@ fn write_creates_parents_and_reports_create_vs_overwrite() {
 fn read_basics_empty_binary_missing() {
     let dir = temp_dir("read");
     std::fs::write(dir.join("a.txt"), "line one\nline two\n").unwrap();
-    assert_eq!(run("read", json!({"path": p(&dir, "a.txt")})), "line one\nline two\n");
+    assert_eq!(
+        run("read", json!({"path": p(&dir, "a.txt")})),
+        "line one\nline two\n"
+    );
     std::fs::write(dir.join("empty.txt"), "").unwrap();
     assert!(run("read", json!({"path": p(&dir, "empty.txt")})).contains("empty"));
     std::fs::write(dir.join("bin.dat"), [0x7f, b'E', b'L', b'F', 0, 1, 2]).unwrap();
@@ -125,7 +171,11 @@ fn read_truncation_is_announced_with_counts() {
     let body: String = (1..=3000).map(|i| format!("line {i}\n")).collect();
     std::fs::write(dir.join("big.txt"), &body).unwrap();
     let out = run("read", json!({"path": p(&dir, "big.txt")}));
-    assert!(out.contains("[truncated:"), "tail: {}", &out[out.len() - 300..]);
+    assert!(
+        out.contains("[truncated:"),
+        "tail: {}",
+        &out[out.len() - 300..]
+    );
     assert!(out.contains("of 3000 lines"), "{out:.200}");
     assert!(out.starts_with("line 1\n"));
     assert!(!out.contains("line 3000\n"), "head is kept, tail is cut");
@@ -149,8 +199,14 @@ fn edit_exact_match_reports_line() {
         "fn a() {}\nfn b() { todo!() }\nfn c() {}\n"
     );
     // Empty newText deletes.
-    let out = run("edit", json!({"path": file, "oldText": "fn c() {}\n", "newText": ""}));
-    assert!(out.contains("text removed") || out.contains("edited"), "{out}");
+    let out = run(
+        "edit",
+        json!({"path": file, "oldText": "fn c() {}\n", "newText": ""}),
+    );
+    assert!(
+        out.contains("text removed") || out.contains("edited"),
+        "{out}"
+    );
     assert!(!std::fs::read_to_string(&file).unwrap().contains("fn c"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -160,12 +216,25 @@ fn edit_refuses_ambiguous_and_missing_and_identical() {
     let dir = temp_dir("edit-refuse");
     let file = p(&dir, "a.txt");
     std::fs::write(&file, "same\nsame\nsame\n").unwrap();
-    let err = run_err("edit", json!({"path": file, "oldText": "same", "newText": "diff"}));
+    let err = run_err(
+        "edit",
+        json!({"path": file, "oldText": "same", "newText": "diff"}),
+    );
     assert!(err.contains("matches 3 times"), "{err}");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "same\nsame\nsame\n", "unchanged");
-    let err = run_err("edit", json!({"path": file, "oldText": "absent", "newText": "x"}));
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "same\nsame\nsame\n",
+        "unchanged"
+    );
+    let err = run_err(
+        "edit",
+        json!({"path": file, "oldText": "absent", "newText": "x"}),
+    );
     assert!(err.contains("not found"), "{err}");
-    let err = run_err("edit", json!({"path": file, "oldText": "same", "newText": "same"}));
+    let err = run_err(
+        "edit",
+        json!({"path": file, "oldText": "same", "newText": "same"}),
+    );
     assert!(err.contains("identical"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -184,7 +253,10 @@ fn edit_whitespace_normalized_fallback() {
     assert!(std::fs::read_to_string(&file).unwrap().contains("bye"));
     // Ambiguous after normalization is refused with line numbers.
     std::fs::write(&file, "a();\n  b();\na();\n\tb();\n").unwrap();
-    let err = run_err("edit", json!({"path": file, "oldText": "a();\nb();", "newText": "y();"}));
+    let err = run_err(
+        "edit",
+        json!({"path": file, "oldText": "a();\nb();", "newText": "y();"}),
+    );
     assert!(err.contains("whitespace normalization"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -195,8 +267,16 @@ fn sample_tree(tag: &str) -> PathBuf {
     let dir = temp_dir(tag);
     std::fs::create_dir_all(dir.join("src/nested")).unwrap();
     std::fs::create_dir_all(dir.join(".hidden-dir")).unwrap();
-    std::fs::write(dir.join("src/main.rs"), "fn main() { todo!() }\n// TODO later\n").unwrap();
-    std::fs::write(dir.join("src/nested/lib.rs"), "// todo lowercase\npub fn f() {}\n").unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        "fn main() { todo!() }\n// TODO later\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/nested/lib.rs"),
+        "// todo lowercase\npub fn f() {}\n",
+    )
+    .unwrap();
     std::fs::write(dir.join("README.md"), "TODO in readme\n").unwrap();
     std::fs::write(dir.join(".hidden.txt"), "TODO hidden\n").unwrap();
     std::fs::write(dir.join(".hidden-dir/secret.txt"), "TODO secret\n").unwrap();
@@ -224,25 +304,45 @@ fn grep_content_mode_skips_hidden_ignored_binary() {
 fn grep_modes_case_glob_filter_and_hidden_flag() {
     let dir = sample_tree("grep-modes");
     let root = p(&dir, "");
-    let out = run("grep", json!({"pattern": "todo", "path": root, "ignoreCase": true,
-                                 "outputMode": "files"}));
+    let out = run(
+        "grep",
+        json!({"pattern": "todo", "path": root, "ignoreCase": true,
+                                 "outputMode": "files"}),
+    );
     assert!(out.contains("src/nested/lib.rs"), "{out}");
     assert!(out.contains("matches in"), "{out}");
-    let out = run("grep", json!({"pattern": "TODO", "path": root, "outputMode": "count"}));
+    let out = run(
+        "grep",
+        json!({"pattern": "TODO", "path": root, "outputMode": "count"}),
+    );
     assert!(out.contains("src/main.rs:1"), "{out}");
-    let out = run("grep", json!({"pattern": "TODO", "path": root, "glob": "*.md"}));
+    let out = run(
+        "grep",
+        json!({"pattern": "TODO", "path": root, "glob": "*.md"}),
+    );
     assert!(out.contains("README.md"), "{out}");
     assert!(!out.contains("main.rs"), "glob filter: {out}");
-    let out = run("grep", json!({"pattern": "TODO", "path": root, "hidden": true}));
-    assert!(out.contains(".hidden.txt"), "hidden=true includes dotfiles: {out}");
+    let out = run(
+        "grep",
+        json!({"pattern": "TODO", "path": root, "hidden": true}),
+    );
+    assert!(
+        out.contains(".hidden.txt"),
+        "hidden=true includes dotfiles: {out}"
+    );
     // Single file path, no matches, bad regex, missing path.
-    let out = run("grep", json!({"pattern": "main", "path": p(&dir, "src/main.rs")}));
+    let out = run(
+        "grep",
+        json!({"pattern": "main", "path": p(&dir, "src/main.rs")}),
+    );
     assert!(out.contains(":1:"), "{out}");
     let out = run("grep", json!({"pattern": "zzz-absent", "path": root}));
     assert!(out.contains("no matches"), "{out}");
     assert!(run_err("grep", json!({"pattern": "(", "path": root})).contains("invalid regex"));
-    assert!(run_err("grep", json!({"pattern": "x", "path": p(&dir, "nope")}))
-        .contains("does not exist"));
+    assert!(
+        run_err("grep", json!({"pattern": "x", "path": p(&dir, "nope")}))
+            .contains("does not exist")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -266,10 +366,16 @@ fn glob_patterns_depth_and_hidden() {
     assert!(!out.contains(".hidden"), "{out}");
     let out = run("glob", json!({"pattern": "*.log", "path": root}));
     assert!(out.contains("no paths match"), "gitignored: {out}");
-    let out = run("glob", json!({"pattern": "**/*.txt", "path": root, "hidden": true}));
+    let out = run(
+        "glob",
+        json!({"pattern": "**/*.txt", "path": root, "hidden": true}),
+    );
     assert!(out.contains(".hidden.txt"), "{out}");
-    assert!(run_err("glob", json!({"pattern": "*", "path": p(&dir, "README.md")}))
-        .contains("not a directory"));
+    assert!(run_err(
+        "glob",
+        json!({"pattern": "*", "path": p(&dir, "README.md")})
+    )
+    .contains("not a directory"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -350,7 +456,10 @@ fn bash_timeout_kills_and_reports() {
     let started = std::time::Instant::now();
     let err = run_err("bash", json!({"command": cmd, "timeoutMs": 150}));
     assert!(err.contains("timed out"), "{err}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(4), "must not wait it out");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "must not wait it out"
+    );
 }
 
 #[test]
@@ -362,8 +471,14 @@ fn bash_scrubs_api_key_env_but_passes_others() {
     #[cfg(not(windows))]
     let cmd = "echo \"[$AIVORA_TEST_API_KEY] [$AIVORA_TEST_PLAIN]\"";
     let out = run("bash", json!({"command": cmd}));
-    assert!(!out.contains("sekrit-value-123"), "api key leaked to command: {out}");
-    assert!(out.contains("visible-value-456"), "ordinary env passes: {out}");
+    assert!(
+        !out.contains("sekrit-value-123"),
+        "api key leaked to command: {out}"
+    );
+    assert!(
+        out.contains("visible-value-456"),
+        "ordinary env passes: {out}"
+    );
     std::env::remove_var("AIVORA_TEST_API_KEY");
     std::env::remove_var("AIVORA_TEST_PLAIN");
 }
@@ -378,5 +493,9 @@ fn bash_large_output_tail_truncation_announced() {
     assert!(out.contains("[output truncated:"), "head: {:.200}", out);
     assert!(out.contains("saved to"), "spill file named: {:.300}", out);
     assert!(out.contains("[exit 0]"), "{out:.200}");
-    assert!(out.len() <= 60_000, "result stays near budget: {}", out.len());
+    assert!(
+        out.len() <= 60_000,
+        "result stays near budget: {}",
+        out.len()
+    );
 }

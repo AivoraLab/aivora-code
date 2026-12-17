@@ -26,16 +26,13 @@
 //! call. Surfaces that only want the final text turn it off and get
 //! the plain assembled response instead.
 
-use anyhow::Result;
 use aivora_gate::{
-    classify_tool, CallContext, CallRequest, Decision, Gate, GrantGroup,
-    ToolKind as GateToolKind,
+    classify_tool, CallContext, CallRequest, Decision, Gate, GrantGroup, ToolKind as GateToolKind,
 };
 use aivora_protocol::{Event, Role, Usage};
-use aivora_provider::{
-    ChatResponse, FinishReason, Message, OpenAiCompatibleProvider, StreamEvent,
-};
+use aivora_provider::{ChatResponse, FinishReason, Message, OpenAiCompatibleProvider, StreamEvent};
 use aivora_tools as tools;
+use anyhow::Result;
 
 /// How many times a length-truncated reply is auto-continued.
 const MAX_CONTINUATIONS: usize = 3;
@@ -68,8 +65,7 @@ pub enum PreToolVerdict {
 /// Callback invoked for every validated tool call, before the
 /// gate's grant/mode/approver layers. See the module docs for the
 /// exact order against blocklist and deny rules.
-pub type PreToolHook =
-    Box<dyn FnMut(&str, &serde_json::Value) -> PreToolVerdict>;
+pub type PreToolHook = Box<dyn FnMut(&str, &serde_json::Value) -> PreToolVerdict>;
 
 /// What one turn did, beyond the final text. Surfaces use this for
 /// exit codes and summaries: e.g. a `--print` run whose final text
@@ -162,7 +158,10 @@ impl Agent {
         emit: &mut dyn FnMut(Event),
         approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
     ) -> Result<String> {
-        Ok(self.run_turn_detailed(history, user_input, emit, approve).await?.text)
+        Ok(self
+            .run_turn_detailed(history, user_input, emit, approve)
+            .await?
+            .text)
     }
 
     /// Run one user turn against `history` (mutated in place so the
@@ -179,7 +178,9 @@ impl Agent {
         self.turn += 1;
         let turn = self.turn;
         emit(Event::TurnStarted { turn });
-        emit(Event::UserMessage { text: user_input.to_string() });
+        emit(Event::UserMessage {
+            text: user_input.to_string(),
+        });
         history.push(Message::user(user_input));
 
         let mut tools_run = 0usize;
@@ -189,11 +190,11 @@ impl Agent {
 
         let tool_defs = tools::definitions();
         for _ in 0..self.max_rounds {
-            let (resp, prefix, used, still_truncated) =
-                self.chat_with_continuation(history, &tool_defs, emit).await?;
+            let (resp, prefix, used, still_truncated) = self
+                .chat_with_continuation(history, &tool_defs, emit)
+                .await?;
             continuations += used;
-            let mut text =
-                format!("{}{}", prefix, resp.content.clone().unwrap_or_default());
+            let mut text = format!("{}{}", prefix, resp.content.clone().unwrap_or_default());
 
             if resp.tool_calls.is_empty() {
                 // A refusal often carries its text outside `content`;
@@ -210,8 +211,15 @@ impl Agent {
                     stop_string(&resp.finish_reason)
                 };
                 return Ok(self.finish(
-                    history, emit, turn, text, stop,
-                    tools_run, tools_denied, tool_errors, continuations,
+                    history,
+                    emit,
+                    turn,
+                    text,
+                    stop,
+                    tools_run,
+                    tools_denied,
+                    tool_errors,
+                    continuations,
                 ));
             }
 
@@ -226,7 +234,7 @@ impl Agent {
                         "reply hit the output limit with tool calls pending; ",
                         "not executing possibly-truncated calls"
                     )
-                        .to_string(),
+                    .to_string(),
                 ));
                 let raw = resp
                     .raw_tool_calls
@@ -244,7 +252,7 @@ impl Agent {
                         "output limit, so this tool call may be incomplete. ",
                         "Re-issue the complete tool call."
                     )
-                        .to_string();
+                    .to_string();
                     emit(Event::ToolCall {
                         id: call.id.clone(),
                         name: call.name.clone(),
@@ -335,25 +343,23 @@ impl Agent {
                 let mut always = false;
                 let (mut verdict, audit_error) =
                     if let Some(reason) = hook_block.filter(|_| !hard_deny) {
-                        self.gate
-                            .decide_hook_blocked(&request, &reason, audit_path)
+                        self.gate.decide_hook_blocked(&request, &reason, audit_path)
                     } else if self.gate.approver_available() && !hard_deny {
-                        let mut approver =
-                            |req: &CallRequest, _verdict: &aivora_gate::Verdict| {
-                                let args = req
-                                    .args
-                                    .as_ref()
-                                    .cloned()
-                                    .unwrap_or(serde_json::Value::Null);
-                                match approve(&req.tool, &args) {
-                                    Approval::Once => true,
-                                    Approval::Always => {
-                                        always = true;
-                                        true
-                                    }
-                                    Approval::Deny => false,
+                        let mut approver = |req: &CallRequest, _verdict: &aivora_gate::Verdict| {
+                            let args = req
+                                .args
+                                .as_ref()
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null);
+                            match approve(&req.tool, &args) {
+                                Approval::Once => true,
+                                Approval::Always => {
+                                    always = true;
+                                    true
                                 }
-                            };
+                                Approval::Deny => false,
+                            }
+                        };
                         self.gate
                             .decide_audited(&request, Some(&mut approver), audit_path)
                     } else {
@@ -409,7 +415,10 @@ impl Agent {
                     tools_denied += 1;
                     // The gate's own reason, so the model can adapt
                     // (and the user can see what would allow it).
-                    (false, format!("denied by permission gate: {}", verdict.reason))
+                    (
+                        false,
+                        format!("denied by permission gate: {}", verdict.reason),
+                    )
                 };
                 emit(Event::ToolResult {
                     id: call.id.clone(),
@@ -434,8 +443,15 @@ impl Agent {
             _ => {}
         }
         Ok(self.finish(
-            history, emit, turn, text, "max_rounds",
-            tools_run, tools_denied, tool_errors, continuations,
+            history,
+            emit,
+            turn,
+            text,
+            "max_rounds",
+            tools_run,
+            tools_denied,
+            tool_errors,
+            continuations,
         ))
     }
 
@@ -522,7 +538,9 @@ impl Agent {
                 // assembled response and the events around it.
                 _ => {}
             };
-            self.provider.chat_stream(messages, tool_defs, &mut on_event).await
+            self.provider
+                .chat_stream(messages, tool_defs, &mut on_event)
+                .await
         };
         emit(Event::MessageEnded { message_id });
         result
@@ -546,9 +564,13 @@ impl Agent {
         emit(Event::AssistantMessage { text: text.clone() });
         if empty_final {
             emit(Event::notice(format!(
-                "assistant returned an empty final message ({tools_run} tool call(s) ran)")));
+                "assistant returned an empty final message ({tools_run} tool call(s) ran)"
+            )));
         }
-        emit(Event::TurnEnded { turn, stop: stop.to_string() });
+        emit(Event::TurnEnded {
+            turn,
+            stop: stop.to_string(),
+        });
         let outcome = TurnOutcome {
             text,
             tools_run,
@@ -580,9 +602,8 @@ fn stop_string(reason: &FinishReason) -> &'static str {
 /// Run a tool, converting even a panic into an error result: a tool
 /// bug must not take the whole turn (or session) down with it.
 fn execute_guarded(name: &str, args: &serde_json::Value) -> Result<String> {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        tools::execute(name, args)
-    }));
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tools::execute(name, args)));
     match result {
         Ok(r) => r,
         Err(payload) => {

@@ -19,7 +19,10 @@ enum Token {
     Lit(char),
     Star,
     Any,
-    Class { negated: bool, ranges: Vec<(char, char)> },
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
 }
 
 fn tokenize(pattern: &str) -> Vec<Token> {

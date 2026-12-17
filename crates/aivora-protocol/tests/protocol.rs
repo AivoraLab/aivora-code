@@ -16,11 +16,15 @@ fn round_trip(e: Event) {
 
 #[test]
 fn envelope_shape_and_round_trip() {
-    let env = Envelope::new("s123", 7, Event::MessageChunk {
-        message_id: "m1".into(),
-        role: Role::Assistant,
-        text: "hi".into(),
-    })
+    let env = Envelope::new(
+        "s123",
+        7,
+        Event::MessageChunk {
+            message_id: "m1".into(),
+            role: Role::Assistant,
+            text: "hi".into(),
+        },
+    )
     .with_turn(2);
     let v: Value = serde_json::from_str(&env.to_json()).unwrap();
     assert_eq!(v["v"], json!(PROTOCOL_VERSION));
@@ -88,11 +92,18 @@ fn unknown_enum_values_degrade_instead_of_failing() {
     assert_eq!(env.origin, Origin::Other);
     assert_eq!(
         env.event,
-        Event::MessageChunk { message_id: "m".into(), role: Role::Other, text: "t".into() }
+        Event::MessageChunk {
+            message_id: "m".into(),
+            role: Role::Other,
+            text: "t".into()
+        }
     );
     assert_eq!(
         ev(r#"{"type":"notice","level":"shout","text":"x"}"#),
-        Event::Notice { level: NoticeLevel::Other, text: "x".into() }
+        Event::Notice {
+            level: NoticeLevel::Other,
+            text: "x".into()
+        }
     );
     assert_eq!(Origin::parse("replay"), Origin::Replay);
     assert_eq!(Role::parse("tool"), Role::Tool);
@@ -107,20 +118,47 @@ fn every_known_event_variant_round_trips() {
         Event::TurnStarted { turn: 1 },
         Event::UserMessage { text: "u".into() },
         Event::AssistantMessage { text: "a".into() },
-        Event::MessageStarted { message_id: "m".into(), role: Role::Assistant },
-        Event::MessageChunk { message_id: "m".into(), role: Role::Assistant, text: "c".into() },
-        Event::MessageEnded { message_id: "m".into() },
-        Event::ThoughtChunk { message_id: "m".into(), text: "thinking".into() },
-        Event::ToolCall { id: "c1".into(), name: "read".into(), arguments: json!({"path":"a.rs"}) },
+        Event::MessageStarted {
+            message_id: "m".into(),
+            role: Role::Assistant,
+        },
+        Event::MessageChunk {
+            message_id: "m".into(),
+            role: Role::Assistant,
+            text: "c".into(),
+        },
+        Event::MessageEnded {
+            message_id: "m".into(),
+        },
+        Event::ThoughtChunk {
+            message_id: "m".into(),
+            text: "thinking".into(),
+        },
+        Event::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: json!({"path":"a.rs"}),
+        },
         Event::ToolCallState {
             id: "c1".into(),
             name: "bash".into(),
             kind: ToolKind::Execute,
             status: ToolStatus::InProgress,
         },
-        Event::ToolGate { id: "c1".into(), name: "write".into(), decision: "ask".into() },
-        Event::ToolResult { id: "c1".into(), name: "bash".into(), ok: true, output: "done".into() },
-        Event::Usage { usage: Usage::new(10, 5, 2) },
+        Event::ToolGate {
+            id: "c1".into(),
+            name: "write".into(),
+            decision: "ask".into(),
+        },
+        Event::ToolResult {
+            id: "c1".into(),
+            name: "bash".into(),
+            ok: true,
+            output: "done".into(),
+        },
+        Event::Usage {
+            usage: Usage::new(10, 5, 2),
+        },
         Event::notice_with_level(NoticeLevel::Warning, "heads up"),
         Event::Plan {
             entries: vec![
@@ -129,9 +167,18 @@ fn every_known_event_variant_round_trips() {
                 PlanEntry::new("test", PlanStatus::Pending),
             ],
         },
-        Event::TurnEnded { turn: 1, stop: "end_turn".into() },
-        Event::TurnFinished { stop: StopReason::Error, error: Some("down".into()) },
-        Event::TurnFinished { stop: StopReason::Cancelled, error: None },
+        Event::TurnEnded {
+            turn: 1,
+            stop: "end_turn".into(),
+        },
+        Event::TurnFinished {
+            stop: StopReason::Error,
+            error: Some("down".into()),
+        },
+        Event::TurnFinished {
+            stop: StopReason::Cancelled,
+            error: None,
+        },
     ] {
         round_trip(e);
     }
@@ -147,23 +194,18 @@ fn malformed_events_are_errors_not_panics() {
 
 #[test]
 fn usage_wire_flat_and_legacy_forms_agree() {
-    let legacy = ev(
-        r#"{"type":"usage","usage":{"input_tokens":10,"output_tokens":5,"cached_tokens":2}}"#,
-    );
-    let flat = ev(
-        r#"{"type":"usage","input_tokens":10,"output_tokens":5,
-            "cached_input_tokens":2,"total_tokens":15,"reasoning_tokens":3}"#,
-    );
+    let legacy =
+        ev(r#"{"type":"usage","usage":{"input_tokens":10,"output_tokens":5,"cached_tokens":2}}"#);
+    let flat = ev(r#"{"type":"usage","input_tokens":10,"output_tokens":5,
+            "cached_input_tokens":2,"total_tokens":15,"reasoning_tokens":3}"#);
     assert_eq!(legacy, flat);
     let v = wire(&legacy);
     assert_eq!(v["cached_input_tokens"], json!(2));
     assert_eq!(v["total_tokens"], json!(15));
     assert!(v.get("usage").is_none(), "wire form is flat");
     // Standalone Usage: new spelling out, old spelling in.
-    let u: Usage = serde_json::from_str(
-        r#"{"input_tokens":1,"output_tokens":2,"cached_tokens":3}"#,
-    )
-    .unwrap();
+    let u: Usage =
+        serde_json::from_str(r#"{"input_tokens":1,"output_tokens":2,"cached_tokens":3}"#).unwrap();
     assert_eq!(u, Usage::new(1, 2, 3));
     let s = serde_json::to_string(&u).unwrap();
     assert!(s.contains("cached_input_tokens"), "got {s}");
@@ -195,9 +237,8 @@ fn tool_call_announcement_vs_state_discrimination() {
     assert_eq!(v["status"], json!("pending"));
     round_trip(ann);
     // Without arguments: the explicit state form.
-    let state = ev(
-        r#"{"type":"tool_call","id":"c1","name":"anything","kind":"fetch","status":"failed"}"#,
-    );
+    let state =
+        ev(r#"{"type":"tool_call","id":"c1","name":"anything","kind":"fetch","status":"failed"}"#);
     assert_eq!(
         state,
         Event::ToolCallState {
@@ -223,22 +264,43 @@ fn tool_call_announcement_vs_state_discrimination() {
 #[test]
 fn tool_result_dual_shape_and_preview_truncation() {
     let long = "é".repeat(OUTPUT_PREVIEW_MAX_CHARS + 50);
-    let e = Event::ToolResult { id: "c".into(), name: "bash".into(), ok: false, output: long };
+    let e = Event::ToolResult {
+        id: "c".into(),
+        name: "bash".into(),
+        ok: false,
+        output: long,
+    };
     let v = wire(&e);
     assert_eq!(v["is_error"], json!(true));
     assert_eq!(v["ok"], json!(false));
     let preview = v["output_preview"].as_str().unwrap();
-    assert_eq!(preview.chars().count(), OUTPUT_PREVIEW_MAX_CHARS + 1, "512 chars + ellipsis");
+    assert_eq!(
+        preview.chars().count(),
+        OUTPUT_PREVIEW_MAX_CHARS + 1,
+        "512 chars + ellipsis"
+    );
     assert!(preview.ends_with('…'));
     round_trip(e);
     // Short output is not truncated and carries no ellipsis.
-    let short = Event::ToolResult { id: "c".into(), name: "ls".into(), ok: true, output: "a".into() };
+    let short = Event::ToolResult {
+        id: "c".into(),
+        name: "ls".into(),
+        ok: true,
+        output: "a".into(),
+    };
     assert_eq!(wire(&short)["output_preview"], json!("a"));
     assert_eq!(wire(&short)["is_error"], json!(false));
     // Foreign consumer form: only is_error + output_preview.
     assert_eq!(
-        ev(r#"{"type":"tool_result","id":"c","name":"bash","is_error":true,"output_preview":"boom"}"#),
-        Event::ToolResult { id: "c".into(), name: "bash".into(), ok: false, output: "boom".into() }
+        ev(
+            r#"{"type":"tool_result","id":"c","name":"bash","is_error":true,"output_preview":"boom"}"#
+        ),
+        Event::ToolResult {
+            id: "c".into(),
+            name: "bash".into(),
+            ok: false,
+            output: "boom".into()
+        }
     );
 }
 
@@ -246,23 +308,42 @@ fn tool_result_dual_shape_and_preview_truncation() {
 fn turn_ended_legacy_and_explicit_forms() {
     // Legacy: turn + raw stop string, preserved verbatim.
     let legacy = ev(r#"{"type":"turn_ended","turn":4,"stop":"max_rounds"}"#);
-    assert_eq!(legacy, Event::TurnEnded { turn: 4, stop: "max_rounds".into() });
+    assert_eq!(
+        legacy,
+        Event::TurnEnded {
+            turn: 4,
+            stop: "max_rounds".into()
+        }
+    );
     round_trip(legacy);
     // Explicit: typed stop, optional error, no turn field.
     let explicit = ev(r#"{"type":"turn_ended","stop":"refusal"}"#);
-    assert_eq!(explicit, Event::TurnFinished { stop: StopReason::Refusal, error: None });
+    assert_eq!(
+        explicit,
+        Event::TurnFinished {
+            stop: StopReason::Refusal,
+            error: None
+        }
+    );
     assert!(wire(&explicit).get("error").is_none());
     let with_err = ev(r#"{"type":"turn_ended","turn":2,"stop":"error","error":"provider down"}"#);
     assert_eq!(
         with_err,
-        Event::TurnFinished { stop: StopReason::Error, error: Some("provider down".into()) }
+        Event::TurnFinished {
+            stop: StopReason::Error,
+            error: Some("provider down".into())
+        }
     );
 }
 
 #[test]
 fn notice_and_plan_defaults_on_read() {
-    assert_eq!(ev(r#"{"type":"notice","text":"old"}"#), Event::notice("old"));
-    let plan = ev(r#"{"type":"plan","entries":[{"content":"a"},{"content":"b","status":"completed"}]}"#);
+    assert_eq!(
+        ev(r#"{"type":"notice","text":"old"}"#),
+        Event::notice("old")
+    );
+    let plan =
+        ev(r#"{"type":"plan","entries":[{"content":"a"},{"content":"b","status":"completed"}]}"#);
     assert_eq!(
         plan,
         Event::Plan {
@@ -324,7 +405,10 @@ fn stop_reason_exit_codes() {
     ] {
         assert_eq!(r.exit_code(), EXIT_FAILED, "{r:?}");
     }
-    assert_eq!((EXIT_COMPLETED, EXIT_FAILED, EXIT_USAGE, EXIT_CANCELLED), (0, 1, 2, 130));
+    assert_eq!(
+        (EXIT_COMPLETED, EXIT_FAILED, EXIT_USAGE, EXIT_CANCELLED),
+        (0, 1, 2, 130)
+    );
 }
 
 #[test]

@@ -51,7 +51,10 @@ fn stub(bodies: Vec<String>) -> Stub {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
     });
-    Stub { base_url: format!("http://127.0.0.1:{port}/v1"), requests }
+    Stub {
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        requests,
+    }
 }
 
 fn read_request(stream: &mut std::net::TcpStream) -> String {
@@ -91,8 +94,10 @@ fn sse(chunks: &[Value]) -> String {
     out
 }
 fn text_reply(text: &str) -> String {
-    sse(&[json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}],
-                 "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})])
+    sse(&[
+        json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}],
+                 "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}),
+    ])
 }
 fn tool_reply(id: &str, name: &str, arguments: Value) -> String {
     sse(&[
@@ -120,16 +125,21 @@ impl Harness {
             events: Rc::new(RefCell::new(Vec::new())),
         }
     }
-    fn turn(&mut self, input: &str, approve: &mut dyn FnMut(&str, &Value) -> Approval)
-        -> aivora_agent::TurnOutcome
-    {
+    fn turn(
+        &mut self,
+        input: &str,
+        approve: &mut dyn FnMut(&str, &Value) -> Approval,
+    ) -> aivora_agent::TurnOutcome {
         let events = self.events.clone();
         let mut emit = move |e: Event| events.borrow_mut().push(e);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(self.agent.run_turn_detailed(&mut self.history, input, &mut emit, approve))
+            .block_on(
+                self.agent
+                    .run_turn_detailed(&mut self.history, input, &mut emit, approve),
+            )
             .expect("turn succeeds")
     }
     fn tool_results(&self) -> Vec<String> {
@@ -142,11 +152,8 @@ impl Harness {
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "aivora-agent-test-{}-{}",
-        tag,
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("aivora-agent-test-{}-{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -162,13 +169,17 @@ fn plain_text_turn_outcome_events_and_history() {
     assert!(!outcome.empty_final);
     assert_eq!(outcome.tools_run, 0);
     assert_eq!(h.agent.last_outcome.as_ref().unwrap().text, "hello there");
-    let tags: Vec<&str> = h.events.borrow().iter().map(|e| e.type_tag()).collect();
+    let events = h.events.borrow();
+    let tags: Vec<&str> = events.iter().map(|e| e.type_tag()).collect();
     assert_eq!(tags.first(), Some(&"turn_started"));
     assert!(tags.contains(&"user_message"));
     assert!(tags.contains(&"usage"));
     assert!(tags.contains(&"assistant_message"));
     assert_eq!(tags.last(), Some(&"turn_ended"));
-    assert_eq!(h.history.last().unwrap().content.as_deref(), Some("hello there"));
+    assert_eq!(
+        h.history.last().unwrap().content.as_deref(),
+        Some("hello there")
+    );
 }
 
 #[test]
@@ -187,23 +198,29 @@ fn gate_deny_reaches_model_as_error_text() {
     assert!(!dir.join("x.txt").exists(), "denied tool must not run");
     let results = h.tool_results();
     assert_eq!(results.len(), 1);
-    assert!(results[0].contains("denied by permission gate"), "{}", results[0]);
+    assert!(
+        results[0].contains("denied by permission gate"),
+        "{}",
+        results[0]
+    );
     // The denial is what the model sees on the next request.
     let requests = stub.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     let second = requests[1].to_string();
     assert!(second.contains("denied by permission gate"), "{second}");
-    assert!(second.contains("\"tool_call_id\":\"c1\""), "paired by id: {second}");
+    assert!(
+        second.contains("\"tool_call_id\":\"c1\""),
+        "paired by id: {second}"
+    );
     // Gate event + failed tool result were emitted.
     let events = h.events.borrow();
     assert!(events.iter().any(|e| matches!(
         e,
         Event::ToolGate { decision, .. } if decision == "deny"
     )));
-    assert!(events.iter().any(|e| matches!(
-        e,
-        Event::ToolResult { ok: false, .. }
-    )));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::ToolResult { ok: false, .. })));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -224,7 +241,11 @@ fn no_approver_deny_reason_reaches_model() {
     assert_eq!(approve_calls, 0, "nobody to ask: callback not consulted");
     let results = h.tool_results();
     assert!(results[0].contains("no approver"), "{}", results[0]);
-    assert!(results[0].contains("--yes"), "hint reaches model: {}", results[0]);
+    assert!(
+        results[0].contains("--yes"),
+        "hint reaches model: {}",
+        results[0]
+    );
 }
 
 #[test]
@@ -258,8 +279,15 @@ fn malformed_tool_call_bounces_without_asking() {
     });
     assert_eq!(outcome.tools_run, 0);
     assert_eq!(outcome.tool_errors, 1);
-    assert_eq!(approve_calls, 0, "user is never asked to approve a malformed call");
-    assert!(h.tool_results()[0].contains("invalid arguments"), "{}", h.tool_results()[0]);
+    assert_eq!(
+        approve_calls, 0,
+        "user is never asked to approve a malformed call"
+    );
+    assert!(
+        h.tool_results()[0].contains("invalid arguments"),
+        "{}",
+        h.tool_results()[0]
+    );
 }
 
 #[test]
@@ -279,7 +307,10 @@ fn always_approval_grants_the_group_for_the_session() {
         Approval::Always
     });
     assert_eq!(outcome.tools_run, 2);
-    assert_eq!(approve_calls, 1, "second write covered by the session grant");
+    assert_eq!(
+        approve_calls, 1,
+        "second write covered by the session grant"
+    );
     assert!(dir.join("a.txt").exists() && dir.join("b.txt").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -299,7 +330,10 @@ fn max_rounds_cap_then_final_tool_less_call() {
     let requests = stub.requests.lock().unwrap();
     assert_eq!(requests.len(), 3, "2 tool rounds + 1 final call");
     assert!(requests[0].get("tools").is_some());
-    assert!(requests[2].get("tools").is_none(), "final call offers no tools");
+    assert!(
+        requests[2].get("tools").is_none(),
+        "final call offers no tools"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -345,7 +379,10 @@ fn truncated_reply_auto_continues() {
     assert_eq!(outcome.stop_reason, "end_turn");
     // The continuation prompt is scratch-only, never persisted.
     assert!(!h.history.iter().any(|m| {
-        m.content.as_deref().unwrap_or("").contains("cut off by the output limit")
+        m.content
+            .as_deref()
+            .unwrap_or("")
+            .contains("cut off by the output limit")
     }));
 }
 
@@ -361,12 +398,16 @@ fn streaming_emits_chunks_between_started_and_ended() {
     h.agent.streaming = true;
     let outcome = h.turn("hi", &mut |_, _| Approval::Once);
     assert_eq!(outcome.text, "visible");
-    let tags: Vec<&str> = h.events.borrow().iter().map(|e| e.type_tag()).collect();
+    let events = h.events.borrow();
+    let tags: Vec<&str> = events.iter().map(|e| e.type_tag()).collect();
     let started = tags.iter().position(|t| *t == "message_started").unwrap();
     let thought = tags.iter().position(|t| *t == "thought_chunk").unwrap();
     let chunk = tags.iter().position(|t| *t == "message_chunk").unwrap();
     let ended = tags.iter().position(|t| *t == "message_ended").unwrap();
-    assert!(started < thought && thought < chunk && chunk < ended, "{tags:?}");
+    assert!(
+        started < thought && thought < chunk && chunk < ended,
+        "{tags:?}"
+    );
 }
 
 #[test]
@@ -385,7 +426,10 @@ fn read_only_gate_blocks_write_without_approver_prompt() {
         Approval::Once
     });
     assert_eq!(outcome.tools_denied, 1);
-    assert_eq!(approve_calls, 0, "a deny verdict never reaches the approver");
+    assert_eq!(
+        approve_calls, 0,
+        "a deny verdict never reaches the approver"
+    );
     assert!(!dir.join("x.txt").exists());
     assert_eq!(h.agent.gate.log().last().unwrap().decision, Decision::Deny);
     let _ = std::fs::remove_dir_all(&dir);

@@ -272,9 +272,7 @@ impl ToolKind {
                 "search" | "grep" | "find" | "glob" | "lookup" => ToolKind::Search,
                 "execute" | "exec" | "bash" | "shell" | "run" | "command" | "terminal"
                 | "spawn" => ToolKind::Execute,
-                "fetch" | "http" | "https" | "url" | "download" | "curl" | "web" => {
-                    ToolKind::Fetch
-                }
+                "fetch" | "http" | "https" | "url" | "download" | "curl" | "web" => ToolKind::Fetch,
                 "think" | "thought" | "reasoning" => ToolKind::Think,
                 _ => continue,
             };
@@ -412,7 +410,11 @@ pub struct Usage {
 
 impl Usage {
     pub fn new(input_tokens: u64, output_tokens: u64, cached_tokens: u64) -> Self {
-        Self { input_tokens, output_tokens, cached_tokens }
+        Self {
+            input_tokens,
+            output_tokens,
+            cached_tokens,
+        }
     }
 
     /// Input + output tokens. Cached tokens are a subset of input
@@ -479,7 +481,10 @@ pub struct PlanEntry {
 
 impl PlanEntry {
     pub fn new(content: impl Into<String>, status: PlanStatus) -> Self {
-        Self { content: content.into(), status }
+        Self {
+            content: content.into(),
+            status,
+        }
     }
 }
 
@@ -530,49 +535,100 @@ impl PlanEntry {
 /// for them yet; re-serializing recomputes the total.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    TurnStarted { turn: u64 },
-    UserMessage { text: String },
-    AssistantMessage { text: String },
+    TurnStarted {
+        turn: u64,
+    },
+    UserMessage {
+        text: String,
+    },
+    AssistantMessage {
+        text: String,
+    },
     /// A streamed message begins. `message_id` ties the following
     /// chunks and the matching `message_ended` together.
-    MessageStarted { message_id: String, role: Role },
+    MessageStarted {
+        message_id: String,
+        role: Role,
+    },
     /// One streamed piece of a message's visible text.
-    MessageChunk { message_id: String, role: Role, text: String },
-    MessageEnded { message_id: String },
+    MessageChunk {
+        message_id: String,
+        role: Role,
+        text: String,
+    },
+    MessageEnded {
+        message_id: String,
+    },
     /// One streamed piece of a message's reasoning/thought text,
     /// kept apart from the visible reply.
-    ThoughtChunk { message_id: String, text: String },
+    ThoughtChunk {
+        message_id: String,
+        text: String,
+    },
     /// Agent-crate tool announcement, before the gate runs. Wire
     /// form adds inferred `kind` and `status: "pending"`.
-    ToolCall { id: String, name: String, arguments: Value },
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: Value,
+    },
     /// Explicit tool-call state, for status transitions and
     /// producer-chosen kinds. Same `tool_call` wire tag, no
     /// `arguments` field.
-    ToolCallState { id: String, name: String, kind: ToolKind, status: ToolStatus },
+    ToolCallState {
+        id: String,
+        name: String,
+        kind: ToolKind,
+        status: ToolStatus,
+    },
     /// The permission gate's decision for a tool call
     /// (`decision` is the gate's own vocabulary, passed through).
-    ToolGate { id: String, name: String, decision: String },
+    ToolGate {
+        id: String,
+        name: String,
+        decision: String,
+    },
     /// A finished tool call. Wire form carries both the original
     /// `ok`/`output` and the consumer-facing `is_error` (negated
     /// `ok`) and `output_preview` (truncated `output`).
-    ToolResult { id: String, name: String, ok: bool, output: String },
+    ToolResult {
+        id: String,
+        name: String,
+        ok: bool,
+        output: String,
+    },
     /// Token counts for one provider response, flattened on the
     /// wire. The older nested form
     /// `{"type":"usage","usage":{...}}` is still accepted on read.
-    Usage { usage: Usage },
-    Notice { level: NoticeLevel, text: String },
+    Usage {
+        usage: Usage,
+    },
+    Notice {
+        level: NoticeLevel,
+        text: String,
+    },
     /// The agent's current plan, replacing any previous one.
-    Plan { entries: Vec<PlanEntry> },
+    Plan {
+        entries: Vec<PlanEntry>,
+    },
     /// Agent-crate turn end: turn number + raw stop string.
-    TurnEnded { turn: u64, stop: String },
+    TurnEnded {
+        turn: u64,
+        stop: String,
+    },
     /// Explicit turn end: typed stop reason + optional error text.
     /// Same `turn_ended` wire tag; the turn number, when needed,
     /// rides on the envelope.
-    TurnFinished { stop: StopReason, error: Option<String> },
+    TurnFinished {
+        stop: StopReason,
+        error: Option<String>,
+    },
     /// An event type this build does not know. `raw` is the whole
     /// event object, preserved verbatim so it can be logged,
     /// forwarded, or re-serialized without loss.
-    Unknown { raw: Value },
+    Unknown {
+        raw: Value,
+    },
 }
 
 impl Event {
@@ -595,9 +651,7 @@ impl Event {
             Event::Notice { .. } => "notice",
             Event::Plan { .. } => "plan",
             Event::TurnEnded { .. } | Event::TurnFinished { .. } => "turn_ended",
-            Event::Unknown { raw } => {
-                raw.get("type").and_then(Value::as_str).unwrap_or("unknown")
-            }
+            Event::Unknown { raw } => raw.get("type").and_then(Value::as_str).unwrap_or("unknown"),
         }
     }
 
@@ -607,11 +661,17 @@ impl Event {
 
     /// An info-level notice.
     pub fn notice(text: impl Into<String>) -> Self {
-        Event::Notice { level: NoticeLevel::Info, text: text.into() }
+        Event::Notice {
+            level: NoticeLevel::Info,
+            text: text.into(),
+        }
     }
 
     pub fn notice_with_level(level: NoticeLevel, text: impl Into<String>) -> Self {
-        Event::Notice { level, text: text.into() }
+        Event::Notice {
+            level,
+            text: text.into(),
+        }
     }
 
     /// Wrap a raw event object this build does not model. `raw`
@@ -658,7 +718,11 @@ impl Serialize for Event {
                 map.serialize_entry("message_id", message_id)?;
                 map.serialize_entry("role", role)?;
             }
-            Event::MessageChunk { message_id, role, text } => {
+            Event::MessageChunk {
+                message_id,
+                role,
+                text,
+            } => {
                 map.serialize_entry("message_id", message_id)?;
                 map.serialize_entry("role", role)?;
                 map.serialize_entry("text", text)?;
@@ -670,14 +734,23 @@ impl Serialize for Event {
                 map.serialize_entry("message_id", message_id)?;
                 map.serialize_entry("text", text)?;
             }
-            Event::ToolCall { id, name, arguments } => {
+            Event::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
                 map.serialize_entry("id", id)?;
                 map.serialize_entry("name", name)?;
                 map.serialize_entry("kind", &ToolKind::from_tool_name(name))?;
                 map.serialize_entry("status", &ToolStatus::Pending)?;
                 map.serialize_entry("arguments", arguments)?;
             }
-            Event::ToolCallState { id, name, kind, status } => {
+            Event::ToolCallState {
+                id,
+                name,
+                kind,
+                status,
+            } => {
                 map.serialize_entry("id", id)?;
                 map.serialize_entry("name", name)?;
                 map.serialize_entry("kind", kind)?;
@@ -688,7 +761,12 @@ impl Serialize for Event {
                 map.serialize_entry("name", name)?;
                 map.serialize_entry("decision", decision)?;
             }
-            Event::ToolResult { id, name, ok, output } => {
+            Event::ToolResult {
+                id,
+                name,
+                ok,
+                output,
+            } => {
                 map.serialize_entry("id", id)?;
                 map.serialize_entry("name", name)?;
                 map.serialize_entry("is_error", &!ok)?;
@@ -726,7 +804,10 @@ impl Serialize for Event {
 }
 
 fn str_field(map: &Map<String, Value>, key: &str) -> String {
-    map.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
+    map.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn opt_str_field(map: &Map<String, Value>, key: &str) -> Option<String> {
@@ -735,9 +816,9 @@ fn opt_str_field(map: &Map<String, Value>, key: &str) -> Option<String> {
 
 fn u64_field(map: &Map<String, Value>, key: &str) -> u64 {
     match map.get(key) {
-        Some(Value::Number(n)) => {
-            n.as_u64().unwrap_or_else(|| n.as_i64().map(|i| i.max(0) as u64).unwrap_or(0))
-        }
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .unwrap_or_else(|| n.as_i64().map(|i| i.max(0) as u64).unwrap_or(0)),
         _ => 0,
     }
 }
@@ -776,11 +857,15 @@ impl<'de> Deserialize<'de> for Event {
         };
 
         let event = match tag.as_str() {
-            "turn_started" => Event::TurnStarted { turn: u64_field(&map, "turn") },
-            "user_message" => Event::UserMessage { text: str_field(&map, "text") },
-            "assistant_message" => {
-                Event::AssistantMessage { text: str_field(&map, "text") }
-            }
+            "turn_started" => Event::TurnStarted {
+                turn: u64_field(&map, "turn"),
+            },
+            "user_message" => Event::UserMessage {
+                text: str_field(&map, "text"),
+            },
+            "assistant_message" => Event::AssistantMessage {
+                text: str_field(&map, "text"),
+            },
             "message_started" => Event::MessageStarted {
                 message_id: str_field(&map, "message_id"),
                 role: Role::parse(&str_field(&map, "role")),
@@ -790,9 +875,9 @@ impl<'de> Deserialize<'de> for Event {
                 role: Role::parse(&str_field(&map, "role")),
                 text: str_field(&map, "text"),
             },
-            "message_ended" => {
-                Event::MessageEnded { message_id: str_field(&map, "message_id") }
-            }
+            "message_ended" => Event::MessageEnded {
+                message_id: str_field(&map, "message_id"),
+            },
             "thought_chunk" => Event::ThoughtChunk {
                 message_id: str_field(&map, "message_id"),
                 text: str_field(&map, "text"),
@@ -815,7 +900,12 @@ impl<'de> Deserialize<'de> for Event {
                         Some(s) => ToolStatus::parse(&s),
                         None => ToolStatus::Pending,
                     };
-                    Event::ToolCallState { id, name, kind, status }
+                    Event::ToolCallState {
+                        id,
+                        name,
+                        kind,
+                        status,
+                    }
                 }
             }
             "tool_gate" => Event::ToolGate {
@@ -873,7 +963,9 @@ impl<'de> Deserialize<'de> for Event {
                     }
                 }
             }
-            _ => Event::Unknown { raw: Value::Object(map) },
+            _ => Event::Unknown {
+                raw: Value::Object(map),
+            },
         };
         Ok(event)
     }
@@ -916,7 +1008,10 @@ impl Envelope {
 
     /// An envelope re-emitted from a stored log.
     pub fn replay(session: &str, seq: u64, event: Event) -> Self {
-        Self { origin: Origin::Replay, ..Self::new(session, seq, event) }
+        Self {
+            origin: Origin::Replay,
+            ..Self::new(session, seq, event)
+        }
     }
 
     pub fn with_turn(mut self, turn: u64) -> Self {
@@ -1110,4 +1205,3 @@ impl PrintResult {
         serde_json::from_str(s)
     }
 }
-

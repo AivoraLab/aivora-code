@@ -100,15 +100,26 @@ fn redirects_to_device(command: &str) -> bool {
 
 fn is_block_device(name: &str) -> bool {
     let lower = name.to_lowercase();
-    ["sd", "hd", "nvme", "vd", "xvd", "mmcblk", "disk", "rdisk", "loop"]
+    // Letter-suffixed disks: sda, sdb1, hda, vda, xvda.
+    for prefix in ["sd", "hd", "vd", "xvd"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if !rest.is_empty()
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && rest.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+            {
+                return true;
+            }
+        }
+    }
+    // Numbered devices: nvme0n1, mmcblk0, disk0, rdisk0, loop0.
+    ["nvme", "mmcblk", "disk", "rdisk", "loop"]
         .iter()
         .any(|prefix| {
-            lower.starts_with(prefix)
-                && lower[prefix.len()..]
-                    .chars()
-                    .next()
-                    .map(|c| c.is_ascii_digit())
-                    .unwrap_or(false)
+            lower
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
         })
 }
 
@@ -159,16 +170,13 @@ fn check_words(words: &[String], depth: usize) -> Option<String> {
             check_command(&payload, depth + 1)
         }
         "powershell" | "pwsh" => {
-            if let Some(payload) =
-                arg_after(args, &["-command", "-c", "-Command"], true)
-            {
+            if let Some(payload) = arg_after(args, &["-command", "-c", "-Command"], true) {
                 return check_command(&payload, depth + 1);
             }
             None
         }
         "rm" => {
-            if has_recursive_flag(args) && args.iter().any(|a| is_catastrophic_target(a))
-            {
+            if has_recursive_flag(args) && args.iter().any(|a| is_catastrophic_target(a)) {
                 Some("recursive delete of a root/home/system directory".to_string())
             } else {
                 None
@@ -177,9 +185,7 @@ fn check_words(words: &[String], depth: usize) -> Option<String> {
         // cmd builtins; `del`/`erase` need /s, `rd`/`rmdir` need /s too
         // (without it they cannot take out a tree).
         "del" | "erase" | "rd" | "rmdir" => {
-            let recursive = args
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case("/s"));
+            let recursive = args.iter().any(|a| a.eq_ignore_ascii_case("/s"));
             if recursive && args.iter().any(|a| is_catastrophic_target(a)) {
                 Some("recursive delete of a root/home/system directory".to_string())
             } else {
@@ -297,15 +303,27 @@ fn has_recursive_flag(args: &[String]) -> bool {
 fn is_catastrophic_target(raw: &str) -> bool {
     let mut target = raw.trim().trim_matches('"').trim_matches('\'');
     // `/*`, `C:\*`, `~/*` mean "everything under" the same place.
-    if let Some(stripped) = target.strip_suffix("/*").or_else(|| target.strip_suffix("\\*")) {
+    if let Some(stripped) = target
+        .strip_suffix("/*")
+        .or_else(|| target.strip_suffix("\\*"))
+    {
+        // `/*` itself: everything under the root.
+        if stripped.is_empty() {
+            return true;
+        }
         target = stripped;
     }
     let lower = target.to_lowercase().replace('\\', "/");
+    // The filesystem root itself: trimming trailing slashes would
+    // turn `/` into the empty string, so check it first.
+    if !lower.is_empty() && lower.chars().all(|c| c == '/') {
+        return true;
+    }
     let trimmed = lower.trim_end_matches('/');
 
     match trimmed {
-        "" | "/" | "." | ".." | "~" | "$home" | "${home}" | "%userprofile%"
-        | "%systemroot%" | "%windir%" | "%systemdrive%" => {
+        "" | "/" | "." | ".." | "~" | "$home" | "${home}" | "%userprofile%" | "%systemroot%"
+        | "%windir%" | "%systemdrive%" => {
             // `.`/`..` alone are only catastrophic for `rm -rf .` style
             // calls from a directory the gate cannot see; the spec
             // scope is root/home/system, so `.`/`..` count only when
@@ -318,9 +336,26 @@ fn is_catastrophic_target(raw: &str) -> bool {
 
     // POSIX system roots and home containers.
     const SYSTEM: &[&str] = &[
-        "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/boot",
-        "/sys", "/proc", "/dev", "/root", "/home", "/users", "/system",
-        "/library", "/applications", "/private", "/opt", "/srv",
+        "/etc",
+        "/usr",
+        "/var",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/boot",
+        "/sys",
+        "/proc",
+        "/dev",
+        "/root",
+        "/home",
+        "/users",
+        "/system",
+        "/library",
+        "/applications",
+        "/private",
+        "/opt",
+        "/srv",
     ];
     if SYSTEM.contains(&trimmed) {
         return true;
@@ -341,8 +376,13 @@ fn is_catastrophic_target(raw: &str) -> bool {
             return true; // drive root
         }
         const WIN_SYSTEM: &[&str] = &[
-            "/windows", "/windows/system32", "/program files",
-            "/program files (x86)", "/programdata", "/users", "/system volume information",
+            "/windows",
+            "/windows/system32",
+            "/program files",
+            "/program files (x86)",
+            "/programdata",
+            "/users",
+            "/system volume information",
         ];
         if WIN_SYSTEM.contains(&rest) {
             return true;

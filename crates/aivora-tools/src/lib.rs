@@ -115,7 +115,14 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
         // old_text/new_text accepted as aliases for older histories.
         "edit" => &["path", "oldText", "newText", "old_text", "new_text"],
         "bash" => &["command", "cwd", "timeoutMs"],
-        "grep" => &["pattern", "path", "glob", "ignoreCase", "outputMode", "hidden"],
+        "grep" => &[
+            "pattern",
+            "path",
+            "glob",
+            "ignoreCase",
+            "outputMode",
+            "hidden",
+        ],
         "glob" => &["pattern", "path", "hidden"],
         "ls" => &["path"],
         "todo" => &["todos"],
@@ -149,7 +156,11 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
             if let Some(v) = args.get("timeoutMs") {
                 let ms = v
                     .as_u64()
-                    .or_else(|| v.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0).map(|f| f as u64))
+                    .or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.fract() == 0.0 && *f >= 0.0)
+                            .map(|f| f as u64)
+                    })
                     .ok_or("timeoutMs must be a positive integer (milliseconds)")?;
                 if ms == 0 {
                     return Err("timeoutMs must be at least 1".to_string());
@@ -253,7 +264,8 @@ fn validate_todos(args: &Value) -> std::result::Result<(), String> {
             Some("pending") | Some("in_progress") | Some("completed") => {}
             _ => {
                 return Err(format!(
-                    "todos[{i}].status must be one of: pending, in_progress, completed"))
+                    "todos[{i}].status must be one of: pending, in_progress, completed"
+                ))
             }
         }
     }
@@ -291,14 +303,22 @@ pub fn execute(name: &str, args: &Value) -> Result<String> {
             str_arg(args, "pattern"),
             args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
             args.get("glob").and_then(|v| v.as_str()),
-            args.get("ignoreCase").and_then(|v| v.as_bool()).unwrap_or(false),
-            args.get("outputMode").and_then(|v| v.as_str()).unwrap_or("content"),
-            args.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false),
+            args.get("ignoreCase")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            args.get("outputMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("content"),
+            args.get("hidden")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         ),
         "glob" => search::glob(
             str_arg(args, "pattern"),
             args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
-            args.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false),
+            args.get("hidden")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         ),
         "ls" => search::ls(args.get("path").and_then(|v| v.as_str()).unwrap_or(".")),
         "todo" => todo(args),
@@ -369,8 +389,21 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
         anyhow::bail!(
             "edit: oldText matches {exact} times in {path}; include more surrounding lines so it matches exactly once");
     }
-    if exact == 1 {
-        let pos = text.find(old).unwrap_or(0);
+    // An exact match aligned to whole lines wins outright. An exact
+    // match strictly inside a line (the model dropped the line's
+    // indentation) must not win: replacing the substring would keep
+    // the original indentation and stack newText's on top of it.
+    // Those fall through to whole-line normalized matching, with
+    // the substring replace kept only as a last resort below.
+    let exact_pos = if exact == 1 { text.find(old) } else { None };
+    let line_aligned = exact_pos.is_some_and(|pos| {
+        let before_ok = pos == 0 || text[..pos].ends_with('\n');
+        let end = pos + old.len();
+        let after_ok =
+            end == text.len() || text[end..].starts_with('\n') || text[end..].starts_with("\r\n");
+        before_ok && after_ok
+    });
+    if let Some(pos) = exact_pos.filter(|_| line_aligned) {
         let line = text[..pos].matches('\n').count() + 1;
         std::fs::write(path, text.replacen(old, new, 1))
             .with_context(|| format!("edit: write failed: {path}"))?;
@@ -382,7 +415,9 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
     let normalize = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let old_lines: Vec<String> = old.lines().map(normalize).collect();
     if old_lines.iter().all(|l| l.is_empty()) {
-        anyhow::bail!("edit: oldText is only whitespace; give the actual text to replace in {path}");
+        anyhow::bail!(
+            "edit: oldText is only whitespace; give the actual text to replace in {path}"
+        );
     }
     let file_lines: Vec<&str> = text.lines().collect();
     let norm_file: Vec<String> = file_lines.iter().map(|l| normalize(l)).collect();
@@ -395,9 +430,17 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
         }
     }
     if starts.is_empty() {
+        // Last resort: the unaligned exact substring match.
+        if let Some(pos) = exact_pos {
+            let line = text[..pos].matches('\n').count() + 1;
+            std::fs::write(path, text.replacen(old, new, 1))
+                .with_context(|| format!("edit: write failed: {path}"))?;
+            return Ok(edit_report(path, "exact", line, old, new));
+        }
         anyhow::bail!(
             "edit: oldText not found in {path} (tried exact and whitespace-normalized matching); \
-             re-read the file and copy the text exactly, including indentation");
+             re-read the file and copy the text exactly, including indentation"
+        );
     }
     if starts.len() > 1 {
         let where_: Vec<String> = starts.iter().map(|s| (s + 1).to_string()).collect();
@@ -420,7 +463,13 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
         joined.push_str(ending);
     }
     std::fs::write(path, joined).with_context(|| format!("edit: write failed: {path}"))?;
-    Ok(edit_report(path, "whitespace-normalized", start + 1, old, new))
+    Ok(edit_report(
+        path,
+        "whitespace-normalized",
+        start + 1,
+        old,
+        new,
+    ))
 }
 
 fn edit_report(path: &str, how: &str, line: usize, old: &str, new: &str) -> String {
@@ -444,11 +493,18 @@ fn edit_report(path: &str, how: &str, line: usize, old: &str, new: &str) -> Stri
             out.push_str(&format!("\n... (+{} more lines)", new_lines.len() - 20));
         }
     }
-    budget::truncate_head(&out, "The edit succeeded; re-read the file to see the full result.")
+    budget::truncate_head(
+        &out,
+        "The edit succeeded; re-read the file to see the full result.",
+    )
 }
 
 fn todo(args: &Value) -> Result<String> {
-    let todos = args.get("todos").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let todos = args
+        .get("todos")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     if todos.is_empty() {
         return Ok("plan cleared (0 items)".to_string());
     }
@@ -480,7 +536,11 @@ fn bash(command: &str, cwd: Option<&str>, timeout_ms: u64) -> Result<String> {
     if let Some(dir) = cwd.filter(|dir| !Path::new(dir).is_dir()) {
         anyhow::bail!("bash: cwd is not a directory: {dir}");
     }
-    let requested = if timeout_ms == 0 { BASH_DEFAULT_TIMEOUT_MS } else { timeout_ms };
+    let requested = if timeout_ms == 0 {
+        BASH_DEFAULT_TIMEOUT_MS
+    } else {
+        timeout_ms
+    };
     let clamped = requested > BASH_MAX_TIMEOUT_MS;
     let timeout = Duration::from_millis(requested.min(BASH_MAX_TIMEOUT_MS));
 
@@ -514,7 +574,9 @@ fn bash(command: &str, cwd: Option<&str>, timeout_ms: u64) -> Result<String> {
             cmd.env_remove(&key);
         }
     }
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().context("bash: failed to start shell")?;
     // Merge stdout+stderr in arrival order via reader threads.
@@ -580,12 +642,13 @@ fn bash(command: &str, cwd: Option<&str>, timeout_ms: u64) -> Result<String> {
     let text = String::from_utf8_lossy(&output).to_string();
     let exit = status.and_then(|s| s.code()).unwrap_or(-1);
     // Reserve room for the notices so the whole result fits budget.
-    let (tail, truncated) = budget::truncate_tail(
-        &text,
-        budget::MAX_BYTES - 512,
-        budget::MAX_LINES - 4,
-    );
-    let spill = if truncated || dropped_bytes > 0 { spill_output(&text) } else { None };
+    let (tail, truncated) =
+        budget::truncate_tail(&text, budget::MAX_BYTES - 512, budget::MAX_LINES - 4);
+    let spill = if truncated || dropped_bytes > 0 {
+        spill_output(&text)
+    } else {
+        None
+    };
     let mut body = String::new();
     if truncated || dropped_bytes > 0 {
         body.push_str(&format!(
@@ -630,10 +693,7 @@ fn bash(command: &str, cwd: Option<&str>, timeout_ms: u64) -> Result<String> {
     Ok(format!("{body}\n[exit {exit}]"))
 }
 
-fn spawn_reader<R: Read + Send + 'static>(
-    mut pipe: R,
-    tx: std::sync::mpsc::Sender<Vec<u8>>,
-) {
+fn spawn_reader<R: Read + Send + 'static>(mut pipe: R, tx: std::sync::mpsc::Sender<Vec<u8>>) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 8_192];
         loop {
@@ -666,11 +726,7 @@ fn drain_briefly(rx: &std::sync::mpsc::Receiver<Vec<u8>>, output: &mut Vec<u8>) 
 
 fn spill_output(text: &str) -> Option<String> {
     let n = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "aivora-bash-{}-{}.log",
-        std::process::id(),
-        n
-    ));
+    let path = std::env::temp_dir().join(format!("aivora-bash-{}-{}.log", std::process::id(), n));
     std::fs::write(&path, text).ok()?;
     Some(path.to_string_lossy().to_string())
 }

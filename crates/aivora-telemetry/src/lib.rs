@@ -10,8 +10,8 @@
 //! Deferred, deliberately not built yet: a separate daemon-owned
 //! event database aggregating every project.
 
-use anyhow::Result;
 use aivora_protocol::{Envelope, Event};
+use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
@@ -65,8 +65,7 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Re
     if names.iter().any(|name| name == column) {
         return Ok(());
     }
-    conn.execute_batch(&format!(
-        "ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
     Ok(())
 }
 
@@ -99,7 +98,10 @@ impl TelemetrySink {
             .open(&guard)
         {
             use std::io::Write;
-            let _ = writeln!(file, "# Aivora telemetry: prompts and tool output. Never commit.");
+            let _ = writeln!(
+                file,
+                "# Aivora telemetry: prompts and tool output. Never commit."
+            );
             let _ = writeln!(file, "*");
         }
         let path = dir.join("events.sqlite");
@@ -179,9 +181,7 @@ impl TelemetrySink {
                 ORDER BY rowid DESC LIMIT ?3)
              ORDER BY rowid",
         )?;
-        let rows = stmt.query_map(params![session, tool, limit], |row| {
-            row.get::<_, String>(0)
-        })?;
+        let rows = stmt.query_map(params![session, tool, limit], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -257,8 +257,7 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionUsage> {
 /// marked `unknown` so they are not rescanned on every open.
 fn backfill_projections(conn: &Connection) -> Result<()> {
     let pending: Vec<(i64, String)> = {
-        let mut stmt =
-            conn.prepare("SELECT rowid, json FROM events WHERE kind IS NULL")?;
+        let mut stmt = conn.prepare("SELECT rowid, json FROM events WHERE kind IS NULL")?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -303,4 +302,3 @@ fn backfill_projections(conn: &Connection) -> Result<()> {
     }
     Ok(())
 }
-

@@ -14,12 +14,11 @@
 //! two commands to `cmd`, and `echo ' & del file.txt` likewise.
 //! Every function here therefore takes an explicit [`ShellKind`]
 //! (the `*_for` forms), and the plain forms are conservative:
-//! [`check_read_only_bash`], [`has_substitution`] and
-//! [`has_redirect`] only pass when the command is safe under
-//! *both* dialects, whichever OS the gate itself runs on.
-//! [`split_segments`] / [`tokenize_words`] keep the `sh` reading
-//! for compatibility; callers matching allow patterns or the
-//! blocklist must consult both splittings (the gate does).
+//! [`check_read_only_bash`] and [`has_substitution`] only pass
+//! when the command is safe under *both* dialects, whichever OS
+//! the gate itself runs on. [`split_segments`] keeps the `sh`
+//! reading for compatibility; callers matching allow patterns or
+//! the blocklist must consult both splittings (the gate does).
 //!
 //! Residual risk, documented rather than solved: a bare allowlisted
 //! name (`ls`, `cat`, `grep`, `git`, ...) is resolved by the shell
@@ -143,12 +142,6 @@ fn push_segment(segments: &mut Vec<String>, current: &mut String) {
     current.clear();
 }
 
-/// Split one segment into words with the `sh` quoting rules.
-/// See [`tokenize_words_for`].
-pub fn tokenize_words(segment: &str) -> Vec<String> {
-    tokenize_words_for(segment, ShellKind::Sh)
-}
-
 /// Split one segment into words, removing quote characters and
 /// resolving escapes, for an explicit dialect. Good enough for
 /// identifying the program and its plain arguments; it is not a
@@ -196,9 +189,7 @@ pub fn tokenize_words_for(segment: &str, kind: ShellKind) -> Vec<String> {
                     // Escape only where sh would; a backslash before
                     // an ordinary character is a Windows path
                     // separator.
-                    Some(&next)
-                        if matches!(next, ' ' | '\t' | '\'' | '"' | '\\' | '$' | '`') =>
-                    {
+                    Some(&next) if matches!(next, ' ' | '\t' | '\'' | '"' | '\\' | '$' | '`') => {
                         current.push(next);
                         chars.next();
                     }
@@ -234,8 +225,7 @@ pub fn tokenize_words_for(segment: &str, kind: ShellKind) -> Vec<String> {
 /// that could execute something the gate has not inspected, under
 /// either dialect. See [`has_substitution_for`].
 pub fn has_substitution(command: &str) -> bool {
-    has_substitution_for(command, ShellKind::Sh)
-        || has_substitution_for(command, ShellKind::Cmd)
+    has_substitution_for(command, ShellKind::Sh) || has_substitution_for(command, ShellKind::Cmd)
 }
 
 /// Substitution check for one dialect: `$(...)`, backticks and
@@ -269,9 +259,7 @@ pub fn has_substitution_for(command: &str, kind: ShellKind) -> bool {
             '%' | '!' => {
                 // %NAME% / !NAME! with a plausible variable name inside.
                 let mut j = i + 1;
-                while j < bytes.len()
-                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == '_')
-                {
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == '_') {
                     j += 1;
                 }
                 if j > i + 1 && j < bytes.len() && bytes[j] == c {
@@ -283,13 +271,6 @@ pub fn has_substitution_for(command: &str, kind: ShellKind) -> bool {
         i += 1;
     }
     false
-}
-
-/// True if the command contains an unquoted redirection operator
-/// under either dialect. See [`has_redirect_for`].
-pub fn has_redirect(command: &str) -> bool {
-    has_redirect_for(command, ShellKind::Sh)
-        || has_redirect_for(command, ShellKind::Cmd)
 }
 
 /// Redirection check for one dialect (`>`, `>>`, `<`, `2>`,
@@ -355,9 +336,7 @@ pub fn program_name(word: &str) -> Option<String> {
 /// Programs that only inspect: they read files/directories or print
 /// text and have no flag that writes (redirection is refused
 /// separately, before this list is consulted).
-const READ_ONLY_PROGRAMS: &[&str] = &[
-    "dir", "type", "cat", "ls", "pwd", "echo", "findstr", "grep",
-];
+const READ_ONLY_PROGRAMS: &[&str] = &["dir", "type", "cat", "ls", "pwd", "echo", "findstr", "grep"];
 
 /// Of the allowlisted programs, the ones `cmd` implements as
 /// builtins. Builtins win over a same-named file in the cwd, so
@@ -388,9 +367,7 @@ pub fn check_read_only_bash_for(command: &str, kind: ShellKind) -> Result<(), St
         return Err("empty command".to_string());
     }
     if has_substitution_for(command, kind) {
-        return Err(
-            "command substitution / variable expansion is not read-only".to_string(),
-        );
+        return Err("command substitution / variable expansion is not read-only".to_string());
     }
     if has_redirect_for(command, kind) {
         return Err("redirection is not read-only".to_string());
@@ -447,6 +424,7 @@ fn check_read_only_segment(segment: &str, kind: ShellKind) -> Result<(), String>
 ///   (`C:\evil\ls.exe`, `/tmp/ls`) is some other binary entirely;
 /// - under `cmd`, a bare external name shadowed by an executable
 ///   shim in the cwd (cmd searches the cwd before `PATH`).
+///
 /// Bare names still resolve through `PATH`; see the module docs
 /// for that residual risk.
 fn check_program_path(word: &str, program: &str, kind: ShellKind) -> Result<(), String> {
@@ -558,8 +536,15 @@ fn check_git(args: &[String]) -> Result<(), String> {
         for arg in rest {
             let ok = matches!(
                 arg.as_str(),
-                "-a" | "-r" | "-v" | "-vv" | "-l" | "--list" | "--show-current"
-                    | "--all" | "--remotes" | "--verbose"
+                "-a" | "-r"
+                    | "-v"
+                    | "-vv"
+                    | "-l"
+                    | "--list"
+                    | "--show-current"
+                    | "--all"
+                    | "--remotes"
+                    | "--verbose"
             ) || arg.starts_with("--format")
                 || arg.starts_with("--sort")
                 || arg.starts_with("--contains")
@@ -567,9 +552,7 @@ fn check_git(args: &[String]) -> Result<(), String> {
                 || arg.starts_with("--no-merged")
                 || arg.starts_with("--points-at");
             if !ok {
-                return Err(
-                    "`git branch` is read-only only in listing form".to_string(),
-                );
+                return Err("`git branch` is read-only only in listing form".to_string());
             }
         }
     }

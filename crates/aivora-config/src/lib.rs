@@ -218,10 +218,8 @@ impl AivoraConfig {
         if env_name.is_empty() {
             return Ok(String::new());
         }
-        std::env::var(&env_name).with_context(|| {
-            format!(
-                "missing env {env_name} (set it, or pass --api-key)")
-        })
+        std::env::var(&env_name)
+            .with_context(|| format!("missing env {env_name} (set it, or pass --api-key)"))
     }
 
     /// Back-compat helper: key for the default profile.

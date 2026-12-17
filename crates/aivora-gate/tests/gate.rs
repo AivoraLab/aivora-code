@@ -38,7 +38,11 @@ fn ask_mode_defaults() {
     let mut g = Gate::default();
     assert_eq!(g.mode(), Mode::Ask);
     for tool in ["read", "grep", "glob", "ls", "todo"] {
-        assert_eq!(decide(&mut g, tool, "x").decision, Decision::Allow, "{tool}");
+        assert_eq!(
+            decide(&mut g, tool, "x").decision,
+            Decision::Allow,
+            "{tool}"
+        );
     }
     for tool in ["write", "edit", "bash", "web_fetch", "mystery_tool"] {
         let v = decide(&mut g, tool, "x");
@@ -50,9 +54,18 @@ fn ask_mode_defaults() {
 #[test]
 fn full_access_allows_everything_but_blocklist() {
     let mut g = gate_with(Mode::FullAccess, vec![]);
-    assert_eq!(decide(&mut g, "write", "/etc/passwd").decision, Decision::Allow);
-    assert_eq!(decide(&mut g, "bash", "rm -rf ./build").decision, Decision::Allow);
-    assert_eq!(decide(&mut g, "mystery_tool", "x").decision, Decision::Allow);
+    assert_eq!(
+        decide(&mut g, "write", "/etc/passwd").decision,
+        Decision::Allow
+    );
+    assert_eq!(
+        decide(&mut g, "bash", "rm -rf ./build").decision,
+        Decision::Allow
+    );
+    assert_eq!(
+        decide(&mut g, "mystery_tool", "x").decision,
+        Decision::Allow
+    );
     let v = decide(&mut g, "bash", "rm -rf /");
     assert_eq!(v.decision, Decision::Deny);
     assert_eq!(v.layer, Layer::Blocklist);
@@ -67,7 +80,10 @@ fn read_only_and_plan_modes_deny_writes_web_and_unknown() {
         assert_eq!(decide(&mut g, "todo", "").decision, Decision::Allow);
         assert_eq!(decide(&mut g, "write", "a.rs").decision, Decision::Deny);
         assert_eq!(decide(&mut g, "edit", "a.rs").decision, Decision::Deny);
-        assert_eq!(decide(&mut g, "web_fetch", "https://example.com").decision, Decision::Deny);
+        assert_eq!(
+            decide(&mut g, "web_fetch", "https://example.com").decision,
+            Decision::Deny
+        );
         assert_eq!(decide(&mut g, "mystery_tool", "x").decision, Decision::Deny);
         // Bash with no command to inspect cannot be waved through.
         assert_eq!(g.decide(&CallRequest::new("bash")).decision, Decision::Deny);
@@ -101,7 +117,11 @@ fn read_only_bash_allowlist_accepts_inspectors() {
         "ls && git status",
         "C:\\Windows\\System32\\findstr.exe TODO a.txt",
     ] {
-        assert_eq!(decide(&mut g, "bash", cmd).decision, Decision::Allow, "{cmd}");
+        assert_eq!(
+            decide(&mut g, "bash", cmd).decision,
+            Decision::Allow,
+            "{cmd}"
+        );
         assert!(check_read_only_bash(cmd).is_ok(), "{cmd}");
     }
 }
@@ -140,7 +160,11 @@ fn read_only_bash_refusals() {
         "",
         "   ",
     ] {
-        assert_eq!(decide(&mut g, "bash", cmd).decision, Decision::Deny, "{cmd:?}");
+        assert_eq!(
+            decide(&mut g, "bash", cmd).decision,
+            Decision::Deny,
+            "{cmd:?}"
+        );
         assert!(check_read_only_bash(cmd).is_err(), "{cmd:?}");
     }
 }
@@ -165,17 +189,29 @@ fn accept_edits_workspace_boundary() {
     let root = temp_dir("ws");
     let inside = root.join("src").join("main.rs");
     let mut g = gate_with(Mode::AcceptEdits, vec![]).with_workspace_root(root.clone());
-    assert_eq!(decide(&mut g, "write", &inside.to_string_lossy()).decision, Decision::Allow);
-    assert_eq!(decide(&mut g, "edit", &root.to_string_lossy()).decision, Decision::Allow);
+    assert_eq!(
+        decide(&mut g, "write", &inside.to_string_lossy()).decision,
+        Decision::Allow
+    );
+    assert_eq!(
+        decide(&mut g, "edit", &root.to_string_lossy()).decision,
+        Decision::Allow
+    );
     // Outside the root asks; a sibling sharing a name prefix is outside.
     let sibling = format!("{}-evil/x.rs", root.to_string_lossy());
     assert_eq!(decide(&mut g, "write", &sibling).decision, Decision::Ask);
-    assert_eq!(decide(&mut g, "write", "/definitely/elsewhere/x.rs").decision, Decision::Ask);
+    assert_eq!(
+        decide(&mut g, "write", "/definitely/elsewhere/x.rs").decision,
+        Decision::Ask
+    );
     // No path at all asks.
     assert_eq!(g.decide(&CallRequest::new("write")).decision, Decision::Ask);
     // Bash and web still ask; reads are free.
     assert_eq!(decide(&mut g, "bash", "ls").decision, Decision::Ask);
-    assert_eq!(decide(&mut g, "web_fetch", "https://example.com").decision, Decision::Ask);
+    assert_eq!(
+        decide(&mut g, "web_fetch", "https://example.com").decision,
+        Decision::Ask
+    );
     assert_eq!(decide(&mut g, "read", "x").decision, Decision::Allow);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -184,7 +220,13 @@ fn accept_edits_workspace_boundary() {
 fn accept_edits_sensitive_paths_always_ask() {
     let root = temp_dir("sensitive");
     let mut g = gate_with(Mode::AcceptEdits, vec![]).with_workspace_root(root.clone());
-    for rel in [".env", ".env.local", "sub/.env.production", ".git/config", "sub/.git/HEAD"] {
+    for rel in [
+        ".env",
+        ".env.local",
+        "sub/.env.production",
+        ".git/config",
+        "sub/.git/HEAD",
+    ] {
         let p = root.join(rel);
         assert_eq!(
             decide(&mut g, "write", &p.to_string_lossy()).decision,
@@ -224,8 +266,14 @@ fn pattern_precedence_deny_over_ask_over_allow() {
             rule("bash(git push --force*)", Decision::Deny),
         ],
     );
-    assert_eq!(decide(&mut g, "bash", "git status").decision, Decision::Allow);
-    assert_eq!(decide(&mut g, "bash", "git push origin main").decision, Decision::Ask);
+    assert_eq!(
+        decide(&mut g, "bash", "git status").decision,
+        Decision::Allow
+    );
+    assert_eq!(
+        decide(&mut g, "bash", "git push origin main").decision,
+        Decision::Ask
+    );
     assert_eq!(
         decide(&mut g, "bash", "git push --force origin main").decision,
         Decision::Deny
@@ -234,28 +282,43 @@ fn pattern_precedence_deny_over_ask_over_allow() {
 
 #[test]
 fn bash_allow_pattern_requires_every_segment() {
-    let mut g = gate_with(
-        Mode::Ask,
-        vec![rule("bash(git status*)", Decision::Allow)],
+    let mut g = gate_with(Mode::Ask, vec![rule("bash(git status*)", Decision::Allow)]);
+    assert_eq!(
+        decide(&mut g, "bash", "git status").decision,
+        Decision::Allow
     );
-    assert_eq!(decide(&mut g, "bash", "git status").decision, Decision::Allow);
-    assert_eq!(decide(&mut g, "bash", "git status && git status").decision, Decision::Allow);
+    assert_eq!(
+        decide(&mut g, "bash", "git status && git status").decision,
+        Decision::Allow
+    );
     // One unapproved segment voids the allow; mode ask decides.
     let v = decide(&mut g, "bash", "git status && rm file.txt");
     assert_eq!(v.decision, Decision::Ask);
     assert_eq!(v.layer, Layer::Mode);
     // Substitution voids an allow pattern too.
-    assert_eq!(decide(&mut g, "bash", "git status $(rm x)").decision, Decision::Ask);
+    assert_eq!(
+        decide(&mut g, "bash", "git status $(rm x)").decision,
+        Decision::Ask
+    );
 }
 
 #[test]
 fn bash_deny_and_ask_patterns_match_any_segment() {
     let mut g = gate_with(
         Mode::FullAccess,
-        vec![rule("bash(rm *)", Decision::Deny), rule("bash(curl *)", Decision::Ask)],
+        vec![
+            rule("bash(rm *)", Decision::Deny),
+            rule("bash(curl *)", Decision::Ask),
+        ],
     );
-    assert_eq!(decide(&mut g, "bash", "ls && rm file.txt").decision, Decision::Deny);
-    assert_eq!(decide(&mut g, "bash", "ls | curl https://example.com").decision, Decision::Ask);
+    assert_eq!(
+        decide(&mut g, "bash", "ls && rm file.txt").decision,
+        Decision::Deny
+    );
+    assert_eq!(
+        decide(&mut g, "bash", "ls | curl https://example.com").decision,
+        Decision::Ask
+    );
     assert_eq!(decide(&mut g, "bash", "ls").decision, Decision::Allow);
 }
 
@@ -275,7 +338,10 @@ fn plain_rule_specificity_exact_over_glob_over_star() {
     // Equal specificity: first in config order wins.
     let mut g2 = gate_with(
         Mode::Ask,
-        vec![rule("write", Decision::Allow), rule("write", Decision::Deny)],
+        vec![
+            rule("write", Decision::Allow),
+            rule("write", Decision::Deny),
+        ],
     );
     assert_eq!(decide(&mut g2, "write", "x").decision, Decision::Allow);
 }
@@ -292,11 +358,20 @@ fn path_pattern_rules_match_relative_and_absolute() {
     )
     .with_workspace_root(root.clone());
     let in_src = root.join("src").join("main.rs");
-    assert_eq!(decide(&mut g, "write", &in_src.to_string_lossy()).decision, Decision::Deny);
-    assert_eq!(decide(&mut g, "write", "src/lib.rs").decision, Decision::Deny);
+    assert_eq!(
+        decide(&mut g, "write", &in_src.to_string_lossy()).decision,
+        Decision::Deny
+    );
+    assert_eq!(
+        decide(&mut g, "write", "src/lib.rs").decision,
+        Decision::Deny
+    );
     assert_eq!(decide(&mut g, "write", "key.pem").decision, Decision::Deny);
     let ok = root.join("README.md");
-    assert_eq!(decide(&mut g, "write", &ok.to_string_lossy()).decision, Decision::Allow);
+    assert_eq!(
+        decide(&mut g, "write", &ok.to_string_lossy()).decision,
+        Decision::Allow
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -329,10 +404,8 @@ fn config_map_and_gate_config() {
     bad.insert("bash".to_string(), "perhaps".to_string());
     assert!(rules_from_map(&bad).is_err());
 
-    let cfg: GateConfig = serde_json::from_str(
-        r#"{"mode":"accept-edits","rules":{"bash":"ask"}}"#,
-    )
-    .unwrap();
+    let cfg: GateConfig =
+        serde_json::from_str(r#"{"mode":"accept-edits","rules":{"bash":"ask"}}"#).unwrap();
     let mut g = Gate::from_config(cfg).unwrap();
     assert_eq!(g.mode(), Mode::AcceptEdits);
     assert_eq!(decide(&mut g, "bash", "ls").decision, Decision::Ask);
@@ -349,7 +422,10 @@ fn mode_decision_grant_parsing() {
     assert_eq!("full".parse::<Mode>().unwrap(), Mode::FullAccess);
     assert_eq!("plan".parse::<Mode>().unwrap(), Mode::Plan);
     assert!("yolo".parse::<Mode>().is_err());
-    assert_eq!("file-edits".parse::<GrantGroup>().unwrap(), GrantGroup::FileEdits);
+    assert_eq!(
+        "file-edits".parse::<GrantGroup>().unwrap(),
+        GrantGroup::FileEdits
+    );
     assert!("everything".parse::<GrantGroup>().is_err());
     assert_eq!(GrantGroup::for_tool("edit"), Some(GrantGroup::FileEdits));
     assert_eq!(GrantGroup::for_tool("bash"), Some(GrantGroup::Bash));
@@ -388,7 +464,11 @@ fn blocklist_catastrophic_commands() {
         assert!(blocklist_hit(cmd).is_some(), "{cmd}");
         let mut g = gate_with(Mode::FullAccess, vec![rule("bash(*)", Decision::Allow)]);
         let v = decide(&mut g, "bash", cmd);
-        assert_eq!(v.decision, Decision::Deny, "no rule overrides blocklist: {cmd}");
+        assert_eq!(
+            v.decision,
+            Decision::Deny,
+            "no rule overrides blocklist: {cmd}"
+        );
         assert_eq!(v.layer, Layer::Blocklist);
     }
 }
@@ -446,7 +526,10 @@ fn grant_set_serializes_for_session_storage() {
     set.grant(GrantGroup::FileEdits);
     set.grant(GrantGroup::Web);
     assert!(set.contains(GrantGroup::FileEdits));
-    assert_eq!(set.granted_groups(), vec![GrantGroup::FileEdits, GrantGroup::Web]);
+    assert_eq!(
+        set.granted_groups(),
+        vec![GrantGroup::FileEdits, GrantGroup::Web]
+    );
     let json = serde_json::to_string(&set).unwrap();
     let back: GrantSet = serde_json::from_str(&json).unwrap();
     assert_eq!(back, set);
@@ -492,7 +575,11 @@ fn no_approver_turns_ask_into_explained_deny() {
     assert_eq!(v.decision, Decision::Deny);
     assert_eq!(v.layer, Layer::NoApprover);
     assert!(v.reason.contains("no approver"), "{}", v.reason);
-    assert!(v.reason.contains("bash(cargo*)"), "hint names a rule: {}", v.reason);
+    assert!(
+        v.reason.contains("bash(cargo*)"),
+        "hint names a rule: {}",
+        v.reason
+    );
     assert!(v.reason.contains("--yes"), "{}", v.reason);
     assert_eq!(g.log().last().unwrap().approved, Some(false));
     // Reads still pass without an approver.
@@ -517,7 +604,10 @@ fn decision_record_shape_and_no_secrets() {
             "command": "TOKEN=sekrit-value-123 deploy --key hunter2"
         }))
         .with_context(
-            CallContext::new().with_session("s1").with_turn(2).with_call("c9"),
+            CallContext::new()
+                .with_session("s1")
+                .with_turn(2)
+                .with_call("c9"),
         );
     let _ = g.decide(&request);
     let record = g.log().last().unwrap().clone();
@@ -529,7 +619,10 @@ fn decision_record_shape_and_no_secrets() {
     assert_eq!(hash.len(), 64);
     assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
     let json = serde_json::to_string(&record).unwrap();
-    assert!(!json.contains("sekrit-value-123"), "assignment value leaked: {json}");
+    assert!(
+        !json.contains("sekrit-value-123"),
+        "assignment value leaked: {json}"
+    );
     assert!(!json.contains("hunter2"), "argument value leaked: {json}");
     assert!(record.timestamp_unix_ms > 0);
 }
@@ -538,16 +631,27 @@ fn decision_record_shape_and_no_secrets() {
 fn subject_summaries_are_log_safe() {
     let mut g = gate_with(Mode::FullAccess, vec![]);
     // Web: host only, userinfo stripped.
-    let v = decide(&mut g, "web_fetch", "https://user:p4ssw0rd@example.com:8443/path?k=v");
+    let v = decide(
+        &mut g,
+        "web_fetch",
+        "https://user:p4ssw0rd@example.com:8443/path?k=v",
+    );
     assert_eq!(v.subject_summary, "example.com");
     // Search: pattern itself is not logged.
     let v = g.decide(
-        &CallRequest::new("grep")
-            .with_args(serde_json::json!({"pattern": "sekrit-pattern"})),
+        &CallRequest::new("grep").with_args(serde_json::json!({"pattern": "sekrit-pattern"})),
     );
-    assert!(!v.subject_summary.contains("sekrit-pattern"), "{}", v.subject_summary);
+    assert!(
+        !v.subject_summary.contains("sekrit-pattern"),
+        "{}",
+        v.subject_summary
+    );
     // Bash: program names only.
-    let v = decide(&mut g, "bash", "curl -H 'Authorization: Bearer abc123' https://x.test");
+    let v = decide(
+        &mut g,
+        "bash",
+        "curl -H 'Authorization: Bearer abc123' https://x.test",
+    );
     assert_eq!(v.subject_summary, "curl");
     // File tools: the path is the subject.
     let v = decide(&mut g, "write", "src/main.rs");
@@ -601,7 +705,10 @@ fn glob_match_basics() {
     assert!(!glob_match("w?ite", "wite"));
     assert!(glob_match("[a-c]x", "bx"));
     assert!(!glob_match("[!a-c]x", "bx"));
-    assert!(glob_match("*.rs", "src/main.rs"), "* crosses / in gate globs");
+    assert!(
+        glob_match("*.rs", "src/main.rs"),
+        "* crosses / in gate globs"
+    );
     assert!(!glob_match("read", "read_file"));
     assert!(glob_match("", ""));
     assert!(!glob_match("", "x"));
@@ -610,9 +717,15 @@ fn glob_match_basics() {
 #[test]
 fn split_segments_respects_quotes() {
     assert_eq!(split_segments("ls; pwd"), vec!["ls", "pwd"]);
-    assert_eq!(split_segments("a && b || c | d & e"), vec!["a", "b", "c", "d", "e"]);
+    assert_eq!(
+        split_segments("a && b || c | d & e"),
+        vec!["a", "b", "c", "d", "e"]
+    );
     assert_eq!(split_segments("echo 'a;b'"), vec!["echo 'a;b'"]);
-    assert_eq!(split_segments("echo \"a;b\"; ls"), vec!["echo \"a;b\"", "ls"]);
+    assert_eq!(
+        split_segments("echo \"a;b\"; ls"),
+        vec!["echo \"a;b\"", "ls"]
+    );
     assert_eq!(split_segments("ls\npwd"), vec!["ls", "pwd"]);
     assert!(split_segments(" ; ").is_empty());
 }
@@ -645,8 +758,8 @@ fn classify_tool_groups() {
 fn subject_extraction_from_args_by_tool() {
     let r = CallRequest::new("bash").with_args(serde_json::json!({"command": "ls -la"}));
     assert_eq!(r.subject.as_deref(), Some("ls -la"));
-    let r = CallRequest::new("write")
-        .with_args(serde_json::json!({"path": "a.rs", "content": "x"}));
+    let r =
+        CallRequest::new("write").with_args(serde_json::json!({"path": "a.rs", "content": "x"}));
     assert_eq!(r.subject.as_deref(), Some("a.rs"));
     // An explicitly set subject is not overwritten by args.
     let r = CallRequest::new("bash")

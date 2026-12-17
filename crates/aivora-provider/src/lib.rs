@@ -387,7 +387,8 @@ impl OpenAiCompatibleProvider {
         messages: &[Message],
         tools: &[serde_json::Value],
     ) -> Result<ChatResponse> {
-        self.chat_stream(messages, tools, &mut |_: StreamEvent| {}).await
+        self.chat_stream(messages, tools, &mut |_: StreamEvent| {})
+            .await
     }
 
     pub async fn chat_with_options(
@@ -421,7 +422,10 @@ impl OpenAiCompatibleProvider {
         options: &ChatOptions,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<ChatResponse> {
-        match self.chat_stream_inner(messages, tools, options, &mut *on_event).await {
+        match self
+            .chat_stream_inner(messages, tools, options, &mut *on_event)
+            .await
+        {
             Ok(resp) => Ok(resp),
             Err(e) => {
                 // Redact the returned error itself, not only the
@@ -488,7 +492,11 @@ impl OpenAiCompatibleProvider {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("provider {}: {}", status, self.redact(&truncate(&text, 2000)));
+            anyhow::bail!(
+                "provider {}: {}",
+                status,
+                self.redact(&truncate(&text, 2000))
+            );
         }
 
         // A few endpoints ignore `stream: true` and answer with a
@@ -583,9 +591,7 @@ impl SseDecoder {
         if !self.buf.is_empty() {
             let line = String::from_utf8_lossy(&self.buf).into_owned();
             self.buf.clear();
-            let line = line
-                .trim_end_matches(|c| c == '\r' || c == '\n')
-                .to_string();
+            let line = line.trim_end_matches(['\r', '\n']).to_string();
             self.process_line(line, &mut payloads);
         }
         if !self.data_lines.is_empty() {
@@ -696,9 +702,7 @@ impl StreamAccumulator {
             self.text.push_str(&text);
             on_event(StreamEvent::TextDelta { text });
         }
-        if let Some(refusal) =
-            extract_text(&delta["refusal"]).filter(|t| !t.is_empty())
-        {
+        if let Some(refusal) = extract_text(&delta["refusal"]).filter(|t| !t.is_empty()) {
             self.refusal.push_str(&refusal);
             on_event(StreamEvent::RefusalDelta { text: refusal });
         }
@@ -706,7 +710,10 @@ impl StreamAccumulator {
         if let Some(calls) = delta["tool_calls"].as_array() {
             for (pos, call) in calls.iter().enumerate() {
                 let index = call["index"].as_u64().map(|i| i as usize).unwrap_or(pos);
-                let id = call["id"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string());
+                let id = call["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
                 let name = call["function"]["name"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -780,8 +787,8 @@ impl StreamAccumulator {
             } else {
                 builder.id.clone()
             };
-            let arguments: serde_json::Value = serde_json::from_str(&builder.arguments)
-                .unwrap_or_else(|_| serde_json::json!({}));
+            let arguments: serde_json::Value =
+                serde_json::from_str(&builder.arguments).unwrap_or_else(|_| serde_json::json!({}));
             raw.push(serde_json::json!({
                 "id": id,
                 "type": "function",
@@ -900,4 +907,3 @@ fn parse_usage(u: &serde_json::Value) -> Usage {
         },
     }
 }
-

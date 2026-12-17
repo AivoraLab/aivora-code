@@ -18,7 +18,13 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 fn usage_event(input: u64, output: u64, cached: u64) -> Event {
-    Event::Usage { usage: Usage { input_tokens: input, output_tokens: output, cached_tokens: cached } }
+    Event::Usage {
+        usage: Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cached_tokens: cached,
+        },
+    }
 }
 
 #[test]
@@ -32,7 +38,10 @@ fn open_creates_never_commit_guard_without_overwriting() {
     assert_eq!(sink.path, TelemetrySink::events_path(&dir));
     let guard = dir.join(".aivora").join(".gitignore");
     let content = std::fs::read_to_string(&guard).unwrap();
-    assert!(content.lines().any(|l| l.trim() == "*"), "guard ignores everything: {content}");
+    assert!(
+        content.lines().any(|l| l.trim() == "*"),
+        "guard ignores everything: {content}"
+    );
     drop(sink);
     // A user-customized guard is never overwritten on reopen.
     std::fs::write(&guard, "# mine\n").unwrap();
@@ -45,19 +54,32 @@ fn open_creates_never_commit_guard_without_overwriting() {
 fn record_and_recent_queries() {
     let dir = temp_dir("recent");
     let sink = TelemetrySink::open(&dir).unwrap();
-    sink.record(&Envelope::new("s1", 0, Event::UserMessage { text: "hi".into() })).unwrap();
-    sink.record(&Envelope::new("s1", 1, Event::ToolCall {
-        id: "c1".into(),
-        name: "read".into(),
-        arguments: serde_json::json!({"path": "a.rs"}),
-    }))
+    sink.record(&Envelope::new(
+        "s1",
+        0,
+        Event::UserMessage { text: "hi".into() },
+    ))
     .unwrap();
-    sink.record(&Envelope::new("s2", 0, Event::ToolResult {
-        id: "c2".into(),
-        name: "bash".into(),
-        ok: true,
-        output: "done".into(),
-    }))
+    sink.record(&Envelope::new(
+        "s1",
+        1,
+        Event::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "a.rs"}),
+        },
+    ))
+    .unwrap();
+    sink.record(&Envelope::new(
+        "s2",
+        0,
+        Event::ToolResult {
+            id: "c2".into(),
+            name: "bash".into(),
+            ok: true,
+            output: "done".into(),
+        },
+    ))
     .unwrap();
 
     let all = sink.recent(0).unwrap();
@@ -70,11 +92,28 @@ fn record_and_recent_queries() {
     assert_eq!(sink.recent_by_session("nope", 10).unwrap().len(), 0);
     assert_eq!(sink.recent_by_tool("read", 10).unwrap().len(), 1);
     assert_eq!(sink.recent_by_tool("bash", 10).unwrap().len(), 1);
-    assert_eq!(sink.recent_events(Some("s1"), Some("read"), 10).unwrap().len(), 1);
-    assert_eq!(sink.recent_events(Some("s2"), Some("read"), 10).unwrap().len(), 0);
+    assert_eq!(
+        sink.recent_events(Some("s1"), Some("read"), 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        sink.recent_events(Some("s2"), Some("read"), 10)
+            .unwrap()
+            .len(),
+        0
+    );
 
     // Re-recording the same (session, seq) replaces, not duplicates.
-    sink.record(&Envelope::new("s1", 0, Event::UserMessage { text: "edited".into() })).unwrap();
+    sink.record(&Envelope::new(
+        "s1",
+        0,
+        Event::UserMessage {
+            text: "edited".into(),
+        },
+    ))
+    .unwrap();
     assert_eq!(sink.recent_by_session("s1", 10).unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -85,12 +124,16 @@ fn record_and_recent_queries() {
 fn recent_by_tool_includes_tool_call_state_events() {
     let dir = temp_dir("tool-state");
     let sink = TelemetrySink::open(&dir).unwrap();
-    sink.record(&Envelope::new("s1", 0, Event::ToolCallState {
-        id: "c1".into(),
-        name: "bash".into(),
-        kind: aivora_protocol::ToolKind::Execute,
-        status: aivora_protocol::ToolStatus::InProgress,
-    }))
+    sink.record(&Envelope::new(
+        "s1",
+        0,
+        Event::ToolCallState {
+            id: "c1".into(),
+            name: "bash".into(),
+            kind: aivora_protocol::ToolKind::Execute,
+            status: aivora_protocol::ToolStatus::InProgress,
+        },
+    ))
     .unwrap();
     assert_eq!(sink.recent_by_tool("bash", 10).unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -100,10 +143,14 @@ fn recent_by_tool_includes_tool_call_state_events() {
 fn usage_summary_and_per_session() {
     let dir = temp_dir("usage");
     let sink = TelemetrySink::open(&dir).unwrap();
-    sink.record(&Envelope::new("s1", 0, usage_event(100, 40, 10))).unwrap();
-    sink.record(&Envelope::new("s1", 1, usage_event(50, 10, 5))).unwrap();
-    sink.record(&Envelope::new("s2", 0, usage_event(10, 2, 0))).unwrap();
-    sink.record(&Envelope::new("s3", 0, Event::notice("no usage here"))).unwrap();
+    sink.record(&Envelope::new("s1", 0, usage_event(100, 40, 10)))
+        .unwrap();
+    sink.record(&Envelope::new("s1", 1, usage_event(50, 10, 5)))
+        .unwrap();
+    sink.record(&Envelope::new("s2", 0, usage_event(10, 2, 0)))
+        .unwrap();
+    sink.record(&Envelope::new("s3", 0, Event::notice("no usage here")))
+        .unwrap();
 
     let summary = sink.usage_summary().unwrap();
     assert_eq!(summary.len(), 2, "only sessions with usage events");
@@ -115,7 +162,10 @@ fn usage_summary_and_per_session() {
     assert_eq!(summary[1].session, "s2");
 
     let s2 = sink.usage_for_session("s2").unwrap().unwrap();
-    assert_eq!((s2.input_tokens, s2.output_tokens, s2.usage_events), (10, 2, 1));
+    assert_eq!(
+        (s2.input_tokens, s2.output_tokens, s2.usage_events),
+        (10, 2, 1)
+    );
     assert!(sink.usage_for_session("s3").unwrap().is_none());
     assert!(sink.usage_for_session("missing").unwrap().is_none());
     let _ = std::fs::remove_dir_all(&dir);
@@ -143,7 +193,10 @@ fn legacy_rows_without_projections_are_backfilled_on_open() {
 
     let sink = TelemetrySink::open(&dir).unwrap();
     let usage = sink.usage_for_session("old").unwrap().unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens, usage.cached_tokens), (7, 3, 1));
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.cached_tokens),
+        (7, 3, 1)
+    );
     assert_eq!(sink.recent_by_session("old", 10).unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }

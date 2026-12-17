@@ -38,7 +38,9 @@ fn age_lease(dir: &Path, session: &str, secs_ago: i64) {
 #[test]
 fn create_title_from_first_user_prompt() {
     let (store, dir) = temp_store("title");
-    store.create_session_with("s1", "/proj", Some("model-a"), None).unwrap();
+    store
+        .create_session_with("s1", "/proj", Some("model-a"), None)
+        .unwrap();
     let info = store.session_info("s1").unwrap().unwrap();
     assert_eq!(info.title, None);
     assert_eq!(info.display_title(), "s1", "falls back to id");
@@ -49,7 +51,10 @@ fn create_title_from_first_user_prompt() {
     store
         .replace_messages(
             "s1",
-            &[msg("system", "sys"), msg("user", "fix the   login\nbug please")],
+            &[
+                msg("system", "sys"),
+                msg("user", "fix the   login\nbug please"),
+            ],
         )
         .unwrap();
     let info = store.session_info("s1").unwrap().unwrap();
@@ -59,7 +64,9 @@ fn create_title_from_first_user_prompt() {
 
     // Long prompts truncate to TITLE_MAX_CHARS with an ellipsis.
     store.create_session("s2", "/proj").unwrap();
-    store.replace_messages("s2", &[msg("user", &"x".repeat(200))]).unwrap();
+    store
+        .replace_messages("s2", &[msg("user", &"x".repeat(200))])
+        .unwrap();
     let title = store.session_info("s2").unwrap().unwrap().title.unwrap();
     assert_eq!(title.chars().count(), TITLE_MAX_CHARS);
     assert!(title.ends_with('…'));
@@ -69,14 +76,28 @@ fn create_title_from_first_user_prompt() {
 #[test]
 fn explicit_rename_survives_later_history_saves() {
     let (store, dir) = temp_store("rename");
-    store.create_session_with("abc1", "/proj", None, Some("Named session")).unwrap();
+    store
+        .create_session_with("abc1", "/proj", None, Some("Named session"))
+        .unwrap();
     assert_eq!(
-        store.session_info("abc1").unwrap().unwrap().title.as_deref(),
+        store
+            .session_info("abc1")
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
         Some("Named session")
     );
-    store.replace_messages("abc1", &[msg("user", "a different prompt")]).unwrap();
+    store
+        .replace_messages("abc1", &[msg("user", "a different prompt")])
+        .unwrap();
     assert_eq!(
-        store.session_info("abc1").unwrap().unwrap().title.as_deref(),
+        store
+            .session_info("abc1")
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
         Some("Named session"),
         "derived title must not clobber an explicit one"
     );
@@ -141,14 +162,22 @@ fn events_append_seq_and_turn_state_tracking() {
         TurnState::Interrupted
     );
     store
-        .append_event("s1", 2, r#"{"event":{"type":"turn_ended","turn":1,"stop":"end_turn"}}"#)
+        .append_event(
+            "s1",
+            2,
+            r#"{"event":{"type":"turn_ended","turn":1,"stop":"end_turn"}}"#,
+        )
         .unwrap();
     assert_eq!(
         store.session_info("s1").unwrap().unwrap().last_turn_state,
         TurnState::Completed
     );
     store
-        .append_event("s1", 3, r#"{"event":{"type":"turn_ended","turn":2,"stop":"cancelled"}}"#)
+        .append_event(
+            "s1",
+            3,
+            r#"{"event":{"type":"turn_ended","turn":2,"stop":"cancelled"}}"#,
+        )
         .unwrap();
     assert_eq!(
         store.session_info("s1").unwrap().unwrap().last_turn_state,
@@ -165,19 +194,31 @@ fn events_append_seq_and_turn_state_tracking() {
 fn lease_acquire_held_heartbeat_release() {
     let (store, dir) = temp_store("lease");
     store.create_session("s1", "/p").unwrap();
-    assert!(matches!(store.acquire_lease("s1", 111).unwrap(), LeaseOutcome::Acquired));
+    assert!(matches!(
+        store.acquire_lease("s1", 111).unwrap(),
+        LeaseOutcome::Acquired
+    ));
     // Same pid re-acquiring is a refresh, not a conflict.
-    assert!(matches!(store.acquire_lease("s1", 111).unwrap(), LeaseOutcome::Acquired));
+    assert!(matches!(
+        store.acquire_lease("s1", 111).unwrap(),
+        LeaseOutcome::Acquired
+    ));
     match store.acquire_lease("s1", 222).unwrap() {
         LeaseOutcome::HeldBy(holder) => assert_eq!(holder.pid, 111),
         other => panic!("expected HeldBy, got {other:?}"),
     }
     assert!(store.heartbeat_lease("s1", 111).unwrap());
     assert!(!store.heartbeat_lease("s1", 222).unwrap());
-    assert!(!store.release_lease("s1", 222).unwrap(), "only the holder releases");
+    assert!(
+        !store.release_lease("s1", 222).unwrap(),
+        "only the holder releases"
+    );
     assert!(store.release_lease("s1", 111).unwrap());
     assert!(store.lease_info("s1").unwrap().is_none());
-    assert!(matches!(store.acquire_lease("s1", 222).unwrap(), LeaseOutcome::Acquired));
+    assert!(matches!(
+        store.acquire_lease("s1", 222).unwrap(),
+        LeaseOutcome::Acquired
+    ));
     assert!(store.acquire_lease("missing", 1).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -186,7 +227,10 @@ fn lease_acquire_held_heartbeat_release() {
 fn stale_lease_is_reclaimable() {
     let (store, dir) = temp_store("stale");
     store.create_session("s1", "/p").unwrap();
-    assert!(matches!(store.acquire_lease("s1", 111).unwrap(), LeaseOutcome::Acquired));
+    assert!(matches!(
+        store.acquire_lease("s1", 111).unwrap(),
+        LeaseOutcome::Acquired
+    ));
     age_lease(&dir, "s1", LEASE_STALE_SECS + 30);
     assert!(store.lease_info("s1").unwrap().unwrap().is_stale());
     assert!(matches!(
@@ -232,17 +276,33 @@ fn interrupted_marker_on_reopen() {
 #[test]
 fn export_import_roundtrip_grants_never_travel() {
     let (store, dir) = temp_store("export");
-    store.create_session_with("s9", "/proj", Some("model-a"), Some("Named")).unwrap();
-    store.set_permission_grants("s9", Some(r#"{"bash":true}"#)).unwrap();
+    store
+        .create_session_with("s9", "/proj", Some("model-a"), Some("Named"))
+        .unwrap();
+    store
+        .set_permission_grants("s9", Some(r#"{"bash":true}"#))
+        .unwrap();
     let messages = vec![msg("user", "hello"), msg("assistant", "hi there")];
     store.replace_messages("s9", &messages).unwrap();
-    store.append_event("s9", 0, r#"{"event":{"type":"user_message","text":"hello"}}"#).unwrap();
+    store
+        .append_event(
+            "s9",
+            0,
+            r#"{"event":{"type":"user_message","text":"hello"}}"#,
+        )
+        .unwrap();
 
     let path = dir.join("s9.aivora.jsonl");
     store.export_session_jsonl("s9", &path, false).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(!text.contains("bash\":true"), "grants must not be exported: {text}");
-    assert!(store.export_session_jsonl("s9", &path, false).is_err(), "no silent overwrite");
+    assert!(
+        !text.contains("bash\":true"),
+        "grants must not be exported: {text}"
+    );
+    assert!(
+        store.export_session_jsonl("s9", &path, false).is_err(),
+        "no silent overwrite"
+    );
     store.export_session_jsonl("s9", &path, true).unwrap();
 
     let imported = store.import_session_jsonl(&path, "/elsewhere").unwrap();
@@ -256,9 +316,13 @@ fn export_import_roundtrip_grants_never_travel() {
     assert_eq!(store.load_events(&imported.id).unwrap().len(), 1);
 
     // Caller-chosen id, and collisions are errors.
-    let again = store.import_session_jsonl_with_id(&path, "/x", "copy1").unwrap();
+    let again = store
+        .import_session_jsonl_with_id(&path, "/x", "copy1")
+        .unwrap();
     assert_eq!(again.id, "copy1");
-    assert!(store.import_session_jsonl_with_id(&path, "/x", "copy1").is_err());
+    assert!(store
+        .import_session_jsonl_with_id(&path, "/x", "copy1")
+        .is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -273,25 +337,41 @@ fn import_rejects_bad_files_and_preserves_raw_payloads() {
         "{\"kind\":\"aivora-session\",\"version\":99,\"session\":{}}\n",
     )
     .unwrap();
-    assert!(store.import_session_jsonl(&bad, "/x").is_err(), "future version");
+    assert!(
+        store.import_session_jsonl(&bad, "/x").is_err(),
+        "future version"
+    );
     std::fs::write(&bad, "").unwrap();
-    assert!(store.import_session_jsonl(&bad, "/x").is_err(), "empty file");
+    assert!(
+        store.import_session_jsonl(&bad, "/x").is_err(),
+        "empty file"
+    );
 
     // A stored message that is not JSON survives export/import verbatim.
     store.create_session("raw1", "/p").unwrap();
-    store.replace_messages("raw1", &["not json at all".to_string()]).unwrap();
+    store
+        .replace_messages("raw1", &["not json at all".to_string()])
+        .unwrap();
     let path = dir.join("raw.aivora.jsonl");
     store.export_session_jsonl("raw1", &path, false).unwrap();
     let imported = store.import_session_jsonl(&path, "/x").unwrap();
-    assert_eq!(store.load_messages(&imported.id).unwrap(), vec!["not json at all"]);
+    assert_eq!(
+        store.load_messages(&imported.id).unwrap(),
+        vec!["not json at all"]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn markdown_export_clips_tool_results() {
     let (store, dir) = temp_store("markdown");
-    store.create_session_with("s1", "/proj", Some("model-a"), Some("My session")).unwrap();
-    let tool_output = (1..=35).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+    store
+        .create_session_with("s1", "/proj", Some("model-a"), Some("My session"))
+        .unwrap();
+    let tool_output = (1..=35)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     store
         .replace_messages(
             "s1",
@@ -319,14 +399,22 @@ fn model_and_grants_roundtrip_and_resume() {
     let (store, dir) = temp_store("resume");
     store.create_session("s1", "/p").unwrap();
     store.set_model("s1", Some("model-b")).unwrap();
-    store.set_permission_grants("s1", Some(r#"{"file_edits":true}"#)).unwrap();
+    store
+        .set_permission_grants("s1", Some(r#"{"file_edits":true}"#))
+        .unwrap();
     store.replace_messages("s1", &[msg("user", "hi")]).unwrap();
     let resumed = store.resume_session("s").unwrap();
     assert_eq!(resumed.info.model.as_deref(), Some("model-b"));
-    assert_eq!(resumed.info.permission_grants.as_deref(), Some(r#"{"file_edits":true}"#));
+    assert_eq!(
+        resumed.info.permission_grants.as_deref(),
+        Some(r#"{"file_edits":true}"#)
+    );
     assert_eq!(resumed.messages.len(), 1);
     store.set_permission_grants("s1", None).unwrap();
-    assert_eq!(store.session_info("s1").unwrap().unwrap().permission_grants, None);
+    assert_eq!(
+        store.session_info("s1").unwrap().unwrap().permission_grants,
+        None
+    );
     assert_eq!(TurnState::Running.as_str(), "running");
     assert_eq!(TurnState::Interrupted.as_str(), "interrupted");
     let _ = std::fs::remove_dir_all(&dir);

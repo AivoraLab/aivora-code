@@ -48,7 +48,10 @@ fn stub(responses: Vec<(u16, &'static str, String)>) -> Stub {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
     });
-    Stub { base_url: format!("http://127.0.0.1:{port}/v1"), requests }
+    Stub {
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        requests,
+    }
 }
 
 fn read_request(stream: &mut std::net::TcpStream) -> String {
@@ -104,7 +107,8 @@ fn chat(stub: &Stub) -> (ChatResponse, Vec<StreamEvent>) {
     let p = provider(stub);
     let mut events = Vec::new();
     let resp = block_on(async {
-        p.chat_stream(&[Message::user("hi")], &[], &mut |e| events.push(e)).await
+        p.chat_stream(&[Message::user("hi")], &[], &mut |e| events.push(e))
+            .await
     })
     .expect("chat succeeds");
     (resp, events)
@@ -126,15 +130,26 @@ fn streaming_text_usage_and_done_ordering() {
     assert_eq!(resp.finish_reason, FinishReason::EndTurn);
     assert_eq!(resp.finish_reason_raw.as_deref(), Some("stop"));
     let usage = resp.usage.unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens, usage.total_tokens), (10, 5, 15));
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+        (10, 5, 15)
+    );
     // Deltas in wire order; Usage once, then Done, at the very end.
     assert_eq!(events[0], StreamEvent::TextDelta { text: "Hel".into() });
     assert!(matches!(events[events.len() - 2], StreamEvent::Usage(_)));
     assert_eq!(
         events[events.len() - 1],
-        StreamEvent::Done { finish_reason: FinishReason::EndTurn }
+        StreamEvent::Done {
+            finish_reason: FinishReason::EndTurn
+        }
     );
-    assert_eq!(events.iter().filter(|e| matches!(e, StreamEvent::Usage(_))).count(), 1);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, StreamEvent::Usage(_)))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -143,7 +158,10 @@ fn request_shape_stream_options_tools_and_auth() {
     let stub = stub(vec![(200, "text/event-stream", body)]);
     let p = provider(&stub);
     let tools = vec![json!({"type": "function", "function": {"name": "read"}})];
-    let options = ChatOptions { max_tokens: Some(99), temperature: Some(0.5) };
+    let options = ChatOptions {
+        max_tokens: Some(99),
+        temperature: Some(0.5),
+    };
     let mut events = Vec::new();
     block_on(async {
         p.chat_stream_with_options(&[Message::user("hi")], &tools, &options, &mut |e| {
@@ -156,7 +174,11 @@ fn request_shape_stream_options_tools_and_auth() {
     assert_eq!(requests.len(), 1);
     let req = &requests[0];
     assert!(req.starts_with("POST /v1/chat/completions"), "{req:.80}");
-    assert!(req.to_ascii_lowercase().contains("authorization: bearer sk-test-key-123"), "{req:.300}");
+    assert!(
+        req.to_ascii_lowercase()
+            .contains("authorization: bearer sk-test-key-123"),
+        "{req:.300}"
+    );
     let body: Value = serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(body["model"], json!("test-model"));
     assert_eq!(body["stream"], json!(true));
@@ -174,9 +196,12 @@ fn empty_api_key_sends_no_auth_header_and_omits_tools() {
     let p = OpenAiCompatibleProvider::new(&stub.base_url, "", "local-model");
     block_on(async { p.chat(&[Message::user("hi")], &[]).await }).unwrap();
     let requests = stub.requests.lock().unwrap();
-    assert!(!requests[0].to_ascii_lowercase().contains("authorization"), "{}", requests[0]);
-    let body: Value =
-        serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert!(
+        !requests[0].to_ascii_lowercase().contains("authorization"),
+        "{}",
+        requests[0]
+    );
+    let body: Value = serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert!(body.get("tools").is_none(), "empty tools omitted: {body}");
     assert!(body.get("max_tokens").is_none());
 }
@@ -216,7 +241,11 @@ fn sse_multi_line_data_and_unterminated_tail() {
 
 #[test]
 fn done_marker_without_finish_reason_completes() {
-    let stub = stub(vec![(200, "text/event-stream", sse(&[delta(json!({"content": "x"}))]))]);
+    let stub = stub(vec![(
+        200,
+        "text/event-stream",
+        sse(&[delta(json!({"content": "x"}))]),
+    )]);
     let (resp, _) = chat(&stub);
     assert_eq!(resp.content.as_deref(), Some("x"));
     assert_eq!(resp.finish_reason, FinishReason::EndTurn);
@@ -230,12 +259,18 @@ fn stream_ending_mid_generation_is_an_error() {
     let p = provider(&stub);
     let mut events = Vec::new();
     let err = block_on(async {
-        p.chat_stream(&[Message::user("hi")], &[], &mut |e| events.push(e)).await
+        p.chat_stream(&[Message::user("hi")], &[], &mut |e| events.push(e))
+            .await
     })
     .expect_err("truncated transport must fail");
-    assert!(format!("{err:#}").contains("without a finish reason"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("without a finish reason"),
+        "{err:#}"
+    );
     // Partial text was delivered, then exactly one Error event.
-    assert!(events.contains(&StreamEvent::TextDelta { text: "partial".into() }));
+    assert!(events.contains(&StreamEvent::TextDelta {
+        text: "partial".into()
+    }));
     assert!(matches!(events.last(), Some(StreamEvent::Error { .. })));
 }
 
@@ -249,7 +284,8 @@ fn mid_stream_error_object_fails() {
     let p = provider(&stub);
     let mut events = Vec::new();
     let err = block_on(async {
-        p.chat_stream(&[Message::user("hi")], &[], &mut |e| events.push(e)).await
+        p.chat_stream(&[Message::user("hi")], &[], &mut |e| events.push(e))
+            .await
     })
     .expect_err("error object must fail");
     assert!(format!("{err:#}").contains("upstream exploded"), "{err:#}");
@@ -259,11 +295,16 @@ fn mid_stream_error_object_fails() {
 #[test]
 fn http_error_status_reports_without_leaking_key() {
     // Even if the provider echoes the key back in its error body.
-    let stub = stub(vec![(401, "application/json", "bad key sk-test-key-123".to_string())]);
+    let stub = stub(vec![(
+        401,
+        "application/json",
+        "bad key sk-test-key-123".to_string(),
+    )]);
     let p = provider(&stub);
     let mut events = Vec::new();
     let err = block_on(async {
-        p.chat_stream(&[Message::user("hi")], &[], &mut |e| events.push(e)).await
+        p.chat_stream(&[Message::user("hi")], &[], &mut |e| events.push(e))
+            .await
     })
     .expect_err("401 must fail");
     let shown = format!("{err:#}");
@@ -293,8 +334,12 @@ fn reasoning_never_mixes_into_visible_text() {
     let (resp, events) = chat(&stub);
     assert_eq!(resp.content.as_deref(), Some("answer"));
     assert_eq!(resp.reasoning_content.as_deref(), Some("plan A plan Bsame"));
-    assert!(events.contains(&StreamEvent::ThinkingDelta { text: "plan A ".into() }));
-    assert!(!events.contains(&StreamEvent::TextDelta { text: "plan A ".into() }));
+    assert!(events.contains(&StreamEvent::ThinkingDelta {
+        text: "plan A ".into()
+    }));
+    assert!(!events.contains(&StreamEvent::TextDelta {
+        text: "plan A ".into()
+    }));
 }
 
 #[test]
@@ -308,7 +353,9 @@ fn refusal_text_kept_apart() {
     assert_eq!(resp.refusal.as_deref(), Some("I cannot help with that."));
     assert_eq!(resp.content, None);
     assert_eq!(resp.finish_reason, FinishReason::Refusal);
-    assert!(events.iter().any(|e| matches!(e, StreamEvent::RefusalDelta { .. })));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, StreamEvent::RefusalDelta { .. })));
 }
 
 // ------------------------------------------------------------- tool calls
@@ -339,12 +386,14 @@ fn tool_call_fragments_accumulate_across_interleaving() {
     // Raw array is echo-ready: ids, type, argument text verbatim.
     let raw = resp.raw_tool_calls.unwrap();
     assert_eq!(raw[0]["type"], json!("function"));
-    assert_eq!(raw[0]["function"]["arguments"], json!("{\"path\":\"a.rs\"}"));
+    assert_eq!(
+        raw[0]["function"]["arguments"],
+        json!("{\"path\":\"a.rs\"}")
+    );
     assert_eq!(raw[1]["id"], json!("c2"));
-    assert!(events.iter().any(|e| matches!(
-        e,
-        StreamEvent::ToolCallDelta { index: 1, .. }
-    )));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, StreamEvent::ToolCallDelta { index: 1, .. })));
 }
 
 #[test]
@@ -359,7 +408,11 @@ fn tool_call_without_id_gets_synthesized_id_and_bad_json_falls_back() {
     let (resp, _) = chat(&stub);
     assert!(resp.is_truncated());
     assert_eq!(resp.tool_calls[0].id, "call_0");
-    assert_eq!(resp.tool_calls[0].arguments, json!({}), "truncated JSON -> {{}}");
+    assert_eq!(
+        resp.tool_calls[0].arguments,
+        json!({}),
+        "truncated JSON -> {{}}"
+    );
     assert_eq!(resp.tool_calls[0].arguments_raw, "{\"command\":");
 }
 
@@ -373,8 +426,8 @@ fn usage_variants_across_providers() {
         json!({"choices": [], "usage": {
             "prompt_tokens": 100, "completion_tokens": 20, "prompt_cache_hit_tokens": 80}}),
     ]);
-    let stub = stub(vec![(200, "text/event-stream", body)]);
-    let (resp, _) = chat(&stub);
+    let stub1 = stub(vec![(200, "text/event-stream", body)]);
+    let (resp, _) = chat(&stub1);
     let u = resp.usage.unwrap();
     assert_eq!(u.cached_input_tokens(), 80);
     assert_eq!(u.total_tokens, 120, "total computed when unreported");
@@ -388,10 +441,18 @@ fn usage_variants_across_providers() {
             "output_tokens_details": {"reasoning_tokens": 4},
             "total_tokens": 59}}),
     ]);
-    let stub = stub(vec![(200, "text/event-stream", body)]);
-    let (resp, _) = chat(&stub);
+    let stub2 = stub(vec![(200, "text/event-stream", body)]);
+    let (resp, _) = chat(&stub2);
     let u = resp.usage.unwrap();
-    assert_eq!((u.input_tokens, u.output_tokens, u.cached_tokens, u.reasoning_tokens), (50, 9, 30, 4));
+    assert_eq!(
+        (
+            u.input_tokens,
+            u.output_tokens,
+            u.cached_tokens,
+            u.reasoning_tokens
+        ),
+        (50, 9, 30, 4)
+    );
 }
 
 // ---------------------------------------------------------- finish reasons
@@ -405,7 +466,11 @@ fn finish_reason_mapping() {
         ("function_call", FinishReason::ToolCalls, "tool_calls"),
         ("content_filter", FinishReason::Refusal, "refusal"),
         ("error", FinishReason::Error, "error"),
-        ("weird_reason", FinishReason::Other("weird_reason".into()), "other"),
+        (
+            "weird_reason",
+            FinishReason::Other("weird_reason".into()),
+            "other",
+        ),
     ] {
         let body = sse(&[json!({"choices": [{"delta": {"content": "x"}, "finish_reason": raw}]})]);
         let stub = stub(vec![(200, "text/event-stream", body)]);
@@ -461,7 +526,10 @@ fn debug_output_redacts_api_key() {
     let p = OpenAiCompatibleProvider::new("https://example.invalid/v1/", "sk-secret-xyz", "m");
     let shown = format!("{p:?}");
     assert!(!shown.contains("sk-secret-xyz"), "{shown}");
-    assert_eq!(p.base_url, "https://example.invalid/v1", "trailing slash trimmed");
+    assert_eq!(
+        p.base_url, "https://example.invalid/v1",
+        "trailing slash trimmed"
+    );
     let cfg = ProviderConfig::new("https://example.invalid/v1", "sk-secret-xyz", "m")
         .with_header_timeout(Duration::from_secs(5));
     assert!(!format!("{cfg:?}").contains("sk-secret-xyz"));
@@ -475,8 +543,8 @@ fn debug_output_redacts_api_key() {
 fn message_echo_shapes() {
     let raw = json!([{"id": "c1", "type": "function",
                       "function": {"name": "read", "arguments": "{}"}}]);
-    let assistant = Message::assistant_tool_calls(None, raw)
-        .with_reasoning_content(Some("plan".into()));
+    let assistant =
+        Message::assistant_tool_calls(None, raw).with_reasoning_content(Some("plan".into()));
     let v = serde_json::to_value(&assistant).unwrap();
     assert_eq!(v["role"], json!("assistant"));
     assert_eq!(v["tool_calls"][0]["id"], json!("c1"));
@@ -510,8 +578,14 @@ fn chat_response_emptiness_and_truncation_flags() {
     };
     assert!(base.is_empty(), "reasoning alone is not a reply");
     assert!(!base.is_truncated());
-    let truncated = ChatResponse { finish_reason: FinishReason::MaxTokens, ..base.clone() };
+    let truncated = ChatResponse {
+        finish_reason: FinishReason::MaxTokens,
+        ..base.clone()
+    };
     assert!(truncated.is_truncated());
-    let with_text = ChatResponse { content: Some("hi".into()), ..base };
+    let with_text = ChatResponse {
+        content: Some("hi".into()),
+        ..base
+    };
     assert!(!with_text.is_empty());
 }

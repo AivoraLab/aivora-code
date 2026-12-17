@@ -142,7 +142,6 @@ docs: document print-mode exit codes
 ## License
 
 Unless you explicitly state otherwise, any contribution you
-intentionally submit for inclusion in this project is dual-licensed
-under the MIT License and the Apache License, Version 2.0, without
-any additional terms or conditions. See `LICENSE-MIT` and
-`LICENSE-APACHE`.
+intentionally submit for inclusion in this project is licensed
+under the Apache License, Version 2.0, without any additional
+terms or conditions. See `LICENSE`.

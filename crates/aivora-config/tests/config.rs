@@ -32,7 +32,10 @@ fn config_priority_project_file_wins() {
     std::fs::write(dir.join(".aivora/config.toml"), "max_rounds = 7\n").unwrap();
     let cfg = AivoraConfig::load_from(&dir).unwrap();
     assert_eq!(cfg.max_rounds, 7);
-    assert_eq!(cfg.source_path.as_deref(), Some(dir.join(".aivora/config.toml").as_path()));
+    assert_eq!(
+        cfg.source_path.as_deref(),
+        Some(dir.join(".aivora/config.toml").as_path())
+    );
 
     std::fs::write(dir.join("aivora.toml"), "max_rounds = 5\n").unwrap();
     let cfg = AivoraConfig::load_from(&dir).unwrap();
@@ -61,7 +64,10 @@ mode = "accept-edits"
     assert_eq!(cfg.max_rounds, 3, "documented default");
     assert_eq!(cfg.permissions.mode.as_deref(), Some("accept-edits"));
     assert_eq!(
-        cfg.permissions.rules.get("bash(git status*)").map(|s| s.as_str()),
+        cfg.permissions
+            .rules
+            .get("bash(git status*)")
+            .map(|s| s.as_str()),
         Some("allow")
     );
     assert_eq!(cfg.permissions.rules.len(), 2);
@@ -98,7 +104,10 @@ model = "local-model"
     // Empty api_key_env means no key needed.
     assert_eq!(cfg.api_key_for(Some(local)).unwrap(), "");
     // Legacy profile selectable by its id too.
-    assert_eq!(cfg.profile(Some("router")).unwrap().unwrap().model, "model-a");
+    assert_eq!(
+        cfg.profile(Some("router")).unwrap().unwrap().model,
+        "model-a"
+    );
     // Unknown selector names the known profiles.
     let err = cfg.profile(Some("nope")).unwrap_err().to_string();
     assert!(err.contains("local") && err.contains("router"), "{err}");
@@ -125,7 +134,10 @@ fn paths_layout() {
     assert!(sessions_path().ends_with("sessions.db"));
     assert_eq!(skill_dirs(&dir).len(), 4);
     assert_eq!(hook_dirs(&dir).len(), 2);
-    assert_eq!(CONTEXT_FILE_NAMES, ["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md"]);
+    assert_eq!(
+        CONTEXT_FILE_NAMES,
+        ["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md"]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -150,7 +162,11 @@ fn context_ancestor_order_and_content_dedupe() {
         .filter(|f| f.path.starts_with(&root))
         .map(|f| f.content.trim())
         .collect();
-    assert_eq!(ours, vec![parent.as_str(), kid.as_str()], "root first, closest last, deduped");
+    assert_eq!(
+        ours,
+        vec![parent.as_str(), kid.as_str()],
+        "root first, closest last, deduped"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -213,7 +229,10 @@ fn skills_discovery_frontmatter_and_prompt_listing() {
 
     let listing = format_skills_for_prompt(&skills);
     assert!(listing.contains(&name), "{listing}");
-    assert!(!listing.contains(&hidden_name), "disabled skills stay out: {listing}");
+    assert!(
+        !listing.contains(&hidden_name),
+        "disabled skills stay out: {listing}"
+    );
     assert_eq!(format_skills_for_prompt(&[]), "");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -222,7 +241,10 @@ fn skills_discovery_frontmatter_and_prompt_listing() {
 fn skills_project_root_wins_name_clash() {
     let dir = temp_dir("skills-clash");
     let name = format!("clash-{}", std::process::id());
-    for (root, desc) in [(".aivora/skills", "project-aivora"), (".agents/skills", "project-agents")] {
+    for (root, desc) in [
+        (".aivora/skills", "project-aivora"),
+        (".agents/skills", "project-agents"),
+    ] {
         let skill_dir = dir.join(root).join(&name);
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(
@@ -262,19 +284,39 @@ fn hooks_load_object_array_and_warnings() {
             {"name":"second","on":"tool_call","action":{"command":["echo","hi"],"timeoutMs":250}}]"#,
     );
     write_hook(&dir, "broken.json", "{not json");
-    write_hook(&dir, "empty-cmd.json", r#"{"on":"tool_call","action":{"command":[]}}"#);
-    write_hook(&dir, "ignored.txt", r#"{"on":"tool_call","action":{"decision":"allow"}}"#);
+    write_hook(
+        &dir,
+        "empty-cmd.json",
+        r#"{"on":"tool_call","action":{"command":[]}}"#,
+    );
+    write_hook(
+        &dir,
+        "ignored.txt",
+        r#"{"on":"tool_call","action":{"decision":"allow"}}"#,
+    );
 
     let load = load_hooks(&dir);
-    let ours: Vec<&Hook> = load.hooks.iter().filter(|h| h.source.starts_with(&dir)).collect();
+    let ours: Vec<&Hook> = load
+        .hooks
+        .iter()
+        .filter(|h| h.source.starts_with(&dir))
+        .collect();
     assert_eq!(ours.len(), 3, "{ours:?}");
     assert!(ours.iter().any(|h| h.name == "no-bash"));
     assert!(ours.iter().any(|h| h.name == "second"));
     // Unnamed hook takes the file stem.
     assert!(ours.iter().any(|h| h.name == "multi"));
-    let warnings: Vec<&String> =
-        load.warnings.iter().filter(|w| w.contains(&dir.to_string_lossy().to_string())).collect();
-    assert_eq!(warnings.len(), 2, "broken + empty-command files warn: {:?}", load.warnings);
+    let warnings: Vec<&String> = load
+        .warnings
+        .iter()
+        .filter(|w| w.contains(&dir.to_string_lossy().to_string()))
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        2,
+        "broken + empty-command files warn: {:?}",
+        load.warnings
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -288,8 +330,11 @@ fn decision_hooks_block_and_glob_match() {
             "action":{"decision":"block","reason":"writes are frozen"}}"#,
     );
     let load = load_hooks(&dir);
-    let hooks: Vec<Hook> =
-        load.hooks.into_iter().filter(|h| h.source.starts_with(&dir)).collect();
+    let hooks: Vec<Hook> = load
+        .hooks
+        .into_iter()
+        .filter(|h| h.source.starts_with(&dir))
+        .collect();
     let event = serde_json::json!({"tool": "write_file", "arguments": {}});
     let outcome = run_hooks(&hooks, HookEventKind::ToolCall, &event, "s1", &dir);
     assert!(outcome.is_blocked());
@@ -305,7 +350,11 @@ fn decision_hooks_block_and_glob_match() {
 /// A command hook via the platform shell: `sh -c` / `cmd /C`.
 fn shell_hook(name: &str, script_unix: &str, script_windows: &str, timeout_ms: u64) -> Hook {
     #[cfg(windows)]
-    let argv = vec!["cmd".to_string(), "/C".to_string(), script_windows.to_string()];
+    let argv = vec![
+        "cmd".to_string(),
+        "/C".to_string(),
+        script_windows.to_string(),
+    ];
     #[cfg(not(windows))]
     let argv = vec!["sh".to_string(), "-c".to_string(), script_unix.to_string()];
     let _ = (script_unix, script_windows);
@@ -360,13 +409,28 @@ fn broken_hook_blocks_tool_call_but_not_tool_result() {
     // Unexpected exit code.
     let hook = shell_hook("broken", "exit 7", "exit 7", 5_000);
     let event = serde_json::json!({"tool": "bash"});
-    let outcome = run_hooks(&[hook.clone()], HookEventKind::ToolCall, &event, "s1", &dir);
-    assert!(outcome.is_blocked(), "a broken guard must not wave a call through");
+    let outcome = run_hooks(
+        std::slice::from_ref(&hook),
+        HookEventKind::ToolCall,
+        &event,
+        "s1",
+        &dir,
+    );
+    assert!(
+        outcome.is_blocked(),
+        "a broken guard must not wave a call through"
+    );
     assert!(outcome.blocked.unwrap().contains("broken"));
     // Same failure after the fact only warns.
     let mut result_hook = hook;
     result_hook.on = HookEventKind::ToolResult;
-    let outcome = run_hooks(&[result_hook], HookEventKind::ToolResult, &event, "s1", &dir);
+    let outcome = run_hooks(
+        &[result_hook],
+        HookEventKind::ToolResult,
+        &event,
+        "s1",
+        &dir,
+    );
     assert!(!outcome.is_blocked());
     assert_eq!(outcome.warnings.len(), 1);
 

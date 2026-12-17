@@ -4,7 +4,6 @@
 //! print-mode output contract, permission-mode mapping onto the gate,
 //! and wiring context files / skills / hooks into a turn.
 
-use anyhow::Result;
 use aivora_agent::{Agent, Approval, PreToolVerdict, TurnOutcome as AgentTurnOutcome};
 use aivora_config::{
     agent_dir, config_candidates, config_path, discover_skills, format_skills_for_prompt,
@@ -16,13 +15,14 @@ use aivora_protocol::{Envelope, Event, Origin, PrintResult, ResultUsage, StopRea
 use aivora_provider::{Message, OpenAiCompatibleProvider};
 use aivora_runtime::{LeaseOutcome, SessionInfo, SessionStore, TurnState};
 use aivora_telemetry::TelemetrySink;
+use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
-use std::str::FromStr;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::str::FromStr;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -56,7 +56,7 @@ enum PermissionMode {
 }
 
 impl PermissionMode {
-    fn to_gate(&self) -> GateMode {
+    fn to_gate(self) -> GateMode {
         match self {
             PermissionMode::ReadOnly => GateMode::ReadOnly,
             PermissionMode::Ask => GateMode::Ask,
@@ -186,7 +186,11 @@ impl std::fmt::Display for ExitError {
 impl std::error::Error for ExitError {}
 
 fn exit_error(code: u8, message: impl Into<String>) -> anyhow::Error {
-    ExitError { code, message: message.into() }.into()
+    ExitError {
+        code,
+        message: message.into(),
+    }
+    .into()
 }
 
 #[tokio::main]
@@ -207,11 +211,8 @@ async fn main() -> ExitCode {
         Err(e) => {
             if let Some(x) = e.downcast_ref::<ExitError>() {
                 match print_format {
-                    Some(OutputFormat::Json | OutputFormat::StreamJson)
-                        if x.code == 2 =>
-                    {
-                        let result =
-                            PrintResult::usage_error("", x.message.clone());
+                    Some(OutputFormat::Json | OutputFormat::StreamJson) if x.code == 2 => {
+                        let result = PrintResult::usage_error("", x.message.clone());
                         println!("{}", result.to_json());
                     }
                     _ => {
@@ -242,8 +243,7 @@ async fn run(args: Args) -> Result<u8> {
 
     let cwd = resolve_cwd(&args)?;
     std::env::set_current_dir(&cwd)?;
-    let cfg = AivoraConfig::load_from(&cwd)
-        .map_err(|e| exit_error(2, format!("{e:#}")))?;
+    let cfg = AivoraConfig::load_from(&cwd).map_err(|e| exit_error(2, format!("{e:#}")))?;
     let profile = cfg
         .profile(args.provider.as_deref())
         .map_err(|e| exit_error(2, format!("{:#}", e)))?;
@@ -252,7 +252,11 @@ async fn run(args: Args) -> Result<u8> {
         .base_url
         .clone()
         .filter(|s| !s.is_empty())
-        .or_else(|| profile.map(|p| p.base_url.clone()).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            profile
+                .map(|p| p.base_url.clone())
+                .filter(|s| !s.is_empty())
+        })
         .ok_or_else(|| {
             exit_error(
                 2,
@@ -275,8 +279,7 @@ async fn run(args: Args) -> Result<u8> {
     // exception is a profile that is plainly DeepSeek's own
     // endpoint, where the house default model applies.
     let deepseek_profile = profile.is_some_and(|p| {
-        p.id.to_lowercase().contains("deepseek")
-            || p.base_url.to_lowercase().contains("deepseek")
+        p.id.to_lowercase().contains("deepseek") || p.base_url.to_lowercase().contains("deepseek")
     });
     let model_flag_or_profile = args
         .model
@@ -294,14 +297,11 @@ async fn run(args: Args) -> Result<u8> {
         )),
         None => None,
     };
-    let mode = args
-        .permission_mode
-        .or(config_mode)
-        .unwrap_or(if args.yes {
-            PermissionMode::FullAccess
-        } else {
-            PermissionMode::Ask
-        });
+    let mode = args.permission_mode.or(config_mode).unwrap_or(if args.yes {
+        PermissionMode::FullAccess
+    } else {
+        PermissionMode::Ask
+    });
     let interactive = args.print.is_none();
     if args.print.as_deref().is_some_and(|p| p.trim().is_empty()) {
         return Err(exit_error(2, "--print needs a non-empty prompt"));
@@ -319,8 +319,7 @@ async fn run(args: Args) -> Result<u8> {
     // Session selection: --continue, --resume [id-or-prefix], or a
     // fresh id, all through the runtime store.
     let store = SessionStore::open(&sessions_path())?;
-    let (session, resuming, session_info) =
-        select_session(&args, &cwd, interactive, &store)?;
+    let (session, resuming, session_info) = select_session(&args, &cwd, interactive, &store)?;
     match &session_info {
         Some(info) if resuming && info.last_turn_state == TurnState::Interrupted => {
             eprintln!(
@@ -422,8 +421,7 @@ async fn run(args: Args) -> Result<u8> {
     agent.set_audit_log_path(Some(audit_log_path()));
     // Live chunks where a surface renders them (REPL, stream-json);
     // print text/json keep the assembled-final-text contract.
-    agent.streaming =
-        interactive || args.output_format == Some(OutputFormat::StreamJson);
+    agent.streaming = interactive || args.output_format == Some(OutputFormat::StreamJson);
     agent.gate = build_gate(mode, args.yes, interactive, &cwd, &cfg)?;
     // Restore session grants ("always" answers) from a resumed
     // session; they are persisted back after every turn.
@@ -444,8 +442,8 @@ async fn run(args: Args) -> Result<u8> {
         LeaseOutcome::Acquired => spawn_lease_heartbeat(session.clone()),
         LeaseOutcome::HeldBy(holder) => {
             return Err(anyhow::anyhow!(
-                "session {} is already being driven by pid {} (heartbeat {}s ago); "
-                 "wait for it to finish or pick another session",
+                "session {} is already being driven by pid {} (heartbeat {}s ago); \
+                 wait for it to finish or pick another session",
                 session,
                 holder.pid,
                 (std::time::SystemTime::now()
@@ -503,7 +501,12 @@ async fn run(args: Args) -> Result<u8> {
         .await;
         save_history(&recorder, &history);
         persist_grants(&recorder, &agent);
-        return Ok(print_result(output_format, &session, outcome, &stats.borrow()));
+        return Ok(print_result(
+            output_format,
+            &session,
+            outcome,
+            &stats.borrow(),
+        ));
     }
 
     run_repl(
@@ -530,16 +533,15 @@ fn run_subcommand(args: &Args, command: &Command) -> Result<u8> {
         }
         Command::Config => {
             let cwd = resolve_cwd(args)?;
-            let existing = config_candidates(&cwd)
-                .into_iter()
-                .find(|p| p.is_file());
+            let existing = config_candidates(&cwd).into_iter().find(|p| p.is_file());
             println!(
                 "config: {}{}",
-                existing
-                    .as_ref()
-                    .unwrap_or(&config_path())
-                    .display(),
-                if existing.is_some() { "" } else { " (not created yet)" }
+                existing.as_ref().unwrap_or(&config_path()).display(),
+                if existing.is_some() {
+                    ""
+                } else {
+                    " (not created yet)"
+                }
             );
             println!("agent dir: {}", agent_dir().display());
             println!("sessions: {}", sessions_path().display());
@@ -594,7 +596,7 @@ fn run_subcommand(args: &Args, command: &Command) -> Result<u8> {
                     }
                 );
             } else {
-                println!("{:<24} {:<12} {:<40} {}", "id", "updated", "title", "cwd");
+                println!("{:<24} {:<12} {:<40} cwd", "id", "updated", "title");
                 for row in &rows {
                     println!(
                         "{:<24} {:<12} {:<40} {}",
@@ -650,11 +652,7 @@ fn normalise(path: &Path) -> PathBuf {
 }
 
 /// Session list through the runtime store, newest first.
-fn list_sessions(
-    store: &SessionStore,
-    cwd: Option<&Path>,
-    limit: u32,
-) -> Result<Vec<SessionInfo>> {
+fn list_sessions(store: &SessionStore, cwd: Option<&Path>, limit: u32) -> Result<Vec<SessionInfo>> {
     let filter = cwd.map(|dir| dir.to_string_lossy().into_owned());
     store.list_sessions(filter.as_deref(), limit)
 }
@@ -691,16 +689,16 @@ fn select_session(
         };
     }
     match args.resume.as_deref() {
-        Some("") => pick_session(cwd, interactive, store)
-            .map(|info| (info.id.clone(), true, Some(info))),
+        Some("") => {
+            pick_session(cwd, interactive, store).map(|info| (info.id.clone(), true, Some(info)))
+        }
         Some(id) => match store.resume_session(id) {
             Ok(resumed) => Ok((resumed.info.id.clone(), true, Some(resumed.info))),
             Err(e) => {
                 if e.to_string().contains("ambiguous") {
                     Err(exit_error(2, format!("{:#}", e)))
                 } else {
-                    eprintln!(
-                        "warning: session {id} not found; starting it as a new session");
+                    eprintln!("warning: session {id} not found; starting it as a new session");
                     Ok((id.to_string(), false, None))
                 }
             }
@@ -738,7 +736,10 @@ fn pick_session(cwd: &Path, interactive: bool, store: &SessionStore) -> Result<S
             "--resume needs a session id in print mode (see list above)",
         ));
     }
-    eprint!("pick a session [1-{}, Enter = most recent, q = cancel]: ", rows.len());
+    eprint!(
+        "pick a session [1-{}, Enter = most recent, q = cancel]: ",
+        rows.len()
+    );
     let _ = std::io::stderr().flush();
     let mut line = String::new();
     if std::io::stdin().lock().read_line(&mut line)? == 0 {
@@ -1014,8 +1015,7 @@ impl Recorder {
             self.turn = Some(*turn);
         }
         let turn_ended = matches!(event, Event::TurnEnded { .. });
-        let mut envelope =
-            Envelope::new(&self.session, self.seq, event).with_origin(Origin::Live);
+        let mut envelope = Envelope::new(&self.session, self.seq, event).with_origin(Origin::Live);
         if let Some(turn) = self.turn {
             envelope = envelope.with_turn(turn);
         }
@@ -1046,9 +1046,7 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         if self.lease_held {
-            let _ = self
-                .store
-                .release_lease(&self.session, std::process::id());
+            let _ = self.store.release_lease(&self.session, std::process::id());
         }
     }
 }
@@ -1098,7 +1096,9 @@ async fn run_one_turn(
                     }
                 }
             }
-            Event::ToolResult { name, ok, output, .. } if !hooks_emit.is_empty() => {
+            Event::ToolResult {
+                name, ok, output, ..
+            } if !hooks_emit.is_empty() => {
                 let hook_event = serde_json::json!({
                     "event": "tool_result",
                     "tool": name,
@@ -1146,16 +1146,12 @@ async fn run_one_turn(
 /// - json: one protocol result object;
 /// - stream-json: one envelope line per event (already printed by
 ///   the recorder as they happened), result object last.
+///
 /// Notices and errors go to stderr. Empty final text with no tool
 /// calls is a failure (exit 1); an incomplete stop (token/turn cap,
 /// refusal) exits 1 via the result object's exit code; cancelled
 /// exits 130.
-fn print_result(
-    format: OutputFormat,
-    session: &str,
-    outcome: TurnRun,
-    stats: &TurnStats,
-) -> u8 {
+fn print_result(format: OutputFormat, session: &str, outcome: TurnRun, stats: &TurnStats) -> u8 {
     let (text, stop, error): (String, String, Option<String>) = match outcome {
         TurnRun::Done(Ok(outcome)) => {
             let error = if outcome.empty_final && outcome.tools_run == 0 {
@@ -1250,7 +1246,10 @@ async fn run_repl(
 ) -> Result<u8> {
     println!(
         "aivora-code {} — model: {} — session: {} — mode: {}",
-        VERSION, agent.provider.model, session, mode.as_str()
+        VERSION,
+        agent.provider.model,
+        session,
+        mode.as_str()
     );
     println!("Type a task, /help for commands, /quit to exit.");
     let stdin = std::io::stdin();

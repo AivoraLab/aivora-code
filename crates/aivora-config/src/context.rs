@@ -84,9 +84,7 @@ pub fn load_prompt_files(cwd: &Path) -> PromptFiles {
     let home = aivora_home();
     let replace = [cwd.join("SYSTEM.md"), home.join("SYSTEM.md")]
         .into_iter()
-        .find_map(|path| {
-            read_nonempty(&path).map(|content| ContextFile { path, content })
-        });
+        .find_map(|path| read_nonempty(&path).map(|content| ContextFile { path, content }));
 
     let mut append = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -100,4 +98,3 @@ pub fn load_prompt_files(cwd: &Path) -> PromptFiles {
 
     PromptFiles { replace, append }
 }
-

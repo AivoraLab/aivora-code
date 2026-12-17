@@ -34,6 +34,7 @@
 //! 5. **Mode** — the session posture: `read-only`, `ask` (default),
 //!    `accept-edits`, `full-access`, `plan` (read-only behaviour;
 //!    plan approval itself lives outside the gate). See [`Mode`].
+//!
 //! Between the rule layers and the mode, a caller may run pre-tool
 //! hooks: [`Gate::hard_deny`] exposes layers 1-3's deny (blocklist
 //! and deny rules, which no hook can override), a hook may then
@@ -70,8 +71,7 @@ pub use blocklist::blocklist_hit;
 pub use glob::glob_match;
 pub use sha256::sha256_hex;
 pub use shell::{
-    check_read_only_bash, check_read_only_bash_for, split_segments, split_segments_for,
-    ShellKind,
+    check_read_only_bash, check_read_only_bash_for, split_segments, split_segments_for, ShellKind,
 };
 
 // ---------------------------------------------------------------------------
@@ -115,7 +115,8 @@ impl FromStr for Decision {
             "ask" => Ok(Decision::Ask),
             "deny" => Ok(Decision::Deny),
             other => Err(RuleError(format!(
-                "unknown decision `{other}` (expected allow|ask|deny)"))),
+                "unknown decision `{other}` (expected allow|ask|deny)"
+            ))),
         }
     }
 }
@@ -187,7 +188,8 @@ impl FromStr for Mode {
             "full-access" | "fullaccess" | "full" => Ok(Mode::FullAccess),
             "plan" => Ok(Mode::Plan),
             other => Err(RuleError(format!(
-                "unknown mode `{other}` (expected read-only|ask|accept-edits|full-access|plan)"))),
+                "unknown mode `{other}` (expected read-only|ask|accept-edits|full-access|plan)"
+            ))),
         }
     }
 }
@@ -263,7 +265,8 @@ impl FromStr for GrantGroup {
             "bash" | "shell" => Ok(GrantGroup::Bash),
             "web" => Ok(GrantGroup::Web),
             other => Err(RuleError(format!(
-                "unknown grant group `{other}` (expected file-edits|bash|web)"))),
+                "unknown grant group `{other}` (expected file-edits|bash|web)"
+            ))),
         }
     }
 }
@@ -333,19 +336,16 @@ pub enum ToolKind {
 pub fn classify_tool(tool: &str) -> ToolKind {
     match tool.to_lowercase().as_str() {
         "read" | "read_file" | "view" | "view_file" | "cat" => ToolKind::Read,
-        "grep" | "glob" | "search" | "find" | "find_files" | "ripgrep" => {
-            ToolKind::Search
-        }
+        "grep" | "glob" | "search" | "find" | "find_files" | "ripgrep" => ToolKind::Search,
         "ls" | "list" | "list_files" | "list_dir" | "dir" => ToolKind::List,
         "todo" | "todos" | "todo_write" => ToolKind::Todo,
-        "write" | "write_file" | "edit" | "edit_file" | "create" | "create_file"
-        | "delete" | "delete_file" | "remove" | "move" | "rename" | "mkdir"
-        | "patch" | "apply_patch" => ToolKind::Write,
-        "bash" | "shell" | "exec" | "run" | "run_command" | "terminal" => {
-            ToolKind::Bash
+        "write" | "write_file" | "edit" | "edit_file" | "create" | "create_file" | "delete"
+        | "delete_file" | "remove" | "move" | "rename" | "mkdir" | "patch" | "apply_patch" => {
+            ToolKind::Write
         }
-        "web" | "web_fetch" | "web_search" | "fetch" | "fetch_url" | "http"
-        | "http_get" | "browse" => ToolKind::Web,
+        "bash" | "shell" | "exec" | "run" | "run_command" | "terminal" => ToolKind::Bash,
+        "web" | "web_fetch" | "web_search" | "fetch" | "fetch_url" | "http" | "http_get"
+        | "browse" => ToolKind::Web,
         _ => ToolKind::Unknown,
     }
 }
@@ -379,7 +379,10 @@ pub struct Rule {
 
 impl Rule {
     pub fn new(tool: impl Into<String>, decision: Decision) -> Self {
-        Self { tool: tool.into(), decision }
+        Self {
+            tool: tool.into(),
+            decision,
+        }
     }
 
     pub fn pattern(
@@ -404,26 +407,34 @@ impl Rule {
             Some(open) => {
                 if !key.ends_with(')') || key.len() < open + 2 {
                     return Err(RuleError(format!(
-                        "malformed pattern rule `{key}` (expected tool(pattern))")));
+                        "malformed pattern rule `{key}` (expected tool(pattern))"
+                    )));
                 }
                 let tool = &key[..open];
                 let pattern = &key[open + 1..key.len() - 1];
                 if tool.is_empty() || tool.contains(char::is_whitespace) {
                     return Err(RuleError(format!(
-                        "malformed pattern rule `{key}` (bad tool name)")));
+                        "malformed pattern rule `{key}` (bad tool name)"
+                    )));
                 }
                 if pattern.is_empty() {
                     return Err(RuleError(format!(
-                        "malformed pattern rule `{key}` (empty pattern)")));
+                        "malformed pattern rule `{key}` (empty pattern)"
+                    )));
                 }
-                Ok(Self { tool: key.to_string(), decision })
+                Ok(Self {
+                    tool: key.to_string(),
+                    decision,
+                })
             }
             None => {
                 if key.contains(')') || key.contains(char::is_whitespace) {
-                    return Err(RuleError(format!(
-                        "malformed rule key `{key}`")));
+                    return Err(RuleError(format!("malformed rule key `{key}`")));
                 }
-                Ok(Self { tool: key.to_string(), decision })
+                Ok(Self {
+                    tool: key.to_string(),
+                    decision,
+                })
             }
         }
     }
@@ -465,10 +476,10 @@ impl Rule {
 
 /// Build rules from a config map of `key -> decision`, e.g.
 /// `{ "bash(git status*)": "allow", "write(~/secrets/*)": "deny" }`.
-pub fn rules_from_map(
-    map: &BTreeMap<String, String>,
-) -> Result<Vec<Rule>, RuleError> {
-    map.iter().map(|(k, v)| Rule::from_key_value(k, v)).collect()
+pub fn rules_from_map(map: &BTreeMap<String, String>) -> Result<Vec<Rule>, RuleError> {
+    map.iter()
+        .map(|(k, v)| Rule::from_key_value(k, v))
+        .collect()
 }
 
 /// Specificity of a plain tool rule for ordering matches: an exact
@@ -596,9 +607,7 @@ impl CallRequest {
 fn extract_subject(tool: &str, args: &serde_json::Value) -> Option<String> {
     let keys: &[&str] = match classify_tool(tool) {
         ToolKind::Bash => &["command", "cmd", "script"],
-        ToolKind::Read | ToolKind::Write | ToolKind::List => {
-            &["path", "file_path", "file", "dir"]
-        }
+        ToolKind::Read | ToolKind::Write | ToolKind::List => &["path", "file_path", "file", "dir"],
         ToolKind::Search => &["pattern", "query", "path"],
         ToolKind::Todo => &[],
         ToolKind::Web => &["url", "query"],
@@ -683,6 +692,10 @@ fn now_unix_ms() -> u64 {
 // The gate
 // ---------------------------------------------------------------------------
 
+/// Callback asked to resolve an `ask` verdict: given the request
+/// and the pre-approval verdict, return true to allow the call.
+pub type Approver<'a> = dyn FnMut(&CallRequest, &Verdict) -> bool + 'a;
+
 #[derive(Debug, Clone)]
 pub struct Gate {
     mode: Mode,
@@ -718,7 +731,11 @@ impl Gate {
     /// Original constructor, kept working: rules plus the fallback
     /// decision for `ask` mode when no rule matches.
     pub fn new(rules: Vec<Rule>, fallback: Decision) -> Self {
-        Self { rules, fallback: Some(fallback), ..Self::default() }
+        Self {
+            rules,
+            fallback: Some(fallback),
+            ..Self::default()
+        }
     }
 
     pub fn from_config(config: GateConfig) -> Result<Self, RuleError> {
@@ -741,10 +758,7 @@ impl Gate {
     }
 
     /// Add rules from a config map (`key -> "allow"|"ask"|"deny"`).
-    pub fn with_rule_map(
-        mut self,
-        map: &BTreeMap<String, String>,
-    ) -> Result<Self, RuleError> {
+    pub fn with_rule_map(mut self, map: &BTreeMap<String, String>) -> Result<Self, RuleError> {
         self.rules.extend(rules_from_map(map)?);
         Ok(self)
     }
@@ -779,10 +793,7 @@ impl Gate {
         self.rules = rules;
     }
 
-    pub fn add_rule_map(
-        &mut self,
-        map: &BTreeMap<String, String>,
-    ) -> Result<(), RuleError> {
+    pub fn add_rule_map(&mut self, map: &BTreeMap<String, String>) -> Result<(), RuleError> {
         self.rules.extend(rules_from_map(map)?);
         Ok(())
     }
@@ -911,7 +922,7 @@ impl Gate {
     pub fn decide_with_approver(
         &mut self,
         req: &CallRequest,
-        approver: Option<&mut dyn FnMut(&CallRequest, &Verdict) -> bool>,
+        approver: Option<&mut Approver<'_>>,
     ) -> Verdict {
         self.decide_logged(req, approver, None)
             .expect("decide without a log path cannot fail")
@@ -924,7 +935,7 @@ impl Gate {
     pub fn decide_logged(
         &mut self,
         req: &CallRequest,
-        approver: Option<&mut dyn FnMut(&CallRequest, &Verdict) -> bool>,
+        approver: Option<&mut Approver<'_>>,
         log_path: Option<&Path>,
     ) -> std::io::Result<Verdict> {
         let (verdict, audit_error) = self.decide_audited(req, approver, log_path);
@@ -945,7 +956,7 @@ impl Gate {
     pub fn decide_audited(
         &mut self,
         req: &CallRequest,
-        approver: Option<&mut dyn FnMut(&CallRequest, &Verdict) -> bool>,
+        approver: Option<&mut Approver<'_>>,
         log_path: Option<&Path>,
     ) -> (Verdict, Option<std::io::Error>) {
         let mut verdict = self.evaluate(req);
@@ -959,8 +970,11 @@ impl Gate {
                 Some(approve) => {
                     let answer = approve(req, &verdict);
                     approved = Some(answer);
-                    verdict.decision =
-                        if answer { Decision::Allow } else { Decision::Deny };
+                    verdict.decision = if answer {
+                        Decision::Allow
+                    } else {
+                        Decision::Deny
+                    };
                     verdict.layer = Layer::Approver;
                     verdict.reason = format!(
                         "{}; {} by approver",
@@ -1080,16 +1094,8 @@ impl Gate {
             subject_summary: subject_summary(req, kind),
         };
         if kind == ToolKind::Bash {
-            if let Some(hit) = req
-                .subject
-                .as_deref()
-                .and_then(blocklist::blocklist_hit)
-            {
-                return Some(make(
-                    Layer::Blocklist,
-                    None,
-                    format!("blocked: {hit}"),
-                ));
+            if let Some(hit) = req.subject.as_deref().and_then(blocklist::blocklist_hit) {
+                return Some(make(Layer::Blocklist, None, format!("blocked: {hit}")));
             }
         }
         if let Some((decision, key)) = self.pattern_rule_decision(req, kind) {
@@ -1129,17 +1135,15 @@ impl Gate {
     fn evaluate(&self, req: &CallRequest) -> Verdict {
         let kind = req.kind();
         let subject_summary = subject_summary(req, kind);
-        let make = |decision: Decision,
-                    layer: Layer,
-                    rule_key: Option<String>,
-                    reason: String| Verdict {
-            decision,
-            layer,
-            rule_key,
-            mode: self.mode,
-            reason,
-            subject_summary: subject_summary.clone(),
-        };
+        let make =
+            |decision: Decision, layer: Layer, rule_key: Option<String>, reason: String| Verdict {
+                decision,
+                layer,
+                rule_key,
+                mode: self.mode,
+                reason,
+                subject_summary: subject_summary.clone(),
+            };
 
         // 1. Hard blocklist, every mode, no exceptions. No rule,
         // grant, hook or mode below can resurrect it.
@@ -1181,8 +1185,7 @@ impl Gate {
         // 4. Session grants satisfy a mode ask, but never override a
         // rule (above), the blocklist (above), or read-only/plan.
         let grant_group = GrantGroup::for_tool(&req.tool).filter(|group| {
-            matches!(self.mode, Mode::Ask | Mode::AcceptEdits)
-                && self.grants.contains(*group)
+            matches!(self.mode, Mode::Ask | Mode::AcceptEdits) && self.grants.contains(*group)
         });
         if let Some(group) = grant_group {
             return make(
@@ -1260,10 +1263,7 @@ impl Gate {
                 // (`\&`, `'...'`), so a segment boundary it would
                 // see must be inspected too, whichever OS this is.
                 let mut segments = shell::split_segments_for(subject, shell::ShellKind::Sh);
-                segments.extend(shell::split_segments_for(
-                    subject,
-                    shell::ShellKind::Cmd,
-                ));
+                segments.extend(shell::split_segments_for(subject, shell::ShellKind::Cmd));
                 if segments.is_empty() {
                     return false;
                 }
@@ -1321,14 +1321,12 @@ impl Gate {
         match self.mode {
             Mode::FullAccess => (
                 Decision::Allow,
-                "full-access mode allows everything except the blocklist"
-                    .to_string(),
+                "full-access mode allows everything except the blocklist".to_string(),
             ),
             Mode::ReadOnly | Mode::Plan => {
                 let mode = self.mode.as_str();
                 match kind {
-                    ToolKind::Read | ToolKind::Search | ToolKind::List
-                    | ToolKind::Todo => (
+                    ToolKind::Read | ToolKind::Search | ToolKind::List | ToolKind::Todo => (
                         Decision::Allow,
                         format!("{mode} mode allows read/search/list/todo tools"),
                     ),
@@ -1336,26 +1334,17 @@ impl Gate {
                         Decision::Deny,
                         format!(
                             "{mode} mode denies file edits; switch to ask or \
-                             accept-edits mode to edit"),
+                             accept-edits mode to edit"
+                        ),
                     ),
                     ToolKind::Bash => match req.subject.as_deref() {
-                        Some(command) => {
-                            match shell::check_read_only_bash(command) {
-                                Ok(()) => (
-                                    Decision::Allow,
-                                    format!(
-                                        "{mode} mode: read-only command"),
-                                ),
-                                Err(why) => (
-                                    Decision::Deny,
-                                    format!("{mode} mode: {why}"),
-                                ),
-                            }
-                        }
+                        Some(command) => match shell::check_read_only_bash(command) {
+                            Ok(()) => (Decision::Allow, format!("{mode} mode: read-only command")),
+                            Err(why) => (Decision::Deny, format!("{mode} mode: {why}")),
+                        },
                         None => (
                             Decision::Deny,
-                            format!(
-                                "{mode} mode: bash without a command to inspect"),
+                            format!("{mode} mode: bash without a command to inspect"),
                         ),
                     },
                     ToolKind::Web => (
@@ -1383,23 +1372,18 @@ impl Gate {
                     );
                 }
                 match kind {
-                    ToolKind::Read | ToolKind::Search | ToolKind::List
-                    | ToolKind::Todo => (
+                    ToolKind::Read | ToolKind::Search | ToolKind::List | ToolKind::Todo => (
                         Decision::Allow,
                         "ask mode allows read/search/list/todo tools".to_string(),
                     ),
-                    ToolKind::Write => (
-                        Decision::Ask,
-                        "ask mode asks before file edits".to_string(),
-                    ),
+                    ToolKind::Write => {
+                        (Decision::Ask, "ask mode asks before file edits".to_string())
+                    }
                     ToolKind::Bash => (
                         Decision::Ask,
                         "ask mode asks before running commands".to_string(),
                     ),
-                    ToolKind::Web => (
-                        Decision::Ask,
-                        "ask mode asks before web access".to_string(),
-                    ),
+                    ToolKind::Web => (Decision::Ask, "ask mode asks before web access".to_string()),
                     ToolKind::Unknown => (
                         Decision::Ask,
                         format!("ask mode asks before unknown tool `{}`", req.tool),
@@ -1407,16 +1391,14 @@ impl Gate {
                 }
             }
             Mode::AcceptEdits => match kind {
-                ToolKind::Read | ToolKind::Search | ToolKind::List
-                | ToolKind::Todo => (
+                ToolKind::Read | ToolKind::Search | ToolKind::List | ToolKind::Todo => (
                     Decision::Allow,
                     "accept-edits mode allows read/search/list/todo tools".to_string(),
                 ),
                 ToolKind::Write => self.accept_edits_decision(req),
                 ToolKind::Bash => (
                     Decision::Ask,
-                    "accept-edits mode still asks before running commands"
-                        .to_string(),
+                    "accept-edits mode still asks before running commands".to_string(),
                 ),
                 ToolKind::Web => (
                     Decision::Ask,
@@ -1424,10 +1406,7 @@ impl Gate {
                 ),
                 ToolKind::Unknown => (
                     Decision::Ask,
-                    format!(
-                        "accept-edits mode asks before unknown tool `{}`",
-                        req.tool
-                    ),
+                    format!("accept-edits mode asks before unknown tool `{}`", req.tool),
                 ),
             },
         }
@@ -1451,21 +1430,16 @@ impl Gate {
                 "accept-edits mode asks for .git/ and .env* paths".to_string(),
             );
         }
-        let root = resolve_path(
-            &self.effective_workspace_root().to_string_lossy(),
-            &cwd,
-        );
+        let root = resolve_path(&self.effective_workspace_root().to_string_lossy(), &cwd);
         if path_is_within(&resolved, &root) {
             (
                 Decision::Allow,
-                "accept-edits mode allows edits inside the workspace root"
-                    .to_string(),
+                "accept-edits mode allows edits inside the workspace root".to_string(),
             )
         } else {
             (
                 Decision::Ask,
-                "accept-edits mode asks for edits outside the workspace root"
-                    .to_string(),
+                "accept-edits mode asks for edits outside the workspace root".to_string(),
             )
         }
     }
@@ -1498,19 +1472,15 @@ fn allow_hint(req: &CallRequest) -> String {
         }
         _ => format!("{}(*)", req.tool),
     };
-    let mut hint = format!(
-        "To allow it, add rule \"{example_rule}\": \"allow\"");
+    let mut hint = format!("To allow it, add rule \"{example_rule}\": \"allow\"");
     if let Some(group) = GrantGroup::for_tool(&req.tool) {
         hint.push_str(&format!(
             ", grant \"accept all {}\" for the session",
             group.as_str()
         ));
     }
-    match kind {
-        ToolKind::Write => {
-            hint.push_str(", use accept-edits mode for edits inside the workspace")
-        }
-        _ => {}
+    if kind == ToolKind::Write {
+        hint.push_str(", use accept-edits mode for edits inside the workspace");
     }
     hint.push_str(", use full-access mode, or run with --yes.");
     hint
@@ -1579,9 +1549,9 @@ fn normalize_lexical(path: &Path) -> PathBuf {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                let rooted = out.components().any(|c| {
-                    matches!(c, Component::RootDir | Component::Prefix(_))
-                });
+                let rooted = out
+                    .components()
+                    .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)));
                 if !out.pop() && !rooted {
                     out.push("..");
                 }
@@ -1683,8 +1653,7 @@ fn subject_summary(req: &CallRequest, kind: ToolKind) -> String {
                 shell::split_segments_for(subject, shell::ShellKind::host())
                     .iter()
                     .map(|segment| {
-                        let words =
-                            shell::tokenize_words_for(segment, shell::ShellKind::host());
+                        let words = shell::tokenize_words_for(segment, shell::ShellKind::host());
                         program_summary(&words)
                     })
                     .collect();
@@ -1721,10 +1690,7 @@ fn program_summary(words: &[String]) -> String {
         None => return "shell".to_string(),
     };
     // Never echo an assignment value (`TOKEN=... cmd`).
-    if first.contains('=')
-        && !first.contains('/')
-        && !first.contains('\\')
-    {
+    if first.contains('=') && !first.contains('/') && !first.contains('\\') {
         return match words.get(1) {
             Some(_) => program_summary(&words[1..]),
             None => "env-assignment".to_string(),
@@ -1748,10 +1714,7 @@ fn host_summary(url: &str) -> String {
         Some((_, rest)) => rest,
         None => url,
     };
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
     // Strip any userinfo (`user:pass@host`) — never log credentials.
     let host_port = match authority.rsplit_once('@') {
         Some((_, host)) => host,
@@ -1789,17 +1752,11 @@ fn sanitize_summary(text: &str) -> String {
 /// Append one decision record as a JSON line, creating parent
 /// directories if needed. Callers must treat an error as a denial
 /// for any call that has not run yet (fail-closed audit).
-pub fn append_record_jsonl(
-    path: &Path,
-    record: &DecisionRecord,
-) -> std::io::Result<()> {
+pub fn append_record_jsonl(path: &Path, record: &DecisionRecord) -> std::io::Result<()> {
     append_records_jsonl(path, std::slice::from_ref(record))
 }
 
-pub fn append_records_jsonl(
-    path: &Path,
-    records: &[DecisionRecord],
-) -> std::io::Result<()> {
+pub fn append_records_jsonl(path: &Path, records: &[DecisionRecord]) -> std::io::Result<()> {
     if records.is_empty() {
         return Ok(());
     }
@@ -1811,9 +1768,8 @@ pub fn append_records_jsonl(
         .append(true)
         .open(path)?;
     for record in records {
-        let line = serde_json::to_string(record).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-        })?;
+        let line = serde_json::to_string(record)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         file.write_all(line.as_bytes())?;
         file.write_all(b"\n")?;
     }

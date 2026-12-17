@@ -59,8 +59,14 @@ pub enum HookDecision {
 
 #[derive(Debug, Clone)]
 pub enum HookAction {
-    Command { argv: Vec<String>, timeout_ms: u64 },
-    Decision { decision: HookDecision, reason: Option<String> },
+    Command {
+        argv: Vec<String>,
+        timeout_ms: u64,
+    },
+    Decision {
+        decision: HookDecision,
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -139,9 +145,10 @@ pub fn load_hooks(cwd: &Path) -> HookLoad {
         for file in files {
             match load_hook_file(&file) {
                 Ok(hooks) => load.hooks.extend(hooks),
-                Err(e) => load
-                    .warnings
-                    .push(format!("hook file {} ignored: {}", file.display(), e)),
+                Err(e) => {
+                    load.warnings
+                        .push(format!("hook file {} ignored: {}", file.display(), e))
+                }
             }
         }
     }
@@ -162,7 +169,10 @@ fn load_hook_file(path: &Path) -> Result<Vec<Hook>, String> {
     let mut hooks = Vec::new();
     for (i, raw) in raw.into_iter().enumerate() {
         let action = match raw.action {
-            RawAction::Command { command, timeout_ms } => {
+            RawAction::Command {
+                command,
+                timeout_ms,
+            } => {
                 if command.is_empty() {
                     return Err(format!("hook {i} has an empty command"));
                 }
@@ -173,9 +183,7 @@ fn load_hook_file(path: &Path) -> Result<Vec<Hook>, String> {
                         .unwrap_or(DEFAULT_HOOK_TIMEOUT_MS),
                 }
             }
-            RawAction::Decision { decision, reason } => {
-                HookAction::Decision { decision, reason }
-            }
+            RawAction::Decision { decision, reason } => HookAction::Decision { decision, reason },
         };
         hooks.push(Hook {
             name: raw.name.unwrap_or_else(|| {
@@ -273,9 +281,15 @@ fn run_one(
                 append: Vec::new(),
             },
         },
-        HookAction::Command { argv, timeout_ms } => {
-            run_command(hook, argv, *timeout_ms, kind, event, session_id, project_dir)
-        }
+        HookAction::Command { argv, timeout_ms } => run_command(
+            hook,
+            argv,
+            *timeout_ms,
+            kind,
+            event,
+            session_id,
+            project_dir,
+        ),
     }
 }
 
@@ -459,4 +473,3 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     }
     p == pattern.len()
 }
-

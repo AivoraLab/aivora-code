@@ -159,4 +159,3 @@ pub fn format_skills_for_prompt(skills: &[Skill]) -> String {
     }
     out.trim_end().to_string()
 }
-
