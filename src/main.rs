@@ -17,11 +17,11 @@ use aivora_runtime::{LeaseOutcome, SessionInfo, SessionStore, TurnState};
 use aivora_telemetry::TelemetrySink;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use std::cell::RefCell;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
 use std::str::FromStr;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -242,7 +242,6 @@ async fn run(args: Args) -> Result<u8> {
     }
 
     let cwd = resolve_cwd(&args)?;
-    std::env::set_current_dir(&cwd)?;
     let cfg = AivoraConfig::load_from(&cwd).map_err(|e| exit_error(2, format!("{e:#}")))?;
     let profile = cfg
         .profile(args.provider.as_deref())
@@ -415,6 +414,7 @@ async fn run(args: Args) -> Result<u8> {
 
     let provider = OpenAiCompatibleProvider::new(&base_url, &api_key, &model);
     let mut agent = Agent::new(provider, cfg.max_rounds);
+    agent.cwd = cwd.clone();
     agent.session_id = Some(session.clone());
     // Every gate decision is appended to the audit log; a write
     // failure refuses effectful calls fail-closed (see aivora-agent).
@@ -467,8 +467,8 @@ async fn run(args: Args) -> Result<u8> {
         lease_held: true,
         last_heartbeat: std::time::Instant::now(),
     };
-    let stats = Rc::new(RefCell::new(TurnStats::default()));
-    let pending_hook_context: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let stats = Arc::new(Mutex::new(TurnStats::default()));
+    let pending_hook_context: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     // tool_call hooks run through the agent's pre-tool hook point,
     // so they fire for every validated call — reads, granted
     // groups, --yes and full-access included — not only asks.
@@ -482,10 +482,12 @@ async fn run(args: Args) -> Result<u8> {
             pending_hook_context.clone(),
         ));
     }
+    let backend = aivora_runtime::InProcessBackend::new(agent.cancel.clone());
     let mut approve = make_approver(mode, args.yes, interactive);
 
     if let Some(prompt) = args.print.clone() {
-        let outcome = run_one_turn(
+        let outcome = backend_prompt(
+            &backend,
             &mut agent,
             &mut history,
             &prompt,
@@ -497,6 +499,7 @@ async fn run(args: Args) -> Result<u8> {
             &cwd,
             &pending_hook_context,
             false,
+            None,
         )
         .await;
         save_history(&recorder, &history);
@@ -505,11 +508,29 @@ async fn run(args: Args) -> Result<u8> {
             output_format,
             &session,
             outcome,
-            &stats.borrow(),
+            &stats.lock().unwrap(),
         ));
     }
 
+    if interactive && std::io::stdout().is_terminal() {
+        return run_tui(
+            &backend,
+            &mut agent,
+            &mut history,
+            &mut recorder,
+            &stats,
+            &hooks,
+            &skills,
+            &session,
+            &cwd,
+            mode,
+            args.yes,
+            &pending_hook_context,
+        )
+        .await;
+    }
     run_repl(
+        &backend,
         &mut agent,
         &mut history,
         &mut recorder,
@@ -905,7 +926,7 @@ fn make_pre_tool_hook(
     hooks: Vec<Hook>,
     session: String,
     cwd: PathBuf,
-    pending_hook_context: Rc<RefCell<Vec<String>>>,
+    pending_hook_context: Arc<Mutex<Vec<String>>>,
 ) -> impl FnMut(&str, &serde_json::Value) -> PreToolVerdict {
     move |tool: &str, arguments: &serde_json::Value| -> PreToolVerdict {
         let event = serde_json::json!({
@@ -921,7 +942,7 @@ fn make_pre_tool_hook(
         }
         for context in outcome.append_context {
             eprintln!("hook context: {context}");
-            pending_hook_context.borrow_mut().push(context);
+            pending_hook_context.lock().unwrap().push(context);
         }
         match outcome.blocked {
             Some(reason) => {
@@ -1061,20 +1082,57 @@ enum TurnRun {
 /// their appendContext is queued for the next user turn because the
 /// agent API has no mid-turn context injection point yet.
 #[allow(clippy::too_many_arguments)]
+/// Every surface (print, REPL, TUI) drives turns through the
+/// backend; nothing calls `Agent` directly from a surface.
+#[allow(clippy::too_many_arguments)]
+async fn backend_prompt(
+    backend: &aivora_runtime::InProcessBackend,
+    agent: &mut Agent,
+    history: &mut Vec<Message>,
+    input: &str,
+    recorder: &mut Recorder,
+    approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
+    stats: &Arc<Mutex<TurnStats>>,
+    hooks: &[Hook],
+    session: &str,
+    cwd: &Path,
+    pending_hook_context: &Arc<Mutex<Vec<String>>>,
+    interactive: bool,
+    ui: Option<std::sync::mpsc::Sender<aivora_tui::UiEvent>>,
+) -> TurnRun {
+    let _ = backend;
+    run_one_turn(
+        agent,
+        history,
+        input,
+        recorder,
+        approve,
+        stats,
+        hooks,
+        session,
+        cwd,
+        pending_hook_context,
+        interactive,
+        ui,
+    )
+    .await
+}
+
 async fn run_one_turn(
     agent: &mut Agent,
     history: &mut Vec<Message>,
     input: &str,
     recorder: &mut Recorder,
     approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
-    stats: &Rc<RefCell<TurnStats>>,
+    stats: &Arc<Mutex<TurnStats>>,
     hooks: &[Hook],
     session: &str,
     cwd: &Path,
-    pending_hook_context: &Rc<RefCell<Vec<String>>>,
+    pending_hook_context: &Arc<Mutex<Vec<String>>>,
     render_chunks: bool,
+    ui: Option<std::sync::mpsc::Sender<aivora_tui::UiEvent>>,
 ) -> TurnRun {
-    *stats.borrow_mut() = TurnStats::default();
+    *stats.lock().unwrap() = TurnStats::default();
     let stats_emit = stats.clone();
     let pending_emit = pending_hook_context.clone();
     let hooks_emit: Vec<Hook> = hooks.to_vec();
@@ -1083,13 +1141,13 @@ async fn run_one_turn(
     let mut emit = move |event: Event| {
         match &event {
             Event::Usage { usage } => {
-                let mut s = stats_emit.borrow_mut();
+                let mut s = stats_emit.lock().unwrap();
                 s.input_tokens += usage.input_tokens;
                 s.output_tokens += usage.output_tokens;
             }
             Event::MessageChunk { text, .. } => {
                 if !text.is_empty() {
-                    stats_emit.borrow_mut().streamed_text = true;
+                    stats_emit.lock().unwrap().streamed_text = true;
                     if render_chunks {
                         print!("{text}");
                         let _ = std::io::stdout().flush();
@@ -1119,7 +1177,7 @@ async fn run_one_turn(
                 }
                 for context in outcome.append_context {
                     eprintln!("hook context: {context}");
-                    pending_emit.borrow_mut().push(context);
+                    pending_emit.lock().unwrap().push(context);
                 }
                 if let Some(reason) = outcome.blocked {
                     // The tool already ran; a block here can only be
@@ -1129,12 +1187,18 @@ async fn run_one_turn(
             }
             _ => {}
         }
+        if let Some(tx) = &ui {
+            forward_ui_event(tx, &event);
+        }
         recorder.record(event);
     };
 
     tokio::select! {
         biased;
-        _ = tokio::signal::ctrl_c() => TurnRun::Cancelled,
+        _ = tokio::signal::ctrl_c() => {
+            agent.cancel.cancel();
+            TurnRun::Cancelled
+        }
         result = agent.run_turn_detailed(history, input, &mut emit, &mut *approve) => {
             TurnRun::Done(result)
         }
@@ -1232,17 +1296,18 @@ fn save_history(recorder: &Recorder, history: &[Message]) {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_repl(
+    backend: &aivora_runtime::InProcessBackend,
     agent: &mut Agent,
     history: &mut Vec<Message>,
     recorder: &mut Recorder,
     approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
-    stats: &Rc<RefCell<TurnStats>>,
+    stats: &Arc<Mutex<TurnStats>>,
     hooks: &[Hook],
     skills: &[Skill],
     session: &str,
     cwd: &Path,
     mode: PermissionMode,
-    pending_hook_context: &Rc<RefCell<Vec<String>>>,
+    pending_hook_context: &Arc<Mutex<Vec<String>>>,
 ) -> Result<u8> {
     println!(
         "aivora-code {} — model: {} — session: {} — mode: {}",
@@ -1331,14 +1396,15 @@ async fn run_repl(
 
         // Hook appendContext queued during earlier turns rides along
         // with the next user message.
-        let queued: Vec<String> = pending_hook_context.borrow_mut().drain(..).collect();
+        let queued: Vec<String> = pending_hook_context.lock().unwrap().drain(..).collect();
         let prompt = if queued.is_empty() {
             input.to_string()
         } else {
             format!("[hook context]\n{}\n\n{}", queued.join("\n"), input)
         };
 
-        let outcome = run_one_turn(
+        let outcome = backend_prompt(
+            &backend,
             agent,
             history,
             &prompt,
@@ -1350,13 +1416,14 @@ async fn run_repl(
             cwd,
             pending_hook_context,
             true,
+            None,
         )
         .await;
         save_history(recorder, history);
         persist_grants(recorder, agent);
         match outcome {
             TurnRun::Done(Ok(out)) => {
-                if stats.borrow().streamed_text {
+                if stats.lock().unwrap().streamed_text {
                     // Final text already rendered chunk by chunk.
                     println!("\n");
                 } else if out.text.trim().is_empty() {
@@ -1366,7 +1433,7 @@ async fn run_repl(
                 }
             }
             TurnRun::Done(Err(e)) => {
-                if stats.borrow().streamed_text {
+                if stats.lock().unwrap().streamed_text {
                     println!();
                 }
                 eprintln!("error: {:#}", e);
@@ -1378,4 +1445,236 @@ async fn run_repl(
         }
     }
     Ok(0)
+}
+
+// ---------------------------------------------------------------------
+// TUI surface: same agent, same gate, events over channels.
+// ---------------------------------------------------------------------
+
+fn forward_ui_event(tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>, event: &Event) {
+    use aivora_tui::UiEvent;
+    let ev = match event {
+        Event::ThoughtChunk { text, .. } if !text.trim().is_empty() => {
+            Some(UiEvent::Thought(text.trim().to_string()))
+        }
+        Event::MessageChunk { text, .. } if !text.is_empty() => {
+            Some(UiEvent::Assistant(text.clone()))
+        }
+        Event::ToolCall {
+            name, arguments, ..
+        } => Some(UiEvent::Tool {
+            name: name.clone(),
+            detail: arguments.to_string(),
+            ok: None,
+        }),
+        Event::ToolResult {
+            name, ok, output, ..
+        } => Some(UiEvent::Tool {
+            name: name.clone(),
+            detail: output.lines().next().unwrap_or("").to_string(),
+            ok: Some(*ok),
+        }),
+        Event::Usage { usage } => Some(UiEvent::Usage {
+            input: usage.input_tokens,
+            output: usage.output_tokens,
+        }),
+        Event::Notice { text, .. } => Some(UiEvent::Line(text.clone())),
+        _ => None,
+    };
+    if let Some(ev) = ev {
+        let _ = tx.send(ev);
+    }
+}
+
+fn git_out(cwd: &Path, args: &[&str]) -> String {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn header_info(agent: &Agent, cwd: &Path, mode: PermissionMode) -> aivora_tui::HeaderInfo {
+    let branch = git_out(cwd, &["branch", "--show-current"]);
+    // A linked worktree has its own git dir under the common dir;
+    // the main checkout does not. Only then is it worth showing.
+    let git_dir = git_out(cwd, &["rev-parse", "--absolute-git-dir"]);
+    let common_dir = git_out(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    let worktree = if !git_dir.is_empty() && git_dir != common_dir {
+        git_out(cwd, &["rev-parse", "--show-toplevel"])
+    } else {
+        String::new()
+    };
+    let pr = std::process::Command::new("gh")
+        .args([
+            "pr",
+            "view",
+            "--json",
+            "number,title",
+            "-q",
+            "\"PR #\\(.number) \\(.title)\"",
+        ])
+        .current_dir(cwd)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    // Issue number from the branch name: fix/issue-42, feat/#42, ...
+    let issue = branch
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|part| !part.is_empty())
+        .filter(|_| branch.contains("issue") || branch.contains('#'))
+        .map(|n| format!("issue #{n}"));
+    aivora_tui::HeaderInfo {
+        version: VERSION.to_string(),
+        model: agent.provider.model.clone(),
+        mode: mode.as_str().to_string(),
+        cwd: cwd.display().to_string(),
+        worktree,
+        branch,
+        issue_pr: pr.or(issue).unwrap_or_default(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_tui(
+    backend: &aivora_runtime::InProcessBackend,
+    agent: &mut Agent,
+    history: &mut Vec<Message>,
+    recorder: &mut Recorder,
+    stats: &Arc<Mutex<TurnStats>>,
+    hooks: &[Hook],
+    skills: &[Skill],
+    session: &str,
+    cwd: &Path,
+    mode: PermissionMode,
+    yes: bool,
+    pending_hook_context: &Arc<Mutex<Vec<String>>>,
+) -> Result<u8> {
+    let (input_tx, input_rx) = std::sync::mpsc::channel::<String>();
+    let (event_tx, event_rx) = std::sync::mpsc::channel::<aivora_tui::UiEvent>();
+    let header = header_info(agent, cwd, mode);
+    let ui = std::thread::spawn(move || aivora_tui::run(header, input_tx, event_rx));
+
+    // Approver: restrictive modes and --yes keep their meaning; an
+    // ask goes to the TUI popup and the choice comes back here.
+    // The gate still decides every call; this is only its prompt.
+    let approve_tx = event_tx.clone();
+    let mut approve = move |tool: &str, arguments: &serde_json::Value| -> Approval {
+        if matches!(mode, PermissionMode::ReadOnly | PermissionMode::Plan) {
+            return Approval::Deny;
+        }
+        if yes {
+            return Approval::Once;
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let sent = approve_tx.send(aivora_tui::UiEvent::Approval {
+            tool: tool.to_string(),
+            arguments: arguments.to_string(),
+            reply: reply_tx,
+        });
+        if sent.is_err() {
+            return Approval::Deny;
+        }
+        match reply_rx.recv() {
+            Ok(aivora_tui::ApprovalChoice::Once) => Approval::Once,
+            Ok(aivora_tui::ApprovalChoice::Always) => Approval::Always,
+            _ => Approval::Deny,
+        }
+    };
+
+    while let Ok(input) = input_rx.recv() {
+        let input = input.trim().to_string();
+        if input.is_empty() {
+            continue;
+        }
+        if let Some(rest) = input.strip_prefix('/') {
+            let (command, arg) = match rest.split_once(char::is_whitespace) {
+                Some((c, a)) => (c, a.trim()),
+                None => (rest, ""),
+            };
+            let line = match command {
+                "help" => "/help · /model [id] · /sessions · /skills · /quit".to_string(),
+                "model" => {
+                    if arg.is_empty() {
+                        format!("model: {}", agent.provider.model)
+                    } else {
+                        agent.provider.model = arg.to_string();
+                        let _ = recorder.store.set_model(session, Some(arg));
+                        format!("model: {}", agent.provider.model)
+                    }
+                }
+                "skills" => skills
+                    .iter()
+                    .map(|s| format!("- {}: {}", s.name, s.description))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                "sessions" => match list_sessions(&recorder.store, Some(cwd), 20) {
+                    Ok(rows) => rows
+                        .iter()
+                        .map(|r| format!("{} {}", r.id, r.display_title()))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    Err(e) => format!("error: {e:#}"),
+                },
+                other => format!("unknown command /{other} — try /help"),
+            };
+            for part in line.lines() {
+                let _ = event_tx.send(aivora_tui::UiEvent::Line(part.to_string()));
+            }
+            let _ = event_tx.send(aivora_tui::UiEvent::TurnDone);
+            continue;
+        }
+        let queued: Vec<String> = pending_hook_context.lock().unwrap().drain(..).collect();
+        let prompt = if queued.is_empty() {
+            input.clone()
+        } else {
+            format!("[hook context]\n{}\n\n{}", queued.join("\n"), input)
+        };
+        let outcome = backend_prompt(
+            &backend,
+            agent,
+            history,
+            &prompt,
+            recorder,
+            &mut approve,
+            stats,
+            hooks,
+            session,
+            cwd,
+            pending_hook_context,
+            false,
+            Some(event_tx.clone()),
+        )
+        .await;
+        save_history(recorder, history);
+        persist_grants(recorder, agent);
+        match outcome {
+            TurnRun::Done(Ok(out)) => {
+                if !stats.lock().unwrap().streamed_text && !out.text.trim().is_empty() {
+                    let _ = event_tx.send(aivora_tui::UiEvent::Assistant(out.text));
+                }
+            }
+            TurnRun::Done(Err(e)) => {
+                let _ = event_tx.send(aivora_tui::UiEvent::Line(format!("error: {e:#}")));
+            }
+            TurnRun::Cancelled => {
+                let _ = event_tx.send(aivora_tui::UiEvent::Line("cancelled".into()));
+            }
+        }
+        let _ = event_tx.send(aivora_tui::UiEvent::TurnDone);
+    }
+    drop(event_tx);
+    match ui.join() {
+        Ok(Ok(())) => Ok(0),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(anyhow::anyhow!("tui thread panicked")),
+    }
 }
