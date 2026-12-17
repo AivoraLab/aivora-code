@@ -9,6 +9,7 @@ members = [
   "crates/aivora-runtime",
   "crates/aivora-telemetry",
   "crates/aivora-config",
+  "crates/aivora-tui",
 ]
 resolver = "2"
 
@@ -19,12 +20,31 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+rust-version = "1.88"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.29"
+dirs = "5"
+font8x8 = "0.3"
+ratatui = "0.30"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tachyonfx = "0.25"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tui-big-text = "0.8"
 
 [package]
 name = "aivora-code"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 aivora-agent = { path = "crates/aivora-agent" }
@@ -34,10 +54,11 @@ aivora-runtime = { path = "crates/aivora-runtime" }
 aivora-telemetry = { path = "crates/aivora-telemetry" }
 aivora-config = { path = "crates/aivora-config" }
 aivora-gate = { path = "crates/aivora-gate" }
-tokio = { version = "1", features = ["full"] }
-anyhow = "1"
-clap = { version = "4", features = ["derive", "env"] }
-serde_json = "1"
+aivora-tui = { path = "crates/aivora-tui" }
+tokio.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
 
 [[bin]]
 name = "aivora"
