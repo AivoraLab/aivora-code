@@ -29,7 +29,7 @@
 use aivora_gate::{
     classify_tool, CallContext, CallRequest, Decision, Gate, GrantGroup, ToolKind as GateToolKind,
 };
-use aivora_protocol::{Event, Role, Usage};
+use aivora_protocol::{ApprovalOutcome, CancellationToken, Event, Host, Role, Usage};
 use aivora_provider::{ChatResponse, FinishReason, Message, OpenAiCompatibleProvider, StreamEvent};
 use aivora_tools as tools;
 use anyhow::Result;
@@ -65,7 +65,7 @@ pub enum PreToolVerdict {
 /// Callback invoked for every validated tool call, before the
 /// gate's grant/mode/approver layers. See the module docs for the
 /// exact order against blocklist and deny rules.
-pub type PreToolHook = Box<dyn FnMut(&str, &serde_json::Value) -> PreToolVerdict>;
+pub type PreToolHook = Box<dyn FnMut(&str, &serde_json::Value) -> PreToolVerdict + Send>;
 
 /// What one turn did, beyond the final text. Surfaces use this for
 /// exit codes and summaries: e.g. a `--print` run whose final text
@@ -113,6 +113,10 @@ pub struct Agent {
     /// Outcome of the most recent turn, for callers using the
     /// text-only `run_turn`.
     pub last_outcome: Option<TurnOutcome>,
+    /// Explicit working directory for tools; never the process cwd.
+    pub cwd: std::path::PathBuf,
+    /// Cooperative cancellation for the running turn.
+    pub cancel: CancellationToken,
     turn: u64,
     message_seq: u64,
 }
@@ -131,6 +135,8 @@ impl Agent {
             audit_log_path: None,
             streaming: true,
             last_outcome: None,
+            cwd: std::env::current_dir().unwrap_or_default(),
+            cancel: CancellationToken::new(),
             turn: 0,
             message_seq: 0,
         }
@@ -139,7 +145,7 @@ impl Agent {
     /// Install the pre-tool hook (see [`PreToolVerdict`]).
     pub fn set_pre_tool_hook(
         &mut self,
-        hook: impl FnMut(&str, &serde_json::Value) -> PreToolVerdict + 'static,
+        hook: impl FnMut(&str, &serde_json::Value) -> PreToolVerdict + Send + 'static,
     ) {
         self.pre_tool_hook = Some(Box::new(hook));
     }
@@ -174,6 +180,45 @@ impl Agent {
         user_input: &str,
         emit: &mut dyn FnMut(Event),
         approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
+    ) -> Result<TurnOutcome> {
+        // Legacy closure surface, adapted to the async Host trait.
+        struct ClosureHost<'a> {
+            approve: std::sync::Mutex<&'a mut dyn FnMut(&str, &serde_json::Value) -> Approval>,
+        }
+        // SAFETY: the closure is only ever called from this turn's
+        // future; the Mutex serialises access.
+        unsafe impl Send for ClosureHost<'_> {}
+        unsafe impl Sync for ClosureHost<'_> {}
+        impl Host for ClosureHost<'_> {
+            fn interact<'a>(
+                &'a self,
+                _id: &'a str,
+                tool: &'a str,
+                arguments: &'a serde_json::Value,
+            ) -> aivora_protocol::BackendFuture<'a, ApprovalOutcome> {
+                let outcome = match (self.approve.lock().unwrap())(tool, arguments) {
+                    Approval::Once => ApprovalOutcome::Once,
+                    Approval::Always => ApprovalOutcome::Always,
+                    Approval::Deny => ApprovalOutcome::Deny,
+                };
+                Box::pin(async move { outcome })
+            }
+        }
+        let host = ClosureHost {
+            approve: std::sync::Mutex::new(approve),
+        };
+        self.run_turn_host(history, user_input, emit, &host).await
+    }
+
+    /// Turn loop with async host interaction: approval awaits
+    /// `host.interact(..)` racing the cancellation token, so no
+    /// thread is held while the user decides.
+    pub async fn run_turn_host(
+        &mut self,
+        history: &mut Vec<Message>,
+        user_input: &str,
+        emit: &mut dyn FnMut(Event),
+        host: &dyn Host,
     ) -> Result<TurnOutcome> {
         self.turn += 1;
         let turn = self.turn;
@@ -341,30 +386,37 @@ impl Agent {
                 // recorded (audit log included) and emitted.
                 let audit_path = self.audit_log_path.as_deref();
                 let mut always = false;
-                let (mut verdict, audit_error) =
-                    if let Some(reason) = hook_block.filter(|_| !hard_deny) {
-                        self.gate.decide_hook_blocked(&request, &reason, audit_path)
-                    } else if self.gate.approver_available() && !hard_deny {
-                        let mut approver = |req: &CallRequest, _verdict: &aivora_gate::Verdict| {
-                            let args = req
-                                .args
-                                .as_ref()
-                                .cloned()
-                                .unwrap_or(serde_json::Value::Null);
-                            match approve(&req.tool, &args) {
-                                Approval::Once => true,
-                                Approval::Always => {
-                                    always = true;
-                                    true
-                                }
-                                Approval::Deny => false,
+                let (mut verdict, audit_error) = if let Some(reason) =
+                    hook_block.filter(|_| !hard_deny)
+                {
+                    self.gate.decide_hook_blocked(&request, &reason, audit_path)
+                } else if self.gate.approver_available()
+                    && !hard_deny
+                    && self.gate.preview(&request).decision == Decision::Ask
+                {
+                    emit(Event::InteractionRequested {
+                        id: call.id.clone(),
+                        tool: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                        options: vec!["once".to_string(), "always".to_string(), "deny".to_string()],
+                    });
+                    let outcome = tokio::select! {
+                        outcome = host.interact(&call.id, &call.name, &call.arguments) => outcome,
+                        _ = async {
+                            while !self.cancel.is_cancelled() {
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                             }
-                        };
-                        self.gate
-                            .decide_audited(&request, Some(&mut approver), audit_path)
-                    } else {
-                        self.gate.decide_audited(&request, None, audit_path)
+                        } => ApprovalOutcome::Deny,
                     };
+                    always = outcome == ApprovalOutcome::Always;
+                    self.gate.decide_resolved(
+                        &request,
+                        outcome != ApprovalOutcome::Deny,
+                        audit_path,
+                    )
+                } else {
+                    self.gate.decide_audited(&request, None, audit_path)
+                };
 
                 // Audit failure policy: an effectful call whose
                 // decision could not be recorded does not run
@@ -396,6 +448,16 @@ impl Agent {
                 if let Some(group) = grant_group {
                     self.gate.grant(group);
                 }
+                emit(Event::InteractionResolved {
+                    id: call.id.clone(),
+                    outcome: if always {
+                        "always".to_string()
+                    } else if verdict.decision == Decision::Allow {
+                        "once".to_string()
+                    } else {
+                        "deny".to_string()
+                    },
+                });
                 emit(Event::ToolGate {
                     id: call.id.clone(),
                     name: call.name.clone(),
@@ -404,7 +466,9 @@ impl Agent {
 
                 let (ok, result) = if verdict.decision == Decision::Allow {
                     tools_run += 1;
-                    match execute_guarded(&call.name, &call.arguments) {
+                    match execute_guarded_in(&call.name, &call.arguments, &self.cwd, &self.cancel)
+                        .await
+                    {
                         Ok(out) => (true, out),
                         Err(e) => {
                             tool_errors += 1;
@@ -601,9 +665,30 @@ fn stop_string(reason: &FinishReason) -> &'static str {
 
 /// Run a tool, converting even a panic into an error result: a tool
 /// bug must not take the whole turn (or session) down with it.
-fn execute_guarded(name: &str, args: &serde_json::Value) -> Result<String> {
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tools::execute(name, args)));
+async fn execute_guarded_in(
+    name: &str,
+    args: &serde_json::Value,
+    cwd: &std::path::Path,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let name = name.to_string();
+    let args = args.clone();
+    let cwd = cwd.to_path_buf();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || execute_guarded(&name, &args, &cwd, cancel.as_atomic()))
+        .await
+        .map_err(|e| anyhow::anyhow!("tool task failed: {e}"))?
+}
+
+fn execute_guarded(
+    name: &str,
+    args: &serde_json::Value,
+    cwd: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<String> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tools::execute_in_cancel(name, args, cwd, Some(cancel))
+    }));
     match result {
         Ok(r) => r,
         Err(payload) => {
@@ -637,4 +722,13 @@ fn synthesize_raw_tool_calls(resp: &ChatResponse) -> serde_json::Value {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod send_gate {
+    #[test]
+    fn agent_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<super::Agent>();
+    }
 }
