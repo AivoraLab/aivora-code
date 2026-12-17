@@ -1,0 +1,1062 @@
+//! Aivora Code terminal UI: intro, Kaiyo Shark, transcript,
+//!
+//! Scene: a coral pixel "A" grows in, slides into place as the
+//! first letter of AIVORA CODE (tui-big-text), a beach wave rolls
+//! in below and crashes with spray under a corner moon, then the
+//! sun rises and the sky brightens (half-block pixel canvas)
+//! before the main interface coalesces in (tachyonfx), where the
+//! chibi cat mascot appears. Enter skips, r replays,
+//! q / Esc / Ctrl+C quits.
+
+use ratatui::{
+    crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    Frame,
+};
+use std::{
+    io,
+    sync::mpsc::{Receiver, Sender},
+    time::{Duration, Instant},
+};
+use tachyonfx::{fx, EffectManager};
+use tui_big_text::{BigText, PixelSize};
+
+const SPLASH_MS: u128 = 8000;
+const WAVE_START_MS: u128 = 2400;
+const WAVE_END_MS: u128 = 4600;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Rgb(u8, u8, u8);
+
+impl Rgb {
+    fn lerp(self, other: Rgb, t: f32) -> Rgb {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
+        Rgb(
+            mix(self.0, other.0),
+            mix(self.1, other.1),
+            mix(self.2, other.2),
+        )
+    }
+    fn color(self) -> Color {
+        Color::Rgb(self.0, self.1, self.2)
+    }
+}
+
+const SKY_TOP: Rgb = Rgb(4, 8, 20);
+const SKY_LOW: Rgb = Rgb(10, 42, 66);
+const SEA_TOP: Rgb = Rgb(14, 116, 144);
+const SEA_DEEP: Rgb = Rgb(6, 62, 96);
+const SAND: Rgb = Rgb(232, 197, 141);
+const SAND_DARK: Rgb = Rgb(196, 154, 96);
+const FOAM: Rgb = Rgb(240, 253, 255);
+const CORAL: Rgb = Rgb(255, 107, 74);
+const CYAN: Rgb = Rgb(56, 214, 238);
+
+fn hash(x: i32, y: i32) -> u32 {
+    let mut h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^ (h >> 16)
+}
+
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// Half-block pixel canvas: each terminal cell holds two pixels.
+struct Canvas {
+    w: usize,
+    h: usize, // pixel rows = cell rows * 2
+    px: Vec<Option<Rgb>>,
+}
+
+impl Canvas {
+    fn new(w: u16, rows: u16) -> Self {
+        Canvas {
+            w: w as usize,
+            h: rows as usize * 2,
+            px: vec![Some(SKY_TOP); w as usize * rows as usize * 2],
+        }
+    }
+    fn set(&mut self, x: i32, y: i32, c: Rgb) {
+        if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
+            self.px[y as usize * self.w + x as usize] = Some(c);
+        }
+    }
+    fn blend(&mut self, x: i32, y: i32, c: Rgb, a: f32) {
+        if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
+            let i = y as usize * self.w + x as usize;
+            self.px[i] = Some(self.px[i].unwrap_or(c).lerp(c, a));
+        }
+    }
+    fn render(&self, frame: &mut Frame, area: Rect) {
+        let buf = frame.buffer_mut();
+        for row in 0..area.height {
+            for col in 0..area.width {
+                let top = self.px[(row as usize * 2) * self.w + col as usize];
+                let bottom = self.px[(row as usize * 2 + 1) * self.w + col as usize];
+                let cell = &mut buf[(area.x + col, area.y + row)];
+                match (top, bottom) {
+                    (Some(top), Some(bottom)) => {
+                        cell.set_symbol("▀");
+                        cell.set_fg(top.color());
+                        cell.set_bg(bottom.color());
+                    }
+                    (Some(top), None) => {
+                        cell.set_symbol("▀");
+                        cell.set_fg(top.color());
+                        cell.set_bg(Color::Reset);
+                    }
+                    (None, Some(bottom)) => {
+                        cell.set_symbol("▄");
+                        cell.set_fg(bottom.color());
+                        cell.set_bg(Color::Reset);
+                    }
+                    (None, None) => {
+                        cell.set_symbol(" ");
+                        cell.set_bg(Color::Reset);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn dawn_p(splash_ms: u128) -> f32 {
+    ease_out(((splash_ms.saturating_sub(4500)) as f32 / 3300.0).clamp(0.0, 1.0))
+}
+
+fn sky_color(y: f32, horizon: f32, dawn: f32) -> Rgb {
+    let top = SKY_TOP.lerp(Rgb(96, 165, 250), dawn);
+    let low = SKY_LOW.lerp(Rgb(254, 215, 170), dawn);
+    top.lerp(low, (y / horizon).clamp(0.0, 1.0))
+}
+
+/// Paint sky, sea, sand, rolling waves, the big crash and spray.
+fn paint_beach(cv: &mut Canvas, t: f32, splash_ms: u128) {
+    let w = cv.w as i32;
+    let h = cv.h as i32;
+    let horizon = (h as f32 * 0.66) as i32;
+    let shore_base = h as f32 * 0.86;
+    let dawn = dawn_p(splash_ms);
+
+    // Sky + stars + moon.
+    for y in 0..h {
+        for x in 0..w {
+            cv.set(x, y, sky_color(y as f32, horizon as f32, dawn));
+        }
+    }
+    for i in 0..38 {
+        let x = (hash(i, 7) % cv.w as u32) as i32;
+        let y = (hash(i, 13) % (horizon.max(1) as u32)) as i32;
+        let twinkle = ((t * 2.0 + i as f32).sin() * 0.5 + 0.5) * 0.45 * (1.0 - dawn);
+        cv.blend(x, y, FOAM, twinkle);
+    }
+    // Crescent moon in the top-left corner, fading as dawn comes.
+    if dawn < 0.85 {
+        let orbit = dawn * 0.9 + splash_ms as f32 / 8000.0 * 0.35;
+        let (mx, my, mr) = (10.0f32 + orbit * 4.0, 8.0f32 + orbit * 9.0, 5.0f32);
+        for y in 0..30 {
+            for x in 0..26 {
+                let d = ((x as f32 - mx).powi(2) + ((y as f32 - my) * 1.35).powi(2)).sqrt();
+                let cut = ((x as f32 - mx - 2.3 * orbit.cos()).powi(2)
+                    + ((y as f32 - my + 1.2 - orbit.sin() * 2.0) * 1.35).powi(2))
+                .sqrt();
+                if d < mr && cut > mr * 0.78 {
+                    cv.blend(x, y, Rgb(254, 243, 199), (1.0 - dawn / 0.85) * 0.95);
+                }
+            }
+        }
+    }
+    // Sun rising on the right during the long dawn segment.
+    if dawn > 0.0 {
+        let sx = w as f32 * 0.86;
+        let sy = horizon as f32 + 9.0 - dawn * 27.0;
+        for y in 0..horizon {
+            for x in 0..w {
+                let dx = x as f32 - sx;
+                let dy = (y as f32 - sy) * 1.35;
+                let d = (dx * dx + dy * dy).sqrt();
+                if d < 6.0 {
+                    cv.set(x, y, Rgb(253, 224, 71));
+                } else if d < 30.0 {
+                    // Glow plus twelve slowly rotating light rays.
+                    let ang = dy.atan2(dx);
+                    let ray = (ang * 6.0 + t * 0.5).sin().abs();
+                    let ray_a = if ray > 0.86 {
+                        (ray - 0.86) / 0.14 * 0.30
+                    } else {
+                        0.0
+                    };
+                    let glow = (1.0 - (d - 6.0) / 24.0).max(0.0);
+                    cv.blend(
+                        x,
+                        y,
+                        Rgb(251, 191, 36),
+                        (glow * glow * 0.38 + ray_a * glow) * dawn,
+                    );
+                }
+            }
+        }
+    }
+    // Big wave envelope: builds, crashes around 62%, recedes.
+    let wave_p = if splash_ms < WAVE_START_MS {
+        0.0
+    } else {
+        ((splash_ms - WAVE_START_MS) as f32 / (WAVE_END_MS - WAVE_START_MS) as f32).clamp(0.0, 1.0)
+    };
+    let crash = (wave_p * std::f32::consts::PI).sin().max(0.0); // 0 -> 1 -> 0
+    let wave_cx = w as f32 * 0.58;
+    let wave_h = crash * (h as f32 * 0.22);
+
+    for x in 0..w {
+        let xf = x as f32;
+        // Shoreline: gentle diagonal curve.
+        let shore = shore_base + (xf / w as f32) * 4.0 + (xf * 0.05 + t * 0.7).sin() * 0.8;
+        // Rolling small crests.
+        let roll = (xf * 0.16 - t * 3.2).sin() * 1.1 + (xf * 0.045 - t * 1.4).sin() * 1.6;
+        // The big wave: gaussian hump travelling toward shore.
+        let dx = (xf - wave_cx) / (w as f32 * 0.20);
+        let hump = wave_h * (-dx * dx).exp();
+        let sea_top = horizon as f32 + roll - hump;
+
+        for y in 0..h {
+            let yf = y as f32;
+            if yf >= shore {
+                // Sand with a wet band near the waterline.
+                let depth = ((yf - shore) / (h as f32 - shore).max(1.0)).clamp(0.0, 1.0);
+                let mut c = SAND
+                    .lerp(SAND_DARK, depth)
+                    .lerp(Rgb(254, 230, 180), dawn * 0.45);
+                if yf - shore < 1.5 {
+                    c = c.lerp(SEA_TOP, 0.18);
+                }
+                if hash(x, y) % 23 == 0 {
+                    c = c.lerp(SAND_DARK, 0.5);
+                }
+                cv.set(x, y, c);
+            } else if yf >= sea_top {
+                let depth = ((yf - sea_top) / (shore - sea_top).max(1.0)).clamp(0.0, 1.0);
+                let mut c = SEA_TOP
+                    .lerp(SEA_DEEP, depth)
+                    .lerp(Rgb(45, 212, 191), dawn * 0.35);
+                // Foam cap on the big wave and on rolling crests.
+                let foam_band = if hump > 3.0 { 2.6 } else { 1.2 };
+                if yf - sea_top < foam_band && hash(x, y / 2) % 3 != 0 {
+                    c = c.lerp(FOAM, 0.8 * (1.0 - (yf - sea_top) / foam_band));
+                }
+                // Sparkle.
+                if hash(x, y + (t * 6.0) as i32) % 131 == 0 {
+                    c = c.lerp(FOAM, 0.7);
+                }
+                // Sunlight glitter path on the water.
+                if dawn > 0.0 {
+                    let sun_x = w as f32 * 0.86;
+                    let spread = 4.0 + depth * 14.0;
+                    if (xf - sun_x).abs() < spread && hash(x, y + (t * 9.0) as i32) % 5 == 0 {
+                        c = c.lerp(Rgb(253, 224, 71), 0.55 * dawn);
+                    }
+                }
+                cv.set(x, y, c);
+            }
+        }
+        // Foam wash running up the sand after the crash.
+        if wave_p > 0.55 {
+            let wash = ((wave_p - 0.55) / 0.45 * std::f32::consts::PI).sin() * 3.0;
+            let mut y = shore as i32;
+            while (y as f32) < shore + wash {
+                if hash(x, y) % 4 != 0 {
+                    cv.blend(x, y, FOAM, 0.55);
+                }
+                y += 1;
+            }
+        }
+    }
+
+    // Spray: particles burst off the crest as it breaks.
+    if wave_p > 0.42 {
+        let age = (wave_p - 0.42) / 0.58; // 0..1 since break
+        for i in 0..130 {
+            let seed = hash(i, 99);
+            let ox = wave_cx + ((seed % 100) as f32 / 100.0 - 0.5) * w as f32 * 0.34;
+            let vx = ((seed >> 8) % 100) as f32 / 100.0 * 26.0 - 6.0;
+            let vy = -(((seed >> 16) % 100) as f32) / 100.0 * 30.0 - 10.0;
+            let life = age * 1.15;
+            let px = ox + vx * life;
+            let py = (horizon as f32 - wave_h * 0.92) + vy * life + 34.0 * life * life;
+            let fade = (1.0 - age).clamp(0.0, 1.0);
+            if fade > 0.05 {
+                cv.blend(px as i32, py as i32, FOAM, fade);
+                cv.blend(px as i32 + 1, py as i32, CYAN, fade * 0.6);
+            }
+        }
+    }
+}
+
+fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let (dx, dy) = (bx - ax, by - ay);
+    let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+    ((px - (ax + dx * t)).powi(2) + (py - (ay + dy * t)).powi(2)).sqrt()
+}
+
+/// The opening "A": the exact font8x8 glyph tui-big-text renders
+/// the wordmark with, scaled up and shrunk back into place, so it
+/// is the same font at every size. `scale` 1.0 = one glyph cell
+/// per bitmap pixel; `mix` morphs coral into the wordmark gradient.
+fn draw_font_a(
+    cv: &mut Canvas,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    alpha: f32,
+    mix: f32,
+    dawn: f32,
+    word_width: f32,
+    px_h: f32,
+) {
+    use font8x8::UnicodeFonts;
+    let glyph = font8x8::BASIC_FONTS.get('A').unwrap_or([0; 8]);
+    for (row, bits) in glyph.iter().enumerate() {
+        for col in 0..8 {
+            if bits & (1 << col) == 0 {
+                continue;
+            }
+            // Same per-column gradient the wordmark letters get.
+            let gx = col as f32 / word_width.max(1.0);
+            let cyan = CYAN.lerp(Rgb(8, 145, 178), dawn);
+            let mid = Rgb(255, 255, 255).lerp(Rgb(71, 85, 105), dawn);
+            let grad = cyan.lerp(mid, gx * 2.0);
+            let c = CORAL.lerp(grad, mix);
+            let x0 = cx + (col as f32 - 4.0) * scale;
+            let y0 = cy + (row as f32 - 4.0) * px_h * scale;
+            for yy in y0 as i32..(y0 + px_h * scale).ceil() as i32 {
+                for xx in x0 as i32..(x0 + scale).ceil() as i32 {
+                    if alpha >= 0.99 {
+                        cv.set(xx, yy, c);
+                    } else {
+                        cv.blend(xx, yy, c, alpha);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Kaiyo Shark mascot: 18x10 pixel bitmap, six states, half-block.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum SharkState {
+    Idle,
+    Thinking,
+    Working,
+    Done,
+    Error,
+    Sleeping,
+}
+
+fn draw_shark(cv: &mut Canvas, ox: i32, oy: i32, state: SharkState, t: f32) {
+    // B body, D dark fin/tail, W belly. Eye drawn per state.
+    const SHARK: [&str; 10] = [
+        "       DD         ",
+        "      DBD         ",
+        "    BBBBB      D  ",
+        "  BBBBBBBBB   BB  ",
+        " BBBBBBBBBBBB B   ",
+        "BBBBBBBBBBBBBBB BB",
+        " BBBBBBBBBBBB   D ",
+        "  BBWWWWWWBBB     ",
+        "   BWWWWWW        ",
+        "                  ",
+    ];
+    let body = Rgb(56, 189, 248);
+    let dark_fin = Rgb(2, 132, 199);
+    let belly = Rgb(224, 242, 254);
+    let swim = ((t * 2.4).sin() * 1.0).round() as i32;
+    for (row, line) in SHARK.iter().enumerate() {
+        for (col, ch) in line.chars().enumerate() {
+            let c = match ch {
+                'B' => body,
+                'D' => dark_fin,
+                'W' => belly,
+                _ => continue,
+            };
+            cv.set(ox + col as i32 + swim, oy + row as i32, c);
+        }
+    }
+    let eye = Rgb(8, 47, 73);
+    match state {
+        SharkState::Working | SharkState::Sleeping => {
+            for dx in 3..6 {
+                cv.set(ox + dx + swim, oy + 5, eye);
+            }
+        }
+        SharkState::Done => {
+            cv.set(ox + 4 + swim, oy + 5, eye);
+            cv.set(ox + 7 + swim, oy + 4, eye);
+            cv.set(ox + 7 + swim, oy + 6, eye);
+        }
+        SharkState::Error => cv.set(ox + 4 + swim, oy + 5, Rgb(248, 113, 113)),
+        _ => cv.set(ox + 4 + swim, oy + 5, eye),
+    }
+    // State accessories.
+    match state {
+        SharkState::Thinking => {
+            for i in 0..3 {
+                let rise = ((t * 1.6 + i as f32 * 0.33) % 1.0 * 3.0) as i32;
+                cv.set(ox + 4 + i * 3, oy - rise, belly);
+            }
+        }
+        SharkState::Working => {
+            for (i, len) in [3, 4, 3].iter().enumerate() {
+                let x0 = ox + 19 + ((t * 6.0 + i as f32) as i32 % 2);
+                for dx in 0..*len {
+                    if x0 + dx < ox + 24 {
+                        cv.set(x0 + dx, oy + 2 + i as i32 * 2, belly);
+                    }
+                }
+            }
+        }
+        SharkState::Done => {
+            let spark = Rgb(251, 191, 36);
+            let (sx, sy) = (ox + 1, oy - 1);
+            for (dx, dy) in [(0, -1), (-1, 0), (0, 0), (1, 0), (0, 1)] {
+                cv.set(sx + dx, sy + dy, spark);
+            }
+        }
+        SharkState::Error => {
+            cv.set(ox + 3, oy - 2, Rgb(248, 113, 113));
+            cv.set(ox + 3, oy - 1, Rgb(248, 113, 113));
+            cv.set(ox + 3, oy + 1, Rgb(248, 113, 113));
+        }
+        SharkState::Sleeping => {
+            for i in 0..3 {
+                let zx = ox + 17 + i * 2;
+                let zy = oy - i;
+                for dx in 0..3 {
+                    cv.set(zx + dx, zy, belly);
+                }
+                cv.set(zx + 1, zy + 1, belly);
+            }
+        }
+        SharkState::Idle => {}
+    }
+}
+
+fn title_area(area: Rect) -> Rect {
+    let height = if area.height >= 30 { 8 } else { 4 };
+    Rect {
+        x: area.x,
+        y: area.y + (area.height * 14 / 100).max(1),
+        width: area.width,
+        height,
+    }
+}
+
+fn draw_splash(frame: &mut Frame, ms: u128, t: f32) {
+    let area = frame.area();
+    let ta = title_area(area);
+    let wide = area.width >= 96;
+    // The opening A becomes the first letter of the wordmark: it
+    // grows center stage, then slides left and shrinks into place
+    // while IVORA CODE unfolds out of it.
+    let rest = if wide { "IVORA CODE" } else { "IVORA" };
+    let glyph_w = 8u16;
+    let total_w = glyph_w * (rest.len() as u16 + 1);
+    let text_left = area.x + area.width.saturating_sub(total_w) / 2;
+    let rest_left = text_left + glyph_w;
+    let rest_w = glyph_w * rest.len() as u16;
+    let a_target = (text_left as f32 + 4.0, (ta.y * 2 + ta.height) as f32);
+    let px_h = if ta.height >= 8 { 2.0 } else { 1.0 };
+    // (cx, cy, scale, color mix) along the A's journey.
+    let a_at = |ms: u128| -> (f32, f32, f32, f32) {
+        if ms < 900 {
+            let p = ease_out(ms as f32 / 900.0);
+            (area.width as f32 / 2.0, a_target.1, 0.5 + p * 1.4, 0.0)
+        } else if ms < 1700 {
+            let p = ease_out((ms - 900) as f32 / 800.0);
+            let cx = area.width as f32 / 2.0 + (a_target.0 - area.width as f32 / 2.0) * p;
+            let cy = a_target.1 - (p * std::f32::consts::PI).sin() * 4.0;
+            (cx, cy, 1.9 - 0.9 * p, p)
+        } else {
+            (a_target.0, a_target.1, 1.0, 1.0)
+        }
+    };
+
+    let mut cv = Canvas::new(area.width, area.height);
+    paint_beach(&mut cv, t, ms);
+    // Motion ghosts trailing the A as it slides into place.
+    if (900..1700).contains(&ms) {
+        for (back, alpha) in [(110u128, 0.08f32), (220, 0.04)] {
+            let (gx, gy, gs, gm) = a_at(ms.saturating_sub(back));
+            draw_font_a(&mut cv, gx, gy, gs, alpha, gm, 0.0, total_w as f32, px_h);
+        }
+    }
+    let (ax, ay, asc, am) = a_at(ms);
+    draw_font_a(
+        &mut cv,
+        ax,
+        ay,
+        asc,
+        1.0,
+        am,
+        dawn_p(ms),
+        total_w as f32,
+        px_h,
+    );
+    cv.render(frame, area);
+
+    // IVORA CODE unfolds left to right, starting as the A lands.
+    if ms >= 1600 {
+        let p = ease_out(((ms - 1600) as f32 / 900.0).clamp(0.0, 1.0));
+        let size = if area.height >= 30 {
+            PixelSize::Full
+        } else {
+            PixelSize::HalfHeight
+        };
+        let wordmark = BigText::builder()
+            .pixel_size(size)
+            .style(Style::default().fg(Color::White))
+            .alignment(Alignment::Left)
+            .lines(vec![Line::from(rest)])
+            .build();
+        frame.render_widget(
+            wordmark,
+            Rect {
+                x: rest_left,
+                y: ta.y,
+                width: rest_w,
+                height: ta.height,
+            },
+        );
+        let reveal_x = rest_left + (rest_w as f32 * p) as u16;
+        let horizon = area.height as f32 * 0.66;
+        let buf = frame.buffer_mut();
+        for y in ta.y..ta.y + ta.height {
+            for x in rest_left..rest_left + rest_w {
+                let cell = &mut buf[(x, y)];
+                if x > reveal_x {
+                    let c = sky_color((y - area.y) as f32 * 2.0, horizon * 2.0, dawn_p(ms));
+                    cell.set_symbol(" ");
+                    cell.set_fg(c.color());
+                    cell.set_bg(c.color());
+                } else if cell.symbol() == "█" {
+                    let gx = (x - text_left) as f32 / total_w.max(1) as f32;
+                    let dawn = dawn_p(ms);
+                    let cyan = CYAN.lerp(Rgb(8, 145, 178), dawn);
+                    let mid = Rgb(255, 255, 255).lerp(Rgb(71, 85, 105), dawn);
+                    let coral = CORAL.lerp(Rgb(234, 88, 12), dawn);
+                    let mut c = if gx < 0.5 {
+                        cyan.lerp(mid, gx * 2.0)
+                    } else {
+                        mid.lerp(coral, (gx - 0.5) * 2.0)
+                    };
+                    if reveal_x - x <= 2 && p < 1.0 {
+                        c = Rgb(255, 255, 255); // sparkle at the reveal edge
+                    }
+                    cell.set_fg(c.color());
+                }
+            }
+        }
+
+        // Subtitle fades in under the wordmark.
+        let sub_p = ease_out((ms.saturating_sub(2300) as f32 / 700.0).clamp(0.0, 1.0));
+        if sub_p > 0.0 {
+            let c = SKY_LOW
+                .lerp(Rgb(186, 230, 253), sub_p)
+                .lerp(Rgb(51, 65, 85), dawn_p(ms));
+            let sub = Paragraph::new("AI coding agent  ·  v0.1.0")
+                .alignment(Alignment::Center)
+                .style(
+                    Style::default().fg(c.color()).bg(sky_color(
+                        (ta.y + ta.height + 1) as f32 * 2.0,
+                        area.height as f32 * 1.32,
+                        dawn_p(ms),
+                    )
+                    .color()),
+                );
+            frame.render_widget(
+                sub,
+                Rect {
+                    x: area.x + area.width.saturating_sub(26) / 2,
+                    y: ta.y + ta.height + 1,
+                    width: 26,
+                    height: 1,
+                },
+            );
+        }
+    }
+
+    // Quiet hint, bottom-left over the sand.
+    let hint = Paragraph::new("enter: skip   q: quit").style(
+        Style::default()
+            .fg(Rgb(120, 84, 48).color())
+            .bg(SAND.color()),
+    );
+    frame.render_widget(
+        hint,
+        Rect {
+            x: area.x + 2,
+            y: area.y + area.height - 1,
+            width: 21,
+            height: 1,
+        },
+    );
+}
+
+// ---------------------------------------------------------------------
+// Live interface: real agent events over channels, no demo script.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ApprovalChoice {
+    Once,
+    Always,
+    Deny,
+}
+
+pub enum UiEvent {
+    Line(String),
+    Thought(String),
+    Assistant(String),
+    Tool {
+        name: String,
+        detail: String,
+        ok: Option<bool>,
+    },
+    Usage {
+        input: u64,
+        output: u64,
+    },
+    Status(String),
+    Approval {
+        tool: String,
+        arguments: String,
+        reply: Sender<ApprovalChoice>,
+    },
+    TurnDone,
+}
+
+#[derive(Clone, Default)]
+pub struct HeaderInfo {
+    pub version: String,
+    pub model: String,
+    pub mode: String,
+    pub cwd: String,
+    pub worktree: String,
+    pub branch: String,
+    pub issue_pr: String,
+}
+
+struct App {
+    header: HeaderInfo,
+    lines: Vec<Line<'static>>,
+    input: String,
+    busy: bool,
+    tokens_in: u64,
+    tokens_out: u64,
+    status: String,
+    approval: Option<(String, String, Sender<ApprovalChoice>, usize)>,
+    shark_error_until: Option<Instant>,
+}
+
+impl App {
+    fn push(&mut self, line: Line<'static>) {
+        self.lines.push(line);
+    }
+    fn shark(&self) -> SharkState {
+        if self.shark_error_until.is_some_and(|t| Instant::now() < t) {
+            SharkState::Error
+        } else if self.approval.is_some() {
+            SharkState::Thinking
+        } else if self.busy {
+            SharkState::Working
+        } else {
+            SharkState::Idle
+        }
+    }
+}
+
+/// Run the TUI on the calling thread. User submissions go out on
+/// `input_tx`; agent events arrive on `event_rx`. Approval requests
+/// carry their own reply channel, so the gate in the agent remains
+/// the only path a tool call can take.
+pub fn run(
+    header: HeaderInfo,
+    input_tx: Sender<String>,
+    event_rx: Receiver<UiEvent>,
+) -> io::Result<()> {
+    let mut terminal = ratatui::init();
+    let result = run_inner(&mut terminal, header, input_tx, event_rx);
+    ratatui::restore();
+    result
+}
+
+fn run_inner(
+    terminal: &mut ratatui::DefaultTerminal,
+    header: HeaderInfo,
+    input_tx: Sender<String>,
+    event_rx: Receiver<UiEvent>,
+) -> io::Result<()> {
+    let start = Instant::now();
+    let mut intro_done = false;
+    let mut fx: EffectManager<()> = EffectManager::default();
+    let mut last = Instant::now();
+    let mut app = App {
+        header,
+        lines: Vec::new(),
+        input: String::new(),
+        busy: false,
+        tokens_in: 0,
+        tokens_out: 0,
+        status: "ready".into(),
+        approval: None,
+        shark_error_until: None,
+    };
+
+    loop {
+        let ms = start.elapsed().as_millis();
+        let t = start.elapsed().as_secs_f32();
+        let delta = last.elapsed();
+        last = Instant::now();
+        if !intro_done && ms >= SPLASH_MS {
+            intro_done = true;
+            fx.add_effect(fx::coalesce(650));
+        }
+
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                UiEvent::Line(text) => app.push(Line::from(format!("  {text}"))),
+                UiEvent::Thought(text) => app.push(Line::from(Span::styled(
+                    format!("  ┊ {text}"),
+                    Style::default()
+                        .fg(Rgb(125, 211, 252).color())
+                        .add_modifier(Modifier::ITALIC),
+                ))),
+                UiEvent::Assistant(text) => {
+                    for part in text.lines() {
+                        app.push(Line::from(vec![
+                            Span::styled("  ● ", Style::default().fg(CYAN.color())),
+                            Span::raw(part.to_string()),
+                        ]));
+                    }
+                }
+                UiEvent::Tool { name, detail, ok } => {
+                    let (mark, color) = match ok {
+                        Some(true) => ("✓", Rgb(74, 222, 128)),
+                        Some(false) => ("✗", Rgb(248, 113, 113)),
+                        None => ("⚙", CYAN),
+                    };
+                    if ok == Some(false) {
+                        app.shark_error_until = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                    app.push(Line::from(vec![
+                        Span::styled(format!("  {mark} "), Style::default().fg(color.color())),
+                        Span::styled(
+                            format!("{name}  "),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(detail, Style::default().fg(Rgb(148, 163, 184).color())),
+                    ]));
+                }
+                UiEvent::Usage { input, output } => {
+                    app.tokens_in += input;
+                    app.tokens_out += output;
+                }
+                UiEvent::Status(s) => app.status = s,
+                UiEvent::Approval {
+                    tool,
+                    arguments,
+                    reply,
+                } => {
+                    app.approval = Some((tool, arguments, reply, 0));
+                }
+                UiEvent::TurnDone => {
+                    app.busy = false;
+                    app.status = "ready".into();
+                }
+            }
+        }
+
+        terminal.draw(|frame| {
+            if !intro_done {
+                draw_splash(frame, ms, t);
+            } else {
+                draw_app(frame, &app, t);
+                let area = frame.area();
+                fx.process_effects(delta.into(), frame.buffer_mut(), area);
+            }
+        })?;
+
+        if event::poll(Duration::from_millis(16))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                    return Ok(());
+                }
+                if !intro_done {
+                    match key.code {
+                        KeyCode::Enter => {
+                            intro_done = true;
+                            fx.add_effect(fx::coalesce(650));
+                        }
+                        KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                        _ => {}
+                    }
+                    continue;
+                }
+                if app.approval.is_some() {
+                    let mut done: Option<ApprovalChoice> = None;
+                    if let Some((_, _, _, sel)) = &mut app.approval {
+                        match key.code {
+                            KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+                            KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(2),
+                            KeyCode::Char('1') => done = Some(ApprovalChoice::Once),
+                            KeyCode::Char('2') => done = Some(ApprovalChoice::Always),
+                            KeyCode::Char('3') | KeyCode::Esc => done = Some(ApprovalChoice::Deny),
+                            KeyCode::Enter => {
+                                done = Some(match *sel {
+                                    0 => ApprovalChoice::Once,
+                                    1 => ApprovalChoice::Always,
+                                    _ => ApprovalChoice::Deny,
+                                })
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(choice) = done {
+                        if let Some((_, _, reply, _)) = app.approval.take() {
+                            let _ = reply.send(choice);
+                        }
+                    }
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Enter => {
+                        let text = app.input.trim().to_string();
+                        app.input.clear();
+                        if text == "/quit" || text == "/exit" {
+                            return Ok(());
+                        }
+                        if !text.is_empty() {
+                            app.push(Line::from(vec![
+                                Span::styled(
+                                    "  ❯ ",
+                                    Style::default()
+                                        .fg(CYAN.color())
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(
+                                    text.clone(),
+                                    Style::default().add_modifier(Modifier::BOLD),
+                                ),
+                            ]));
+                            app.busy = true;
+                            app.status = "working".into();
+                            if input_tx.send(text).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        app.input.pop();
+                    }
+                    KeyCode::Char(c) => app.input.push(c),
+                    KeyCode::Esc => return Ok(()),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn draw_app(frame: &mut Frame, app: &App, t: f32) {
+    let area = frame.area();
+    // Fully transparent: no background fill anywhere, the
+    // terminal's own background shows through every surface.
+    let bg = Rgb(4, 18, 31);
+    let _ = bg;
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(7),
+            Constraint::Min(3),
+            Constraint::Length(0),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    // Welcome box with Kaiyo Shark.
+    let welcome = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Rgb(14, 116, 144).color()))
+        .style(Style::default().bg(Color::Reset));
+    frame.render_widget(welcome, rows[0]);
+    let mut cv = Canvas::new(18, 5);
+    cv.px.iter_mut().for_each(|p| *p = None);
+    draw_shark(&mut cv, 0, 0, app.shark(), t);
+    cv.render(
+        frame,
+        Rect {
+            x: rows[0].x + 2,
+            y: rows[0].y + 1,
+            width: 18,
+            height: 5,
+        },
+    );
+    let head = Paragraph::new(vec![
+        Line::from(vec![Span::styled(
+            format!("AIVORA CODE v{}", app.header.version),
+            Style::default().add_modifier(Modifier::BOLD),
+        )]),
+        Line::from("Chào cậu. Kaiyo Shark đang trông chừng phiên này."),
+        Line::from(Span::styled(
+            "/help · /model · /sessions · /skills",
+            Style::default().fg(Rgb(148, 163, 184).color()),
+        )),
+    ]);
+    frame.render_widget(
+        head,
+        Rect {
+            x: rows[0].x + 22,
+            y: rows[0].y + 2,
+            width: rows[0].width.saturating_sub(24),
+            height: 3,
+        },
+    );
+
+    for row in [rows[1], rows[2], rows[4]] {
+        frame.render_widget(
+            Block::default().style(Style::default().bg(Color::Reset)),
+            row,
+        );
+    }
+    // Transcript, auto-scrolled to the newest line.
+    let scroll = (app.lines.len() as u16).saturating_sub(rows[1].height);
+    frame.render_widget(
+        Paragraph::new(app.lines.clone())
+            .style(Style::default().bg(Color::Reset))
+            .scroll((scroll, 0)),
+        rows[1],
+    );
+
+    // Context embedded in the input border itself, right side:
+    // real cwd / worktree / branch / PR.
+    let mut parts = vec![app.header.cwd.clone()];
+    if !app.header.worktree.is_empty() && app.header.worktree != "—" {
+        parts.push(format!("worktree {}", app.header.worktree));
+    }
+    if !app.header.branch.is_empty() && app.header.branch != "—" {
+        parts.push(format!("nhánh {}", app.header.branch));
+    }
+    if !app.header.issue_pr.is_empty() && app.header.issue_pr != "chưa có PR" {
+        parts.push(app.header.issue_pr.clone());
+    }
+    let ctx = format!(" {} ", parts.join(" · "));
+
+    let cursor = if (t * 1.6) as i32 % 2 == 0 {
+        "▌"
+    } else {
+        " "
+    };
+    let input = Paragraph::new(format!("  ❯ {}{cursor}", app.input)).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Rgb(14, 116, 144).color()))
+            .title(
+                Line::from(Span::styled(
+                    ctx,
+                    Style::default().fg(Rgb(125, 211, 252).color()),
+                ))
+                .alignment(Alignment::Right),
+            ),
+    );
+    frame.render_widget(input, rows[3]);
+
+    let total = app.tokens_in + app.tokens_out;
+    let status = format!(
+        "  ● {} · {} · mode {} · tokens {:.1}k · q/Esc thoát",
+        app.status,
+        app.header.model,
+        app.header.mode,
+        total as f32 / 1000.0
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            status,
+            Style::default().fg(Rgb(148, 163, 184).color()),
+        ))
+        .style(Style::default().bg(Color::Reset)),
+        rows[4],
+    );
+
+    // Permission popup, separate from the transcript.
+    if let Some((tool, arguments, _, sel)) = &app.approval {
+        let w = 64.min(area.width.saturating_sub(4));
+        let popup = Rect {
+            x: area.x + (area.width - w) / 2,
+            y: area.y + area.height / 2 - 4,
+            width: w,
+            height: 9,
+        };
+        frame.render_widget(Clear, popup);
+        let options = ["Cho phép một lần", "Cho phép luôn (session)", "Từ chối"];
+        let mut lines = vec![
+            Line::from(format!("  {tool}")),
+            Line::from(Span::styled(
+                format!("  {}", truncate(arguments, (w - 4) as usize)),
+                Style::default().fg(Rgb(148, 163, 184).color()),
+            )),
+            Line::from(""),
+        ];
+        for (i, opt) in options.iter().enumerate() {
+            let style = if i == *sel {
+                Style::default()
+                    .fg(Rgb(4, 18, 31).color())
+                    .bg(CYAN.color())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("  [{}] {opt}", i + 1),
+                style,
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "  ↑↓ chọn · Enter xác nhận · Esc từ chối",
+            Style::default().fg(Rgb(148, 163, 184).color()),
+        )));
+        frame.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Rgb(251, 191, 36).color()))
+                    .title(" ? Agent hỏi cậu ")
+                    .style(Style::default().bg(Rgb(8, 30, 48).color())),
+            ),
+            popup,
+        );
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!(
+            "{}…",
+            s.chars().take(max.saturating_sub(1)).collect::<String>()
+        )
+    }
+}
