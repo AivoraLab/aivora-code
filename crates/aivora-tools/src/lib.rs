@@ -1,79 +1,676 @@
-//! The 4 tools. Nothing runs them directly except through the gate
-//! in aivora-agent; this crate only defines and executes.
+//! The tools the model can call. Nothing runs them directly except
+//! through the gate in aivora-agent; this crate only defines,
+//! validates and executes.
+//!
+//! Every result is bounded by the shared budget in `budget.rs`
+//! (50,000 bytes / 2,000 lines) and truncation is announced in-band
+//! so the model knows to narrow its next call instead of assuming
+//! it saw everything.
+
+mod budget;
+mod search;
+mod walk;
 
 use anyhow::{Context, Result};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-pub fn definitions() -> Vec<serde_json::Value> {
+pub const TOOL_NAMES: [&str; 8] = [
+    "read", "write", "edit", "bash", "grep", "glob", "ls", "todo",
+];
+
+/// Tool definitions in OpenAI function-calling shape, sent to the
+/// provider on every round.
+pub fn definitions() -> Vec<Value> {
     vec![
-        json!({"type":"function","function":{"name":"read","description":"Read a file as text",
-            "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}),
-        json!({"type":"function","function":{"name":"write","description":"Write text to a file, creating parent folders",
-            "parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}),
-        json!({"type":"function","function":{"name":"edit","description":"Replace one exact occurrence of old_text with new_text in a file",
-            "parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}}}),
-        json!({"type":"function","function":{"name":"bash","description":"Run a shell command (cmd on Windows, sh elsewhere) and return stdout plus stderr",
-            "parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}),
+        json!({"type":"function","function":{
+            "name":"read",
+            "description":"Read a text file. Output is capped at 50000 bytes / 2000 lines (head kept, truncation announced); use grep to locate the part you need in a large file.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"write",
+            "description":"Write text to a file, creating parent folders. Overwrites the whole file; prefer edit for small changes.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string"},
+                    "content":{"type":"string","description":"Full new file content"}},
+                "required":["path","content"]}}}),
+        json!({"type":"function","function":{
+            "name":"edit",
+            "description":"Replace one occurrence of oldText with newText in a file. oldText must match exactly once (include surrounding lines to disambiguate); if there is no exact match, a whitespace-normalized match is tried. Ambiguous matches are refused.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string"},
+                    "oldText":{"type":"string","description":"Exact text to replace, copied from the file"},
+                    "newText":{"type":"string","description":"Replacement text (may be empty to delete)"}},
+                "required":["path","oldText","newText"]}}}),
+        json!({"type":"function","function":{
+            "name":"bash",
+            "description":"Run a shell command (cmd on Windows, sh elsewhere) and return merged stdout+stderr plus the exit code. Output is capped (tail kept, full output spilled to a temp file named in the result). Default timeout 120s, max 600s via timeoutMs. API-key, token and secret environment variables (*_API_KEY, *_TOKEN, *_SECRET) are not passed to the command.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "command":{"type":"string"},
+                    "cwd":{"type":"string","description":"Working directory for the command (default: current directory)"},
+                    "timeoutMs":{"type":"integer","minimum":1,"maximum":600000,"description":"Timeout in milliseconds (default 120000, max 600000)"}},
+                "required":["command"]}}}),
+        json!({"type":"function","function":{
+            "name":"grep",
+            "description":"Search file contents with a regular expression, one line at a time. Skips binary files, hidden files and gitignored files unless hidden=true. Caps: 500 results, 2000 chars per line. Content mode prints path:line:text.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "pattern":{"type":"string","description":"Regular expression to search for"},
+                    "path":{"type":"string","description":"File or directory to search (default: .)"},
+                    "glob":{"type":"string","description":"Only search files matching this glob, e.g. *.rs or src/**/*.ts"},
+                    "ignoreCase":{"type":"boolean","description":"Case-insensitive match (default false)"},
+                    "outputMode":{"type":"string","enum":["content","files","count"],"description":"content: matching lines; files: matching file paths; count: matches per file (default content)"},
+                    "hidden":{"type":"boolean","description":"Include hidden and gitignored files, never .git/ (default false)"}},
+                "required":["pattern"]}}}),
+        json!({"type":"function","function":{
+            "name":"glob",
+            "description":"List paths matching a glob pattern, e.g. **/*.rs or src/*.ts. A pattern without / matches the file name at any depth; otherwise it matches the path relative to path. Skips hidden and gitignored paths unless hidden=true. Directories end with /.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "pattern":{"type":"string"},
+                    "path":{"type":"string","description":"Directory to search under (default: .)"},
+                    "hidden":{"type":"boolean","description":"Include hidden and gitignored paths, never .git/ (default false)"}},
+                "required":["pattern"]}}}),
+        json!({"type":"function","function":{
+            "name":"ls",
+            "description":"List one directory (not recursive): subdirectories first with a trailing /, then files with sizes.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{"path":{"type":"string","description":"Directory to list (default: .)"}},
+                "required":[]}}}),
+        json!({"type":"function","function":{
+            "name":"todo",
+            "description":"Replace the whole task plan with the given list and echo it back. Send the full list every time, marking exactly the item you are working on as in_progress.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{"todos":{"type":"array","items":{"type":"object","additionalProperties":false,
+                    "properties":{
+                        "content":{"type":"string"},
+                        "status":{"type":"string","enum":["pending","in_progress","completed"]}},
+                    "required":["content","status"]}}},
+                "required":["todos"]}}}),
     ]
 }
 
-const MAX_OUTPUT: usize = 32_000;
+// ---------------------------------------------------------------------
+// Argument validation. The agent runs this before the permission
+// gate so the user is never asked to approve a malformed call, and
+// `execute` runs it again so no caller can skip it. Failures are
+// plain error strings meant to be handed back to the model.
 
-fn cap(mut s: String) -> String {
-    if s.len() > MAX_OUTPUT {
-        s.truncate(MAX_OUTPUT);
-        s.push_str("\n[output truncated]");
-    }
-    s
-}
-
-pub fn execute(name: &str, args: &serde_json::Value) -> Result<String> {
-    match name {
-        "read" => {
-            let path = args["path"].as_str().context("read needs path")?;
-            Ok(cap(std::fs::read_to_string(path).context("read failed")?))
+pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| format!("invalid arguments for {name}: expected a JSON object"))?;
+    let known: &[&str] = match name {
+        "read" => &["path"],
+        "write" => &["path", "content"],
+        // old_text/new_text accepted as aliases for older histories.
+        "edit" => &["path", "oldText", "newText", "old_text", "new_text"],
+        "bash" => &["command", "cwd", "timeoutMs"],
+        "grep" => &["pattern", "path", "glob", "ignoreCase", "outputMode", "hidden"],
+        "glob" => &["pattern", "path", "hidden"],
+        "ls" => &["path"],
+        "todo" => &["todos"],
+        _ => return Err(format!("unknown tool: {name}")),
+    };
+    for key in obj.keys() {
+        if !known.contains(&key.as_str()) {
+            return Err(format!(
+                "invalid arguments for {}: unknown argument {:?} (allowed: {})",
+                name,
+                key,
+                known.join(", ")
+            ));
         }
-        "write" => {
-            let path = args["path"].as_str().context("write needs path")?;
-            let content = args["content"].as_str().unwrap_or("");
-            if let Some(parent) = std::path::Path::new(path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
+    }
+    let check = |r: std::result::Result<(), String>| {
+        r.map_err(|e| format!("invalid arguments for {name}: {e}"))
+    };
+    match name {
+        "read" => check(req_str(args, "path", true)),
+        "write" => check(req_str(args, "path", true).and_then(|_| req_str(args, "content", false))),
+        "edit" => check((|| {
+            req_str(args, "path", true)?;
+            aliased_str(args, "oldText", "old_text", true)?;
+            aliased_str(args, "newText", "new_text", false)?;
+            Ok(())
+        })()),
+        "bash" => check((|| {
+            req_str(args, "command", true)?;
+            opt_str(args, "cwd")?;
+            if let Some(v) = args.get("timeoutMs") {
+                let ms = v
+                    .as_u64()
+                    .or_else(|| v.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0).map(|f| f as u64))
+                    .ok_or("timeoutMs must be a positive integer (milliseconds)")?;
+                if ms == 0 {
+                    return Err("timeoutMs must be at least 1".to_string());
                 }
             }
-            std::fs::write(path, content).context("write failed")?;
-            Ok(format!("wrote {}", path))
-        }
-        "edit" => {
-            let path = args["path"].as_str().context("edit needs path")?;
-            let old = args["old_text"].as_str().context("edit needs old_text")?;
-            let new = args["new_text"].as_str().unwrap_or("");
-            let text = std::fs::read_to_string(path).context("edit read failed")?;
-            let count = text.matches(old).count();
-            if count == 0 {
-                anyhow::bail!("edit: old_text not found in {}", path);
+            Ok(())
+        })()),
+        "grep" => check((|| {
+            req_str(args, "pattern", true)?;
+            opt_str(args, "path")?;
+            opt_str(args, "glob")?;
+            opt_bool(args, "ignoreCase")?;
+            opt_bool(args, "hidden")?;
+            if let Some(v) = args.get("outputMode") {
+                match v.as_str() {
+                    Some("content") | Some("files") | Some("count") => {}
+                    _ => return Err("outputMode must be one of: content, files, count".to_string()),
+                }
             }
-            if count > 1 {
-                anyhow::bail!("edit: old_text matches {} times in {}, be more specific", count, path);
-            }
-            std::fs::write(path, text.replacen(old, new, 1)).context("edit write failed")?;
-            Ok(format!("edited {}", path))
-        }
-        "bash" => {
-            let command = args["command"].as_str().context("bash needs command")?;
-            #[cfg(windows)]
-            let output = std::process::Command::new("cmd").args(["/C", command]).output()?;
-            #[cfg(not(windows))]
-            let output = std::process::Command::new("sh").args(["-c", command]).output()?;
-            let mut out = String::from_utf8_lossy(&output.stdout).to_string();
-            let err = String::from_utf8_lossy(&output.stderr).to_string();
-            if !err.is_empty() {
-                out.push_str("\n[stderr]\n");
-                out.push_str(&err);
-            }
-            out.push_str(&format!("\n[exit {}]", output.status.code().unwrap_or(-1)));
-            Ok(cap(out))
-        }
-        _ => anyhow::bail!("unknown tool: {}", name),
+            Ok(())
+        })()),
+        "glob" => check((|| {
+            req_str(args, "pattern", true)?;
+            opt_str(args, "path")?;
+            opt_bool(args, "hidden")
+        })()),
+        "ls" => check(opt_str(args, "path")),
+        "todo" => check(validate_todos(args)),
+        _ => unreachable!("known-tool match above covers this"),
     }
+}
+
+fn req_str(args: &Value, key: &str, non_empty: bool) -> std::result::Result<(), String> {
+    match args.get(key) {
+        None => Err(format!("missing required argument {:?}", key)),
+        Some(v) => match v.as_str() {
+            None => Err(format!("{:?} must be a string", key)),
+            Some(s) if non_empty && s.trim().is_empty() => {
+                Err(format!("{:?} must not be empty", key))
+            }
+            Some(_) => Ok(()),
+        },
+    }
+}
+
+fn opt_str(args: &Value, key: &str) -> std::result::Result<(), String> {
+    match args.get(key) {
+        None => Ok(()),
+        Some(v) => match v.as_str() {
+            Some(s) if !s.trim().is_empty() => Ok(()),
+            _ => Err(format!("{:?} must be a non-empty string when given", key)),
+        },
+    }
+}
+
+fn opt_bool(args: &Value, key: &str) -> std::result::Result<(), String> {
+    match args.get(key) {
+        None => Ok(()),
+        Some(v) if v.is_boolean() => Ok(()),
+        Some(_) => Err(format!("{:?} must be a boolean", key)),
+    }
+}
+
+/// Exactly one of `key` / `alias` must be present as a string.
+fn aliased_str(
+    args: &Value,
+    key: &str,
+    alias: &str,
+    non_empty: bool,
+) -> std::result::Result<(), String> {
+    match (args.get(key), args.get(alias)) {
+        (Some(_), Some(_)) => Err(format!("give only one of {:?} / {:?}", key, alias)),
+        (Some(_), None) => req_str(args, key, non_empty),
+        (None, Some(_)) => req_str(args, alias, non_empty),
+        (None, None) => Err(format!("missing required argument {:?}", key)),
+    }
+}
+
+fn validate_todos(args: &Value) -> std::result::Result<(), String> {
+    let todos = args
+        .get("todos")
+        .and_then(|v| v.as_array())
+        .ok_or("\"todos\" must be an array of {content, status}")?;
+    if todos.len() > 200 {
+        return Err("\"todos\" is capped at 200 items".to_string());
+    }
+    for (i, item) in todos.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("todos[{}] must be an object {{content, status}}", i))?;
+        for key in obj.keys() {
+            if key != "content" && key != "status" {
+                return Err(format!("todos[{}]: unknown field {:?}", i, key));
+            }
+        }
+        match obj.get("content").and_then(|v| v.as_str()) {
+            Some(s) if !s.trim().is_empty() => {}
+            _ => return Err(format!("todos[{i}].content must be a non-empty string")),
+        }
+        match obj.get("status").and_then(|v| v.as_str()) {
+            Some("pending") | Some("in_progress") | Some("completed") => {}
+            _ => {
+                return Err(format!(
+                    "todos[{i}].status must be one of: pending, in_progress, completed"))
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Execution. Assumes nothing: validates first, never panics on bad
+// input, returns model-readable errors.
+
+pub fn execute(name: &str, args: &Value) -> Result<String> {
+    validate(name, args).map_err(|e| anyhow::anyhow!(e))?;
+    match name {
+        "read" => read_file(str_arg(args, "path")),
+        "write" => write_file(str_arg(args, "path"), str_arg(args, "content")),
+        "edit" => edit_file(
+            str_arg(args, "path"),
+            aliased_arg(args, "oldText", "old_text"),
+            aliased_arg(args, "newText", "new_text"),
+        ),
+        "bash" => bash(
+            str_arg(args, "command"),
+            args.get("cwd").and_then(|v| v.as_str()),
+            args.get("timeoutMs")
+                .and_then(|v| {
+                    v.as_u64().or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.fract() == 0.0 && *f >= 0.0)
+                            .map(|f| f as u64)
+                    })
+                })
+                .unwrap_or(120_000),
+        ),
+        "grep" => search::grep(
+            str_arg(args, "pattern"),
+            args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
+            args.get("glob").and_then(|v| v.as_str()),
+            args.get("ignoreCase").and_then(|v| v.as_bool()).unwrap_or(false),
+            args.get("outputMode").and_then(|v| v.as_str()).unwrap_or("content"),
+            args.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false),
+        ),
+        "glob" => search::glob(
+            str_arg(args, "pattern"),
+            args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
+            args.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false),
+        ),
+        "ls" => search::ls(args.get("path").and_then(|v| v.as_str()).unwrap_or(".")),
+        "todo" => todo(args),
+        _ => anyhow::bail!("unknown tool: {name}"),
+    }
+}
+
+/// Safe after `validate`: required string arguments are present.
+fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {
+    args.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+fn aliased_arg<'a>(args: &'a Value, key: &str, alias: &str) -> &'a str {
+    args.get(key)
+        .or_else(|| args.get(alias))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
+fn read_file(path: &str) -> Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("read failed: {path}"))?;
+    if bytes.iter().take(8_192).any(|b| *b == 0) {
+        anyhow::bail!(
+            "read: {} looks like a binary file ({} bytes); use bash or grep instead",
+            path,
+            bytes.len()
+        );
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|e| anyhow::anyhow!("read: {path} is not valid UTF-8 text ({e})"))?;
+    if text.is_empty() {
+        return Ok(format!("{path} is empty"));
+    }
+    Ok(budget::truncate_head(
+        &text,
+        "Use grep to find the relevant lines, or read a smaller file; the rest was not shown.",
+    ))
+}
+
+fn write_file(path: &str, content: &str) -> Result<String> {
+    let target = Path::new(path);
+    if target.is_dir() {
+        anyhow::bail!("write: {path} is a directory");
+    }
+    let existed = target.exists();
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("write: cannot create parent folders for {path}"))?;
+    }
+    std::fs::write(target, content).with_context(|| format!("write failed: {path}"))?;
+    Ok(format!(
+        "{} {} ({} bytes)",
+        if existed { "overwrote" } else { "created" },
+        path,
+        content.len()
+    ))
+}
+
+fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
+    if old == new {
+        anyhow::bail!("edit: oldText and newText are identical, nothing to change in {path}");
+    }
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("edit: cannot read {path} as text"))?;
+
+    let exact = text.matches(old).count();
+    if exact > 1 {
+        anyhow::bail!(
+            "edit: oldText matches {exact} times in {path}; include more surrounding lines so it matches exactly once");
+    }
+    if exact == 1 {
+        let pos = text.find(old).unwrap_or(0);
+        let line = text[..pos].matches('\n').count() + 1;
+        std::fs::write(path, text.replacen(old, new, 1))
+            .with_context(|| format!("edit: write failed: {path}"))?;
+        return Ok(edit_report(path, "exact", line, old, new));
+    }
+
+    // No exact match: try matching whole lines with whitespace
+    // normalized (indentation / spacing / CRLF differences forgiven).
+    let normalize = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let old_lines: Vec<String> = old.lines().map(normalize).collect();
+    if old_lines.iter().all(|l| l.is_empty()) {
+        anyhow::bail!("edit: oldText is only whitespace; give the actual text to replace in {path}");
+    }
+    let file_lines: Vec<&str> = text.lines().collect();
+    let norm_file: Vec<String> = file_lines.iter().map(|l| normalize(l)).collect();
+    let mut starts: Vec<usize> = Vec::new();
+    if old_lines.len() <= norm_file.len() {
+        for start in 0..=(norm_file.len() - old_lines.len()) {
+            if norm_file[start..start + old_lines.len()] == old_lines[..] {
+                starts.push(start);
+            }
+        }
+    }
+    if starts.is_empty() {
+        anyhow::bail!(
+            "edit: oldText not found in {path} (tried exact and whitespace-normalized matching); \
+             re-read the file and copy the text exactly, including indentation");
+    }
+    if starts.len() > 1 {
+        let where_: Vec<String> = starts.iter().map(|s| (s + 1).to_string()).collect();
+        anyhow::bail!(
+            "edit: oldText matches {} places in {} after whitespace normalization (lines {}); \
+             include more surrounding lines so it matches exactly once",
+            starts.len(),
+            path,
+            where_.join(", ")
+        );
+    }
+    let start = starts[0];
+    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut result: Vec<&str> = Vec::new();
+    result.extend_from_slice(&file_lines[..start]);
+    result.extend(new.lines());
+    result.extend_from_slice(&file_lines[start + old_lines.len()..]);
+    let mut joined = result.join(ending);
+    if text.ends_with('\n') && !joined.is_empty() {
+        joined.push_str(ending);
+    }
+    std::fs::write(path, joined).with_context(|| format!("edit: write failed: {path}"))?;
+    Ok(edit_report(path, "whitespace-normalized", start + 1, old, new))
+}
+
+fn edit_report(path: &str, how: &str, line: usize, old: &str, new: &str) -> String {
+    let old_count = old.lines().count().max(1);
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut out = format!(
+        "edited {} ({} match at line {}): replaced {} line(s) with {} line(s)",
+        path,
+        how,
+        line,
+        old_count,
+        new_lines.len()
+    );
+    if new_lines.is_empty() {
+        out.push_str("\n(text removed)");
+    } else {
+        for l in new_lines.iter().take(20) {
+            out.push_str(&format!("\n+ {l}"));
+        }
+        if new_lines.len() > 20 {
+            out.push_str(&format!("\n... (+{} more lines)", new_lines.len() - 20));
+        }
+    }
+    budget::truncate_head(&out, "The edit succeeded; re-read the file to see the full result.")
+}
+
+fn todo(args: &Value) -> Result<String> {
+    let todos = args.get("todos").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    if todos.is_empty() {
+        return Ok("plan cleared (0 items)".to_string());
+    }
+    let done = todos
+        .iter()
+        .filter(|t| t.get("status").and_then(|v| v.as_str()) == Some("completed"))
+        .count();
+    let mut out = format!("plan updated ({}/{} completed):", done, todos.len());
+    for item in &todos {
+        let mark = match item.get("status").and_then(|v| v.as_str()) {
+            Some("completed") => "[x]",
+            Some("in_progress") => "[~]",
+            _ => "[ ]",
+        };
+        let content = item.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        out.push_str(&format!("\n{mark} {content}"));
+    }
+    Ok(budget::truncate_head(&out, "Keep the plan shorter."))
+}
+
+// ---------------------------------------------------------------------
+// bash
+
+const BASH_DEFAULT_TIMEOUT_MS: u64 = 120_000;
+const BASH_MAX_TIMEOUT_MS: u64 = 600_000;
+static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn bash(command: &str, cwd: Option<&str>, timeout_ms: u64) -> Result<String> {
+    if let Some(dir) = cwd.filter(|dir| !Path::new(dir).is_dir()) {
+        anyhow::bail!("bash: cwd is not a directory: {dir}");
+    }
+    let requested = if timeout_ms == 0 { BASH_DEFAULT_TIMEOUT_MS } else { timeout_ms };
+    let clamped = requested > BASH_MAX_TIMEOUT_MS;
+    let timeout = Duration::from_millis(requested.min(BASH_MAX_TIMEOUT_MS));
+
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    // The model does not need our credentials, and a command it
+    // runs must not be able to print or exfiltrate them. Scrub by
+    // name shape: API keys, tokens and secrets. No allowlist — a
+    // command that genuinely needs e.g. a GitHub token will not
+    // see one; that is the documented trade for not leaking ours.
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name == "API_KEY"
+            || name.ends_with("_API_KEY")
+            || name.ends_with("_TOKEN")
+            || name.ends_with("_SECRET")
+        {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().context("bash: failed to start shell")?;
+    // Merge stdout+stderr in arrival order via reader threads.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    if let Some(pipe) = child.stdout.take() {
+        spawn_reader(pipe, tx.clone());
+    }
+    if let Some(pipe) = child.stderr.take() {
+        spawn_reader(pipe, tx.clone());
+    }
+    drop(tx);
+
+    let started = Instant::now();
+    let mut output: Vec<u8> = Vec::new();
+    let mut dropped_bytes = 0usize;
+    let mut status = None;
+    let mut timed_out = false;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(chunk) => {
+                output.extend_from_slice(&chunk);
+                // A command can spew unbounded output for the whole
+                // timeout; keep only the recent tail in memory.
+                const MAX_BUFFERED: usize = 16_000_000;
+                if output.len() > MAX_BUFFERED {
+                    let drop = output.len() - MAX_BUFFERED / 2;
+                    output.drain(..drop);
+                    dropped_bytes += drop;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if status.is_some() {
+                    break;
+                }
+                // Pipes closed but the process is still running:
+                // poll it without busy-spinning.
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(s)) => status = Some(s),
+                Ok(None) => {}
+                Err(e) => anyhow::bail!("bash: waiting for command failed: {e}"),
+            }
+        }
+        if status.is_some() {
+            // Drain whatever is already in flight, but do not hang
+            // on a grandchild process holding the pipe open.
+            drain_briefly(&rx, &mut output);
+            break;
+        }
+        if started.elapsed() >= timeout {
+            timed_out = true;
+            let _ = child.kill();
+            status = child.wait().ok();
+            drain_briefly(&rx, &mut output);
+            break;
+        }
+    }
+
+    let text = String::from_utf8_lossy(&output).to_string();
+    let exit = status.and_then(|s| s.code()).unwrap_or(-1);
+    // Reserve room for the notices so the whole result fits budget.
+    let (tail, truncated) = budget::truncate_tail(
+        &text,
+        budget::MAX_BYTES - 512,
+        budget::MAX_LINES - 4,
+    );
+    let spill = if truncated || dropped_bytes > 0 { spill_output(&text) } else { None };
+    let mut body = String::new();
+    if truncated || dropped_bytes > 0 {
+        body.push_str(&format!(
+            "[output truncated: showing the tail of {} bytes / {} lines{}{}; \
+             re-run with narrower output or inspect the saved file]\n",
+            text.len() + dropped_bytes,
+            text.lines().count(),
+            if dropped_bytes > 0 {
+                format!(" ({dropped_bytes} earliest bytes dropped to bound memory)")
+            } else {
+                String::new()
+            },
+            match &spill {
+                Some(p) => format!(", retained output saved to {p}"),
+                None => String::new(),
+            }
+        ));
+    }
+    if tail.trim().is_empty() {
+        body.push_str("(no output)");
+    } else {
+        body.push_str(tail.trim_end_matches('\n'));
+    }
+    if clamped {
+        body.push_str(&format!(
+            "\n[timeoutMs {} exceeds the {} ms cap and was clamped]",
+            requested, BASH_MAX_TIMEOUT_MS
+        ));
+    }
+
+    if timed_out {
+        anyhow::bail!(
+            "bash timed out after {} ms and the command was killed. \
+             Retry with a larger timeoutMs (max {}), split the command into smaller steps, \
+             or make it print progress. Partial output:\n{}\n[exit {}]",
+            timeout.as_millis(),
+            BASH_MAX_TIMEOUT_MS,
+            body,
+            exit
+        );
+    }
+    Ok(format!("{body}\n[exit {exit}]"))
+}
+
+fn spawn_reader<R: Read + Send + 'static>(
+    mut pipe: R,
+    tx: std::sync::mpsc::Sender<Vec<u8>>,
+) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8_192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Collect already-queued output for at most ~300 ms.
+fn drain_briefly(rx: &std::sync::mpsc::Receiver<Vec<u8>>, output: &mut Vec<u8>) {
+    let deadline = Instant::now() + Duration::from_millis(300);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(chunk) => output.extend_from_slice(&chunk),
+            Err(_) => break,
+        }
+    }
+}
+
+fn spill_output(text: &str) -> Option<String> {
+    let n = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "aivora-bash-{}-{}.log",
+        std::process::id(),
+        n
+    ));
+    std::fs::write(&path, text).ok()?;
+    Some(path.to_string_lossy().to_string())
 }

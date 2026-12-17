@@ -1,49 +1,250 @@
 # Aivora Code
 
-Coding agent Rust, tự viết từ đầu
-(provider / protocol / agent / tools / gate / runtime / telemetry).
-Windows-first, single agent,
-provider OpenAI-compatible. Kế hoạch: xem `BUILD-PLAN.md`.
+A small, Windows-first coding agent written in Rust: one agent, one
+OpenAI-compatible provider path, a single permission gate in front of
+every tool call, and durable sessions you can resume.
 
-## Chạy M0 trên Windows
+## Features
 
-Cần Rust (rustup) đã cài. Mở PowerShell trong thư mục repo:
+- **Interactive REPL and scriptable print mode** — chat in the terminal,
+  or run one turn with `--print` and get plain text, a single JSON
+  result object, or a stream of JSON events (`stream-json`).
+- **Streaming replies** — text and reasoning/thinking deltas stream as
+  they arrive; reasoning is kept separate from the visible reply.
+  Replies cut off by the output limit are continued automatically.
+- **Eight tools** — `read`, `write`, `edit`, `bash`, `grep`, `glob`,
+  `ls`, and `todo`. Tool results are bounded to 50 KB / 2,000 lines
+  with truncation announced in-band; search respects hidden-file and
+  `.gitignore` rules.
+- **Permission gate** — every tool call passes one gate with five modes
+  (`read-only`, `ask`, `accept-edits`, `full-access`, `plan`),
+  pattern rules such as `bash(git status*)`, session grants
+  ("always allow file edits"), and a hard blocklist for catastrophic
+  shell commands that no mode or rule can allow.
+- **Durable sessions** — history and an append-only event log live in
+  SQLite. Resume by id or unique prefix, continue the most recent
+  session in a directory, or pick from a list. A lease keeps two
+  processes from driving the same session at once.
+- **Project context** — `AGENTS.md` / `CLAUDE.md` /
+  `CLAUDE.local.md` files are loaded from the agent directory and every
+  ancestor of the working directory; `SYSTEM.md` replaces the system
+  prompt and `APPEND_SYSTEM.md` extends it.
+- **Skills and hooks** — `SKILL.md` instruction packs are discovered
+  from global and project skill directories and indexed in the system
+  prompt. JSON hook files can check, block, or annotate tool calls and
+  results by running a command or returning a fixed decision.
+- **Local telemetry** — protocol events are also appended to
+  `.aivora/events.sqlite` inside the project, queryable with plain SQL.
+  Nothing is sent anywhere else.
+
+## Install / build
+
+You need a Rust toolchain via [rustup](https://rustup.rs):
 
 ```powershell
-$env:AIVORA_BASE_URL = "https://api.deepseek.com/v1"
-$env:AIVORA_API_KEY = "<key cua cau>"
-.\run-m0.ps1 -Model "<model id dung cua provider>"
+winget install Rustlang.Rustup
+rustup default stable
 ```
 
-`run-m0.ps1` chạy `cargo check` trước, xanh mới `cargo run`.
-Model id phải đúng id của provider/router đang dùng
-(freellmapi thì trỏ `AIVORA_BASE_URL` vào endpoint của nó).
-
-**Test trong thư mục throwaway.** Gate hỏi trước write/edit/bash,
-nhưng M0 chưa có sandbox: đừng chạy trong repo thật, đừng bấm
-`--yes` ngoài thư mục rác.
-
-Task test M0: bảo nó đọc rồi sửa một file thật, ví dụ
-"doc file hello.txt roi doi loi chao thanh tieng Viet".
-
-## Chế độ script
+On Windows, also install the **Visual Studio Build Tools** with the
+"C++ build tools" workload (MSVC compiler and Windows SDK). The bundled
+SQLite used for session storage and telemetry is compiled from C, so a
+C compiler must be present:
 
 ```powershell
-cargo run -- --model "<model id>" --print "tom tat README.md" --output-format stream-json
+winget install Microsoft.VisualStudio.2022.BuildTools
 ```
 
-`--output-format text|json|stream-json`. Print mode: gate Ask bị
-từ chối trừ khi thêm `--yes`. `--resume <session-id>` nối session cũ.
+Then build from the repository root:
 
-## Dữ liệu nằm đâu
+```powershell
+cargo build --release
+```
 
-- Session + event log: `%USERPROFILE%\.aivora\sessions.db`
-- Telemetry của project: `.aivora\events.sqlite` trong thư mục chạy
-  (chứa prompt + tool output, **không commit**)
-- Config tùy chọn: `%USERPROFILE%\.aivora\config.toml`
-  hoặc `aivora.toml` trong thư mục chạy
+The binary is `target\release\aivora.exe` on Windows
+(`target/release/aivora` elsewhere). The examples below call it
+`aivora`; during development, `cargo run -- <args>` works the same way.
 
-## Trạng thái
+## Usage
 
-Chưa compile lần nào (máy viết code không có cargo). Lần chạy đầu
-trên Windows là verify thật; có lỗi thì gửi nguyên log.
+Point the agent at any OpenAI-compatible endpoint. The API key comes
+from the environment or config, never from source:
+
+```powershell
+$env:AIVORA_BASE_URL = "https://api.example.com/v1"
+$env:AIVORA_API_KEY = "<your-api-key>"
+aivora --model "<model-id>"
+```
+
+```bash
+export AIVORA_BASE_URL="https://api.example.com/v1"
+export AIVORA_API_KEY="<your-api-key>"
+aivora --model "<model-id>"
+```
+
+This starts the REPL in the current directory. Type a task, or use a
+slash command: `/help`, `/model [id]`, `/sessions`, `/skills`,
+`/quit`. When the gate asks about a tool call, answer `y` (once),
+`a` (always, for that tool group this session), or anything else to
+refuse.
+
+### Print mode
+
+Run one turn and exit — for scripts and pipelines:
+
+```powershell
+aivora --model "<model-id>" --print "summarize README.md"
+aivora --model "<model-id>" --print "summarize README.md" --output-format json
+aivora --model "<model-id>" --print "summarize README.md" --output-format stream-json
+```
+
+- `text` (default): only the final assistant text on stdout.
+- `json`: one result object with the session id, stop reason, final
+  text, token usage, error, and exit code.
+- `stream-json`: one versioned event envelope per line as the turn
+  runs, with the result object last.
+
+Notices and errors go to stderr. Exit codes: `0` completed, `1` failed
+or incomplete (including an empty response), `2` usage error,
+`130` cancelled with Ctrl+C.
+
+In print mode there is nobody to answer the gate, so ask-tier tool
+calls are denied unless you opt in with `--yes` or a permission mode
+that allows them.
+
+### Permission modes
+
+```powershell
+aivora --permission-mode read-only     # reads/searches only; writes denied
+aivora --permission-mode ask           # default: reads free, the rest asks
+aivora --permission-mode accept-edits  # edits inside the workspace are free
+aivora --permission-mode full-access   # everything runs (throwaway dirs only)
+aivora --permission-mode plan          # read-only investigation, ends with a plan
+aivora --yes                           # approve every ask without prompting
+```
+
+`accept-edits` still asks for edits outside the workspace root (the
+git root containing the working directory) and for `.git/` or `.env*`
+paths anywhere. The catastrophic-command blocklist applies in every
+mode, including `full-access`. The gate is a guardrail, not a sandbox:
+only use `full-access` / `--yes` in directories you can afford to lose.
+
+### Sessions
+
+```powershell
+aivora --continue              # most recent session in this directory
+aivora --resume                # pick from recent sessions
+aivora --resume <session-id>   # exact id or unique prefix
+aivora session list            # sessions in this directory
+aivora session list --all --json
+aivora config                  # config / agent / sessions / skills / hooks paths
+aivora version                 # bare version number
+```
+
+A resumed session keeps its history, model, and "always" permission
+grants. If a session was interrupted mid-turn, resuming warns and
+continues from the stored history as-is.
+
+Other useful flags: `--cwd <dir>` to work in another directory,
+`--provider <id>` to select a config profile, `--system-prompt` /
+`--append-system-prompt`, `-c` / `--no-context-files` to skip context
+files, and `--debug` for path/profile diagnostics on stderr.
+`aivora --help` lists everything.
+
+## Configuration
+
+Configuration is TOML. The first file found wins:
+
+1. `<cwd>/aivora.toml`
+2. `<cwd>/.aivora/config.toml`
+3. `%USERPROFILE%\.aivora\config.toml` on Windows,
+   `~/.aivora/config.toml` elsewhere
+
+Environment variables `AIVORA_BASE_URL` and `AIVORA_API_KEY` (or the
+`--base-url` / `--api-key` flags) cover the simple case. For named
+endpoints, define provider profiles and select one with
+`--provider <id>`; the key itself stays in the environment variable
+the profile names:
+
+```toml
+max_rounds = 3
+
+[providers.example]
+base_url = "https://api.example.com/v1"
+api_key_env = "AIVORA_API_KEY"   # env var holding the key; "" = no key needed
+model = "<model-id>"
+
+[permissions]
+mode = "ask"   # read-only | ask | accept-edits | full-access | plan
+
+[permissions.rules]
+"bash(git status*)" = "allow"
+"write(~/secrets/*)" = "deny"
+"read" = "allow"
+```
+
+Rule keys are a tool name, optionally with an argument pattern in
+parentheses matched against the call's main argument (command, path, or
+search pattern). Decisions are `allow`, `ask`, or `deny`. A
+`--permission-mode` flag overrides the configured mode.
+
+Data locations:
+
+- Sessions and event log: `%USERPROFILE%\.aivora\sessions.db`
+  (`~/.aivora/sessions.db` elsewhere)
+- Project telemetry: `.aivora\events.sqlite` in the working directory.
+  It contains prompts and tool output — do not commit it. The agent
+  drops a `.aivora/.gitignore` guard when it creates the directory.
+- Skills: `%USERPROFILE%\.aivora\skills`, `~/.agents/skills`,
+  `<cwd>/.aivora/skills`, `<cwd>/.agents/skills`
+- Hooks: `%USERPROFILE%\.aivora\hooks\*.json`,
+  `<cwd>/.aivora/hooks/*.json`
+
+## Architecture
+
+A Cargo workspace: eight library crates plus the `aivora` binary.
+Surfaces only render protocol events; the turn engine, gate, and
+storage each live in exactly one crate, and dependencies point one way.
+
+| Crate | Responsibility |
+|---|---|
+| `aivora-provider` | OpenAI-compatible model calls: SSE streaming, reasoning and tool-call fragment assembly, usage. Knows nothing about tools, sessions, or UI. |
+| `aivora-protocol` | Versioned event model and envelope shared by every surface, plus the print-mode result object and exit codes. |
+| `aivora-agent` | The turn loop: context, continuation on truncation, tool dispatch through the gate, event emission. No UI. |
+| `aivora-tools` | The eight tools: definitions, argument validation, execution, shared output budget. |
+| `aivora-gate` | The single permission gate: modes, pattern/plain rules, blocklist, session grants, decision records. |
+| `aivora-runtime` | Durable SQLite sessions: event log, message history, list/resume, lease, export/import. |
+| `aivora-telemetry` | Project-local SQLite event sink with queryable projections and usage summaries. |
+| `aivora-config` | TOML config and provider profiles, context files, skills discovery, JSON hooks. |
+| `aivora` (binary) | CLI surface: flags, subcommands, REPL, print-mode output contract, wiring. |
+
+## Contributing
+
+Small diffs, one crate at a time, and keep the dependency direction
+above. Before sending a change:
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo check --all-targets
+cargo test
+```
+
+Every tool call must pass the gate — there is no second path. Never
+commit API keys or `.aivora/` telemetry.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or
+  <http://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in this project by you, as defined in the
+Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions.

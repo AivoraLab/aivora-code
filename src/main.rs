@@ -1,47 +1,997 @@
 //! aivora binary: REPL by default, `--print` for scripts.
-//! Surfaces only render protocol events; the loop lives in aivora-agent.
+//! Surfaces only render protocol events; the turn engine lives in
+//! aivora-agent. This file owns the CLI surface: flags, subcommands,
+//! print-mode output contract, permission-mode mapping onto the gate,
+//! and wiring context files / skills / hooks into a turn.
 
 use anyhow::Result;
-use aivora_agent::Agent;
-use aivora_config::{aivora_home, load_agents_md, AivoraConfig};
-use aivora_protocol::{Envelope, Event};
+use aivora_agent::{Agent, Approval, PreToolVerdict, TurnOutcome as AgentTurnOutcome};
+use aivora_config::{
+    agent_dir, config_candidates, config_path, discover_skills, format_skills_for_prompt,
+    hook_dirs, load_context_files, load_hooks, load_prompt_files, run_hooks, sessions_path,
+    skill_dirs, AivoraConfig, Hook, HookEventKind, Skill,
+};
+use aivora_gate::{Gate, GrantSet, Mode as GateMode};
+use aivora_protocol::{Envelope, Event, Origin, PrintResult, ResultUsage, StopReason};
 use aivora_provider::{Message, OpenAiCompatibleProvider};
-use aivora_runtime::SessionStore;
+use aivora_runtime::{LeaseOutcome, SessionInfo, SessionStore, TurnState};
 use aivora_telemetry::TelemetrySink;
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::cell::RefCell;
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+use std::process::ExitCode;
+use std::rc::Rc;
 
-#[derive(Clone, Debug, ValueEnum)]
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const DEFAULT_SYSTEM_PROMPT: &str = "You are Aivora Code, a coding agent running in the \
+    user's project directory. Use the tools to read and edit files instead of guessing. \
+    Keep changes small and verify them. Answer in the user's language.";
+
+// ValueEnum names default to kebab-case: text, json, stream-json.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum OutputFormat {
     Text,
     Json,
     StreamJson,
 }
 
+// Variants surface as read-only, ask, accept-edits, full-access, plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum PermissionMode {
+    /// Reads only; every other tool call is denied. Explicit
+    /// config allow rules still beat the mode (they are the
+    /// user's standing instruction); the hard blocklist beats both.
+    ReadOnly,
+    /// Reads are free; anything else asks first (default).
+    Ask,
+    /// Reads and file edits are free; shell and the rest ask.
+    AcceptEdits,
+    /// Everything runs without asking. Throwaway dirs only.
+    FullAccess,
+    /// Read-only investigation; the model must present a plan.
+    Plan,
+}
+
+impl PermissionMode {
+    fn to_gate(&self) -> GateMode {
+        match self {
+            PermissionMode::ReadOnly => GateMode::ReadOnly,
+            PermissionMode::Ask => GateMode::Ask,
+            PermissionMode::AcceptEdits => GateMode::AcceptEdits,
+            PermissionMode::FullAccess => GateMode::FullAccess,
+            PermissionMode::Plan => GateMode::Plan,
+        }
+    }
+
+    fn from_gate(mode: GateMode) -> Self {
+        match mode {
+            GateMode::ReadOnly => PermissionMode::ReadOnly,
+            GateMode::Ask => PermissionMode::Ask,
+            GateMode::AcceptEdits => PermissionMode::AcceptEdits,
+            GateMode::FullAccess => PermissionMode::FullAccess,
+            GateMode::Plan => PermissionMode::Plan,
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
+            PermissionMode::ReadOnly => "read-only",
+            PermissionMode::Ask => "ask",
+            PermissionMode::AcceptEdits => "accept-edits",
+            PermissionMode::FullAccess => "full-access",
+            PermissionMode::Plan => "plan",
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
-#[command(name = "aivora", version = "0.3.0")]
+#[command(name = "aivora", version, about = "Aivora Code: a small coding agent")]
 struct Args {
+    /// Project directory to work in (default: current directory).
+    #[arg(long, value_name = "DIR")]
+    cwd: Option<PathBuf>,
+    /// Provider profile id from the config file ([providers.<id>]).
+    #[arg(long, value_name = "ID")]
+    provider: Option<String>,
     /// OpenAI-compatible base URL. Env: AIVORA_BASE_URL
     #[arg(long, env = "AIVORA_BASE_URL")]
     base_url: Option<String>,
     /// API key. Env: AIVORA_API_KEY
     #[arg(long, env = "AIVORA_API_KEY")]
     api_key: Option<String>,
-    /// Model id on that provider.
-    #[arg(long)]
+    /// Model id on that provider. Env: AIVORA_MODEL
+    #[arg(long, value_name = "ID", env = "AIVORA_MODEL")]
     model: Option<String>,
-    /// Run one turn and exit.
-    #[arg(long)]
+    /// Replace the system prompt entirely.
+    #[arg(long, value_name = "TEXT")]
+    system_prompt: Option<String>,
+    /// Append text to the system prompt.
+    #[arg(long, value_name = "TEXT")]
+    append_system_prompt: Option<String>,
+    /// Do not load AGENTS.md / CLAUDE.md context files.
+    #[arg(short = 'c', long = "no-context-files")]
+    no_context_files: bool,
+    /// Resume a session by id; bare --resume lists recent sessions
+    /// and prompts for a pick. (Empty string is the bare-flag
+    /// sentinel from default_missing_value.)
+    #[arg(long, value_name = "ID", num_args = 0..=1, default_missing_value = "")]
+    resume: Option<String>,
+    /// Continue the most recent session in this directory.
+    #[arg(long = "continue", conflicts_with = "resume")]
+    continue_: bool,
+    /// Permission mode for tool calls.
+    #[arg(long, value_enum, value_name = "MODE")]
+    permission_mode: Option<PermissionMode>,
+    /// Run one turn with this prompt and exit.
+    #[arg(long, value_name = "PROMPT")]
     print: Option<String>,
-    #[arg(long, value_enum, default_value = "text")]
-    output_format: OutputFormat,
-    /// Approve every gate Ask without prompting. Throwaway dirs only.
+    /// Print-mode output format (default: text). Requires --print.
+    #[arg(long, value_enum, value_name = "FORMAT", requires = "print")]
+    output_format: Option<OutputFormat>,
+    /// Approve every ask-tier tool call without prompting
+    /// (full-access behaviour unless --permission-mode says otherwise).
     #[arg(long)]
     yes: bool,
-    /// Resume a previous session id.
+    /// Print diagnostics (paths, profile, loaded files) to stderr.
     #[arg(long)]
-    resume: Option<String>,
+    debug: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Print config / agent / sessions paths.
+    Config,
+    /// Print the bare version number.
+    Version,
+    /// Inspect stored sessions.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SessionCommand {
+    /// List sessions, most recent first (this directory unless --all).
+    List {
+        /// Sessions from every directory, not just this one.
+        #[arg(long)]
+        all: bool,
+        /// Emit a JSON array instead of text lines.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// An error that carries its own process exit code (2 for usage
+/// problems clap cannot see, 130 for a cancelled pick, ...).
+#[derive(Debug)]
+struct ExitError {
+    code: u8,
+    message: String,
+}
+
+impl std::fmt::Display for ExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for ExitError {}
+
+fn exit_error(code: u8, message: impl Into<String>) -> anyhow::Error {
+    ExitError { code, message: message.into() }.into()
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args = Args::parse();
+    // Print-mode contract for usage-class failures (bad config,
+    // missing endpoint/model/key, ...): json/stream-json still get
+    // exactly one result object on stdout (stop `error`,
+    // exit_code 2); text mode gets the message on stderr. Either
+    // way the process exits 2.
+    let print_format = if args.print.is_some() {
+        Some(args.output_format.unwrap_or(OutputFormat::Text))
+    } else {
+        None
+    };
+    match run(args).await {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            if let Some(x) = e.downcast_ref::<ExitError>() {
+                match print_format {
+                    Some(OutputFormat::Json | OutputFormat::StreamJson)
+                        if x.code == 2 =>
+                    {
+                        let result =
+                            PrintResult::usage_error("", x.message.clone());
+                        println!("{}", result.to_json());
+                    }
+                    _ => {
+                        if !x.message.is_empty() {
+                            eprintln!("error: {}", x.message);
+                        }
+                    }
+                }
+                ExitCode::from(x.code)
+            } else {
+                eprintln!("error: {e:#}");
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
+async fn run(args: Args) -> Result<u8> {
+    if let Some(command) = &args.command {
+        if args.print.is_some() || args.resume.is_some() || args.continue_ {
+            return Err(exit_error(
+                2,
+                "a subcommand cannot be combined with --print/--resume/--continue",
+            ));
+        }
+        return run_subcommand(&args, command);
+    }
+
+    let cwd = resolve_cwd(&args)?;
+    std::env::set_current_dir(&cwd)?;
+    let cfg = AivoraConfig::load_from(&cwd)
+        .map_err(|e| exit_error(2, format!("{e:#}")))?;
+    let profile = cfg
+        .profile(args.provider.as_deref())
+        .map_err(|e| exit_error(2, format!("{:#}", e)))?;
+
+    let base_url = args
+        .base_url
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| profile.map(|p| p.base_url.clone()).filter(|s| !s.is_empty()))
+        .ok_or_else(|| {
+            exit_error(
+                2,
+                format!(
+                    "missing provider endpoint: pass --base-url, set \
+                     AIVORA_BASE_URL, or configure a provider profile in {}",
+                    config_path().display()
+                ),
+            )
+        })?;
+    let api_key = match &args.api_key {
+        Some(k) => k.clone(),
+        None => cfg
+            .api_key_for(profile)
+            .map_err(|e| exit_error(2, format!("{e:#}")))?,
+    };
+    // No hardcoded model for arbitrary endpoints: the model comes
+    // from --model / AIVORA_MODEL, the profile, or a resumed
+    // session (resolved after session selection below). The one
+    // exception is a profile that is plainly DeepSeek's own
+    // endpoint, where the house default model applies.
+    let deepseek_profile = profile.is_some_and(|p| {
+        p.id.to_lowercase().contains("deepseek")
+            || p.base_url.to_lowercase().contains("deepseek")
+    });
+    let model_flag_or_profile = args
+        .model
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| profile.map(|p| p.model.clone()).filter(|s| !s.is_empty()))
+        .or_else(|| deepseek_profile.then(|| "deepseek-v4-1-flash".to_string()));
+
+    // CLI flag wins, then config [permissions] mode, then --yes
+    // implies full-access, else ask.
+    let config_mode = match &cfg.permissions.mode {
+        Some(text) => Some(PermissionMode::from_gate(
+            GateMode::from_str(text)
+                .map_err(|e| exit_error(2, format!("config permissions.mode: {e}")))?,
+        )),
+        None => None,
+    };
+    let mode = args
+        .permission_mode
+        .or(config_mode)
+        .unwrap_or(if args.yes {
+            PermissionMode::FullAccess
+        } else {
+            PermissionMode::Ask
+        });
+    let interactive = args.print.is_none();
+    if args.print.as_deref().is_some_and(|p| p.trim().is_empty()) {
+        return Err(exit_error(2, "--print needs a non-empty prompt"));
+    }
+
+    // Extension points, loaded once per process.
+    let hook_load = load_hooks(&cwd);
+    for warning in &hook_load.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let hooks = hook_load.hooks;
+    let skills = discover_skills(&cwd);
+    let (system_prompt, context_paths) = build_system_prompt(&args, &cwd, &skills, mode);
+
+    // Session selection: --continue, --resume [id-or-prefix], or a
+    // fresh id, all through the runtime store.
+    let store = SessionStore::open(&sessions_path())?;
+    let (session, resuming, session_info) =
+        select_session(&args, &cwd, interactive, &store)?;
+    match &session_info {
+        Some(info) if resuming && info.last_turn_state == TurnState::Interrupted => {
+            eprintln!(
+                "warning: session {session} was interrupted mid-turn; \
+                 resuming its stored history as-is"
+            );
+        }
+        _ => {}
+    }
+    // No model from flag/env/profile: keep the resumed session's
+    // model, else it is a usage error naming how to set one.
+    let model = match model_flag_or_profile {
+        Some(model) => model,
+        None => session_info
+            .as_ref()
+            .and_then(|info| info.model.clone())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                exit_error(
+                    2,
+                    format!(
+                        "missing model: pass --model <id>, set AIVORA_MODEL, \
+                         or set model in the provider profile in {}",
+                        config_path().display()
+                    ),
+                )
+            })?,
+    };
+    store.create_session_with(&session, &cwd.to_string_lossy(), Some(&model), None)?;
+    let seq = store.next_seq(&session)?;
+    let telemetry = match TelemetrySink::open(&cwd) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            if args.debug {
+                eprintln!("debug: telemetry disabled: {:#}", e);
+            }
+            None
+        }
+    };
+
+    let mut history: Vec<Message> = Vec::new();
+    if resuming {
+        for line in store.load_messages(&session)? {
+            if let Ok(m) = serde_json::from_str::<Message>(&line) {
+                history.push(m);
+            }
+        }
+        if history.is_empty() {
+            eprintln!("warning: session {session} has no stored history");
+        }
+    }
+    // Always refresh the system message so context files, skills and
+    // prompt flags reflect this run, even on a resumed session.
+    if history.first().map(|m| m.role.as_str()) == Some("system") {
+        history[0] = Message::system(&system_prompt);
+    } else {
+        history.insert(0, Message::system(&system_prompt));
+    }
+
+    if args.debug {
+        eprintln!("debug: version {}", VERSION);
+        eprintln!("debug: cwd {}", cwd.display());
+        eprintln!(
+            "debug: config {}",
+            cfg.source_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(none, defaults)".to_string())
+        );
+        eprintln!(
+            "debug: provider {} base_url {} model {}",
+            profile.map(|p| p.id.as_str()).unwrap_or("(flags/env)"),
+            base_url,
+            model
+        );
+        eprintln!(
+            "debug: permission-mode {} yes {} session {} resuming {}",
+            mode.as_str(),
+            args.yes,
+            session,
+            resuming
+        );
+        for path in &context_paths {
+            eprintln!("debug: context file {}", path.display());
+        }
+        eprintln!(
+            "debug: skills {} discovered, {} enabled; hooks {} loaded",
+            skills.len(),
+            skills.iter().filter(|s| s.enabled()).count(),
+            hooks.len()
+        );
+    }
+
+    let provider = OpenAiCompatibleProvider::new(&base_url, &api_key, &model);
+    let mut agent = Agent::new(provider, cfg.max_rounds);
+    agent.session_id = Some(session.clone());
+    // Every gate decision is appended to the audit log; a write
+    // failure refuses effectful calls fail-closed (see aivora-agent).
+    agent.set_audit_log_path(Some(audit_log_path()));
+    // Live chunks where a surface renders them (REPL, stream-json);
+    // print text/json keep the assembled-final-text contract.
+    agent.streaming =
+        interactive || args.output_format == Some(OutputFormat::StreamJson);
+    agent.gate = build_gate(mode, args.yes, interactive, &cwd, &cfg)?;
+    // Restore session grants ("always" answers) from a resumed
+    // session; they are persisted back after every turn.
+    if let Some(grants_json) = session_info
+        .as_ref()
+        .and_then(|info| info.permission_grants.as_deref())
+    {
+        match serde_json::from_str::<GrantSet>(grants_json) {
+            Ok(grants) => agent.gate.set_grants(grants),
+            Err(e) => eprintln!("warning: ignoring stored permission grants: {e}"),
+        }
+    }
+
+    // One driver per session: take the lease before the recorder
+    // exists (its Drop releases it on every exit path) and keep the
+    // heartbeat fresh from a side task while turns run.
+    match store.acquire_lease_current(&session)? {
+        LeaseOutcome::Acquired => spawn_lease_heartbeat(session.clone()),
+        LeaseOutcome::HeldBy(holder) => {
+            return Err(anyhow::anyhow!(
+                "session {} is already being driven by pid {} (heartbeat {}s ago); "
+                 "wait for it to finish or pick another session",
+                session,
+                holder.pid,
+                (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0)
+                    - holder.heartbeat)
+                    .max(0)
+            ));
+        }
+    }
+
+    let output_format = args.output_format.unwrap_or(OutputFormat::Text);
+    let mut recorder = Recorder {
+        session: session.clone(),
+        seq,
+        store,
+        telemetry,
+        stream_json: !interactive && output_format == OutputFormat::StreamJson,
+        turn: None,
+        lease_held: true,
+        last_heartbeat: std::time::Instant::now(),
+    };
+    let stats = Rc::new(RefCell::new(TurnStats::default()));
+    let pending_hook_context: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    // tool_call hooks run through the agent's pre-tool hook point,
+    // so they fire for every validated call — reads, granted
+    // groups, --yes and full-access included — not only asks.
+    // Order (in aivora-agent): blocklist + deny rules, then hooks,
+    // then grants/mode/approver.
+    if !hooks.is_empty() {
+        agent.set_pre_tool_hook(make_pre_tool_hook(
+            hooks.clone(),
+            session.clone(),
+            cwd.clone(),
+            pending_hook_context.clone(),
+        ));
+    }
+    let mut approve = make_approver(mode, args.yes, interactive);
+
+    if let Some(prompt) = args.print.clone() {
+        let outcome = run_one_turn(
+            &mut agent,
+            &mut history,
+            &prompt,
+            &mut recorder,
+            &mut approve,
+            &stats,
+            &hooks,
+            &session,
+            &cwd,
+            &pending_hook_context,
+            false,
+        )
+        .await;
+        save_history(&recorder, &history);
+        persist_grants(&recorder, &agent);
+        return Ok(print_result(output_format, &session, outcome, &stats.borrow()));
+    }
+
+    run_repl(
+        &mut agent,
+        &mut history,
+        &mut recorder,
+        &mut approve,
+        &stats,
+        &hooks,
+        &skills,
+        &session,
+        &cwd,
+        mode,
+        &pending_hook_context,
+    )
+    .await
+}
+
+fn run_subcommand(args: &Args, command: &Command) -> Result<u8> {
+    match command {
+        Command::Version => {
+            println!("{}", VERSION);
+            Ok(0)
+        }
+        Command::Config => {
+            let cwd = resolve_cwd(args)?;
+            let existing = config_candidates(&cwd)
+                .into_iter()
+                .find(|p| p.is_file());
+            println!(
+                "config: {}{}",
+                existing
+                    .as_ref()
+                    .unwrap_or(&config_path())
+                    .display(),
+                if existing.is_some() { "" } else { " (not created yet)" }
+            );
+            println!("agent dir: {}", agent_dir().display());
+            println!("sessions: {}", sessions_path().display());
+            println!("audit log: {}", audit_log_path().display());
+            for dir in skill_dirs(&cwd) {
+                println!("skills: {}", dir.display());
+            }
+            for dir in hook_dirs(&cwd) {
+                println!("hooks: {}", dir.display());
+            }
+            Ok(0)
+        }
+        Command::Session {
+            command: SessionCommand::List { all, json },
+        } => {
+            let cwd = resolve_cwd(args)?;
+            // Listing must not create the database as a side effect.
+            let rows = if sessions_path().is_file() {
+                let store = SessionStore::open(&sessions_path())?;
+                list_sessions(
+                    &store,
+                    if *all { None } else { Some(&cwd) },
+                    if *all { 1000 } else { 100 },
+                )?
+            } else {
+                Vec::new()
+            };
+            if *json {
+                let array: Vec<serde_json::Value> = rows
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "id": r.id,
+                            "title": r.title,
+                            "cwd": r.cwd,
+                            "model": r.model,
+                            "created_at": r.created_at,
+                            "updated_at": r.updated_at,
+                            "message_count": r.message_count,
+                            "last_turn_state": r.last_turn_state.as_str(),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::Value::Array(array));
+            } else if rows.is_empty() {
+                println!(
+                    "no sessions{}",
+                    if *all {
+                        String::new()
+                    } else {
+                        format!(" in {} (try --all)", cwd.display())
+                    }
+                );
+            } else {
+                println!("{:<24} {:<12} {:<40} {}", "id", "updated", "title", "cwd");
+                for row in &rows {
+                    println!(
+                        "{:<24} {:<12} {:<40} {}",
+                        row.id,
+                        row.updated_at,
+                        row.display_title(),
+                        row.cwd
+                    );
+                }
+            }
+            Ok(0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Paths and sessions
+// ---------------------------------------------------------------------
+
+/// `--cwd` (or the process dir) as an absolute, lexically normalised
+/// path. Symlinks are deliberately not resolved: the stored session
+/// cwd and the `--continue` filter must agree run to run, and Windows
+/// canonical paths carry a `\\?\` prefix nobody wants to read.
+fn resolve_cwd(args: &Args) -> Result<PathBuf> {
+    let base = std::env::current_dir()?;
+    let joined = match &args.cwd {
+        Some(dir) if dir.is_absolute() => dir.clone(),
+        Some(dir) => base.join(dir),
+        None => base,
+    };
+    let cwd = normalise(&joined);
+    if !cwd.is_dir() {
+        return Err(exit_error(
+            2,
+            format!("--cwd {} is not a directory", cwd.display()),
+        ));
+    }
+    Ok(cwd)
+}
+
+fn normalise(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Session list through the runtime store, newest first.
+fn list_sessions(
+    store: &SessionStore,
+    cwd: Option<&Path>,
+    limit: u32,
+) -> Result<Vec<SessionInfo>> {
+    let filter = cwd.map(|dir| dir.to_string_lossy().into_owned());
+    store.list_sessions(filter.as_deref(), limit)
+}
+
+fn new_session_id() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!(
+        "s{}{:03}-{}",
+        now.as_secs(),
+        now.subsec_millis(),
+        std::process::id()
+    )
+}
+
+/// Returns (session id, resuming?, stored info when resuming).
+/// `--resume <id>` accepts a unique id prefix; an unknown id starts
+/// a fresh session under that id (with a warning), an ambiguous
+/// prefix is a usage error naming the candidates.
+fn select_session(
+    args: &Args,
+    cwd: &Path,
+    interactive: bool,
+    store: &SessionStore,
+) -> Result<(String, bool, Option<SessionInfo>)> {
+    if args.continue_ {
+        return match store.latest_session_in(&cwd.to_string_lossy())? {
+            Some(info) => Ok((info.id.clone(), true, Some(info))),
+            None => Err(exit_error(
+                2,
+                format!("no previous session in {} to continue", cwd.display()),
+            )),
+        };
+    }
+    match args.resume.as_deref() {
+        Some("") => pick_session(cwd, interactive, store)
+            .map(|info| (info.id.clone(), true, Some(info))),
+        Some(id) => match store.resume_session(id) {
+            Ok(resumed) => Ok((resumed.info.id.clone(), true, Some(resumed.info))),
+            Err(e) => {
+                if e.to_string().contains("ambiguous") {
+                    Err(exit_error(2, format!("{:#}", e)))
+                } else {
+                    eprintln!(
+                        "warning: session {id} not found; starting it as a new session");
+                    Ok((id.to_string(), false, None))
+                }
+            }
+        },
+        None => Ok((new_session_id(), false, None)),
+    }
+}
+
+/// Bare `--resume`: list recent sessions (this directory first, else
+/// everywhere) and let the user pick by number or id/prefix. In
+/// print mode there is nobody to ask, so the list goes to stderr
+/// and we exit 2.
+fn pick_session(cwd: &Path, interactive: bool, store: &SessionStore) -> Result<SessionInfo> {
+    let mut rows = list_sessions(store, Some(cwd), 20)?;
+    if rows.is_empty() {
+        rows = list_sessions(store, None, 20)?;
+    }
+    if rows.is_empty() {
+        return Err(exit_error(2, "no stored sessions to resume"));
+    }
+    eprintln!("recent sessions:");
+    for (i, row) in rows.iter().enumerate() {
+        eprintln!(
+            "  {:>2}. {}  {}  {}  {}",
+            i + 1,
+            row.id,
+            row.updated_at,
+            row.display_title(),
+            row.cwd
+        );
+    }
+    if !interactive {
+        return Err(exit_error(
+            2,
+            "--resume needs a session id in print mode (see list above)",
+        ));
+    }
+    eprint!("pick a session [1-{}, Enter = most recent, q = cancel]: ", rows.len());
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    if std::io::stdin().lock().read_line(&mut line)? == 0 {
+        return Err(exit_error(2, "no session selected"));
+    }
+    let choice = line.trim();
+    if choice.is_empty() {
+        return Ok(rows.into_iter().next().unwrap());
+    }
+    if choice == "q" || choice == "quit" {
+        return Err(exit_error(130, "cancelled"));
+    }
+    match choice.parse::<usize>() {
+        Ok(n) if (1..=rows.len()).contains(&n) => {
+            return Ok(rows.into_iter().nth(n - 1).unwrap());
+        }
+        _ => {}
+    }
+    store
+        .resolve_prefix(choice)
+        .map_err(|e| exit_error(2, format!("{:#}", e)))
+}
+
+/// Keep the session lease heartbeat fresh while this process drives
+/// the session. The recorder's Drop releases the lease on exit;
+/// heartbeats after that match no row (pid cleared) and the task
+/// ends. A lost lease (reclaimed after a stall) also ends it.
+fn spawn_lease_heartbeat(session: String) {
+    let pid = std::process::id();
+    tokio::spawn(async move {
+        let store = match SessionStore::open(&sessions_path()) {
+            Ok(store) => store,
+            Err(_) => return,
+        };
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            match store.heartbeat_lease(&session, pid) {
+                Ok(true) => {}
+                _ => break,
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------
+// System prompt assembly
+// ---------------------------------------------------------------------
+
+/// Replace channel first (`--system-prompt` > SYSTEM.md > built-in),
+/// then context files (unless `-c`), the skill index, APPEND_SYSTEM.md
+/// files, `--append-system-prompt`, and the plan-mode note last.
+/// Returns the prompt plus the context paths used (for `--debug`).
+fn build_system_prompt(
+    args: &Args,
+    cwd: &Path,
+    skills: &[Skill],
+    mode: PermissionMode,
+) -> (String, Vec<PathBuf>) {
+    let prompt_files = load_prompt_files(cwd);
+    let mut parts: Vec<String> = Vec::new();
+
+    let base = args
+        .system_prompt
+        .clone()
+        .or_else(|| prompt_files.replace.as_ref().map(|f| f.content.clone()))
+        .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
+    parts.push(base.trim().to_string());
+
+    let mut context_paths = Vec::new();
+    if !args.no_context_files {
+        for file in load_context_files(cwd) {
+            context_paths.push(file.path.clone());
+            parts.push(format!(
+                "Instructions from {}:\n{}",
+                file.path.display(),
+                file.content.trim()
+            ));
+        }
+    }
+
+    let skill_index = format_skills_for_prompt(skills);
+    if !skill_index.is_empty() {
+        parts.push(skill_index);
+    }
+
+    for file in &prompt_files.append {
+        parts.push(file.content.trim().to_string());
+    }
+    if let Some(extra) = args
+        .append_system_prompt
+        .as_deref()
+        .filter(|extra| !extra.trim().is_empty())
+    {
+        parts.push(extra.trim().to_string());
+    }
+    if mode == PermissionMode::Plan {
+        parts.push(
+            "Plan mode is on: investigate with read-only tools only, do not modify \
+             anything, and finish with a concrete step-by-step plan for the user \
+             to approve."
+                .to_string(),
+        );
+    }
+
+    (parts.join("\n\n"), context_paths)
+}
+
+// ---------------------------------------------------------------------
+// Permission modes and the approval callback
+// ---------------------------------------------------------------------
+
+/// Workspace root for accept-edits: the git root containing `cwd`,
+/// else `cwd` itself.
+fn workspace_root(cwd: &Path) -> PathBuf {
+    let mut dir = cwd;
+    loop {
+        if dir.join(".git").exists() {
+            return dir.to_path_buf();
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent,
+            None => return cwd.to_path_buf(),
+        }
+    }
+}
+
+/// Build the gate in its native mode API: session mode, workspace
+/// root, config rules, and whether anybody can answer an ask
+/// (interactive, or print mode with --yes). With no approver, an
+/// ask becomes a deny whose reason names what would allow it.
+///
+/// `tool_call` hooks are wired separately through the agent's
+/// pre-tool hook point (see `make_pre_tool_hook`), so they also
+/// fire for calls the gate allows outright.
+fn build_gate(
+    mode: PermissionMode,
+    yes: bool,
+    interactive: bool,
+    cwd: &Path,
+    cfg: &AivoraConfig,
+) -> Result<Gate> {
+    let mut gate = Gate::default();
+    gate.set_mode(mode.to_gate());
+    gate.set_workspace_root(Some(workspace_root(cwd)));
+    gate.set_approver_available(interactive || yes);
+    gate.add_rule_map(&cfg.permissions.rules)
+        .map_err(|e| exit_error(2, format!("config permissions.rules: {e}")))?;
+    Ok(gate)
+}
+
+/// Where gate decisions are appended as JSONL, one record per
+/// tool call, under the agent config dir.
+fn audit_log_path() -> PathBuf {
+    agent_dir().join("audit").join("decisions.jsonl")
+}
+
+/// The `tool_call` hooks as the agent's pre-tool hook: runs for
+/// every validated call, after the blocklist/deny rules and
+/// before grants/mode/approver. A hook block vetoes the call; a
+/// hook allow is only "no objection". appendContext is queued
+/// for the next user turn.
+fn make_pre_tool_hook(
+    hooks: Vec<Hook>,
+    session: String,
+    cwd: PathBuf,
+    pending_hook_context: Rc<RefCell<Vec<String>>>,
+) -> impl FnMut(&str, &serde_json::Value) -> PreToolVerdict {
+    move |tool: &str, arguments: &serde_json::Value| -> PreToolVerdict {
+        let event = serde_json::json!({
+            "event": "tool_call",
+            "tool": tool,
+            "arguments": arguments,
+            "session_id": session,
+            "project_dir": cwd.to_string_lossy(),
+        });
+        let outcome = run_hooks(&hooks, HookEventKind::ToolCall, &event, &session, &cwd);
+        for warning in &outcome.warnings {
+            eprintln!("warning: {warning}");
+        }
+        for context in outcome.append_context {
+            eprintln!("hook context: {context}");
+            pending_hook_context.borrow_mut().push(context);
+        }
+        match outcome.blocked {
+            Some(reason) => {
+                eprintln!("hook: {tool} blocked: {reason}");
+                PreToolVerdict::Block(reason)
+            }
+            None => PreToolVerdict::Allow,
+        }
+    }
+}
+
+/// The approval callback handed to the agent; the gate calls it
+/// only for ask verdicts. Read-only/plan modes refuse, `--yes`
+/// approves, otherwise the user is prompted y/N/a. `a` becomes a
+/// session grant for the tool's group in the agent. (`tool_call`
+/// hooks already ran earlier, in the pre-tool hook point.)
+fn make_approver(
+    mode: PermissionMode,
+    yes: bool,
+    interactive: bool,
+) -> impl FnMut(&str, &serde_json::Value) -> Approval {
+    move |tool: &str, arguments: &serde_json::Value| -> Approval {
+        let restrictive = matches!(mode, PermissionMode::ReadOnly | PermissionMode::Plan);
+        if restrictive {
+            eprintln!(
+                "gate: {} denied ({} mode is read-only)",
+                tool,
+                mode.as_str()
+            );
+            return Approval::Deny;
+        }
+        if yes {
+            return Approval::Once;
+        }
+        if !interactive {
+            // Unreachable while the gate knows no approver is
+            // available in print mode without --yes; refuse anyway
+            // rather than hang on a prompt nobody can answer.
+            eprintln!(
+                "gate: {tool} refused in print mode; pass --yes or \
+                 --permission-mode accept-edits/full-access to allow it"
+            );
+            return Approval::Deny;
+        }
+        eprint!("gate: allow {tool} {arguments} ? [y/N/a=always] ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line).is_err() {
+            return Approval::Deny;
+        }
+        match line.trim().to_lowercase().as_str() {
+            "y" | "yes" => Approval::Once,
+            "a" | "always" => Approval::Always,
+            _ => Approval::Deny,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Turn running, event recording, print-mode contract
+// ---------------------------------------------------------------------
+
+/// Per-turn tallies gathered from protocol events, for the print-mode
+/// result object and the empty-response rule.
+#[derive(Default)]
+struct TurnStats {
+    input_tokens: u64,
+    output_tokens: u64,
+    /// Assistant text already rendered live from message chunks, so
+    /// the surface must not print the final text again.
+    streamed_text: bool,
 }
 
 struct Recorder {
@@ -50,11 +1000,28 @@ struct Recorder {
     store: SessionStore,
     telemetry: Option<TelemetrySink>,
     stream_json: bool,
+    /// Turn the current events belong to, tracked from
+    /// turn_started/turn_ended so envelopes carry it.
+    turn: Option<u64>,
+    /// This process holds the session lease; Drop releases it.
+    lease_held: bool,
+    last_heartbeat: std::time::Instant,
 }
 
 impl Recorder {
     fn record(&mut self, event: Event) {
-        let envelope = Envelope::new(&self.session, self.seq, event);
+        if let Event::TurnStarted { turn } = &event {
+            self.turn = Some(*turn);
+        }
+        let turn_ended = matches!(event, Event::TurnEnded { .. });
+        let mut envelope =
+            Envelope::new(&self.session, self.seq, event).with_origin(Origin::Live);
+        if let Some(turn) = self.turn {
+            envelope = envelope.with_turn(turn);
+        }
+        if turn_ended {
+            self.turn = None;
+        }
         self.seq += 1;
         let json = envelope.to_json();
         let _ = self.store.append_event(&self.session, envelope.seq, &json);
@@ -62,120 +1029,230 @@ impl Recorder {
             let _ = t.record(&envelope);
         }
         if self.stream_json {
-            println!("{}", json);
+            println!("{json}");
+            let _ = std::io::stdout().flush();
+        }
+        // Belt and braces next to the heartbeat task: event flow
+        // (streaming chunks included) also refreshes the lease.
+        if self.lease_held && self.last_heartbeat.elapsed().as_secs() >= 20 {
+            let _ = self
+                .store
+                .heartbeat_lease(&self.session, std::process::id());
+            self.last_heartbeat = std::time::Instant::now();
         }
     }
 }
 
-fn system_prompt(cwd: &PathBuf) -> String {
-    let mut prompt = "You are Aivora Code, a coding agent. Use tools to read and edit files. \
-        Answer in the user's language."
-        .to_string();
-    let agents_md = load_agents_md(&cwd.to_string_lossy());
-    if !agents_md.trim().is_empty() {
-        prompt.push_str("\n\nProject instructions (AGENTS.md):\n");
-        prompt.push_str(&agents_md);
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if self.lease_held {
+            let _ = self
+                .store
+                .release_lease(&self.session, std::process::id());
+        }
     }
-    prompt
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args = Args::parse();
-    let cfg = AivoraConfig::load()?;
+enum TurnRun {
+    Done(Result<AgentTurnOutcome>),
+    Cancelled,
+}
 
-    let base_url = args
-        .base_url
-        .clone()
-        .or_else(|| cfg.provider.as_ref().map(|p| p.base_url.clone()))
-        .ok_or_else(|| anyhow::anyhow!("missing --base-url / AIVORA_BASE_URL / config provider"))?;
-    let api_key = match &args.api_key {
-        Some(k) => k.clone(),
-        None => cfg.api_key()?,
-    };
-    let model = args
-        .model
-        .clone()
-        .or_else(|| cfg.provider.as_ref().map(|p| p.model.clone()))
-        .unwrap_or_else(|| "deepseek-v4-1-flash".to_string());
-
-    let cwd = std::env::current_dir()?;
-    let store = SessionStore::open(&aivora_home().join("sessions.db"))?;
-    let session = args.resume.clone().unwrap_or_else(|| {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        format!("s{}", secs)
-    });
-    store.create_session(&session, &cwd.to_string_lossy())?;
-    let seq = store.next_seq(&session)?;
-    let telemetry = TelemetrySink::open(&cwd).ok();
-
-    let mut history: Vec<Message> = Vec::new();
-    if args.resume.is_some() {
-        for line in store.load_messages(&session)? {
-            if let Ok(m) = serde_json::from_str::<Message>(&line) {
-                history.push(m);
+/// Run one turn, racing it against Ctrl+C (exit 130 when cancelled).
+/// The emit closure also tallies stats and fires `tool_result` hooks;
+/// their appendContext is queued for the next user turn because the
+/// agent API has no mid-turn context injection point yet.
+#[allow(clippy::too_many_arguments)]
+async fn run_one_turn(
+    agent: &mut Agent,
+    history: &mut Vec<Message>,
+    input: &str,
+    recorder: &mut Recorder,
+    approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
+    stats: &Rc<RefCell<TurnStats>>,
+    hooks: &[Hook],
+    session: &str,
+    cwd: &Path,
+    pending_hook_context: &Rc<RefCell<Vec<String>>>,
+    render_chunks: bool,
+) -> TurnRun {
+    *stats.borrow_mut() = TurnStats::default();
+    let stats_emit = stats.clone();
+    let pending_emit = pending_hook_context.clone();
+    let hooks_emit: Vec<Hook> = hooks.to_vec();
+    let session_emit = session.to_string();
+    let cwd_emit = cwd.to_path_buf();
+    let mut emit = move |event: Event| {
+        match &event {
+            Event::Usage { usage } => {
+                let mut s = stats_emit.borrow_mut();
+                s.input_tokens += usage.input_tokens;
+                s.output_tokens += usage.output_tokens;
             }
-        }
-    }
-    if history.is_empty() {
-        history.push(Message::system(&system_prompt(&cwd)));
-    }
-
-    let provider = OpenAiCompatibleProvider::new(&base_url, &api_key, &model);
-    let mut agent = Agent::new(provider, cfg.max_rounds);
-    let mut recorder = Recorder {
-        session: session.clone(),
-        seq,
-        store,
-        telemetry,
-        stream_json: matches!(args.output_format, OutputFormat::StreamJson),
-    };
-    let yes = args.yes;
-    let interactive = args.print.is_none();
-
-    let mut approve = move |tool: &str, arguments: &serde_json::Value| -> bool {
-        if yes {
-            return true;
-        }
-        if !interactive {
-            eprintln!("gate: {} denied (print mode without --yes)", tool);
-            return false;
-        }
-        eprint!("gate: allow {} {} ? [y/N] ", tool, arguments);
-        let _ = std::io::stderr().flush();
-        let mut line = String::new();
-        if std::io::stdin().lock().read_line(&mut line).is_err() {
-            return false;
-        }
-        matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
-    };
-
-    if let Some(prompt) = &args.print {
-        let text = {
-            let mut emit = |event: Event| recorder.record(event);
-            agent.run_turn(&mut history, prompt, &mut emit, &mut approve).await?
-        };
-        save_history(&recorder, &history);
-        match args.output_format {
-            OutputFormat::Text => println!("{}", text),
-            OutputFormat::Json | OutputFormat::StreamJson => {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "type": "result", "session": session,
-                        "stop": "end_turn", "text": text
-                    })
+            Event::MessageChunk { text, .. } => {
+                if !text.is_empty() {
+                    stats_emit.borrow_mut().streamed_text = true;
+                    if render_chunks {
+                        print!("{text}");
+                        let _ = std::io::stdout().flush();
+                    }
+                }
+            }
+            Event::ToolResult { name, ok, output, .. } if !hooks_emit.is_empty() => {
+                let hook_event = serde_json::json!({
+                    "event": "tool_result",
+                    "tool": name,
+                    "ok": ok,
+                    "output": output,
+                    "session_id": session_emit,
+                    "project_dir": cwd_emit.to_string_lossy(),
+                });
+                let outcome = run_hooks(
+                    &hooks_emit,
+                    HookEventKind::ToolResult,
+                    &hook_event,
+                    &session_emit,
+                    &cwd_emit,
                 );
+                for warning in &outcome.warnings {
+                    eprintln!("warning: {warning}");
+                }
+                for context in outcome.append_context {
+                    eprintln!("hook context: {context}");
+                    pending_emit.borrow_mut().push(context);
+                }
+                if let Some(reason) = outcome.blocked {
+                    // The tool already ran; a block here can only be
+                    // reported, not enforced.
+                    eprintln!("hook: tool_result for {name} flagged: {reason}");
+                }
+            }
+            _ => {}
+        }
+        recorder.record(event);
+    };
+
+    tokio::select! {
+        biased;
+        _ = tokio::signal::ctrl_c() => TurnRun::Cancelled,
+        result = agent.run_turn_detailed(history, input, &mut emit, &mut *approve) => {
+            TurnRun::Done(result)
+        }
+    }
+}
+
+/// Print-mode output contract:
+/// - text: final assistant text only on stdout;
+/// - json: one protocol result object;
+/// - stream-json: one envelope line per event (already printed by
+///   the recorder as they happened), result object last.
+/// Notices and errors go to stderr. Empty final text with no tool
+/// calls is a failure (exit 1); an incomplete stop (token/turn cap,
+/// refusal) exits 1 via the result object's exit code; cancelled
+/// exits 130.
+fn print_result(
+    format: OutputFormat,
+    session: &str,
+    outcome: TurnRun,
+    stats: &TurnStats,
+) -> u8 {
+    let (text, stop, error): (String, String, Option<String>) = match outcome {
+        TurnRun::Done(Ok(outcome)) => {
+            let error = if outcome.empty_final && outcome.tools_run == 0 {
+                Some("empty response from model".to_string())
+            } else {
+                None
+            };
+            (outcome.text, outcome.stop_reason, error)
+        }
+        TurnRun::Done(Err(e)) => {
+            let message = format!("{:#}", e);
+            eprintln!("error: {message}");
+            (String::new(), "error".to_string(), Some(message))
+        }
+        TurnRun::Cancelled => {
+            eprintln!("cancelled");
+            (
+                String::new(),
+                "cancelled".to_string(),
+                Some("cancelled".to_string()),
+            )
+        }
+    };
+
+    let result = PrintResult::new(
+        session,
+        StopReason::parse(&stop),
+        text.clone(),
+        ResultUsage::new(stats.input_tokens, stats.output_tokens),
+        error.clone(),
+    );
+    let exit_code = result.exit_code as u8;
+
+    match format {
+        OutputFormat::Text => {
+            if !text.is_empty() {
+                print!("{text}");
+                if !text.ends_with('\n') {
+                    println!();
+                }
+                let _ = std::io::stdout().flush();
+            }
+            match &error {
+                Some(message) if exit_code == 1 && stop != "error" => {
+                    eprintln!("error: {message}");
+                }
+                _ => {}
             }
         }
-        return Ok(());
+        OutputFormat::Json | OutputFormat::StreamJson => {
+            println!("{}", result.to_json());
+        }
     }
+    exit_code
+}
 
-    println!("aivora-code 0.3.0 — model: {} — session: {}", model, session);
-    println!("Type a task, or 'exit' to quit. Write/edit/bash ask first.");
+/// Persist the gate's session grants so a resumed session keeps
+/// its "always" answers. The blob is opaque to the runtime store.
+fn persist_grants(recorder: &Recorder, agent: &Agent) {
+    if let Ok(json) = serde_json::to_string(&agent.gate.grants()) {
+        let _ = recorder
+            .store
+            .set_permission_grants(&recorder.session, Some(&json));
+    }
+}
+
+fn save_history(recorder: &Recorder, history: &[Message]) {
+    let lines: Vec<String> = history
+        .iter()
+        .filter_map(|m| serde_json::to_string(m).ok())
+        .collect();
+    let _ = recorder.store.replace_messages(&recorder.session, &lines);
+}
+
+// ---------------------------------------------------------------------
+// REPL
+// ---------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+async fn run_repl(
+    agent: &mut Agent,
+    history: &mut Vec<Message>,
+    recorder: &mut Recorder,
+    approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
+    stats: &Rc<RefCell<TurnStats>>,
+    hooks: &[Hook],
+    skills: &[Skill],
+    session: &str,
+    cwd: &Path,
+    mode: PermissionMode,
+    pending_hook_context: &Rc<RefCell<Vec<String>>>,
+) -> Result<u8> {
+    println!(
+        "aivora-code {} — model: {} — session: {} — mode: {}",
+        VERSION, agent.provider.model, session, mode.as_str()
+    );
+    println!("Type a task, /help for commands, /quit to exit.");
     let stdin = std::io::stdin();
     loop {
         print!("> ");
@@ -191,23 +1268,115 @@ async fn main() -> Result<()> {
         if input == "exit" || input == "quit" {
             break;
         }
-        let result = {
-            let mut emit = |event: Event| recorder.record(event);
-            agent.run_turn(&mut history, input, &mut emit, &mut approve).await
-        };
-        match result {
-            Ok(out) => println!("\n{}\n", out),
-            Err(e) => eprintln!("error: {:#}", e),
+        if let Some(rest) = input.strip_prefix('/') {
+            let (command, arg) = match rest.split_once(char::is_whitespace) {
+                Some((c, a)) => (c, a.trim()),
+                None => (rest, ""),
+            };
+            match command {
+                "help" => {
+                    println!("/help            this list");
+                    println!("/model [id]      show or switch the model");
+                    println!("/sessions        recent sessions in this directory");
+                    println!("/skills          discovered skills");
+                    println!("/compact         shrink context (not built yet)");
+                    println!("/quit            exit");
+                }
+                "quit" | "exit" => break,
+                "model" => {
+                    if arg.is_empty() {
+                        println!("model: {}", agent.provider.model);
+                    } else {
+                        agent.provider.model = arg.to_string();
+                        let _ = recorder.store.set_model(session, Some(arg));
+                        println!("model: {}", agent.provider.model);
+                    }
+                }
+                "sessions" => match list_sessions(&recorder.store, Some(cwd), 20) {
+                    Ok(rows) if rows.is_empty() => println!("no sessions in this directory"),
+                    Ok(rows) => {
+                        for row in rows {
+                            let marker = if row.id == session { "*" } else { " " };
+                            println!(
+                                "{} {}  {}  {}",
+                                marker,
+                                row.id,
+                                row.updated_at,
+                                row.display_title()
+                            );
+                        }
+                    }
+                    Err(e) => eprintln!("error: {:#}", e),
+                },
+                "skills" => {
+                    if skills.is_empty() {
+                        println!("no skills discovered");
+                    }
+                    for skill in skills {
+                        println!(
+                            "- {}{}: {} ({})",
+                            skill.name,
+                            if skill.enabled() { "" } else { " (disabled)" },
+                            skill.description,
+                            skill.path.display()
+                        );
+                    }
+                }
+                "compact" => {
+                    println!("compaction is not built yet; context is sent as-is");
+                }
+                other => println!("unknown command /{other} — try /help"),
+            }
+            continue;
         }
-        save_history(&recorder, &history);
-    }
-    Ok(())
-}
 
-fn save_history(recorder: &Recorder, history: &[Message]) {
-    let lines: Vec<String> = history
-        .iter()
-        .filter_map(|m| serde_json::to_string(m).ok())
-        .collect();
-    let _ = recorder.store.replace_messages(&recorder.session, &lines);
+        // Hook appendContext queued during earlier turns rides along
+        // with the next user message.
+        let queued: Vec<String> = pending_hook_context.borrow_mut().drain(..).collect();
+        let prompt = if queued.is_empty() {
+            input.to_string()
+        } else {
+            format!("[hook context]\n{}\n\n{}", queued.join("\n"), input)
+        };
+
+        let outcome = run_one_turn(
+            agent,
+            history,
+            &prompt,
+            recorder,
+            approve,
+            stats,
+            hooks,
+            session,
+            cwd,
+            pending_hook_context,
+            true,
+        )
+        .await;
+        save_history(recorder, history);
+        persist_grants(recorder, agent);
+        match outcome {
+            TurnRun::Done(Ok(out)) => {
+                if stats.borrow().streamed_text {
+                    // Final text already rendered chunk by chunk.
+                    println!("\n");
+                } else if out.text.trim().is_empty() {
+                    eprintln!("(empty response)");
+                } else {
+                    println!("\n{}\n", out.text);
+                }
+            }
+            TurnRun::Done(Err(e)) => {
+                if stats.borrow().streamed_text {
+                    println!();
+                }
+                eprintln!("error: {:#}", e);
+            }
+            TurnRun::Cancelled => {
+                eprintln!("cancelled");
+                return Ok(130);
+            }
+        }
+    }
+    Ok(0)
 }

@@ -2,7 +2,7 @@
 
 ## What this is
 Rust coding agent, from scratch. Crate split:
-provider / protocol / agent / tools / gate / runtime / telemetry.
+provider / protocol / agent / tools / gate / runtime / telemetry / config.
 
 ## Working rules
 - Small diffs. One crate at a time. Dependency direction in BUILD-PLAN.md.
@@ -13,4 +13,3 @@ provider / protocol / agent / tools / gate / runtime / telemetry.
 - Provider is OpenAI-compatible only. Base URL/key from env or config,
   never hardcoded, never committed.
 - Never commit `.aivora/` telemetry.
-- parked/ is the old Rune/server direction: do not build or mix it in.

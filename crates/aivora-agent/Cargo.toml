@@ -1,7 +1,8 @@
 [package]
 name = "aivora-agent"
-version = "0.3.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
 aivora-provider = { path = "../aivora-provider" }
@@ -10,3 +11,7 @@ aivora-tools = { path = "../aivora-tools" }
 aivora-gate = { path = "../aivora-gate" }
 anyhow = "1"
 serde_json = "1"
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }

@@ -12,10 +12,19 @@ members = [
 ]
 resolver = "2"
 
+# Single source of truth for the release version and edition.
+# Every member crate inherits both with `version.workspace = true`
+# and `edition.workspace = true`; do not add literal versions.
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
 [package]
 name = "aivora-code"
-version = "0.3.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
 aivora-agent = { path = "crates/aivora-agent" }
@@ -24,6 +33,7 @@ aivora-protocol = { path = "crates/aivora-protocol" }
 aivora-runtime = { path = "crates/aivora-runtime" }
 aivora-telemetry = { path = "crates/aivora-telemetry" }
 aivora-config = { path = "crates/aivora-config" }
+aivora-gate = { path = "crates/aivora-gate" }
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

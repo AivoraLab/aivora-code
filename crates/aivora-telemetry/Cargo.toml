@@ -1,9 +1,15 @@
 [package]
 name = "aivora-telemetry"
-version = "0.3.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
 aivora-protocol = { path = "../aivora-protocol" }
 anyhow = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"
+
+[dev-dependencies]
+serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }

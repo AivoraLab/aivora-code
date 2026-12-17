@@ -1,69 +1,147 @@
 # Aivora Code — build plan
 
-Quyết định 17/12/2026: **kiến trúc tách crate rõ ràng, code tự viết.**
-Windows-first, single agent v1,
-provider OpenAI-compatible (DeepSeek mặc định, freellmapi cắm vào được).
+Decided 2026-12-17: a clean crate split, all code written from
+scratch. Windows-first, single agent in v1, one OpenAI-compatible
+provider path (any endpoint speaking that shape plugs in through
+config or environment).
 
-## Kiến trúc crate
+Guiding principle: the harness carries the hard parts — validation,
+permissions, context, persistence — and the model decides inside a
+narrow frame, so weak or free models still work.
 
-| Crate | Việc của nó |
+## Parity target
+
+The target is **100% feature and behavior parity** with the reference
+behavior set for a modern terminal coding agent, measured item by item
+in [`PARITY.md`](PARITY.md): every user-facing behavior is listed there
+as done, partial, or missing, with the milestone that closes it.
+Parity is about behavior, not code: the implementation is entirely our
+own, and deliberate divergences (Windows-first, TOML config, a single
+OpenAI-compatible provider, `--yes`, project-local telemetry, the
+`max_rounds` cap) are recorded in `PARITY.md` instead of being silently
+absorbed. A milestone is not done because its code exists; it is done
+when its pass criteria below are demonstrated and the matching
+`PARITY.md` rows flip.
+
+## Architecture
+
+Cargo workspace, eight library crates plus the `aivora` binary. The
+release version and edition live once in the workspace `Cargo.toml`;
+member crates inherit both.
+
+| Crate | Responsibility |
 |---|---|
-| `aivora-provider` | Gọi model, streaming (M1), parse tool call. Không biết tool/session/UI |
-| `aivora-protocol` | Event model versioned (turn/message/tool/usage), envelope có session + seq |
-| `aivora-agent` | Vòng lặp turn, context, dispatch tool qua gate. Không UI |
-| `aivora-tools` | Đúng 4 tool: read / write / edit / bash |
-| `aivora-gate` | Một cổng permission duy nhất: allow/ask/deny theo rule, ghi log quyết định |
-| `aivora-runtime` | Session bền + event log append-only trong SQLite, resume |
-| `aivora-telemetry` | `.aivora/events.sqlite` trong project, query bằng SQL |
-| `aivora-config` | `%USERPROFILE%\.aivora\config.toml` (Windows), `~/.aivora` nơi khác; AGENTS.md |
-| binary `aivora` | REPL + `--print --output-format text\|json\|stream-json`; TUI ở M4 |
+| `aivora-provider` | Model calls over OpenAI-compatible SSE streaming: text/reasoning/tool-call deltas, assembled response, usage, finish reasons. Knows nothing about tools, sessions, or UI. |
+| `aivora-protocol` | Versioned event model (turn/message/thought/tool/usage/notice/plan) in an envelope with session, sequence, turn, and origin; print-mode result object and exit codes. Unknown events round-trip verbatim. |
+| `aivora-agent` | The turn loop: history, continuation when a reply is truncated, sequential tool dispatch through the gate, protocol event emission. No UI. |
+| `aivora-tools` | The eight tools (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls`, `todo`): definitions, argument validation, execution, 50 KB / 2,000-line output budget. |
+| `aivora-gate` | The single permission gate every tool call passes: five modes, pattern and plain rules, catastrophic-command blocklist, session grants, decision records. |
+| `aivora-runtime` | Durable SQLite sessions under the agent directory: append-only event log, message history, list/prefix-resume, lease, JSONL export/import, Markdown export. |
+| `aivora-telemetry` | Project-local `.aivora/events.sqlite` sink: every protocol event, queryable projections, per-session usage summaries. |
+| `aivora-config` | TOML config and provider profiles, context files (`AGENTS.md` / `CLAUDE.md` ancestor walk, `SYSTEM.md` / `APPEND_SYSTEM.md`), skills discovery, JSON hooks. |
+| `aivora` (binary) | CLI surface only: flags, subcommands, REPL with slash commands, print-mode output contract, wiring context/skills/hooks into a turn. |
 
-Hướng phụ thuộc (một chiều, không vòng):
+Dependency direction is one-way, no cycles:
 
 ```
 aivora (bin) ──> aivora-agent ──> aivora-provider
       │               ├──────────> aivora-tools
       │               ├──────────> aivora-gate
       │               └──────────> aivora-protocol
+      ├──────────> aivora-provider
+      ├──────────> aivora-protocol
+      ├──────────> aivora-gate
       ├──────────> aivora-runtime
       ├──────────> aivora-telemetry ──> aivora-protocol
       └──────────> aivora-config
 ```
 
-Nguyên tắc: harness gánh việc khó, model chỉ quyết trong khung hẹp.
-Code validate mọi tool call, gate chặn trước khi chạy, context do
-harness dọn. Model yếu/free vẫn chạy được.
+`aivora-tools`, `aivora-gate`, `aivora-runtime`, and `aivora-config`
+depend on no sibling crate. Surfaces render protocol events; they
+never invent their own shapes, and no tool runs except through the
+gate in `aivora-agent`.
 
 ## Milestones
 
-- **M0 — chạy thật lần đầu.** Pass: `cargo check` xanh trên Windows;
-  REPL đọc và sửa được một file thật qua DeepSeek trong thư mục
-  throwaway; write/edit/bash hỏi gate trước khi chạy.
-- **M1 — streaming + gate tử tế.** Pass: token stream ra màn hình;
-  rule allow/ask/deny cấu hình được; deny thắng ask; log quyết định
-  xem lại được.
-- **M2 — protocol + resume.** Pass: tắt giữa session, `--resume`
-  nối đúng chỗ; `--print --output-format stream-json` ra envelope
-  đúng schema; event log trong SQLite khớp transcript.
-- **M3 — telemetry + skills + compaction.** Pass: query được
-  `.aivora/events.sqlite` theo session/tool; AGENTS.md + skills nạp
-  đúng; session dài không vỡ context nhờ compaction.
-- **M4 — TUI + hooks.** Pass: TUI dùng hằng ngày thay REPL; hook
-  tool_call/tool_result chạy command ngoài; đa provider qua config.
-- **M5 — Jev gate + verification.** Pass: aivora-harness Jev cắm
-  trước tool dispatch; vòng verification chạy test tự động và chỉ
-  báo xong khi có evidence. Sau M5 mới tính chief-of-staff đa agent.
+Version mapping: **M0 = 0.1.0, M1 = 0.2.0, M2 = 0.3.0**, then 0.x
+releases per milestone until **1.0.0**, which is cut only when the
+agent is stable enough for daily use and the `PARITY.md` checklist is
+closed apart from recorded divergences.
 
-## Non-goals (v1)
+- **M0 — first real run (0.1.0).** Scope in code: streaming provider
+  with reasoning and usage, versioned protocol events and the print
+  result object, agent loop with continuation on truncation, the eight
+  tools with the shared output budget, the gate (five modes, pattern
+  rules, blocklist, session grants, decision records), SQLite sessions
+  with list/continue/prefix-resume/lease/export-import, project-local
+  telemetry, TOML config with provider profiles, context files, skills
+  discovery, JSON hooks, and the CLI (REPL with slash commands,
+  `--print` in text/json/stream-json, `--permission-mode`,
+  `--resume`/`--continue`, `session list`, `config`, `version`).
+  Pass: CI is green on Windows and Linux; on a Windows machine,
+  `cargo check` passes and the REPL reads and edits a real file through
+  a live endpoint in a throwaway directory, asking the gate before
+  write/edit/bash; `--print` in all three formats and
+  `--resume`/`--continue` behave as documented.
+- **M1 — CLI completeness and auditability (0.2.0).** Close the
+  partial rows M0 leaves behind: session export/import/rename/delete
+  as CLI subcommands, decision records persisted and auditable from
+  the CLI, `tool_gate` events carrying layer/rule/reason, plan events
+  emitted by the `todo` tool, tool-call status transitions, hooks
+  observing every tool call (not only ask-tier), hook context injected
+  mid-turn, usage/cost reporting in the result object and a usage
+  command, provider retries with backoff and a stream idle timeout,
+  `read` line ranges. Pass: each item demonstrated end to end, not
+  just present as a library API.
+- **M2 — context and extensibility (0.3.0).** Compaction (manual
+  `/compact` and automatic near the configured context limit, with a
+  context-usage display), web search/fetch tools behind the gate, an
+  MCP client (stdio first) whose tools pass the same gate, native
+  skill invocation (including user-invoked skills), wider hook
+  lifecycle events and matchers, config scope merging. Pass: a long
+  session survives compaction without losing the thread; a web task
+  and an MCP-backed task complete through the gate.
+- **M3 — TUI and sandbox.** Full-screen terminal UI replacing the
+  line REPL for daily use: slash-command completion, keybindings,
+  themes, markdown and diff rendering, tool-call cards; an OS-level
+  sandbox for shell commands with filesystem and network controls;
+  background shell tasks; parallel tool execution and steering where
+  the surface needs them. Pass: daily work happens in the TUI; a
+  sandboxed command demonstrably cannot write outside its allowance.
+- **M4 — daemon, wire protocol, distribution.** A background daemon
+  owning sessions, a socket/HTTP wire API over the same protocol
+  events (including bidirectional stream-json input and remote
+  attach), background tasks with notifications, shell completions,
+  release binaries and a self-updater. Pass: a second client attaches
+  to a running session; an installed binary updates itself.
+- **M5 — orchestration and verification.** Subagent delegation,
+  parallel agents in isolated worktrees, and an automated verification
+  loop that only reports done with evidence (tests run, output shown).
+  Pass: a delegated task completes in isolation and merges back with
+  its verification evidence attached. 1.0.0 follows when this is
+  daily-use stable.
 
-- Không đa agent / swarm trong v1.
-- Không server HTTP/SSE, không Rune UI (đã park ở `parked/`, xem
-  `parked/README.md`).
-- Không provider riêng từng hãng: một đường OpenAI-compatible.
-- Không commit `.aivora/` (telemetry chứa prompt + tool output).
+## Non-goals for v1
 
-## Trạng thái thật
+- One agent per session in v1; orchestration arrives at M5, not
+  before.
+- No HTTP server surface in v1; the CLI and print mode are the
+  interfaces until the M4 daemon.
+- One provider path: OpenAI-compatible endpoints only, selected by
+  profile. No per-vendor native APIs in v1.
+- Windows is the primary target; other platforms build and run, but
+  Windows behavior wins ties.
+- Telemetry stays project-local. No remote collection, and `.aivora/`
+  (prompts and tool output) is never committed.
 
-Skeleton restructure 17/12/2026, chưa compile lần nào (máy build
-không có cargo). Lần `cargo check` đầu tiên trên Windows là verify
-thật đầu tiên; lỗi compile nếu có thì gửi log về sửa, đừng tự vá mò.
+## Honest status
+
+The M0 code described above is written but **has never been compiled**:
+the machine it was written on has no Cargo toolchain. Unit tests exist
+in the source but have likewise never run. The first real verification
+is CI (`.github/workflows/ci.yml`: format check, clippy with warnings
+denied, check, and tests on Windows and Linux) plus a local
+`cargo check` and live run on Windows. Until those are green, treat
+every behavior claim in this plan and in `PARITY.md` as "implemented
+as written, not yet demonstrated", and send compile logs back rather
+than patching blind.

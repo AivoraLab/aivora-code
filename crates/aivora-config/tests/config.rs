@@ -1,0 +1,411 @@
+//! Independent behavior tests for config loading, context files,
+//! skills discovery/frontmatter, and hooks. Global roots (the real
+//! agent dir) are also scanned by these APIs, so fixtures use unique
+//! marker content/names and assertions filter to the temp tree.
+
+use aivora_config::*;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "aivora-config-test-{}-{}-{}",
+        tag,
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+fn marker(tag: &str) -> String {
+    format!("marker-{tag}-{}", std::process::id())
+}
+
+// ------------------------------------------------------------- config file
+
+#[test]
+fn config_priority_project_file_wins() {
+    let dir = temp_dir("priority");
+    std::fs::create_dir_all(dir.join(".aivora")).unwrap();
+    std::fs::write(dir.join(".aivora/config.toml"), "max_rounds = 7\n").unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.max_rounds, 7);
+    assert_eq!(cfg.source_path.as_deref(), Some(dir.join(".aivora/config.toml").as_path()));
+
+    std::fs::write(dir.join("aivora.toml"), "max_rounds = 5\n").unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.max_rounds, 5, "aivora.toml beats .aivora/config.toml");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_defaults_and_permission_parsing() {
+    let dir = temp_dir("defaults");
+    // No project config: defaults (or the real agent-dir config, which
+    // this test cannot control — so only assert via an explicit file).
+    std::fs::write(
+        dir.join("aivora.toml"),
+        r#"
+[permissions]
+mode = "accept-edits"
+
+[permissions.rules]
+"bash(git status*)" = "allow"
+"write(~/secrets/*)" = "deny"
+"#,
+    )
+    .unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.max_rounds, 3, "documented default");
+    assert_eq!(cfg.permissions.mode.as_deref(), Some("accept-edits"));
+    assert_eq!(
+        cfg.permissions.rules.get("bash(git status*)").map(|s| s.as_str()),
+        Some("allow")
+    );
+    assert_eq!(cfg.permissions.rules.len(), 2);
+    assert!(cfg.provider.is_none());
+    assert!(cfg.profile(None).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn provider_profiles_legacy_named_and_selection() {
+    let dir = temp_dir("profiles");
+    std::fs::write(
+        dir.join("aivora.toml"),
+        r#"
+[provider]
+id = "router"
+base_url = "https://router.example/v1"
+model = "model-a"
+
+[providers.local]
+base_url = "http://localhost:1234/v1"
+api_key_env = ""
+model = "local-model"
+"#,
+    )
+    .unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    // No selector: legacy profile wins.
+    assert_eq!(cfg.profile(None).unwrap().unwrap().id, "router");
+    // Named selection; id filled from the table key.
+    let local = cfg.profile(Some("local")).unwrap().unwrap();
+    assert_eq!(local.id, "local");
+    assert_eq!(local.context_limit, 131072, "documented default");
+    // Empty api_key_env means no key needed.
+    assert_eq!(cfg.api_key_for(Some(local)).unwrap(), "");
+    // Legacy profile selectable by its id too.
+    assert_eq!(cfg.profile(Some("router")).unwrap().unwrap().model, "model-a");
+    // Unknown selector names the known profiles.
+    let err = cfg.profile(Some("nope")).unwrap_err().to_string();
+    assert!(err.contains("local") && err.contains("router"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_parse_error_is_reported_with_path() {
+    let dir = temp_dir("bad-toml");
+    std::fs::write(dir.join("aivora.toml"), "this is [not toml").unwrap();
+    let err = AivoraConfig::load_from(&dir).unwrap_err().to_string();
+    assert!(err.contains("aivora.toml"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn paths_layout() {
+    let dir = temp_dir("paths");
+    let candidates = config_candidates(&dir);
+    assert_eq!(candidates[0], dir.join("aivora.toml"));
+    assert_eq!(candidates[1], dir.join(".aivora").join("config.toml"));
+    assert_eq!(candidates[2], config_path());
+    assert_eq!(agent_dir(), aivora_home());
+    assert!(sessions_path().ends_with("sessions.db"));
+    assert_eq!(skill_dirs(&dir).len(), 4);
+    assert_eq!(hook_dirs(&dir).len(), 2);
+    assert_eq!(CONTEXT_FILE_NAMES, ["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------ context files
+
+#[test]
+fn context_ancestor_order_and_content_dedupe() {
+    let root = temp_dir("context");
+    let child = root.join("sub/deeper");
+    std::fs::create_dir_all(&child).unwrap();
+    let parent = marker("parent");
+    let kid = marker("child");
+    std::fs::write(root.join("AGENTS.md"), &parent).unwrap();
+    std::fs::write(child.join("AGENTS.md"), &kid).unwrap();
+    // Identical copy under another name must not repeat in the prompt.
+    std::fs::write(child.join("CLAUDE.md"), &kid).unwrap();
+    std::fs::write(child.join("CLAUDE.local.md"), "   \n").unwrap();
+
+    let files = load_context_files(&child);
+    let ours: Vec<&str> = files
+        .iter()
+        .filter(|f| f.path.starts_with(&root))
+        .map(|f| f.content.trim())
+        .collect();
+    assert_eq!(ours, vec![parent.as_str(), kid.as_str()], "root first, closest last, deduped");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn prompt_files_replace_and_append() {
+    let dir = temp_dir("prompt-files");
+    let replace = marker("system");
+    let append = marker("append");
+    std::fs::write(dir.join("SYSTEM.md"), &replace).unwrap();
+    std::fs::write(dir.join("APPEND_SYSTEM.md"), &append).unwrap();
+    let files = load_prompt_files(&dir);
+    assert_eq!(files.replace.unwrap().content.trim(), replace);
+    assert!(
+        files.append.iter().any(|f| f.content.trim() == append),
+        "project APPEND_SYSTEM.md is included"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------------- skills
+
+#[test]
+fn skills_discovery_frontmatter_and_prompt_listing() {
+    let dir = temp_dir("skills");
+    let name = format!("pdf-tools-{}", std::process::id());
+    let skill_dir = dir.join(".aivora/skills").join(&name);
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        format!(
+            "---\nname: {name}\ndescription: \"Work with PDFs: extract and merge\"\n---\nbody\n"
+        ),
+    )
+    .unwrap();
+    let hidden_name = format!("manual-only-{}", std::process::id());
+    let hidden_dir = dir.join(".agents/skills").join(&hidden_name);
+    std::fs::create_dir_all(&hidden_dir).unwrap();
+    std::fs::write(
+        hidden_dir.join("SKILL.md"),
+        format!(
+            "---\nname: {hidden_name}\ndescription: hidden\ndisable-model-invocation: true\n---\n"
+        ),
+    )
+    .unwrap();
+    // No frontmatter: name falls back to the directory name.
+    let bare_name = format!("bare-{}", std::process::id());
+    let bare_dir = dir.join(".aivora/skills").join(&bare_name);
+    std::fs::create_dir_all(&bare_dir).unwrap();
+    std::fs::write(bare_dir.join("SKILL.md"), "# just instructions\n").unwrap();
+
+    let skills = discover_skills(&dir);
+    let ours: Vec<&Skill> = skills.iter().filter(|s| s.path.starts_with(&dir)).collect();
+    assert_eq!(ours.len(), 3, "{ours:?}");
+    let pdf = ours.iter().find(|s| s.name == name).unwrap();
+    assert_eq!(pdf.description, "Work with PDFs: extract and merge");
+    assert!(pdf.enabled());
+    let manual = ours.iter().find(|s| s.name == hidden_name).unwrap();
+    assert!(!manual.enabled());
+    assert!(ours.iter().any(|s| s.name == bare_name));
+
+    let listing = format_skills_for_prompt(&skills);
+    assert!(listing.contains(&name), "{listing}");
+    assert!(!listing.contains(&hidden_name), "disabled skills stay out: {listing}");
+    assert_eq!(format_skills_for_prompt(&[]), "");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn skills_project_root_wins_name_clash() {
+    let dir = temp_dir("skills-clash");
+    let name = format!("clash-{}", std::process::id());
+    for (root, desc) in [(".aivora/skills", "project-aivora"), (".agents/skills", "project-agents")] {
+        let skill_dir = dir.join(root).join(&name);
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\n"),
+        )
+        .unwrap();
+    }
+    let skills = discover_skills(&dir);
+    let ours: Vec<&Skill> = skills.iter().filter(|s| s.name == name).collect();
+    assert_eq!(ours.len(), 1, "one winner per name");
+    assert_eq!(ours[0].description, "project-agents", "later root wins");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// -------------------------------------------------------------------- hooks
+
+fn write_hook(dir: &Path, file: &str, json_text: &str) {
+    let hooks = dir.join(".aivora/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(hooks.join(file), json_text).unwrap();
+}
+
+#[test]
+fn hooks_load_object_array_and_warnings() {
+    let dir = temp_dir("hooks-load");
+    write_hook(
+        &dir,
+        "guard.json",
+        r#"{"name":"no-bash","on":"tool_call","match":{"tool":"bash"},
+            "action":{"decision":"block","reason":"no shell here"}}"#,
+    );
+    write_hook(
+        &dir,
+        "multi.json",
+        r#"[{"on":"tool_result","action":{"decision":"allow"}},
+            {"name":"second","on":"tool_call","action":{"command":["echo","hi"],"timeoutMs":250}}]"#,
+    );
+    write_hook(&dir, "broken.json", "{not json");
+    write_hook(&dir, "empty-cmd.json", r#"{"on":"tool_call","action":{"command":[]}}"#);
+    write_hook(&dir, "ignored.txt", r#"{"on":"tool_call","action":{"decision":"allow"}}"#);
+
+    let load = load_hooks(&dir);
+    let ours: Vec<&Hook> = load.hooks.iter().filter(|h| h.source.starts_with(&dir)).collect();
+    assert_eq!(ours.len(), 3, "{ours:?}");
+    assert!(ours.iter().any(|h| h.name == "no-bash"));
+    assert!(ours.iter().any(|h| h.name == "second"));
+    // Unnamed hook takes the file stem.
+    assert!(ours.iter().any(|h| h.name == "multi"));
+    let warnings: Vec<&String> =
+        load.warnings.iter().filter(|w| w.contains(&dir.to_string_lossy().to_string())).collect();
+    assert_eq!(warnings.len(), 2, "broken + empty-command files warn: {:?}", load.warnings);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn decision_hooks_block_and_glob_match() {
+    let dir = temp_dir("hooks-decision");
+    write_hook(
+        &dir,
+        "guard.json",
+        r#"{"name":"no-write","on":"tool_call","match":{"tool":"write*"},
+            "action":{"decision":"block","reason":"writes are frozen"}}"#,
+    );
+    let load = load_hooks(&dir);
+    let hooks: Vec<Hook> =
+        load.hooks.into_iter().filter(|h| h.source.starts_with(&dir)).collect();
+    let event = serde_json::json!({"tool": "write_file", "arguments": {}});
+    let outcome = run_hooks(&hooks, HookEventKind::ToolCall, &event, "s1", &dir);
+    assert!(outcome.is_blocked());
+    assert_eq!(outcome.blocked.as_deref(), Some("writes are frozen"));
+    // Non-matching tool and non-matching event kind pass.
+    let event = serde_json::json!({"tool": "read", "arguments": {}});
+    assert!(!run_hooks(&hooks, HookEventKind::ToolCall, &event, "s1", &dir).is_blocked());
+    let event = serde_json::json!({"tool": "write", "arguments": {}});
+    assert!(!run_hooks(&hooks, HookEventKind::ToolResult, &event, "s1", &dir).is_blocked());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A command hook via the platform shell: `sh -c` / `cmd /C`.
+fn shell_hook(name: &str, script_unix: &str, script_windows: &str, timeout_ms: u64) -> Hook {
+    #[cfg(windows)]
+    let argv = vec!["cmd".to_string(), "/C".to_string(), script_windows.to_string()];
+    #[cfg(not(windows))]
+    let argv = vec!["sh".to_string(), "-c".to_string(), script_unix.to_string()];
+    let _ = (script_unix, script_windows);
+    Hook {
+        name: name.to_string(),
+        on: HookEventKind::ToolCall,
+        tool_glob: None,
+        action: HookAction::Command { argv, timeout_ms },
+        source: PathBuf::from("test"),
+    }
+}
+
+#[test]
+fn command_hook_exit0_json_verdict_and_append_context() {
+    let dir = temp_dir("hooks-json");
+    let hook = shell_hook(
+        "verdict",
+        "cat >/dev/null; echo '{\"decision\":\"block\",\"reason\":\"from hook\",\"appendContext\":\"extra info\"}'",
+        "echo {\"decision\":\"block\",\"reason\":\"from hook\",\"appendContext\":\"extra info\"}",
+        5_000,
+    );
+    let event = serde_json::json!({"tool": "bash", "arguments": {"command": "ls"}});
+    let outcome = run_hooks(&[hook], HookEventKind::ToolCall, &event, "s1", &dir);
+    assert_eq!(outcome.blocked.as_deref(), Some("from hook"));
+    assert_eq!(outcome.append_context, vec!["extra info".to_string()]);
+
+    // Exit 0 with no output passes.
+    let hook = shell_hook("quiet", "cat >/dev/null", "exit 0", 5_000);
+    let outcome = run_hooks(&[hook], HookEventKind::ToolCall, &event, "s1", &dir);
+    assert!(!outcome.is_blocked());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn command_hook_exit2_blocks_with_stderr_reason() {
+    let dir = temp_dir("hooks-exit2");
+    let hook = shell_hook(
+        "guard",
+        "cat >/dev/null; echo 'not on my watch' >&2; exit 2",
+        "echo not on my watch 1>&2 & exit 2",
+        5_000,
+    );
+    let event = serde_json::json!({"tool": "bash"});
+    let outcome = run_hooks(&[hook], HookEventKind::ToolCall, &event, "s1", &dir);
+    assert_eq!(outcome.blocked.as_deref(), Some("not on my watch"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn broken_hook_blocks_tool_call_but_not_tool_result() {
+    let dir = temp_dir("hooks-broken");
+    // Unexpected exit code.
+    let hook = shell_hook("broken", "exit 7", "exit 7", 5_000);
+    let event = serde_json::json!({"tool": "bash"});
+    let outcome = run_hooks(&[hook.clone()], HookEventKind::ToolCall, &event, "s1", &dir);
+    assert!(outcome.is_blocked(), "a broken guard must not wave a call through");
+    assert!(outcome.blocked.unwrap().contains("broken"));
+    // Same failure after the fact only warns.
+    let mut result_hook = hook;
+    result_hook.on = HookEventKind::ToolResult;
+    let outcome = run_hooks(&[result_hook], HookEventKind::ToolResult, &event, "s1", &dir);
+    assert!(!outcome.is_blocked());
+    assert_eq!(outcome.warnings.len(), 1);
+
+    // Spawn failure behaves the same.
+    let missing = Hook {
+        name: "missing".to_string(),
+        on: HookEventKind::ToolCall,
+        tool_glob: None,
+        action: HookAction::Command {
+            argv: vec!["aivora-no-such-program-xyz".to_string()],
+            timeout_ms: 1_000,
+        },
+        source: PathBuf::from("test"),
+    };
+    let outcome = run_hooks(&[missing], HookEventKind::ToolCall, &event, "s1", &dir);
+    assert!(outcome.is_blocked());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn command_hook_timeout_blocks_tool_call() {
+    let dir = temp_dir("hooks-timeout");
+    let hook = shell_hook("slow", "sleep 5", "ping -n 6 127.0.0.1 >nul", 150);
+    let event = serde_json::json!({"tool": "bash"});
+    let started = std::time::Instant::now();
+    let outcome = run_hooks(&[hook], HookEventKind::ToolCall, &event, "s1", &dir);
+    assert!(outcome.is_blocked());
+    assert!(outcome.blocked.unwrap().contains("timed out"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hook_glob_match_basics() {
+    assert!(glob_match("*", "bash"));
+    assert!(glob_match("write*", "write_file"));
+    assert!(glob_match("w?ite", "write"));
+    assert!(!glob_match("read", "read_file"));
+    assert!(glob_match("*it*", "write"));
+    assert_eq!(HookEventKind::ToolCall.as_str(), "tool_call");
+    assert_eq!(HookEventKind::ToolResult.as_str(), "tool_result");
+}
