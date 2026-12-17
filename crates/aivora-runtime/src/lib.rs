@@ -970,3 +970,56 @@ fn clip_lines(text: &str, max_lines: usize) -> String {
         format!("{}\n… ({} more lines)", kept.join("\n"), rest)
     }
 }
+
+// ---------------------------------------------------------------------
+// M3.5: InProcessBackend — shared by CLI surfaces today and the
+// M4 daemon tomorrow. Owns cancellation + pending interactions;
+// surfaces resolve approvals through it, never around it.
+// ---------------------------------------------------------------------
+
+pub struct InProcessBackend {
+    pub cancel: aivora_protocol::CancellationToken,
+    pending: std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                std::sync::mpsc::Sender<aivora_protocol::ApprovalOutcome>,
+            >,
+        >,
+    >,
+}
+
+impl InProcessBackend {
+    pub fn new(cancel: aivora_protocol::CancellationToken) -> Self {
+        Self {
+            cancel,
+            pending: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+    pub fn register(
+        &self,
+        id: &str,
+    ) -> std::sync::mpsc::Receiver<aivora_protocol::ApprovalOutcome> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending.lock().unwrap().insert(id.to_string(), tx);
+        rx
+    }
+}
+
+impl aivora_protocol::AgentBackend for InProcessBackend {
+    fn prompt<'a>(
+        &'a mut self,
+        _command: aivora_protocol::ClientCommand,
+        _emit: &'a mut (dyn FnMut(aivora_protocol::Event) + Send),
+    ) -> aivora_protocol::BackendFuture<'a, Result<String, String>> {
+        Box::pin(async { Err("turn execution is driven by the binary host".to_string()) })
+    }
+    fn cancel(&self, _session: &str) {
+        self.cancel.cancel();
+    }
+    fn resolve_interaction(&self, id: &str, outcome: aivora_protocol::ApprovalOutcome) {
+        if let Some(tx) = self.pending.lock().unwrap().remove(id) {
+            let _ = tx.send(outcome);
+        }
+    }
+}
