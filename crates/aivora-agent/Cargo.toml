@@ -1,0 +1,12 @@
+[package]
+name = "aivora-agent"
+version = "0.3.0"
+edition = "2021"
+
+[dependencies]
+aivora-provider = { path = "../aivora-provider" }
+aivora-protocol = { path = "../aivora-protocol" }
+aivora-tools = { path = "../aivora-tools" }
+aivora-gate = { path = "../aivora-gate" }
+anyhow = "1"
+serde_json = "1"

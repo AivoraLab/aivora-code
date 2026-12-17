@@ -1,0 +1,12 @@
+[package]
+name = "aivora-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aivora-provider = { path = "../aivora-provider" }
+aivora-tools = { path = "../aivora-tools" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }

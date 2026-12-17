@@ -1,0 +1,8 @@
+[package]
+name = "aivora-runtime"
+version = "0.3.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
