@@ -588,6 +588,19 @@ pub enum Event {
         name: String,
         decision: String,
     },
+    /// The gate needs a human answer before this tool call may run.
+    /// Surfaces render it; the answer returns as
+    /// [`ClientCommand::ApprovalResponse`].
+    InteractionRequested {
+        id: String,
+        tool: String,
+        arguments: Value,
+        options: Vec<String>,
+    },
+    InteractionResolved {
+        id: String,
+        outcome: String,
+    },
     /// A finished tool call. Wire form carries both the original
     /// `ok`/`output` and the consumer-facing `is_error` (negated
     /// `ok`) and `output_preview` (truncated `output`).
@@ -646,6 +659,8 @@ impl Event {
             Event::ThoughtChunk { .. } => "thought_chunk",
             Event::ToolCall { .. } | Event::ToolCallState { .. } => "tool_call",
             Event::ToolGate { .. } => "tool_gate",
+            Event::InteractionRequested { .. } => "interaction_requested",
+            Event::InteractionResolved { .. } => "interaction_resolved",
             Event::ToolResult { .. } => "tool_result",
             Event::Usage { .. } => "usage",
             Event::Notice { .. } => "notice",
@@ -760,6 +775,21 @@ impl Serialize for Event {
                 map.serialize_entry("id", id)?;
                 map.serialize_entry("name", name)?;
                 map.serialize_entry("decision", decision)?;
+            }
+            Event::InteractionRequested {
+                id,
+                tool,
+                arguments,
+                options,
+            } => {
+                map.serialize_entry("id", id)?;
+                map.serialize_entry("tool", tool)?;
+                map.serialize_entry("arguments", arguments)?;
+                map.serialize_entry("options", options)?;
+            }
+            Event::InteractionResolved { id, outcome } => {
+                map.serialize_entry("id", id)?;
+                map.serialize_entry("outcome", outcome)?;
             }
             Event::ToolResult {
                 id,
@@ -912,6 +942,25 @@ impl<'de> Deserialize<'de> for Event {
                 id: str_field(&map, "id"),
                 name: str_field(&map, "name"),
                 decision: str_field(&map, "decision"),
+            },
+            "interaction_requested" => Event::InteractionRequested {
+                id: str_field(&map, "id"),
+                tool: str_field(&map, "tool"),
+                arguments: map.get("arguments").cloned().unwrap_or(Value::Null),
+                options: map
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
+            "interaction_resolved" => Event::InteractionResolved {
+                id: str_field(&map, "id"),
+                outcome: str_field(&map, "outcome"),
             },
             "tool_result" => {
                 let ok = match bool_field(&map, "ok") {
@@ -1204,4 +1253,103 @@ impl PrintResult {
     pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(s)
     }
+}
+
+// ---------------------------------------------------------------------
+// M3.5 gate: client -> core contract. Every surface (REPL, TUI,
+// print, future daemon clients) speaks these commands; the core
+// answers with `Event`s. Nothing here knows about terminals.
+// ---------------------------------------------------------------------
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// Cooperative cancellation for one turn: stream, tool execution
+/// and a pending approval all observe the same token.
+#[derive(Clone, Default, Debug)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+    pub fn as_atomic(&self) -> &AtomicBool {
+        &self.cancelled
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalOutcome {
+    Once,
+    Always,
+    Deny,
+}
+
+impl ApprovalOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ApprovalOutcome::Once => "once",
+            ApprovalOutcome::Always => "always",
+            ApprovalOutcome::Deny => "deny",
+        }
+    }
+}
+
+/// Commands a client sends to the core. Serializable shapes mirror
+/// these variants on the wire (M4); in-process surfaces use them
+/// directly.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientCommand {
+    Prompt {
+        session: String,
+        content: String,
+    },
+    Cancel {
+        session: String,
+    },
+    ApprovalResponse {
+        id: String,
+        outcome: ApprovalOutcome,
+    },
+    Steer {
+        session: String,
+        content: String,
+    },
+}
+
+pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The backend every surface drives. In-process today
+/// (`InProcessBackend` in the binary), a daemon client at M4; the
+/// surface code does not change when the transport does.
+pub trait AgentBackend: Send + Sync {
+    fn prompt<'a>(
+        &'a mut self,
+        command: ClientCommand,
+        emit: &'a mut (dyn FnMut(Event) + Send),
+    ) -> BackendFuture<'a, Result<String, String>>;
+    fn cancel(&self, session: &str);
+    fn resolve_interaction(&self, id: &str, outcome: ApprovalOutcome);
+}
+
+/// Host services the core asks the surface for. Approval is async:
+/// the surface renders `InteractionRequested`, the user answers,
+/// and this future resolves — no thread is held while waiting.
+pub trait Host: Send + Sync {
+    fn interact<'a>(
+        &'a self,
+        id: &'a str,
+        tool: &'a str,
+        arguments: &'a serde_json::Value,
+    ) -> BackendFuture<'a, ApprovalOutcome>;
 }
