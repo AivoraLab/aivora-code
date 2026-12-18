@@ -1383,11 +1383,12 @@ fn forward_ui_event(tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>, event: &E
             detail: arguments.to_string(),
             ok: None,
         }),
+        // The whole output: the TUI decides how much fits on screen.
         Event::ToolResult {
             name, ok, output, ..
         } => Some(UiEvent::Tool {
             name: name.clone(),
-            detail: output.lines().next().unwrap_or("").to_string(),
+            detail: output.clone(),
             ok: Some(*ok),
         }),
         Event::Usage { usage } => Some(UiEvent::Usage {

@@ -9,7 +9,10 @@
 //! q / Esc / Ctrl+C quits.
 
 use ratatui::{
-    crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    crossterm::event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseEventKind,
+    },
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -23,6 +26,10 @@ use std::{
 };
 use tachyonfx::{fx, EffectManager};
 use tui_big_text::{BigText, PixelSize};
+
+mod transcript;
+
+use transcript::{Entry, ToolResult};
 
 const SPLASH_MS: u128 = 8000;
 const WAVE_START_MS: u128 = 2400;
@@ -55,6 +62,22 @@ const SAND_DARK: Rgb = Rgb(196, 154, 96);
 const FOAM: Rgb = Rgb(240, 253, 255);
 const CORAL: Rgb = Rgb(255, 107, 74);
 const CYAN: Rgb = Rgb(56, 214, 238);
+
+// Transcript palette: one ocean family, so the whole surface reads as one
+// scene instead of a pile of default terminal colours.
+const USER_MARK: Rgb = Rgb(103, 232, 249);
+const USER_TEXT: Rgb = Rgb(226, 244, 255);
+const ASSIST_MARK: Rgb = Rgb(125, 211, 252);
+const ASSIST_TEXT: Rgb = Rgb(240, 249, 255);
+const DIM: Rgb = Rgb(100, 116, 139);
+const NOTE: Rgb = Rgb(148, 163, 184);
+const TOOL_NAME: Rgb = Rgb(56, 214, 238);
+const TOOL_DETAIL: Rgb = Rgb(148, 163, 184);
+const OK: Rgb = Rgb(134, 239, 172);
+const ERR: Rgb = Rgb(252, 165, 165);
+const CODE_TEXT: Rgb = Rgb(165, 243, 252);
+const CODE_BG: Rgb = Rgb(8, 47, 73);
+const CODE_BAR: Rgb = Rgb(56, 189, 248);
 
 fn hash(x: i32, y: i32) -> u32 {
     let mut h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
@@ -624,6 +647,8 @@ pub enum UiEvent {
     Line(String),
     Thought(String),
     Assistant(String),
+    /// A tool call (`ok: None`, `detail` is the raw arguments object) or its
+    /// result (`ok: Some`, `detail` is the full output, summarized at draw).
     Tool {
         name: String,
         detail: String,
@@ -655,7 +680,9 @@ pub struct HeaderInfo {
 
 struct App {
     header: HeaderInfo,
-    lines: Vec<Line<'static>>,
+    /// The transcript in arrival order. Wrapping happens at draw time, so
+    /// the scroll arithmetic and the wrapping agree on the line count.
+    entries: Vec<Entry>,
     input: String,
     busy: bool,
     tokens_in: u64,
@@ -663,12 +690,16 @@ struct App {
     status: String,
     approval: Option<(String, String, Sender<ApprovalChoice>, usize)>,
     shark_error_until: Option<Instant>,
-    /// The streamed block still receiving fragments, when the last line is
-    /// one. Consecutive deltas append to it instead of opening a new line
-    /// per chunk.
+    /// The streamed entry still receiving fragments, when the last one is.
+    /// Consecutive deltas append to it instead of opening a line per chunk.
     open_block: Option<OpenBlock>,
-    /// Lines scrolled back from the live tail. Zero follows new output.
-    scroll: u16,
+    /// First transcript line on screen, and how many the last frame could
+    /// show. Only meaningful while `follow` is off.
+    top: usize,
+    viewport: usize,
+    total: usize,
+    /// Follow the tail until the reader scrolls away from it.
+    follow: bool,
 }
 
 /// Which stream a run of deltas belongs to.
@@ -678,51 +709,89 @@ enum OpenBlock {
     Thought,
 }
 
-fn thought_style() -> Style {
-    Style::default()
-        .fg(Rgb(125, 211, 252).color())
-        .add_modifier(Modifier::ITALIC)
-}
-
 impl App {
-    /// Move the viewport `delta` lines back from the tail, clamped to the
-    /// transcript.
-    fn scroll_by(&mut self, delta: i32) {
-        let max = self.lines.len().min(u16::MAX as usize) as i32;
-        self.scroll = (self.scroll as i32 + delta).clamp(0, max) as u16;
-    }
-
-    fn push(&mut self, line: Line<'static>) {
-        self.open_block = None;
-        self.lines.push(line);
-    }
-
-    /// Append streamed text to the block of that kind when it is still
-    /// open, opening one only at the start of a run. A delta is a fragment
-    /// of a message, not a new message.
-    fn push_streamed(&mut self, block: OpenBlock, text: &str) {
-        let (marker, style) = match block {
-            OpenBlock::Assistant => ("  ● ", Style::default()),
-            OpenBlock::Thought => ("  ┊ ", thought_style()),
-        };
-        let mut first = true;
-        for part in text.lines() {
-            if first {
-                if self.open_block != Some(block) {
-                    self.open_block = Some(block);
-                    self.lines
-                        .push(Line::from(vec![Span::styled(marker, style)]));
-                }
-            } else {
-                // A newline inside one delta continues the same block,
-                // indented under the marker.
-                self.lines.push(Line::from(vec![Span::raw("    ")]));
+    /// Every line of the transcript at `width`, with a blank line before a
+    /// new user turn and before a reply so the blocks stay legible.
+    fn transcript(&self, width: usize) -> Vec<Line<'static>> {
+        let mut out: Vec<Line<'static>> = Vec::new();
+        for entry in &self.entries {
+            if entry.wants_gap_before() && !out.is_empty() {
+                out.push(Line::default());
             }
-            if let Some(last) = self.lines.last_mut() {
-                last.spans.push(Span::styled(part.to_string(), style));
-            }
-            first = false;
+            out.extend(entry.lines(width));
         }
+        out
+    }
+
+    fn max_top(&self) -> usize {
+        self.total.saturating_sub(self.viewport)
+    }
+
+    /// Scroll by `delta` lines; positive is older. Leaves follow mode, and
+    /// returns to it when the tail comes back into view.
+    fn scroll_by(&mut self, delta: i32) {
+        if self.follow {
+            self.top = self.max_top();
+            self.follow = false;
+        }
+        let max = self.max_top() as i32;
+        self.top = (self.top as i32 - delta).clamp(0, max) as usize;
+        if self.top >= self.max_top() {
+            self.follow = true;
+        }
+    }
+
+    fn scroll_to_top(&mut self) {
+        self.follow = false;
+        self.top = 0;
+    }
+
+    fn scroll_to_end(&mut self) {
+        self.follow = true;
+        self.top = self.max_top();
+    }
+
+    fn push_entry(&mut self, entry: Entry) {
+        self.open_block = None;
+        self.entries.push(entry);
+    }
+
+    /// Append streamed text to the entry of that kind when it is still open,
+    /// opening one only at the start of a run. A delta is a fragment of a
+    /// message, not a new message.
+    fn push_streamed(&mut self, kind: OpenBlock, text: &str) {
+        if self.open_block == Some(kind)
+            && self
+                .entries
+                .last_mut()
+                .is_some_and(|entry| entry.append(text))
+        {
+            return;
+        }
+        let entry = match kind {
+            OpenBlock::Assistant => Entry::Assistant(text.to_string()),
+            OpenBlock::Thought => Entry::Thought(text.to_string()),
+        };
+        self.open_block = Some(kind);
+        self.entries.push(entry);
+    }
+
+    /// Attach a result to the tool call it answers, if one is still open.
+    fn finish_tool(&mut self, name: &str, text: String, ok: bool) {
+        self.open_block = None;
+        for entry in self.entries.iter_mut().rev() {
+            if let Entry::Tool {
+                name: call, result, ..
+            } = entry
+            {
+                if result.is_none() && call == name {
+                    *result = Some(ToolResult { ok, text });
+                    return;
+                }
+            }
+        }
+        // No matching call: keep the output rather than drop it on the floor.
+        self.entries.push(Entry::Note(text));
     }
     fn shark(&self) -> SharkState {
         if self.shark_error_until.is_some_and(|t| Instant::now() < t) {
@@ -748,7 +817,11 @@ pub fn run(
     cancel_tx: Sender<()>,
 ) -> io::Result<()> {
     let mut terminal = ratatui::init();
+    // Wheel events, so the transcript scrolls with the mouse as well as the
+    // keyboard. Released before the terminal is restored either way.
+    let _ = ratatui::crossterm::execute!(io::stdout(), EnableMouseCapture);
     let result = run_inner(&mut terminal, header, input_tx, event_rx, cancel_tx);
+    let _ = ratatui::crossterm::execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -769,7 +842,7 @@ fn run_inner(
     let mut last = Instant::now();
     let mut app = App {
         header,
-        lines: Vec::new(),
+        entries: Vec::new(),
         input: String::new(),
         busy: false,
         tokens_in: 0,
@@ -778,7 +851,10 @@ fn run_inner(
         approval: None,
         shark_error_until: None,
         open_block: None,
-        scroll: 0,
+        top: 0,
+        viewport: 0,
+        total: 0,
+        follow: true,
     };
 
     loop {
@@ -793,27 +869,25 @@ fn run_inner(
 
         while let Ok(ev) = event_rx.try_recv() {
             match ev {
-                UiEvent::Line(text) => app.push(Line::from(format!("  {text}"))),
+                UiEvent::Line(text) => app.push_entry(Entry::Note(text)),
                 UiEvent::Thought(text) => app.push_streamed(OpenBlock::Thought, &text),
                 UiEvent::Assistant(text) => app.push_streamed(OpenBlock::Assistant, &text),
-                UiEvent::Tool { name, detail, ok } => {
-                    let (mark, color) = match ok {
-                        Some(true) => ("✓", Rgb(74, 222, 128)),
-                        Some(false) => ("✗", Rgb(248, 113, 113)),
-                        None => ("⚙", CYAN),
-                    };
-                    if ok == Some(false) {
-                        app.shark_error_until = Some(Instant::now() + Duration::from_secs(2));
+                UiEvent::Tool { name, detail, ok } => match ok {
+                    None => {
+                        let summary = transcript::compact_args(&name, &detail);
+                        app.push_entry(Entry::Tool {
+                            name,
+                            detail: summary,
+                            result: None,
+                        });
                     }
-                    app.push(Line::from(vec![
-                        Span::styled(format!("  {mark} "), Style::default().fg(color.color())),
-                        Span::styled(
-                            format!("{name}  "),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(detail, Style::default().fg(Rgb(148, 163, 184).color())),
-                    ]));
-                }
+                    Some(ok) => {
+                        if !ok {
+                            app.shark_error_until = Some(Instant::now() + Duration::from_secs(2));
+                        }
+                        app.finish_tool(&name, detail, ok);
+                    }
+                },
                 UiEvent::Usage { input, output } => {
                     app.tokens_in += input;
                     app.tokens_out += output;
@@ -839,14 +913,24 @@ fn run_inner(
             if !intro_done {
                 draw_splash(frame, &app.header.version, ms, t);
             } else {
-                draw_app(frame, &app, t);
+                draw_app(frame, &mut app, t);
                 let area = frame.area();
                 fx.process_effects(delta.into(), frame.buffer_mut(), area);
             }
         })?;
 
         if event::poll(Duration::from_millis(16))? {
-            if let Event::Key(key) = event::read()? {
+            let ev = event::read()?;
+            if let Event::Mouse(mouse) = ev {
+                // Wheel: three lines a notch, the usual terminal step.
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => app.scroll_by(3),
+                    MouseEventKind::ScrollDown => app.scroll_by(-3),
+                    _ => {}
+                }
+                continue;
+            }
+            if let Event::Key(key) = ev {
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
@@ -860,12 +944,18 @@ fn run_inner(
                     }
                     continue;
                 }
-                // Scrollback. PageUp/PageDown walk the transcript, End
-                // returns to the live tail.
+                // Scrollback: positive is older. End returns to the tail.
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let shift = key.modifiers.contains(KeyModifiers::SHIFT);
                 match key.code {
                     KeyCode::PageUp => app.scroll_by(10),
                     KeyCode::PageDown => app.scroll_by(-10),
-                    KeyCode::End => app.scroll = 0,
+                    KeyCode::Char('u') if ctrl => app.scroll_by(10),
+                    KeyCode::Char('d') if ctrl => app.scroll_by(-10),
+                    KeyCode::Up if shift || app.input.is_empty() => app.scroll_by(1),
+                    KeyCode::Down if shift || app.input.is_empty() => app.scroll_by(-1),
+                    KeyCode::Home => app.scroll_to_top(),
+                    KeyCode::End => app.scroll_to_end(),
                     _ => {}
                 }
                 if !intro_done {
@@ -913,21 +1003,9 @@ fn run_inner(
                             return Ok(());
                         }
                         if !text.is_empty() {
-                            app.push(Line::from(vec![
-                                Span::styled(
-                                    "  ❯ ",
-                                    Style::default()
-                                        .fg(CYAN.color())
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(
-                                    text.clone(),
-                                    Style::default().add_modifier(Modifier::BOLD),
-                                ),
-                            ]));
+                            app.push_entry(Entry::User(text.clone()));
                             app.busy = true;
-                            app.open_block = None;
-                            app.scroll = 0;
+                            app.scroll_to_end();
                             cancel_sent = false;
                             app.status = "working".into();
                             if input_tx.send(text).is_err() {
@@ -947,7 +1025,7 @@ fn run_inner(
     }
 }
 
-fn draw_app(frame: &mut Frame, app: &App, t: f32) {
+fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     let area = frame.area();
     // Fully transparent: no background fill anywhere, the
     // terminal's own background shows through every surface.
@@ -1010,13 +1088,25 @@ fn draw_app(frame: &mut Frame, app: &App, t: f32) {
             row,
         );
     }
-    // Transcript: pinned to the newest line until the reader scrolls back.
-    let tail = (app.lines.len().min(u16::MAX as usize) as u16).saturating_sub(rows[1].height);
-    let scroll = tail.saturating_sub(app.scroll.min(tail));
+    // Transcript. Wrapped here, so the line count the scroll keys use is the
+    // count actually drawn; nothing is truncated at the right edge.
+    let lines = app.transcript(rows[1].width as usize);
+    app.total = lines.len();
+    app.viewport = rows[1].height as usize;
+    let max = app.max_top();
+    if app.follow {
+        app.top = max;
+    } else {
+        app.top = app.top.min(max);
+        if app.top >= max {
+            app.follow = true;
+        }
+    }
+    let offset = app.top.min(u16::MAX as usize) as u16;
     frame.render_widget(
-        Paragraph::new(app.lines.clone())
+        Paragraph::new(lines)
             .style(Style::default().bg(Color::Reset))
-            .scroll((scroll, 0)),
+            .scroll((offset, 0)),
         rows[1],
     );
 
@@ -1055,10 +1145,10 @@ fn draw_app(frame: &mut Frame, app: &App, t: f32) {
     frame.render_widget(input, rows[3]);
 
     let total = app.tokens_in + app.tokens_out;
-    let back = if app.scroll > 0 {
-        format!(" · ↑{} dòng (End để theo tiếp)", app.scroll)
-    } else {
+    let back = if app.follow {
         String::new()
+    } else {
+        " · ↑ đang cuộn · End về cuối".to_string()
     };
     let status = format!(
         "  ● {} · {} · mode {} · tokens {:.1}k{back} · PgUp/PgDn cuộn · q/Esc thoát",
@@ -1145,7 +1235,7 @@ mod stream_blocks {
     fn app() -> App {
         App {
             header: HeaderInfo::default(),
-            lines: Vec::new(),
+            entries: Vec::new(),
             input: String::new(),
             busy: false,
             tokens_in: 0,
@@ -1154,7 +1244,10 @@ mod stream_blocks {
             approval: None,
             shark_error_until: None,
             open_block: None,
-            scroll: 0,
+            top: 0,
+            viewport: 10,
+            total: 0,
+            follow: true,
         }
     }
 
@@ -1165,6 +1258,10 @@ mod stream_blocks {
             .collect()
     }
 
+    fn text(app: &App, width: usize) -> Vec<String> {
+        app.transcript(width).iter().map(flat).collect()
+    }
+
     /// A streamed reply arrives one fragment at a time; it is one message.
     #[test]
     fn streamed_deltas_stay_in_one_block() {
@@ -1172,63 +1269,173 @@ mod stream_blocks {
         for delta in ["Hel", "lo", " there"] {
             app.push_streamed(OpenBlock::Assistant, delta);
         }
-        assert_eq!(app.lines.len(), 1, "one block, not one line per delta");
-        assert_eq!(flat(&app.lines[0]), "  ● Hello there");
+        assert_eq!(app.entries.len(), 1, "one entry, not one per delta");
+        assert_eq!(text(&app, 80)[0], "  ● Hello there");
     }
 
-    /// A tool call in the middle ends the block; the next text starts one.
-    #[test]
-    fn a_tool_call_opens_a_new_block() {
-        let mut app = app();
-        app.push_streamed(OpenBlock::Assistant, "first");
-        app.push(Line::from("  ⚙ read"));
-        app.push_streamed(OpenBlock::Assistant, "second");
-        assert_eq!(app.lines.len(), 3);
-        assert_eq!(flat(&app.lines[2]), "  ● second");
-    }
-
-    /// Reasoning streams the same way: one `┊` block, and switching to the
-    /// reply opens a new block.
+    /// Reasoning streams the same way, and switching to the reply starts a
+    /// new block with a blank line between them.
     #[test]
     fn streamed_thought_stays_in_one_block() {
         let mut app = app();
         for delta in ["Let me ", "not run ", "tools"] {
             app.push_streamed(OpenBlock::Thought, delta);
         }
-        assert_eq!(app.lines.len(), 1, "one thought block");
-        assert_eq!(flat(&app.lines[0]), "  ┊ Let me not run tools");
-
         app.push_streamed(OpenBlock::Assistant, "done");
-        assert_eq!(app.lines.len(), 2);
-        assert_eq!(flat(&app.lines[1]), "  ● done");
+        let lines = text(&app, 80);
+        assert_eq!(lines[0], "  ┊ Let me not run tools");
+        assert_eq!(lines[1], "", "a reply gets a gap before it");
+        assert_eq!(lines[2], "  ● done");
     }
 
-    /// Scrollback clamps to the transcript and returns to the live tail.
+    /// A tool call in the middle ends the run of text.
     #[test]
-    fn scroll_clamps_to_the_transcript() {
+    fn a_tool_call_opens_a_new_block() {
         let mut app = app();
-        for i in 0..30 {
-            app.push(Line::from(format!("line {i}")));
-        }
-        app.scroll_by(1000);
-        assert_eq!(app.scroll, 30, "clamped to the line count");
-        app.scroll_by(-5);
-        assert_eq!(app.scroll, 25);
-        app.scroll_by(-1000);
-        assert_eq!(app.scroll, 0, "back at the live tail");
+        app.push_streamed(OpenBlock::Assistant, "first");
+        app.push_entry(Entry::Tool {
+            name: "read".into(),
+            detail: "a.txt".into(),
+            result: None,
+        });
+        app.push_streamed(OpenBlock::Assistant, "second");
+        assert_eq!(app.entries.len(), 3);
+        let lines = text(&app, 80);
+        assert!(lines.iter().any(|line| line.starts_with("  ⚙  read")));
+        assert_eq!(lines.last().unwrap(), "  ● second");
     }
 
-    /// A newline inside one delta continues the same block, indented.
+    /// Tool arguments are summarized: the command, not a JSON dump.
     #[test]
-    fn newline_inside_a_delta_keeps_the_block_open() {
+    fn tool_arguments_are_summarized() {
+        assert_eq!(
+            transcript::compact_args("bash", r#"{"command":"ls -la","timeoutMs":1000}"#),
+            "ls -la"
+        );
+        assert_eq!(transcript::compact_args("ls", r#"{"path":"."}"#), ".");
+        assert_eq!(
+            transcript::compact_args("glob", r#"{"pattern":"**/Cargo.toml"}"#),
+            "**/Cargo.toml"
+        );
+        assert_eq!(
+            transcript::compact_args("grep", r#"{"pattern":"fn main","path":"src"}"#),
+            "fn main"
+        );
+        // A multi-line command stays on one line.
+        assert_eq!(
+            transcript::compact_args("bash", r#"{"command":"echo a\n echo b"}"#),
+            "echo a echo b"
+        );
+    }
+
+    /// A tool result shows the first lines, then counts the rest.
+    #[test]
+    fn long_tool_output_is_summarized() {
+        let mut app = app();
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "seq 1 5".into(),
+            result: Some(ToolResult {
+                ok: true,
+                text: "one\ntwo\nthree\nfour\nfive".into(),
+            }),
+        });
+        let lines = text(&app, 60);
+        assert!(lines[0].starts_with("  ⚙  bash  seq 1 5"), "{lines:?}");
+        assert!(lines[1].starts_with("  ✓ one"), "{lines:?}");
+        assert!(lines[2].starts_with("    two"), "{lines:?}");
+        assert_eq!(lines[3], "    … (+3 dòng)");
+    }
+
+    /// Markdown markers are rendered, not printed.
+    #[test]
+    fn markdown_loses_its_markers() {
         let mut app = app();
         app.push_streamed(
             OpenBlock::Assistant,
-            "one
-two",
+            "**bold** and `code`\n# heading\n- item\n1. first",
         );
-        assert_eq!(app.lines.len(), 2);
-        assert_eq!(flat(&app.lines[0]), "  ● one");
-        assert_eq!(flat(&app.lines[1]), "    two");
+        let joined = text(&app, 80).join("\n");
+        assert!(joined.contains("bold and code"), "{joined}");
+        assert!(!joined.contains("**"), "{joined}");
+        assert!(!joined.contains('`'), "{joined}");
+        assert!(
+            joined.contains("heading") && !joined.contains('#'),
+            "{joined}"
+        );
+        assert!(joined.contains("• item"), "{joined}");
+        assert!(joined.contains("1. first"), "{joined}");
+    }
+
+    /// A fenced block gets a sea-blue left bar.
+    #[test]
+    fn fenced_code_keeps_a_bar() {
+        let mut app = app();
+        app.push_streamed(OpenBlock::Assistant, "```\nfn main() {}\n```");
+        let lines = text(&app, 80);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0], "  ● │ fn main() {}");
+    }
+
+    /// A tab is not one column: expanding it keeps the measured width honest.
+    #[test]
+    fn tabs_are_expanded_before_measuring() {
+        assert_eq!(transcript::wrap("a\tb", 20), vec!["a    b"]);
+        assert_eq!(transcript::wrap("a\r\nb", 20), vec!["a", "b"]);
+    }
+
+    /// Wrapping keeps words whole and breaks only over-long ones.
+    #[test]
+    fn wrap_keeps_words_and_breaks_long_ones() {
+        assert_eq!(transcript::wrap("Chào bạn nhé", 8), vec!["Chào bạn", "nhé"]);
+        assert_eq!(
+            transcript::wrap("abcdefghij", 4),
+            vec!["abcd", "efgh", "ij"]
+        );
+    }
+
+    /// Nothing in the transcript is wider than the frame.
+    #[test]
+    fn lines_fit_the_width() {
+        let mut app = app();
+        app.push_entry(Entry::User("hãy đọc file này và tóm tắt nội dung".into()));
+        app.push_streamed(
+            OpenBlock::Assistant,
+            "Đây là một câu trả lời dài để kiểm tra việc xuống dòng theo chiều rộng.",
+        );
+        for width in [20usize, 40] {
+            for line in text(&app, width) {
+                assert!(
+                    line.chars().count() <= width,
+                    "{:?} is wider than {width}",
+                    line
+                );
+            }
+        }
+    }
+
+    /// Scrolling leaves follow mode, clamps, and returns at the tail.
+    #[test]
+    fn scroll_clamps_and_follows_the_tail() {
+        let mut app = app();
+        app.viewport = 10;
+        app.total = 30;
+        assert!(app.follow);
+
+        app.scroll_by(5);
+        assert!(!app.follow, "scrolling up stops following");
+        assert_eq!(app.top, 15, "five lines back from the tail");
+
+        app.scroll_by(-100);
+        assert_eq!(app.top, 20);
+        assert!(app.follow, "back at the tail");
+
+        app.scroll_by(1000);
+        assert_eq!(app.top, 0, "clamped to the top");
+        assert!(!app.follow);
+
+        app.scroll_to_end();
+        assert!(app.follow);
+        assert_eq!(app.top, 20);
     }
 }
