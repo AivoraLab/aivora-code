@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-agent"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aivora-backend",
  "aivora-gate",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-backend"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aivora-protocol",
  "serde",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-code"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aivora-agent",
  "aivora-backend",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-config"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "dirs",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-gate"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-protocol"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-provider"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-runtime"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aivora-agent",
  "aivora-backend",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-telemetry"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aivora-protocol",
  "anyhow",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-tools"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "regex",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-tui"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "crossterm",
  "font8x8",

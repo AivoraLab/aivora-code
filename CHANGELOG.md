@@ -7,26 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-18
+
+A rebuilt terminal layout, and a provider fix for the tool-call markup that kept
+leaking into it.
+
 ### Added
 
+- The frame is four tiers: the transcript (with the banner inside it, so it
+  scrolls away and a thin scrollbar appears only when the page overflows), a
+  one-line status row above the composer, a composer that grows with what is
+  typed up to 40% of the height, and a single footer line — cwd and branch on
+  the left, model, mode and tokens on the right, session id at the edge. Keys
+  moved into `/help`, where a reader looks for them.
+- A turn renders as a tree. `▾ Đã chạy 2 lệnh, đã suy nghĩ` opens onto
+  `│ ▾ Suy nghĩ`, `│ ▾ edit …` and `│ ▾ bash ls /nope`, each hanging its output
+  under `│ │` / `│ └`, with `✗` on the first line of a failure. The group and
+  every item fold on their own — by click or `Ctrl+E`.
+- Drag a selection over the transcript and it is copied on release, through the
+  platform's clipboard helper or OSC 52 when there is none. The selection is
+  painted by the app because the app reports the mouse; `Shift+drag` still
+  selects with the terminal's own highlight.
 - Transient provider failures are retried: a transport error, or HTTP `429` /
-  `500` / `502` / `503` / `504`, is re-sent with exponential backoff and
-  jitter, honoring `Retry-After`. `400` / `401` / `403` / `404` / `422` are
-  never retried, and neither is a header timeout.
-- `referer` and `title` in a provider profile send `HTTP-Referer` and
-  `X-Title`, for proxies that ask for attribution (OpenRouter).
+  `500` / `502` / `503` / `504`, is re-sent with exponential backoff and jitter,
+  honoring `Retry-After`. `400` / `401` / `403` / `404` / `422` are never
+  retried, and neither is a header timeout.
+- `referer` and `title` in a provider profile send `HTTP-Referer` and `X-Title`,
+  for proxies that ask for attribution (OpenRouter).
 - Provider-specific fields on a tool call survive the turn: Gemini's
-  `extra_content.google.thought_signature` is kept on the call and echoed
-  back on the assistant message instead of the next request failing with
+  `extra_content.google.thought_signature` is kept on the call and echoed back
+  on the assistant message instead of the next request failing with
   `400 Function call is missing a thought_signature`.
+
+### Changed
+
+- The composer border carries no path: the cwd and branch live in the footer, so
+  the box is just a box.
+- An approval request takes the composer's slot instead of a popup over the
+  middle of the transcript.
 
 ### Fixed
 
-- Cancelling a turn drops the in-flight provider request instead of waiting
-  for the endpoint to answer, so Ctrl+C returns immediately even on a stream
-  that has gone quiet.
-- A proxy that rejects `stream_options` is asked again without it, instead of
-  the turn failing on a field the spec calls optional.
+- Tool-call markup is recovered whatever the endpoint calls it: `|DSML|` with
+  one bar, `｜｜DSML｜｜` with the bar doubled and a space, or plain XML
+  (`<tool_call><function=read><parameter=path>` with the value on its own line).
+  A block that cannot be parsed is swallowed rather than printed.
+- Cancelling a turn drops the in-flight provider request instead of waiting for
+  the endpoint to answer, so Ctrl+C returns immediately even on a stream that
+  has gone quiet.
+- A proxy that rejects `stream_options` is asked again without it, instead of the
+  turn failing on a field the spec calls optional.
+- Runs of blank lines collapse to one, so a turn no longer opens holes between
+  its parts, and the mouse asks for SGR reports on Windows, where crossterm's
+  capture only sets the console mode.
 
 ## [0.2.2] - 2026-12-18
 
@@ -190,7 +223,8 @@ First release.
 - Windows-first build; CI runs format, clippy, check, and tests on
   Windows and Ubuntu for every push.
 
-[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/AivoraLab/aivora-code/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/AivoraLab/aivora-code/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/AivoraLab/aivora-code/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/AivoraLab/aivora-code/compare/v0.1.0...v0.2.0
