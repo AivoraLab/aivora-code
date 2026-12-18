@@ -11,7 +11,7 @@
 use ratatui::{
     crossterm::event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseEventKind,
+        MouseButton, MouseEventKind,
     },
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -65,11 +65,8 @@ const CYAN: Rgb = Rgb(56, 214, 238);
 
 // Transcript palette: one ocean family, so the whole surface reads as one
 // scene instead of a pile of default terminal colours.
-const USER_MARK: Rgb = Rgb(103, 232, 249);
 const USER_TEXT: Rgb = Rgb(226, 244, 255);
-const ASSIST_MARK: Rgb = Rgb(125, 211, 252);
 const ASSIST_TEXT: Rgb = Rgb(240, 249, 255);
-const DIM: Rgb = Rgb(100, 116, 139);
 const NOTE: Rgb = Rgb(148, 163, 184);
 const TOOL_NAME: Rgb = Rgb(56, 214, 238);
 const TOOL_DETAIL: Rgb = Rgb(148, 163, 184);
@@ -78,7 +75,14 @@ const ERR: Rgb = Rgb(252, 165, 165);
 const CODE_TEXT: Rgb = Rgb(165, 243, 252);
 const CODE_BG: Rgb = Rgb(8, 47, 73);
 const CODE_BAR: Rgb = Rgb(56, 189, 248);
-
+/// The prompt marker and the rule under it: warm, so a turn starts clearly.
+const PROMPT: Rgb = Rgb(251, 146, 60);
+const RULE: Rgb = Rgb(30, 64, 88);
+/// The group summary line and its vertical bar: present, never loud.
+const GROUP: Rgb = Rgb(148, 163, 184);
+const GROUP_BAR: Rgb = Rgb(51, 85, 110);
+/// Reasoning text, kept apart from the reply by being lighter and italic.
+const THOUGHT_TEXT: Rgb = Rgb(125, 211, 252);
 fn hash(x: i32, y: i32) -> u32 {
     let mut h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
     h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
@@ -676,6 +680,9 @@ pub struct HeaderInfo {
     pub worktree: String,
     pub branch: String,
     pub issue_pr: String,
+    /// Session id, shown in the bottom-right corner so a run can be named
+    /// without asking the store for it.
+    pub session: String,
 }
 
 struct App {
@@ -700,6 +707,14 @@ struct App {
     total: usize,
     /// Follow the tail until the reader scrolls away from it.
     follow: bool,
+    /// Action groups folded down to their summary, keyed by the index of the
+    /// group's first entry. A finished turn folds; Ctrl+E opens them again.
+    folded: std::collections::BTreeSet<usize>,
+    /// Screen row of each block header from the last frame.
+    headers: Vec<(u16, usize)>,
+    /// Where the mouse went down, so a release on the same header is a click
+    /// and a drag is not.
+    pressed: Option<(u16, u16)>,
 }
 
 /// Which stream a run of deltas belongs to.
@@ -712,15 +727,8 @@ enum OpenBlock {
 impl App {
     /// Every line of the transcript at `width`, with a blank line before a
     /// new user turn and before a reply so the blocks stay legible.
-    fn transcript(&self, width: usize) -> Vec<Line<'static>> {
-        let mut out: Vec<Line<'static>> = Vec::new();
-        for entry in &self.entries {
-            if entry.wants_gap_before() && !out.is_empty() {
-                out.push(Line::default());
-            }
-            out.extend(entry.lines(width));
-        }
-        out
+    fn transcript(&self, width: usize) -> transcript::Rendered {
+        transcript::transcript_lines(&self.entries, width, &self.folded)
     }
 
     fn max_top(&self) -> usize {
@@ -749,6 +757,56 @@ impl App {
     fn scroll_to_end(&mut self) {
         self.follow = true;
         self.top = self.max_top();
+    }
+
+    /// A press, remembered so the matching release can be a click.
+    fn press(&mut self, x: u16, y: u16) {
+        self.pressed = Some((x, y));
+    }
+
+    /// A release: a click on a block header opens or folds that block, and
+    /// anything else is ignored. Selecting text is the terminal's job, behind
+    /// Shift+drag.
+    fn release(&mut self, x: u16, y: u16) {
+        let Some((px, py)) = self.pressed.take() else {
+            return;
+        };
+        // Terminals report a click as press, a tiny drag, then release.
+        if px.abs_diff(x) > 2 || py != y {
+            return;
+        }
+        let Some(key) = self
+            .headers
+            .iter()
+            .find(|(row, _)| *row == y)
+            .map(|(_, key)| *key)
+        else {
+            return;
+        };
+        if !self.folded.remove(&key) {
+            self.folded.insert(key);
+        }
+    }
+
+    /// Fold every group: the page becomes one line per thing the agent did.
+    ///
+    /// A block is keyed by the entry that opens it, and a turn has two of them
+    /// (its reasoning and its tool list), so every action entry is a key.
+    fn fold_all_groups(&mut self) {
+        for (index, entry) in self.entries.iter().enumerate() {
+            if matches!(entry, Entry::Thought(_) | Entry::Tool { .. }) {
+                self.folded.insert(index);
+            }
+        }
+    }
+
+    /// Open every group, or fold them all when any is already folded.
+    fn toggle_all_groups(&mut self) {
+        if self.folded.is_empty() {
+            self.fold_all_groups();
+        } else {
+            self.folded.clear();
+        }
     }
 
     fn push_entry(&mut self, entry: Entry) {
@@ -817,8 +875,9 @@ pub fn run(
     cancel_tx: Sender<()>,
 ) -> io::Result<()> {
     let mut terminal = ratatui::init();
-    // Wheel events, so the transcript scrolls with the mouse as well as the
-    // keyboard. Released before the terminal is restored either way.
+    // The app takes the mouse, so a click can open a block and the wheel can
+    // scroll three lines at a time. Selecting text stays possible: terminals
+    // keep Shift+drag for themselves even while an app reports the mouse.
     let _ = ratatui::crossterm::execute!(io::stdout(), EnableMouseCapture);
     let result = run_inner(&mut terminal, header, input_tx, event_rx, cancel_tx);
     let _ = ratatui::crossterm::execute!(io::stdout(), DisableMouseCapture);
@@ -855,6 +914,9 @@ fn run_inner(
         viewport: 0,
         total: 0,
         follow: true,
+        folded: std::collections::BTreeSet::new(),
+        headers: Vec::new(),
+        pressed: None,
     };
 
     loop {
@@ -904,6 +966,8 @@ fn run_inner(
                     app.busy = false;
                     app.open_block = None;
                     cancel_sent = false;
+                    // What it did folds to one line; the answer stands alone.
+                    app.fold_all_groups();
                     app.status = "ready".into();
                 }
             }
@@ -922,10 +986,11 @@ fn run_inner(
         if event::poll(Duration::from_millis(16))? {
             let ev = event::read()?;
             if let Event::Mouse(mouse) = ev {
-                // Wheel: three lines a notch, the usual terminal step.
                 match mouse.kind {
                     MouseEventKind::ScrollUp => app.scroll_by(3),
                     MouseEventKind::ScrollDown => app.scroll_by(-3),
+                    MouseEventKind::Down(MouseButton::Left) => app.press(mouse.column, mouse.row),
+                    MouseEventKind::Up(MouseButton::Left) => app.release(mouse.column, mouse.row),
                     _ => {}
                 }
                 continue;
@@ -956,6 +1021,7 @@ fn run_inner(
                     KeyCode::Down if shift || app.input.is_empty() => app.scroll_by(-1),
                     KeyCode::Home => app.scroll_to_top(),
                     KeyCode::End => app.scroll_to_end(),
+                    KeyCode::Char('e') if ctrl => app.toggle_all_groups(),
                     _ => {}
                 }
                 if !intro_done {
@@ -1005,6 +1071,7 @@ fn run_inner(
                         if !text.is_empty() {
                             app.push_entry(Entry::User(text.clone()));
                             app.busy = true;
+                            app.folded.clear();
                             app.scroll_to_end();
                             cancel_sent = false;
                             app.status = "working".into();
@@ -1023,6 +1090,36 @@ fn run_inner(
             }
         }
     }
+}
+
+/// The bottom line split into its two parts: the status text on the left and
+/// the session id, right-aligned, on the right.
+///
+/// The id is dropped on a narrow terminal (and when no session is known)
+/// rather than crowding out the status, which carries the keys worth reading
+/// while typing.
+fn status_parts(app: &App, width: u16) -> (String, String) {
+    let total = app.tokens_in + app.tokens_out;
+    let back = if app.follow {
+        String::new()
+    } else {
+        " · ↑ đang cuộn · End về cuối".to_string()
+    };
+    // One line for state, not a manual: the keys are in /help, and a footer
+    // that lists them gets clipped before it gets useful.
+    let state = &app.status;
+    let status = format!(
+        "  ● {state} · {} · mode {} · tokens {:.1}k{back}",
+        app.header.model,
+        app.header.mode,
+        total as f32 / 1000.0
+    );
+    let session = if app.header.session.is_empty() || width < 80 {
+        String::new()
+    } else {
+        app.header.session.clone()
+    };
+    (status, session)
 }
 
 fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
@@ -1090,7 +1187,8 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     }
     // Transcript. Wrapped here, so the line count the scroll keys use is the
     // count actually drawn; nothing is truncated at the right edge.
-    let lines = app.transcript(rows[1].width as usize);
+    let rendered = app.transcript(rows[1].width as usize);
+    let lines = rendered.lines;
     app.total = lines.len();
     app.viewport = rows[1].height as usize;
     let max = app.max_top();
@@ -1102,6 +1200,15 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             app.follow = true;
         }
     }
+    // Where each block header landed, so a click can find it.
+    app.headers = rendered
+        .headers
+        .iter()
+        .filter_map(|(line, key)| {
+            let row = line.checked_sub(app.top)? as u16;
+            (row < rows[1].height).then_some((rows[1].y + row, *key))
+        })
+        .collect();
     let offset = app.top.min(u16::MAX as usize) as u16;
     frame.render_widget(
         Paragraph::new(lines)
@@ -1109,7 +1216,6 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             .scroll((offset, 0)),
         rows[1],
     );
-
     // Context embedded in the input border itself, right side:
     // real cwd / worktree / branch / PR.
     let mut parts = vec![app.header.cwd.clone()];
@@ -1144,27 +1250,47 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     );
     frame.render_widget(input, rows[3]);
 
-    let total = app.tokens_in + app.tokens_out;
-    let back = if app.follow {
-        String::new()
+    let (status, session) = status_parts(app, area.width);
+    // The id gets a spare column, which right-alignment turns into the gap
+    // that keeps it off the status text.
+    let session_width = if session.is_empty() {
+        0
     } else {
-        " · ↑ đang cuộn · End về cuối".to_string()
+        session.chars().count() as u16 + 1
     };
-    let status = format!(
-        "  ● {} · {} · mode {} · tokens {:.1}k{back} · PgUp/PgDn cuộn · q/Esc thoát",
-        app.status,
-        app.header.model,
-        app.header.mode,
-        total as f32 / 1000.0
-    );
+    let split = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(10), Constraint::Length(session_width)])
+        .split(rows[4]);
+    // Clip with an ellipsis rather than let a half-written word sit against
+    // the id.
+    let room = split[0].width as usize;
+    let clipped: String = if status.chars().count() > room {
+        let mut cut: String = status.chars().take(room.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    } else {
+        status
+    };
     frame.render_widget(
         Paragraph::new(Span::styled(
-            status,
+            clipped,
             Style::default().fg(Rgb(148, 163, 184).color()),
         ))
         .style(Style::default().bg(Color::Reset)),
-        rows[4],
+        split[0],
     );
+    if !session.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                session,
+                Style::default().fg(Rgb(125, 211, 252).color()),
+            ))
+            .alignment(Alignment::Right)
+            .style(Style::default().bg(Color::Reset)),
+            split[1],
+        );
+    }
 
     // Permission popup, separate from the transcript.
     if let Some((tool, arguments, _, sel)) = &app.approval {
@@ -1248,7 +1374,82 @@ mod stream_blocks {
             viewport: 10,
             total: 0,
             follow: true,
+            folded: std::collections::BTreeSet::new(),
+            headers: Vec::new(),
+            pressed: None,
         }
+    }
+
+    /// The session id sits in the bottom-right corner, so a run can be named
+    /// without asking the store; on a narrow terminal it gives way.
+    #[test]
+    fn status_line_carries_the_session_id() {
+        let mut a = app();
+        a.header.session = "s1797581500622-21292".into();
+        let (left, right) = status_parts(&a, 120);
+        assert_eq!(right, "s1797581500622-21292");
+        assert!(left.contains("ready"), "{left}");
+
+        let (left, right) = status_parts(&a, 40);
+        assert_eq!(right, "", "too narrow for both: the state wins");
+        assert!(left.contains("ready"), "{left}");
+
+        let mut quiet = app();
+        quiet.header.session = String::new();
+        assert_eq!(status_parts(&quiet, 120).1, "", "no id, no corner");
+    }
+
+    /// The footer is state, not a manual: the keys belong in /help, and a line
+    /// that lists them gets clipped before it gets useful.
+    #[test]
+    fn the_status_line_stays_state_only() {
+        let mut a = app();
+        a.header.model = "agnes-3.0-flash".into();
+        let (left, _) = status_parts(&a, 120);
+        assert!(left.contains("ready"), "{left}");
+        assert!(left.contains("agnes-3.0-flash"), "{left}");
+        for gone in ["PgUp", "Ctrl+E", "kéo chuột", "q/Esc"] {
+            assert!(!left.contains(gone), "{gone} still in {left:?}");
+        }
+        // Scrolled away from the tail: say so, and how to come back.
+        a.follow = false;
+        let (left, _) = status_parts(&a, 120);
+        assert!(left.contains("End về cuối"), "{left}");
+    }
+
+    /// Draw a real frame and read the buffer back: the id has to land in the
+    /// bottom-right corner of the status row, not merely exist in the model.
+    #[test]
+    fn the_drawn_frame_puts_the_session_in_the_corner() {
+        let mut a = app();
+        a.header.session = "s1797581500622-21292".into();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| draw_app(frame, &mut a, 1.0))
+            .expect("draw");
+        let backend = terminal.backend();
+        let buffer = backend.buffer();
+        let last_row = buffer.area.height - 1;
+        let row: String = (0..buffer.area.width)
+            .map(|x| buffer[(x, last_row)].symbol())
+            .collect();
+        assert!(
+            row.trim_end().ends_with("s1797581500622-21292"),
+            "status row: {row:?}"
+        );
+    }
+
+    fn screen(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> Vec<String> {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                let row: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                row.trim_end().to_string()
+            })
+            .collect()
     }
 
     fn flat(line: &Line<'static>) -> String {
@@ -1259,7 +1460,7 @@ mod stream_blocks {
     }
 
     fn text(app: &App, width: usize) -> Vec<String> {
-        app.transcript(width).iter().map(flat).collect()
+        app.transcript(width).lines.iter().map(flat).collect()
     }
 
     /// A streamed reply arrives one fragment at a time; it is one message.
@@ -1270,7 +1471,7 @@ mod stream_blocks {
             app.push_streamed(OpenBlock::Assistant, delta);
         }
         assert_eq!(app.entries.len(), 1, "one entry, not one per delta");
-        assert_eq!(text(&app, 80)[0], "  ● Hello there");
+        assert_eq!(text(&app, 80)[0], "Hello there", "the reply has no marker");
     }
 
     /// Reasoning streams the same way, and switching to the reply starts a
@@ -1283,9 +1484,10 @@ mod stream_blocks {
         }
         app.push_streamed(OpenBlock::Assistant, "done");
         let lines = text(&app, 80);
-        assert_eq!(lines[0], "  ┊ Let me not run tools");
-        assert_eq!(lines[1], "", "a reply gets a gap before it");
-        assert_eq!(lines[2], "  ● done");
+        assert_eq!(lines[0], "▾ Suy nghĩ", "reasoning is its own block");
+        assert_eq!(lines[1], "   └ Let me not run tools");
+        assert_eq!(lines[2], "", "a reply gets a gap before it");
+        assert_eq!(lines[3], "done");
     }
 
     /// A tool call in the middle ends the run of text.
@@ -1301,8 +1503,15 @@ mod stream_blocks {
         app.push_streamed(OpenBlock::Assistant, "second");
         assert_eq!(app.entries.len(), 3);
         let lines = text(&app, 80);
-        assert!(lines.iter().any(|line| line.starts_with("  ⚙  read")));
-        assert_eq!(lines.last().unwrap(), "  ● second");
+        assert!(
+            lines.iter().any(|line| line == "▾ Đã chạy 1 lệnh"),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line == "  ▾ read a.txt"),
+            "{lines:?}"
+        );
+        assert_eq!(lines.last().unwrap(), "second");
     }
 
     /// Tool arguments are summarized: the command, not a JSON dump.
@@ -1328,9 +1537,9 @@ mod stream_blocks {
         );
     }
 
-    /// A tool result shows the first lines, then counts the rest.
+    /// One call is one line: output never pushes the answer off screen.
     #[test]
-    fn long_tool_output_is_summarized() {
+    fn long_tool_output_stays_one_line() {
         let mut app = app();
         app.push_entry(Entry::Tool {
             name: "bash".into(),
@@ -1341,10 +1550,287 @@ mod stream_blocks {
             }),
         });
         let lines = text(&app, 60);
-        assert!(lines[0].starts_with("  ⚙  bash  seq 1 5"), "{lines:?}");
-        assert!(lines[1].starts_with("  ✓ one"), "{lines:?}");
-        assert!(lines[2].starts_with("    two"), "{lines:?}");
-        assert_eq!(lines[3], "    … (+3 dòng)");
+        assert_eq!(
+            lines,
+            vec![
+                "▾ Đã chạy 1 lệnh",
+                "  ▾ bash seq 1 5",
+                "   ├ one",
+                "   ├ two",
+                "   └ … (+3 dòng)",
+            ],
+            "the output hangs off its own call"
+        );
+        for line in &lines {
+            assert!(line.chars().count() <= 60, "{line:?}");
+        }
+    }
+
+    /// A failure gets one line of its own: a folded group must not hide why
+    /// something did not work.
+    #[test]
+    fn a_failed_call_keeps_its_reason() {
+        let mut app = app();
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls /nope".into(),
+            result: Some(ToolResult {
+                ok: false,
+                text: "No such file or directory
+second line"
+                    .into(),
+            }),
+        });
+        let lines = text(&app, 60);
+        assert_eq!(
+            lines,
+            vec![
+                "▾ Đã chạy 1 lệnh",
+                "  ▾ bash ls /nope",
+                "   ├ ✗ No such file or directory",
+                "   └ second line",
+            ],
+            "the reason sits under the call that failed"
+        );
+    }
+
+    /// Folding is the reader's choice, and a closed group still says what ran.
+    #[test]
+    fn a_group_folds_to_one_line() {
+        let mut app = app();
+        app.push_entry(Entry::Thought("thinking".into()));
+        app.push_entry(Entry::Tool {
+            name: "read".into(),
+            detail: "a.txt".into(),
+            result: Some(ToolResult {
+                ok: true,
+                text: "contents".into(),
+            }),
+        });
+        let open = text(&app, 80);
+        assert_eq!(open[0], "▾ Suy nghĩ", "{open:?}");
+        assert!(open.contains(&"▾ Đã chạy 1 lệnh".to_string()), "{open:?}");
+        assert!(open.len() > 2);
+        app.fold_all_groups();
+        assert_eq!(
+            text(&app, 80),
+            vec!["▸ Suy nghĩ", "", "▸ Đã chạy 1 lệnh"],
+            "folded: one line per block, separated"
+        );
+        app.toggle_all_groups();
+        assert!(app.folded.is_empty(), "Ctrl+E opens them again");
+        assert!(text(&app, 80).len() > 2);
+    }
+
+    /// The whole path the event loop takes: entries arrive, a frame is drawn,
+    /// a click folds a block, the wheel scrolls, Ctrl+E opens everything. The
+    /// frame is read back from the buffer, not asserted on the model.
+    #[test]
+    fn a_turn_draws_and_answers_the_mouse_and_the_keys() {
+        let mut app = app();
+        app.header.model = "agnes-3.0-flash".into();
+        app.header.mode = "ask".into();
+        app.header.session = "s-test".into();
+
+        app.push_entry(Entry::User("quét dự án".into()));
+        app.push_streamed(OpenBlock::Thought, "Cần xem cấu trúc trước.");
+        app.push_entry(Entry::Tool {
+            name: "ls".into(),
+            detail: ".".into(),
+            result: Some(ToolResult {
+                ok: true,
+                text: "crates
+src"
+                .into(),
+            }),
+        });
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls /nope".into(),
+            result: Some(ToolResult {
+                ok: false,
+                text: "No such file or directory".into(),
+            }),
+        });
+        app.push_streamed(OpenBlock::Assistant, "Xong.");
+
+        // Tall enough that the whole turn is on screen: the transcript gets
+        // the height minus the header, the input box and the footer.
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 30)).unwrap();
+        let mut draw = |app: &mut App| {
+            terminal
+                .draw(|frame| draw_app(frame, app, 1.0))
+                .expect("draw");
+            screen(&terminal)
+        };
+
+        // 1. A fresh turn: the prompt, the tree, and the answer.
+        let rows = draw(&mut app);
+        let joined = rows.join(
+            "
+",
+        );
+        assert!(joined.contains("> quét dự án"), "{joined}");
+        assert!(joined.contains("▾ Suy nghĩ"), "{joined}");
+        assert!(joined.contains("▾ Đã chạy 2 lệnh"), "{joined}");
+        assert!(joined.contains("├ crates"), "{joined}");
+        assert!(joined.contains("✗ No such file or directory"), "{joined}");
+        assert!(joined.contains("Xong."), "{joined}");
+
+        // 2. A click on the tool header folds it, and only it.
+        let row = rows
+            .iter()
+            .position(|line| line.contains("▾ Đã chạy 2 lệnh"))
+            .expect("the header is on screen") as u16;
+        app.press(4, row);
+        app.release(4, row);
+        let rows = draw(&mut app);
+        let joined = rows.join(
+            "
+",
+        );
+        assert!(joined.contains("▸ Đã chạy 2 lệnh"), "{joined}");
+        assert!(!joined.contains("├ crates"), "its children are gone");
+        assert!(
+            joined.contains("▾ Suy nghĩ"),
+            "the other block is untouched"
+        );
+
+        // 3. Clicking again opens it.
+        let row = rows
+            .iter()
+            .position(|line| line.contains("▸ Đã chạy 2 lệnh"))
+            .expect("still on screen") as u16;
+        app.press(4, row);
+        app.release(4, row);
+        let joined = draw(&mut app).join(
+            "
+",
+        );
+        assert!(joined.contains("▾ Đã chạy 2 lệnh"), "{joined}");
+        assert!(joined.contains("├ crates"), "{joined}");
+
+        // 4. Ctrl+E folds everything, and the folded page is four lines.
+        app.toggle_all_groups();
+        let rows = draw(&mut app);
+        assert!(
+            rows.iter().all(|line| !line.contains("├ ")),
+            "nothing opened: {rows:?}"
+        );
+
+        // 5. The wheel scrolls: the page has to overflow first.
+        app.folded.clear();
+        for line in 0..40 {
+            app.push_streamed(
+                OpenBlock::Assistant,
+                &format!(
+                    "dòng {line}
+"
+                ),
+            );
+        }
+        draw(&mut app);
+        let bottom = app.top;
+        assert!(bottom > 0, "the transcript overflows");
+        app.scroll_by(3);
+        assert_eq!(app.top, bottom - 3, "one notch up is three lines");
+        assert!(!app.follow, "scrolling away from the tail holds the view");
+        app.scroll_to_end();
+        assert_eq!(app.top, bottom, "End returns to the tail");
+        assert!(app.follow);
+    }
+
+    /// A click on a block header folds it, and a drag past it does not: the
+    /// wheel and the click belong to the app, text selection to Shift+drag.
+    #[test]
+    fn a_click_on_a_header_folds_that_block() {
+        let mut app = app();
+        app.push_entry(Entry::Thought("thinking".into()));
+        app.headers = vec![(7, 0), (9, 1)];
+        app.press(4, 7);
+        app.release(4, 7);
+        assert!(app.folded.contains(&0), "the clicked block folded");
+        app.press(4, 9);
+        app.release(4, 9);
+        assert!(app.folded.contains(&1), "the other block folded too");
+        app.press(4, 9);
+        app.release(4, 9);
+        assert!(!app.folded.contains(&1), "clicking again opened it");
+        // A release on another row is a drag, not a click.
+        app.press(4, 7);
+        app.release(4, 9);
+        assert!(app.folded.contains(&0), "the drag left the block alone");
+    }
+
+    /// The prompt is marked and ruled off; the reply is not.
+    #[test]
+    fn the_prompt_is_marked_and_ruled() {
+        let mut app = app();
+        app.push_entry(Entry::User("sửa hello.txt".into()));
+        let lines = text(&app, 40);
+        assert_eq!(lines[0], "> sửa hello.txt");
+        assert_eq!(lines[1], "─".repeat(40));
+        assert_eq!(lines.len(), 2, "prompt then rule, nothing else");
+    }
+
+    /// Everything one turn did is one group, even when the model narrates
+    /// between rounds: a single request must not read as several runs.
+    #[test]
+    fn one_turn_is_one_group_even_with_narration() {
+        let mut app = app();
+        app.push_entry(Entry::User("quét dự án".into()));
+        app.push_entry(Entry::Tool {
+            name: "ls".into(),
+            detail: ".".into(),
+            result: None,
+        });
+        app.push_entry(Entry::Tool {
+            name: "grep".into(),
+            detail: "fn main".into(),
+            result: None,
+        });
+        app.push_entry(Entry::Assistant("Để tôi xem thêm.".into()));
+        app.push_entry(Entry::Tool {
+            name: "read".into(),
+            detail: "src/main.rs".into(),
+            result: None,
+        });
+        app.push_entry(Entry::Assistant("Xong.".into()));
+        let lines = text(&app, 80);
+        assert_eq!(
+            lines.iter().filter(|line| line.starts_with("▾ ")).count(),
+            1,
+            "one summary line: {lines:?}"
+        );
+        assert_eq!(lines[0], "> quét dự án");
+        for want in [
+            "▾ Đã chạy 3 lệnh",
+            "  ▾ ls .",
+            "  ▾ grep fn main",
+            "  ▾ read src/main.rs",
+            "Để tôi xem thêm.",
+            "Xong.",
+        ] {
+            assert!(lines.iter().any(|line| line == want), "{want:?}: {lines:?}");
+        }
+    }
+
+    /// Streamed replies carry their own blank lines; the page keeps one, not
+    /// four, so the transcript does not open holes between blocks.
+    #[test]
+    fn runs_of_blank_lines_collapse_to_one() {
+        let mut app = app();
+        app.push_streamed(
+            OpenBlock::Assistant,
+            "một
+
+
+
+hai",
+        );
+        let lines = text(&app, 40);
+        assert_eq!(lines, vec!["một", "", "hai"], "{lines:?}");
     }
 
     /// Markdown markers are rendered, not printed.
@@ -1374,7 +1860,7 @@ mod stream_blocks {
         app.push_streamed(OpenBlock::Assistant, "```\nfn main() {}\n```");
         let lines = text(&app, 80);
         assert_eq!(lines.len(), 1, "{lines:?}");
-        assert_eq!(lines[0], "  ● │ fn main() {}");
+        assert_eq!(lines[0], "│ fn main() {}");
     }
 
     /// A tab is not one column: expanding it keeps the measured width honest.

@@ -4,13 +4,18 @@
 //! at draw time, and the scroll arithmetic has to agree with the wrapping, so
 //! both happen here in one pass. Nothing in this module knows about events,
 //! channels or the agent — it turns blocks into lines.
+//!
+//! The page reads in three registers, so a turn is legible at a glance:
+//! a prompt in warm orange under a faint rule, everything the agent *did*
+//! folded into one grey group with a bar down its children, and the reply in
+//! plain light text with no marker at all.
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::{
-    ASSIST_MARK, ASSIST_TEXT, CODE_BAR, CODE_BG, CODE_TEXT, DIM, ERR, NOTE, OK, TOOL_DETAIL,
-    TOOL_NAME, USER_MARK, USER_TEXT,
+    ASSIST_TEXT, CODE_BAR, CODE_BG, CODE_TEXT, ERR, GROUP, GROUP_BAR, NOTE, OK, PROMPT, RULE,
+    THOUGHT_TEXT, TOOL_DETAIL, TOOL_NAME, USER_TEXT,
 };
 
 /// One entry in the transcript: a user prompt, a reply, reasoning, a tool
@@ -56,16 +61,20 @@ impl Entry {
         let mut out = Vec::new();
         match self {
             Entry::User(text) => {
-                let mark = Style::default().fg(USER_MARK.color());
-                push_wrapped(&mut out, "  ❯ ", mark, 4, text, user_style(), width);
+                let mark = Style::default().fg(PROMPT.color());
+                push_wrapped(&mut out, "> ", mark, 2, text, user_style(), width);
+                // A faint rule closes the prompt, so the asked question and
+                // what followed it cannot be mistaken for each other.
+                out.push(Line::from(Span::styled(
+                    "─".repeat(width.max(1)),
+                    Style::default().fg(RULE.color()),
+                )));
             }
-            Entry::Assistant(text) => {
-                let mark = Style::default().fg(ASSIST_MARK.color());
-                push_markdown(&mut out, "  ● ", mark, 4, text, width)
-            }
+            // The reply carries no marker: it is the agent talking, not a
+            // process step, and the plain text says so.
+            Entry::Assistant(text) => push_markdown(&mut out, "", Style::default(), 0, text, width),
             Entry::Thought(text) => {
-                let mark = Style::default().fg(DIM.color());
-                push_wrapped(&mut out, "  ┊ ", mark, 4, text, thought_style(), width);
+                push_thought(&mut out, "  ", text, width);
             }
             Entry::Tool {
                 name,
@@ -90,6 +99,294 @@ impl Entry {
     }
 }
 
+/// The whole transcript at `width`.
+///
+/// A run of reasoning and tool calls becomes one group, summarised on a single
+/// grey line and opened into its children under a vertical bar. `groups_open`
+/// is the reader's choice, so a finished turn can fold down to what it did in
+/// one line.
+/// A rendered transcript, and where each block's header sits, so a click can
+/// be routed back to the block it landed on.
+pub struct Rendered {
+    pub lines: Vec<Line<'static>>,
+    /// `(line index of the header, key of the block)`.
+    pub headers: Vec<(usize, usize)>,
+}
+
+/// The whole transcript at `width`.
+///
+/// A run of reasoning and tool calls becomes one group, summarised on a single
+/// grey line and opened into its children under a vertical bar. A group whose
+/// key is in `folded` shows only its summary, so a finished turn can be closed
+/// down to what it did in one line.
+pub fn transcript_lines(
+    entries: &[Entry],
+    width: usize,
+    folded: &std::collections::BTreeSet<usize>,
+) -> Rendered {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut headers: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0usize;
+    while at < entries.len() {
+        let entry = &entries[at];
+        if matches!(entry, Entry::Thought(_) | Entry::Tool { .. }) {
+            // One turn, one thinking block and one list of what ran. The model
+            // narrating between rounds must not read as several runs, and
+            // reasoning is its own block rather than a child of the calls.
+            let thought_start = at;
+            let mut thoughts: Vec<&Entry> = Vec::new();
+            let mut tool_start: Option<usize> = None;
+            let mut tools: Vec<&Entry> = Vec::new();
+            let mut narration: Vec<usize> = Vec::new();
+            while at < entries.len() && !matches!(entries[at], Entry::User(_)) {
+                match &entries[at] {
+                    Entry::Thought(_) => thoughts.push(&entries[at]),
+                    Entry::Tool { .. } => {
+                        if tool_start.is_none() {
+                            tool_start = Some(at);
+                        }
+                        tools.push(&entries[at]);
+                    }
+                    Entry::Assistant(_) => narration.push(at),
+                    _ => {}
+                }
+                at += 1;
+            }
+            if !thoughts.is_empty() {
+                if !out.is_empty() {
+                    out.push(Line::default());
+                }
+                headers.push((out.len(), thought_start));
+                push_thought_block(&mut out, &thoughts, width, !folded.contains(&thought_start));
+            }
+            if !tools.is_empty() {
+                let key = tool_start.unwrap_or(thought_start);
+                if !out.is_empty() {
+                    out.push(Line::default());
+                }
+                headers.push((out.len(), key));
+                push_group(&mut out, &tools, width, !folded.contains(&key));
+            }
+            // What the model said in between follows, so the page reads as
+            // "what it thought", "what it did", "what it said".
+            for index in narration {
+                out.push(Line::default());
+                out.extend(entries[index].lines(width));
+            }
+            continue;
+        }
+        if entry.wants_gap_before() && !out.is_empty() {
+            out.push(Line::default());
+        }
+        out.extend(entry.lines(width));
+        at += 1;
+    }
+    // Streamed replies carry their own blank lines; more than one in a row
+    // only makes the page ragged.
+    let mut tightened: Vec<Line<'static>> = Vec::with_capacity(out.len());
+    for line in out {
+        if is_blank(&line) && tightened.last().is_some_and(is_blank) {
+            continue;
+        }
+        tightened.push(line);
+    }
+    while tightened.last().is_some_and(is_blank) {
+        tightened.pop();
+    }
+    Rendered {
+        lines: tightened,
+        headers,
+    }
+}
+
+/// A line carrying nothing but padding. Markdown emits an empty span rather
+/// than an empty line, so the spans are what has to be checked.
+fn is_blank(line: &Line<'static>) -> bool {
+    line.spans.iter().all(|span| span.content.trim().is_empty())
+}
+
+/// One summary line for a run of reasoning and tool calls, then the children
+/// indented under a vertical bar when the group is open.
+fn push_group(out: &mut Vec<Line<'static>>, children: &[&Entry], width: usize, open: bool) {
+    let tools = children
+        .iter()
+        .filter(|e| matches!(e, Entry::Tool { .. }))
+        .count();
+    let label = match tools {
+        1 => "Đã chạy 1 lệnh".to_string(),
+        n => format!("Đã chạy {n} lệnh"),
+    };
+    let marker = if open { "▾ " } else { "▸ " };
+    out.push(Line::from(vec![
+        Span::styled(marker, Style::default().fg(GROUP.color())),
+        Span::styled(label, Style::default().fg(GROUP.color())),
+    ]));
+    if !open {
+        return;
+    }
+    for child in children {
+        match child {
+            Entry::Thought(text) => push_thought(out, BAR, text, width),
+            Entry::Tool {
+                name,
+                detail,
+                result,
+            } => push_tool_in_group(out, name, detail, result.as_ref(), width),
+            _ => {}
+        }
+    }
+}
+
+/// How many lines of reasoning a thinking block shows before folding the rest.
+const THOUGHT_LINES: usize = 6;
+
+/// The bar drawn down the left of a group's children.
+const BAR: &str = "  │ ";
+
+fn bar_line(out: &mut Vec<Line<'static>>, span: Span<'static>) {
+    bar_spans(out, vec![span]);
+}
+
+fn bar_spans(out: &mut Vec<Line<'static>>, spans: Vec<Span<'static>>) {
+    let mut line = vec![Span::styled(BAR, Style::default().fg(GROUP_BAR.color()))];
+    line.extend(spans);
+    out.push(Line::from(line));
+}
+
+/// The turn's reasoning: a `▾ Suy nghĩ` header, then the text in italic light
+/// blue inside a bar. It stands on its own rather than as a child of the tool
+/// group, so what the model thought and what it ran stay apart.
+fn push_thought_block(out: &mut Vec<Line<'static>>, thoughts: &[&Entry], width: usize, open: bool) {
+    let marker = if open { "▾ " } else { "▸ " };
+    out.push(Line::from(vec![
+        Span::styled(marker, Style::default().fg(GROUP.color())),
+        Span::styled("Suy nghĩ", Style::default().fg(GROUP.color())),
+    ]));
+    if !open {
+        return;
+    }
+    // The reasoning hangs off its header with the same branch glyphs the tool
+    // calls use, so a block reads as one tree.
+    let body = width.saturating_sub(4).max(8);
+    let mut rows: Vec<String> = Vec::new();
+    for thought in thoughts {
+        let Entry::Thought(text) = thought else {
+            continue;
+        };
+        let mut lines = wrap(text, body);
+        // A long chain of thought would push the answer off screen; keep the
+        // tail, which is where the decision is.
+        let hidden = lines.len().saturating_sub(THOUGHT_LINES);
+        if hidden > 0 {
+            lines.drain(..hidden);
+            lines.push(format!("… (+{hidden} dòng)"));
+        }
+        rows.extend(lines);
+    }
+    let last = rows.len().saturating_sub(1);
+    for (index, row) in rows.into_iter().enumerate() {
+        let branch = if index == last { "   └ " } else { "   ├ " };
+        out.push(Line::from(vec![
+            Span::styled(branch, Style::default().fg(GROUP.color())),
+            Span::styled(row, thought_style()),
+        ]));
+    }
+}
+
+/// Reasoning: a `▾ Suy nghĩ` line, then the text in italic light blue inside
+/// the bar. `prefix` is the bar for a child, spaces when it stands alone.
+fn push_thought(out: &mut Vec<Line<'static>>, prefix: &'static str, text: &str, width: usize) {
+    let indent = prefix.chars().count() + 2;
+    let header = vec![
+        Span::styled("▾ ", Style::default().fg(GROUP.color())),
+        Span::styled("Suy nghĩ", Style::default().fg(GROUP.color())),
+    ];
+    if prefix.trim().is_empty() {
+        out.push(Line::from(header));
+    } else {
+        bar_spans(out, header);
+    }
+    // A long chain of thought would push the answer off screen; keep the tail,
+    // which is where the decision is.
+    let body = width.saturating_sub(indent).max(8);
+    let mut lines = wrap(text, body);
+    let room = 3;
+    let hidden = lines.len().saturating_sub(room);
+    if hidden > 0 {
+        lines.drain(..hidden);
+    }
+    if hidden > 0 {
+        let more = format!("… (+{hidden} dòng)");
+        if prefix.trim().is_empty() {
+            out.push(Line::from(Span::styled(more, thought_style())));
+        } else {
+            bar_line(out, Span::styled(more, thought_style()));
+        }
+    }
+    for piece in lines {
+        let span = Span::styled(piece, thought_style());
+        if prefix.trim().is_empty() {
+            out.push(Line::from(vec![Span::raw(" ".repeat(indent)), span]));
+        } else {
+            bar_spans(out, vec![Span::raw(" ".repeat(2)), span]);
+        }
+    }
+}
+
+/// A tool call inside a group: one line, verb then detail, clipped so the
+/// transcript stays scannable.
+/// One call as a branch of the group: the call itself, then what it printed,
+/// joined with the ├ / └ glyphs so the output belongs to the line above it.
+fn push_tool_in_group(
+    out: &mut Vec<Line<'static>>,
+    name: &str,
+    detail: &str,
+    result: Option<&ToolResult>,
+    width: usize,
+) {
+    let head = format!("  ▾ {name} ");
+    let body = width.saturating_sub(head.chars().count()).max(8);
+    out.push(Line::from(vec![
+        Span::styled("  ▾ ", Style::default().fg(GROUP.color())),
+        Span::styled(
+            format!("{name} "),
+            Style::default()
+                .fg(TOOL_NAME.color())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(clip(detail, body), Style::default().fg(TOOL_DETAIL.color())),
+    ]));
+
+    let Some(result) = result else { return };
+    let body = width.saturating_sub(4).max(8);
+    let (shown, hidden) = summarize(&result.text, body);
+    if shown.is_empty() {
+        return;
+    }
+    let mut rows = shown;
+    if hidden > 0 {
+        rows.push(format!("… (+{hidden} dòng)"));
+    }
+    let last = rows.len() - 1;
+    for (index, row) in rows.into_iter().enumerate() {
+        let branch = if index == last { "   └ " } else { "   ├ " };
+        let style = if result.ok {
+            Style::default().fg(ASSIST_TEXT.color())
+        } else {
+            Style::default().fg(ERR.color())
+        };
+        let prefix = if !result.ok && index == 0 {
+            format!("{branch}✗ ")
+        } else {
+            branch.to_string()
+        };
+        out.push(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(GROUP.color())),
+            Span::styled(row, style),
+        ]));
+    }
+}
+
 fn user_style() -> Style {
     Style::default()
         .fg(USER_TEXT.color())
@@ -98,8 +395,8 @@ fn user_style() -> Style {
 
 fn thought_style() -> Style {
     Style::default()
-        .fg(DIM.color())
-        .add_modifier(Modifier::DIM | Modifier::ITALIC)
+        .fg(THOUGHT_TEXT.color())
+        .add_modifier(Modifier::ITALIC)
 }
 
 fn note_style() -> Style {
@@ -312,6 +609,8 @@ fn inline(text: &str) -> Vec<Span<'static>> {
     spans
 }
 
+/// A tool call standing on its own, outside a group.
+#[allow(dead_code)]
 fn push_tool(out: &mut Vec<Line<'static>>, name: &str, detail: &str, width: usize) {
     let body = width.saturating_sub(6).max(8);
     let spans = vec![

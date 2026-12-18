@@ -486,7 +486,7 @@ async fn run(args: Args) -> Result<u8> {
     // Everything a turn needs is handed to the backend, which owns the
     // agent, the transcript and the recorder from here on. Surfaces only
     // see the `AgentBackend` contract.
-    let header = header_info(&agent, &cwd, mode);
+    let header = header_info(&agent, &cwd, mode, &session);
     let store = Arc::new(Mutex::new(store));
     let recorder = Recorder::new(session.clone(), seq, store.clone(), telemetry);
     let backend = Arc::new(InProcessBackend::new(
@@ -1419,7 +1419,12 @@ fn git_out(cwd: &Path, args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-fn header_info(agent: &Agent, cwd: &Path, mode: PermissionMode) -> aivora_tui::HeaderInfo {
+fn header_info(
+    agent: &Agent,
+    cwd: &Path,
+    mode: PermissionMode,
+    session: &str,
+) -> aivora_tui::HeaderInfo {
     let branch = git_out(cwd, &["branch", "--show-current"]);
     // A linked worktree has its own git dir under the common dir;
     // the main checkout does not. Only then is it worth showing.
@@ -1462,6 +1467,7 @@ fn header_info(agent: &Agent, cwd: &Path, mode: PermissionMode) -> aivora_tui::H
         worktree,
         branch,
         issue_pr: pr.or(issue).unwrap_or_default(),
+        session: session.to_string(),
     }
 }
 
@@ -1522,7 +1528,15 @@ async fn run_tui(
                 None => (rest, ""),
             };
             let line = match command {
-                "help" => "/help · /model [id] · /sessions · /skills · /quit".to_string(),
+                // The footer carries state only, so the keys live here.
+                "help" => [
+                    "/help · /model [id] · /sessions · /skills · /quit",
+                    "phím: Enter gửi · Ctrl+C dừng lượt (lần nữa để thoát) · q/Esc thoát",
+                    "cuộn: PgUp/PgDn · Ctrl+U/Ctrl+D · Shift+↑/↓ · Home đầu · End cuối",
+                    "suy nghĩ / nhóm lệnh: bấm dòng ▸/▾ để mở/gập · Ctrl+E mở/gập tất cả",
+                    "chuột: con lăn cuộn 3 dòng · bôi đen bằng Shift+kéo · Ctrl+Shift+C copy",
+                ]
+                .join(&'\n'.to_string()),
                 "model" => {
                     if arg.is_empty() {
                         match backend.model() {
