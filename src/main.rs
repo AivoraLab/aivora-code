@@ -1533,8 +1533,8 @@ async fn run_tui(
                     "/help · /model [id] · /sessions · /skills · /quit",
                     "phím: Enter gửi · Ctrl+C dừng lượt (lần nữa để thoát) · q/Esc thoát",
                     "cuộn: PgUp/PgDn · Ctrl+U/Ctrl+D · Shift+↑/↓ · Home đầu · End cuối",
-                    "suy nghĩ / nhóm lệnh: bấm dòng ▸/▾ để mở/gập · Ctrl+E mở/gập tất cả",
-                    "chuột: con lăn cuộn 3 dòng · bôi đen bằng Shift+kéo · Ctrl+Shift+C copy",
+                    "nhóm / từng mục: bấm dòng ▸/▾ để mở/gập · Ctrl+E mở/gập tất cả",
+                    "chuột: con lăn 3 dòng · kéo để bôi đen rồi copy tự động · Shift+kéo: chọn của terminal",
                 ]
                 .join(&'\n'.to_string()),
                 "model" => {

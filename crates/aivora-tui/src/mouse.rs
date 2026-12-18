@@ -1,0 +1,117 @@
+//! Mouse geography: which screen area a click landed in.
+//!
+//! Every frame registers its areas, and a mouse event is resolved against the
+//! last frame's registry. Nothing here knows what the areas contain — it maps a
+//! cell to a name, and the event loop decides what a press on that name means.
+//!
+//! Borrowed from how `mistral-vibe` does it (`mouse::register_region` plus a
+//! reverse-order hit test), minus the fifty-odd target variants a full
+//! application needs: this surface has four.
+
+use ratatui::layout::Rect;
+
+/// Rows the wheel moves per notch.
+pub const WHEEL_STEP: i32 = 3;
+
+/// What a press landed on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    /// The transcript: selects text, folds a block header.
+    Chat,
+    /// The composer: types, follows the caret.
+    Composer,
+    /// The approval panel, which takes the composer's place.
+    Approval,
+    /// The `/` completion list above the composer.
+    Completion,
+}
+
+/// The areas of the last frame, in paint order.
+///
+/// Later registrations win: a panel drawn over the composer takes the click,
+/// which is the same rule the screen follows.
+#[derive(Debug, Default)]
+pub struct Regions {
+    entries: Vec<(Rect, Target)>,
+}
+
+impl Regions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forget the previous frame. Called once per draw, before anything is
+    /// registered, so a closed popup cannot keep a click alive.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn register(&mut self, area: Rect, target: Target) {
+        if area.is_empty() {
+            return;
+        }
+        self.entries.push((area, target));
+    }
+
+    /// The target under a cell, last drawn first.
+    pub fn hit(&self, x: u16, y: u16) -> Option<Target> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(area, _)| contains(*area, x, y))
+            .map(|(_, target)| *target)
+    }
+}
+
+/// Rect::contains wants a `Position`; this keeps the call sites terse.
+fn contains(area: Rect, x: u16, y: u16) -> bool {
+    x >= area.x && x < area.right() && y >= area.y && y < area.bottom()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: u16, y: u16, w: u16, h: u16) -> Rect {
+        Rect::new(x, y, w, h)
+    }
+
+    #[test]
+    fn a_hit_lands_in_the_area_that_owns_the_cell() {
+        let mut regions = Regions::new();
+        regions.register(rect(0, 0, 40, 10), Target::Chat);
+        regions.register(rect(0, 10, 40, 3), Target::Composer);
+        regions.register(rect(0, 13, 40, 1), Target::Approval);
+
+        assert_eq!(regions.hit(4, 4), Some(Target::Chat));
+        assert_eq!(regions.hit(4, 10), Some(Target::Composer));
+        assert_eq!(regions.hit(4, 12), Some(Target::Composer), "last row");
+        assert_eq!(regions.hit(4, 13), Some(Target::Approval));
+        assert_eq!(regions.hit(4, 14), None, "outside every area");
+        assert_eq!(regions.hit(40, 4), None, "one column past the right edge");
+    }
+
+    #[test]
+    fn the_last_registration_wins() {
+        let mut regions = Regions::new();
+        regions.register(rect(0, 0, 40, 20), Target::Chat);
+        regions.register(rect(2, 5, 10, 3), Target::Completion);
+        assert_eq!(regions.hit(6, 6), Some(Target::Completion));
+        assert_eq!(regions.hit(20, 6), Some(Target::Chat));
+    }
+
+    #[test]
+    fn clearing_drops_the_previous_frame() {
+        let mut regions = Regions::new();
+        regions.register(rect(0, 0, 40, 10), Target::Chat);
+        regions.clear();
+        assert_eq!(regions.hit(4, 4), None);
+    }
+
+    #[test]
+    fn empty_areas_are_not_registered() {
+        let mut regions = Regions::new();
+        regions.register(rect(0, 0, 0, 0), Target::Completion);
+        assert_eq!(regions.hit(0, 0), None);
+    }
+}

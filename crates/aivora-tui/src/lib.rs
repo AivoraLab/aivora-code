@@ -1,4 +1,10 @@
-//! Aivora Code terminal UI: intro, Kaiyo Shark, transcript,
+//! Aivora Code terminal UI: intro, Kaiyo Shark, transcript.
+//!
+//! The live interface is four tiers, top to bottom: the transcript (the
+//! banner scrolls away inside it), the line that says what is running, the
+//! composer it feeds, and one line of where you are. Geometry lives in
+//! [`layout`], the two thin bars in [`bottom_bar`]; this module owns the
+//! scene, the state and the frame.
 //!
 //! Scene: a coral pixel "A" grows in, slides into place as the
 //! first letter of AIVORA CODE (tui-big-text), a beach wave rolls
@@ -13,10 +19,12 @@ use ratatui::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
         MouseButton, MouseEventKind,
     },
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::{
+        Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    },
     Frame,
 };
 use std::{
@@ -27,8 +35,23 @@ use std::{
 use tachyonfx::{fx, EffectManager};
 use tui_big_text::{BigText, PixelSize};
 
+mod bottom_bar;
+mod layout;
+// The mouse geography and the drag selection are written in parallel with this
+// file. The frame fills the regions and paints the selection; the event loop
+// that consumes the rest (`hit`, `WHEEL_STEP`, `Selection::text`, `copy`) is
+// wired separately, so until it lands part of both modules reads as dead.
+#[allow(
+    dead_code,
+    reason = "hit, WHEEL_STEP, Selection::text and copy are called from the event wiring"
+)]
+mod mouse;
+mod selection;
 mod transcript;
 
+use bottom_bar::FooterInput;
+use mouse::{Regions, Target, WHEEL_STEP};
+use selection::Selection;
 use transcript::{Entry, ToolResult};
 
 const SPLASH_MS: u128 = 8000;
@@ -83,6 +106,10 @@ const GROUP: Rgb = Rgb(148, 163, 184);
 const GROUP_BAR: Rgb = Rgb(51, 85, 110);
 /// Reasoning text, kept apart from the reply by being lighter and italic.
 const THOUGHT_TEXT: Rgb = Rgb(125, 211, 252);
+/// A drag-selection: deep sea behind the text, which is left bright enough to
+/// read through the highlight.
+const SELECT_BG: Rgb = Rgb(12, 74, 110);
+const SELECT_TEXT: Rgb = Rgb(240, 249, 255);
 fn hash(x: i32, y: i32) -> u32 {
     let mut h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
     h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
@@ -149,6 +176,31 @@ impl Canvas {
                 }
             }
         }
+    }
+
+    /// The same pixels as one row of half-block spans per cell row.
+    ///
+    /// The splash paints straight into the buffer; the banner has to sit in a
+    /// transcript line instead, so it takes the art as text.
+    fn spans(&self) -> Vec<Vec<Span<'static>>> {
+        let mut out = Vec::with_capacity(self.h / 2);
+        for row in 0..self.h / 2 {
+            let mut line = Vec::with_capacity(self.w);
+            for col in 0..self.w {
+                let top = self.px[(row * 2) * self.w + col];
+                let bottom = self.px[(row * 2 + 1) * self.w + col];
+                line.push(match (top, bottom) {
+                    (Some(top), Some(bottom)) => {
+                        Span::styled("▀", Style::default().fg(top.color()).bg(bottom.color()))
+                    }
+                    (Some(top), None) => Span::styled("▀", Style::default().fg(top.color())),
+                    (None, Some(bottom)) => Span::styled("▄", Style::default().fg(bottom.color())),
+                    (None, None) => Span::raw(" "),
+                });
+            }
+            out.push(line);
+        }
+        out
     }
 }
 
@@ -710,8 +762,23 @@ struct App {
     /// Action groups folded down to their summary, keyed by the index of the
     /// group's first entry. A finished turn folds; Ctrl+E opens them again.
     folded: std::collections::BTreeSet<usize>,
-    /// Screen row of each block header from the last frame.
-    headers: Vec<(u16, usize)>,
+    /// Items folded inside an open group, keyed by their entry index.
+    folded_items: std::collections::BTreeSet<usize>,
+    /// When the running turn started, so the loading line can say how long it
+    /// has been going. `None` while nothing runs.
+    busy_since: Option<Instant>,
+    /// Mouse regions from the last frame: what was drawn is what a click can
+    /// land on, so the two can never disagree.
+    regions: Regions,
+    /// The drag-selection the reader is making, painted over the finished
+    /// frame so it reads on top of whatever it covers.
+    selection: Option<Selection>,
+    /// Screen row of each header from the last frame, and what it does.
+    headers: Vec<(u16, transcript::Header)>,
+    /// The chat area and the text on it, kept from the frame that was drawn so
+    /// a released drag copies exactly what the reader saw.
+    chat_area: Rect,
+    chat_rows: Vec<String>,
     /// Where the mouse went down, so a release on the same header is a click
     /// and a drag is not.
     pressed: Option<(u16, u16)>,
@@ -728,7 +795,7 @@ impl App {
     /// Every line of the transcript at `width`, with a blank line before a
     /// new user turn and before a reply so the blocks stay legible.
     fn transcript(&self, width: usize) -> transcript::Rendered {
-        transcript::transcript_lines(&self.entries, width, &self.folded)
+        transcript::transcript_lines(&self.entries, width, &self.folded, &self.folded_items)
     }
 
     fn max_top(&self) -> usize {
@@ -753,38 +820,85 @@ impl App {
         self.follow = false;
         self.top = 0;
     }
-
     fn scroll_to_end(&mut self) {
         self.follow = true;
         self.top = self.max_top();
     }
 
-    /// A press, remembered so the matching release can be a click.
-    fn press(&mut self, x: u16, y: u16) {
-        self.pressed = Some((x, y));
+    /// How long the running turn has been going, for the loading line.
+    fn busy_elapsed(&self) -> Option<Duration> {
+        self.busy_since.map(|started| started.elapsed())
     }
 
-    /// A release: a click on a block header opens or folds that block, and
-    /// anything else is ignored. Selecting text is the terminal's job, behind
-    /// Shift+drag.
-    fn release(&mut self, x: u16, y: u16) {
-        let Some((px, py)) = self.pressed.take() else {
+    /// A press: inside the transcript it starts a selection, and the release
+    /// turns that into a copy or, if the hand never moved, a click on a block
+    /// header.
+    fn press(&mut self, x: u16, y: u16) {
+        self.pressed = Some((x, y));
+        let in_chat = matches!(self.regions.hit(x, y), Some(Target::Chat));
+        self.selection = in_chat.then(|| Selection::new(x, y));
+    }
+
+    /// A drag, clamped to the transcript so the highlight cannot spill over
+    /// the composer or the footer.
+    fn drag_to(&mut self, x: u16, y: u16) {
+        let area = self.chat_area;
+        let Some(selection) = &mut self.selection else {
             return;
         };
-        // Terminals report a click as press, a tiny drag, then release.
-        if px.abs_diff(x) > 2 || py != y {
+        selection.extend(
+            x.clamp(area.x, area.right().saturating_sub(1)),
+            y.clamp(area.y, area.bottom().saturating_sub(1)),
+        );
+    }
+
+    /// A release. A hand that barely moved is a click on a block header; a
+    /// real drag copies the text it covered and says how much.
+    fn release(&mut self, x: u16, y: u16) {
+        let pressed = self.pressed.take();
+        let moved = pressed.is_some_and(|(px, py)| px.abs_diff(x) > 2 || py != y);
+        let selection = self.selection.take();
+        if !moved {
+            if let Some((_, py)) = pressed {
+                self.toggle_header_at(py);
+            }
             return;
         }
-        let Some(key) = self
+        let Some(selection) = selection else {
+            return;
+        };
+        let text = selection.text(&self.chat_rows, self.chat_area.y);
+        if text.trim().is_empty() {
+            return;
+        }
+        let lines = text.lines().count();
+        self.status = if selection::copy(&text) {
+            format!("đã copy {lines} dòng")
+        } else {
+            "chưa copy được: không có clipboard".to_string()
+        };
+    }
+
+    /// Open or fold the block whose header sits on screen row `y`: the group's
+    /// summary line, or one of the items inside it.
+    fn toggle_header_at(&mut self, y: u16) {
+        let Some(header) = self
             .headers
             .iter()
             .find(|(row, _)| *row == y)
-            .map(|(_, key)| *key)
+            .map(|(_, header)| *header)
         else {
             return;
         };
-        if !self.folded.remove(&key) {
-            self.folded.insert(key);
+        // Group summaries and their items fold on different sets, so folding
+        // one item cannot fold the group that holds it.
+        let set = if header.group {
+            &mut self.folded
+        } else {
+            &mut self.folded_items
+        };
+        if !set.remove(&header.key) {
+            set.insert(header.key);
         }
     }
 
@@ -800,12 +914,21 @@ impl App {
         }
     }
 
-    /// Open every group, or fold them all when any is already folded.
+    /// Fold every group and every item, or open all of it when anything is
+    /// closed.
     fn toggle_all_groups(&mut self) {
-        if self.folded.is_empty() {
+        if self.folded.is_empty() && self.folded_items.is_empty() {
             self.fold_all_groups();
+            self.folded_items = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| matches!(entry, Entry::Thought(_) | Entry::Tool { .. }))
+                .map(|(index, _)| index)
+                .collect();
         } else {
             self.folded.clear();
+            self.folded_items.clear();
         }
     }
 
@@ -879,8 +1002,23 @@ pub fn run(
     // scroll three lines at a time. Selecting text stays possible: terminals
     // keep Shift+drag for themselves even while an app reports the mouse.
     let _ = ratatui::crossterm::execute!(io::stdout(), EnableMouseCapture);
+    // On Windows crossterm only sets the console mode; asking for SGR reports
+    // as well is what makes the console decode the mouse instead of passing the
+    // terminal's escape bytes along as typed keys. Same trick as mistral-vibe.
+    if cfg!(windows) {
+        let _ = ratatui::crossterm::execute!(
+            io::stdout(),
+            ratatui::crossterm::style::Print("[?1006h")
+        );
+    }
     let result = run_inner(&mut terminal, header, input_tx, event_rx, cancel_tx);
     let _ = ratatui::crossterm::execute!(io::stdout(), DisableMouseCapture);
+    if cfg!(windows) {
+        let _ = ratatui::crossterm::execute!(
+            io::stdout(),
+            ratatui::crossterm::style::Print("[?1006l")
+        );
+    }
     ratatui::restore();
     result
 }
@@ -915,7 +1053,13 @@ fn run_inner(
         total: 0,
         follow: true,
         folded: std::collections::BTreeSet::new(),
+        folded_items: std::collections::BTreeSet::new(),
+        busy_since: None,
+        regions: Regions::default(),
+        selection: None,
         headers: Vec::new(),
+        chat_area: Rect::default(),
+        chat_rows: Vec::new(),
         pressed: None,
     };
 
@@ -964,6 +1108,7 @@ fn run_inner(
                 }
                 UiEvent::TurnDone => {
                     app.busy = false;
+                    app.busy_since = None;
                     app.open_block = None;
                     cancel_sent = false;
                     // What it did folds to one line; the answer stands alone.
@@ -987,9 +1132,10 @@ fn run_inner(
             let ev = event::read()?;
             if let Event::Mouse(mouse) = ev {
                 match mouse.kind {
-                    MouseEventKind::ScrollUp => app.scroll_by(3),
-                    MouseEventKind::ScrollDown => app.scroll_by(-3),
+                    MouseEventKind::ScrollUp => app.scroll_by(WHEEL_STEP),
+                    MouseEventKind::ScrollDown => app.scroll_by(-WHEEL_STEP),
                     MouseEventKind::Down(MouseButton::Left) => app.press(mouse.column, mouse.row),
+                    MouseEventKind::Drag(MouseButton::Left) => app.drag_to(mouse.column, mouse.row),
                     MouseEventKind::Up(MouseButton::Left) => app.release(mouse.column, mouse.row),
                     _ => {}
                 }
@@ -1071,6 +1217,7 @@ fn run_inner(
                         if !text.is_empty() {
                             app.push_entry(Entry::User(text.clone()));
                             app.busy = true;
+                            app.busy_since = Some(Instant::now());
                             app.folded.clear();
                             app.scroll_to_end();
                             cancel_sent = false;
@@ -1092,105 +1239,196 @@ fn run_inner(
     }
 }
 
-/// The bottom line split into its two parts: the status text on the left and
-/// the session id, right-aligned, on the right.
+/// The banner the transcript opens with: the shark, the version and the three
+/// commands worth knowing.
 ///
-/// The id is dropped on a narrow terminal (and when no session is known)
-/// rather than crowding out the status, which carries the keys worth reading
-/// while typing.
-fn status_parts(app: &App, width: u16) -> (String, String) {
-    let total = app.tokens_in + app.tokens_out;
-    let back = if app.follow {
-        String::new()
+/// It is the page's first item rather than a fixed block, so it scrolls off the
+/// top like any other line and the frame stops paying seven rows for a hello.
+fn banner_lines(app: &App, width: usize, t: f32) -> Vec<Line<'static>> {
+    let mut words = vec![
+        Line::from(Span::styled(
+            format!("AIVORA CODE v{}", app.header.version),
+            Style::default()
+                .fg(CYAN.color())
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "Chào cậu. Kaiyo Shark đang trông chừng phiên này.",
+            Style::default().fg(ASSIST_TEXT.color()),
+        )),
+        Line::from(Span::styled(
+            "/help · /model · /sessions · /skills",
+            Style::default().fg(NOTE.color()),
+        )),
+    ];
+    // The shark needs eighteen columns beside the words; under that the words
+    // carry the banner alone, which beats half a mascot.
+    if width < 56 {
+        words.push(Line::default());
+        return words;
+    }
+    let mut cv = Canvas::new(18, 5);
+    cv.px.iter_mut().for_each(|pixel| *pixel = None);
+    draw_shark(&mut cv, 0, 0, app.shark(), t);
+    let mut out = Vec::with_capacity(6);
+    for (row, art) in cv.spans().into_iter().enumerate() {
+        let mut line = art;
+        line.push(Span::raw("  "));
+        if let Some(extra) = words.get(row) {
+            line.extend(extra.spans.iter().cloned());
+        }
+        out.push(Line::from(line));
+    }
+    out.push(Line::default());
+    out
+}
+
+/// The composer: a clean border around the input.
+///
+/// The working directory and the branch used to sit on that border as a title;
+/// they now live in the footer, so nothing crowds the box the reader types
+/// into and the border is just a border.
+fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) {
+    // The caret blinks on the frame clock, like the rest of the animation.
+    let caret = if (t * 1.6) as i32 % 2 == 0 {
+        "▌"
     } else {
-        " · ↑ đang cuộn · End về cuối".to_string()
+        " "
     };
-    // One line for state, not a manual: the keys are in /help, and a footer
-    // that lists them gets clipped before it gets useful.
-    let state = &app.status;
-    let status = format!(
-        "  ● {state} · {} · mode {} · tokens {:.1}k{back}",
-        app.header.model,
-        app.header.mode,
-        total as f32 / 1000.0
-    );
-    let session = if app.header.session.is_empty() || width < 80 {
-        String::new()
-    } else {
-        app.header.session.clone()
-    };
-    (status, session)
+    let mut lines = composer_lines(&app.input, area.width);
+    let style = Style::default().fg(USER_TEXT.color());
+    if let Some(last) = lines.last_mut() {
+        last.spans.push(Span::styled(caret, style));
+    }
+    // A prompt longer than the cap keeps its caret line on screen instead of
+    // scrolling the box back to the line the reader has moved on from.
+    let visible = area.height.saturating_sub(layout::COMPOSER_BORDER) as usize;
+    let scroll = lines.len().saturating_sub(visible) as u16;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Rgb(14, 116, 144).color()));
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(block), area);
+}
+
+/// The input as drawn: the marker on the first line, four columns of hanging
+/// indent after it, and the same wrapping [`layout::input_rows`] counted, so
+/// the box is exactly as tall as the text it holds.
+fn composer_lines(input: &str, width: u16) -> Vec<Line<'static>> {
+    let body = width
+        .saturating_sub(layout::COMPOSER_BORDER + layout::COMPOSER_MARKER)
+        .max(1) as usize;
+    let marker = Style::default().fg(PROMPT.color());
+    let mut out = Vec::new();
+    for (index, raw) in input.split('\n').enumerate() {
+        for (piece_index, piece) in transcript::wrap(raw, body).into_iter().enumerate() {
+            let head = if index == 0 && piece_index == 0 {
+                "  ❯ "
+            } else {
+                "    "
+            };
+            out.push(Line::from(vec![
+                Span::styled(head, marker),
+                Span::styled(piece, Style::default().fg(USER_TEXT.color())),
+            ]));
+        }
+    }
+    out
+}
+
+/// The question the permission gate is asking, laid out for the slot the
+/// composer would have used: the answer belongs where the prompt goes, not on
+/// top of the page it is about.
+fn approval_lines(
+    tool: &str,
+    arguments: &str,
+    selected: usize,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let options = ["Cho phép một lần", "Cho phép luôn (session)", "Từ chối"];
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("  {tool}"),
+            Style::default()
+                .fg(TOOL_NAME.color())
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!("  {}", truncate(arguments, width.saturating_sub(4))),
+            Style::default().fg(TOOL_DETAIL.color()),
+        )),
+        Line::default(),
+    ];
+    for (index, option) in options.iter().enumerate() {
+        let style = if index == selected {
+            Style::default()
+                .fg(Rgb(4, 18, 31).color())
+                .bg(CYAN.color())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(Span::styled(
+            format!("  [{}] {option}", index + 1),
+            style,
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "  ↑↓ chọn · Enter xác nhận · Esc từ chối",
+        Style::default().fg(NOTE.color()),
+    )));
+    lines
 }
 
 fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     let area = frame.area();
-    // Fully transparent: no background fill anywhere, the
-    // terminal's own background shows through every surface.
-    let bg = Rgb(4, 18, 31);
-    let _ = bg;
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(7),
-            Constraint::Min(3),
-            Constraint::Length(0),
-            Constraint::Length(3),
-            Constraint::Length(1),
-        ])
-        .split(area);
 
-    // Welcome box with Kaiyo Shark.
-    let welcome = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Rgb(14, 116, 144).color()))
-        .style(Style::default().bg(Color::Reset));
-    frame.render_widget(welcome, rows[0]);
-    let mut cv = Canvas::new(18, 5);
-    cv.px.iter_mut().for_each(|p| *p = None);
-    draw_shark(&mut cv, 0, 0, app.shark(), t);
-    cv.render(
-        frame,
-        Rect {
-            x: rows[0].x + 2,
-            y: rows[0].y + 1,
-            width: 18,
-            height: 5,
-        },
+    // Four tiers, top to bottom: the transcript, what is running, the composer
+    // it feeds, and one line of where you are. The approval panel borrows the
+    // composer's slot, so the two never share a frame.
+    let loading = bottom_bar::loading_lines(
+        app.busy,
+        &app.status,
+        app.busy_elapsed(),
+        !app.follow,
+        bottom_bar::spinner_frame(t),
     );
-    let head = Paragraph::new(vec![
-        Line::from(vec![Span::styled(
-            format!("AIVORA CODE v{}", app.header.version),
-            Style::default().add_modifier(Modifier::BOLD),
-        )]),
-        Line::from("Chào cậu. Kaiyo Shark đang trông chừng phiên này."),
-        Line::from(Span::styled(
-            "/help · /model · /sessions · /skills",
-            Style::default().fg(Rgb(148, 163, 184).color()),
-        )),
-    ]);
-    frame.render_widget(
-        head,
-        Rect {
-            x: rows[0].x + 22,
-            y: rows[0].y + 2,
-            width: rows[0].width.saturating_sub(24),
-            height: 3,
-        },
-    );
+    let loading_rows = (loading.len() as u16).max(1);
+    // The gate's question needs its own height, and it is never shown beside
+    // the composer, so the slot simply takes whichever of the two is asking.
+    let approval = app
+        .approval
+        .as_ref()
+        .map(|(tool, arguments, _, selected)| (tool.clone(), arguments.clone(), *selected));
+    let input_rows = if approval.is_some() {
+        layout::APPROVAL_ROWS
+    } else {
+        layout::composer_height(&app.input, area.width, area.height)
+    };
+    let tiers = layout::tiers(area, loading_rows, input_rows);
 
-    for row in [rows[1], rows[2], rows[4]] {
-        frame.render_widget(
-            Block::default().style(Style::default().bg(Color::Reset)),
-            row,
-        );
+    // The page: the banner, then the transcript. The last column is only given
+    // up to the scrollbar once the page actually overflows, which needs a
+    // second pass because dropping that column changes the wrapping.
+    let mut width = tiers.chat.width as usize;
+    let mut banner = banner_lines(app, width, t);
+    let mut page = app.transcript(width);
+    if banner.len() + page.lines.len() > tiers.chat.height as usize && width > 8 {
+        width -= 1;
+        banner = banner_lines(app, width, t);
+        page = app.transcript(width);
     }
-    // Transcript. Wrapped here, so the line count the scroll keys use is the
-    // count actually drawn; nothing is truncated at the right edge.
-    let rendered = app.transcript(rows[1].width as usize);
-    let lines = rendered.lines;
+    let transcript::Rendered {
+        lines: body,
+        headers,
+    } = page;
+    let banner_len = banner.len();
+    let mut lines = banner;
+    lines.extend(body);
+    let overflow = lines.len() > tiers.chat.height as usize;
+
     app.total = lines.len();
-    app.viewport = rows[1].height as usize;
+    app.viewport = tiers.chat.height as usize;
     let max = app.max_top();
     if app.follow {
         app.top = max;
@@ -1200,147 +1438,129 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             app.follow = true;
         }
     }
-    // Where each block header landed, so a click can find it.
-    app.headers = rendered
-        .headers
+    // Where each block header landed, banner offset included, so a click can
+    // find it.
+    app.headers = headers
         .iter()
         .filter_map(|(line, key)| {
-            let row = line.checked_sub(app.top)? as u16;
-            (row < rows[1].height).then_some((rows[1].y + row, *key))
+            let row = (line + banner_len).checked_sub(app.top)? as u16;
+            (row < tiers.chat.height).then_some((tiers.chat.y + row, *key))
         })
         .collect();
     let offset = app.top.min(u16::MAX as usize) as u16;
+    app.chat_area = tiers.chat;
+    app.chat_rows = lines
+        .iter()
+        .skip(app.top)
+        .take(tiers.chat.height as usize)
+        .map(line_text)
+        .collect();
     frame.render_widget(
         Paragraph::new(lines)
             .style(Style::default().bg(Color::Reset))
             .scroll((offset, 0)),
-        rows[1],
+        tiers.chat,
     );
-    // Context embedded in the input border itself, right side:
-    // real cwd / worktree / branch / PR.
-    let mut parts = vec![app.header.cwd.clone()];
-    if !app.header.worktree.is_empty() && app.header.worktree != "—" {
-        parts.push(format!("worktree {}", app.header.worktree));
+    // Thin, dim, and only there when there is something to scroll.
+    if overflow {
+        let mut bar = ScrollbarState::new(app.total)
+            .viewport_content_length(app.viewport)
+            .position(app.top);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_symbol("▐")
+                .track_symbol(Some("│"))
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::default().fg(CYAN.color()))
+                .track_style(Style::default().fg(RULE.color())),
+            tiers.chat,
+            &mut bar,
+        );
     }
-    if !app.header.branch.is_empty() && app.header.branch != "—" {
-        parts.push(format!("nhánh {}", app.header.branch));
-    }
-    if !app.header.issue_pr.is_empty() && app.header.issue_pr != "chưa có PR" {
-        parts.push(app.header.issue_pr.clone());
-    }
-    let ctx = format!(" {} ", parts.join(" · "));
 
-    let cursor = if (t * 1.6) as i32 % 2 == 0 {
-        "▌"
-    } else {
-        " "
-    };
-    let input = Paragraph::new(format!("  ❯ {}{cursor}", app.input)).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Rgb(14, 116, 144).color()))
-            .title(
-                Line::from(Span::styled(
-                    ctx,
-                    Style::default().fg(Rgb(125, 211, 252).color()),
-                ))
-                .alignment(Alignment::Right),
-            ),
-    );
-    frame.render_widget(input, rows[3]);
+    // The loading tier: nothing at all while idle, so the line stays quiet.
+    if !loading.is_empty() {
+        frame.render_widget(Paragraph::new(loading), tiers.loading);
+    }
 
-    let (status, session) = status_parts(app, area.width);
-    // The id gets a spare column, which right-alignment turns into the gap
-    // that keeps it off the status text.
-    let session_width = if session.is_empty() {
-        0
-    } else {
-        session.chars().count() as u16 + 1
-    };
-    let split = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(10), Constraint::Length(session_width)])
-        .split(rows[4]);
-    // Clip with an ellipsis rather than let a half-written word sit against
-    // the id.
-    let room = split[0].width as usize;
-    let clipped: String = if status.chars().count() > room {
-        let mut cut: String = status.chars().take(room.saturating_sub(1)).collect();
-        cut.push('…');
-        cut
-    } else {
-        status
-    };
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            clipped,
-            Style::default().fg(Rgb(148, 163, 184).color()),
+    if let Some((tool, arguments, selected)) = &approval {
+        let panel = Paragraph::new(approval_lines(
+            tool,
+            arguments,
+            *selected,
+            tiers.input.width as usize,
         ))
-        .style(Style::default().bg(Color::Reset)),
-        split[0],
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Rgb(251, 191, 36).color()))
+                .title(" ? Agent hỏi cậu "),
+        );
+        frame.render_widget(panel, tiers.input);
+    } else {
+        draw_composer(frame, app, tiers.input, t);
+    }
+
+    // Footer: the right half first, because it is the part that must not be
+    // clipped; the left takes whatever is left of the row.
+    let footer = bottom_bar::footer(
+        &FooterInput {
+            cwd: &app.header.cwd,
+            branch: &app.header.branch,
+            model: &app.header.model,
+            mode: &app.header.mode,
+            tokens: app.tokens_in + app.tokens_out,
+            session: &app.header.session,
+        },
+        tiers.bottom.width,
     );
-    if !session.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                session,
-                Style::default().fg(Rgb(125, 211, 252).color()),
-            ))
+    let right_width = bottom_bar::width_of(&footer.right.spans) as u16;
+    frame.render_widget(
+        Paragraph::new(footer.right)
             .alignment(Alignment::Right)
             .style(Style::default().bg(Color::Reset)),
-            split[1],
-        );
-    }
+        tiers.bottom,
+    );
+    let left_width = tiers.bottom.width.saturating_sub(right_width + 1);
+    frame.render_widget(
+        Paragraph::new(bottom_bar::clip_line(&footer.left, left_width as usize))
+            .style(Style::default().bg(Color::Reset)),
+        Rect {
+            width: left_width,
+            ..tiers.bottom
+        },
+    );
 
-    // Permission popup, separate from the transcript.
-    if let Some((tool, arguments, _, sel)) = &app.approval {
-        let w = 64.min(area.width.saturating_sub(4));
-        let popup = Rect {
-            x: area.x + (area.width - w) / 2,
-            y: area.y + area.height / 2 - 4,
-            width: w,
-            height: 9,
-        };
-        frame.render_widget(Clear, popup);
-        let options = ["Cho phép một lần", "Cho phép luôn (session)", "Từ chối"];
-        let mut lines = vec![
-            Line::from(format!("  {tool}")),
-            Line::from(Span::styled(
-                format!("  {}", truncate(arguments, (w - 4) as usize)),
-                Style::default().fg(Rgb(148, 163, 184).color()),
-            )),
-            Line::from(""),
-        ];
-        for (i, opt) in options.iter().enumerate() {
-            let style = if i == *sel {
-                Style::default()
-                    .fg(Rgb(4, 18, 31).color())
-                    .bg(CYAN.color())
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            lines.push(Line::from(Span::styled(
-                format!("  [{}] {opt}", i + 1),
-                style,
-            )));
+    // What a click is answered against. The regions are filled from the frame
+    // that was just drawn, so they can never describe a stale layout, and the
+    // selection is painted over the finished page so it reads on top of it.
+    app.regions.clear();
+    app.regions.register(tiers.chat, Target::Chat);
+    app.regions.register(
+        tiers.input,
+        if approval.is_some() {
+            Target::Approval
+        } else {
+            Target::Composer
+        },
+    );
+    if let Some(selection) = &app.selection {
+        // A click is not a selection: one highlighted cell after a plain press
+        // would read as a stuck cursor.
+        if !selection.collapsed() {
+            selection.paint(frame.buffer_mut(), tiers.chat);
         }
-        lines.push(Line::from(Span::styled(
-            "  ↑↓ chọn · Enter xác nhận · Esc từ chối",
-            Style::default().fg(Rgb(148, 163, 184).color()),
-        )));
-        frame.render_widget(
-            Paragraph::new(lines).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(Rgb(251, 191, 36).color()))
-                    .title(" ? Agent hỏi cậu ")
-                    .style(Style::default().bg(Rgb(8, 30, 48).color())),
-            ),
-            popup,
-        );
     }
+}
+
+/// A rendered line as plain text: what the copy path adds up.
+fn line_text(line: &Line<'static>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1375,50 +1595,240 @@ mod stream_blocks {
             total: 0,
             follow: true,
             folded: std::collections::BTreeSet::new(),
+            folded_items: std::collections::BTreeSet::new(),
+            busy_since: None,
+            regions: Regions::default(),
+            selection: None,
             headers: Vec::new(),
+            chat_area: Rect::default(),
+            chat_rows: Vec::new(),
             pressed: None,
         }
     }
 
-    /// The session id sits in the bottom-right corner, so a run can be named
-    /// without asking the store; on a narrow terminal it gives way.
-    #[test]
-    fn status_line_carries_the_session_id() {
-        let mut a = app();
-        a.header.session = "s1797581500622-21292".into();
-        let (left, right) = status_parts(&a, 120);
-        assert_eq!(right, "s1797581500622-21292");
-        assert!(left.contains("ready"), "{left}");
-
-        let (left, right) = status_parts(&a, 40);
-        assert_eq!(right, "", "too narrow for both: the state wins");
-        assert!(left.contains("ready"), "{left}");
-
-        let mut quiet = app();
-        quiet.header.session = String::new();
-        assert_eq!(status_parts(&quiet, 120).1, "", "no id, no corner");
+    /// A test terminal and the screen it last drew, so assertions read the
+    /// frame back instead of the model that produced it.
+    fn drawn(a: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                .expect("test terminal");
+        terminal
+            .draw(|frame| draw_app(frame, a, 1.0))
+            .expect("draw");
+        screen(&terminal)
     }
 
-    /// The footer is state, not a manual: the keys belong in /help, and a line
-    /// that lists them gets clipped before it gets useful.
+    /// The banner is the transcript's first item, so it scrolls away with it
+    /// instead of holding rows of the frame for the whole session.
     #[test]
-    fn the_status_line_stays_state_only() {
+    fn the_banner_scrolls_with_the_transcript() {
+        let mut a = app();
+        a.header.version = "0.2.2".into();
+        let rows = drawn(&mut a, 80, 24);
+        assert!(
+            rows[0].contains("AIVORA CODE v0.2.2"),
+            "the page opens with the banner: {rows:?}"
+        );
+
+        // A long page pushes it off the top, and the tail is what is on screen.
+        for line in 0..40 {
+            a.push_streamed(OpenBlock::Assistant, &format!("dòng {line}\n"));
+        }
+        let rows = drawn(&mut a, 80, 24);
+        assert!(
+            rows.iter().all(|row| !row.contains("AIVORA CODE")),
+            "the banner scrolled away: {rows:?}"
+        );
+        assert!(rows.iter().any(|row| row.contains("dòng 39")), "{rows:?}");
+
+        // Home brings it back, because it is page content, not chrome.
+        a.scroll_to_top();
+        let rows = drawn(&mut a, 80, 24);
+        assert!(rows[0].contains("AIVORA CODE"), "{rows:?}");
+    }
+
+    /// The loading row: what runs, for how long, and how to stop it — then
+    /// nothing at all once the turn is over.
+    #[test]
+    fn the_loading_row_speaks_only_while_a_turn_runs() {
         let mut a = app();
         a.header.model = "agnes-3.0-flash".into();
-        let (left, _) = status_parts(&a, 120);
-        assert!(left.contains("ready"), "{left}");
-        assert!(left.contains("agnes-3.0-flash"), "{left}");
-        for gone in ["PgUp", "Ctrl+E", "kéo chuột", "q/Esc"] {
-            assert!(!left.contains(gone), "{gone} still in {left:?}");
-        }
-        // Scrolled away from the tail: say so, and how to come back.
-        a.follow = false;
-        let (left, _) = status_parts(&a, 120);
-        assert!(left.contains("End về cuối"), "{left}");
+        a.status = "working".into();
+        a.busy = true;
+        a.busy_since = Some(Instant::now());
+        let rows = drawn(&mut a, 80, 24);
+        let composer_top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer border is on screen");
+        let loading = &rows[composer_top - 1];
+        assert!(loading.contains("working"), "{loading:?}");
+        assert!(loading.contains("Ctrl+C huỷ"), "{loading:?}");
+        assert!(loading.contains('s'), "the clock is running: {loading:?}");
+
+        // Idle: the row is still there, but nothing is painted on it.
+        a.busy = false;
+        a.busy_since = None;
+        a.status = "ready".into();
+        let rows = drawn(&mut a, 80, 24);
+        let composer_top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer border is on screen");
+        assert_eq!(
+            rows[composer_top - 1].trim(),
+            "",
+            "an idle app says nothing above the box"
+        );
     }
 
-    /// Draw a real frame and read the buffer back: the id has to land in the
-    /// bottom-right corner of the status row, not merely exist in the model.
+    /// The composer's border is clean: the working directory and the branch
+    /// moved to the footer, and the box holds the prompt and nothing else.
+    #[test]
+    fn the_composer_border_carries_no_title() {
+        let mut a = app();
+        a.header.cwd = "/d/Kaiyo/Project/aivora-code".into();
+        a.header.worktree = "wt-1".into();
+        a.header.branch = "main".into();
+        let rows = drawn(&mut a, 80, 24);
+        let top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer border is on screen");
+        for noise in ["aivora-code", "nhánh", "worktree", "chưa có PR"] {
+            assert!(
+                !rows[top].contains(noise),
+                "{noise} is back on the border: {:?}",
+                rows[top]
+            );
+        }
+        // The same information is one line below it, in the footer.
+        let footer = rows.last().expect("a footer");
+        assert!(footer.contains("Project/aivora-code"), "{footer:?}");
+        assert!(footer.contains("nhánh main"), "{footer:?}");
+    }
+
+    /// The composer grows with the prompt, stops at its share of the frame,
+    /// and always leaves the transcript a row.
+    #[test]
+    fn the_composer_grows_and_stops_at_its_cap() {
+        let mut a = app();
+        a.input = "một\nhai\nba".into();
+        let rows = drawn(&mut a, 80, 24);
+        let top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer border is on screen");
+        let bottom = rows
+            .iter()
+            .rposition(|row| row.contains('╰'))
+            .expect("the composer closes");
+        assert_eq!(bottom - top + 1, 5, "three lines of text plus the border");
+
+        a.input = "dòng\n".repeat(40);
+        let rows = drawn(&mut a, 80, 24);
+        let top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer border is on screen");
+        let bottom = rows
+            .iter()
+            .rposition(|row| row.contains('╰'))
+            .expect("the composer closes");
+        // 40% of 24 rows is 9 text rows, plus the two border rows.
+        assert_eq!(bottom - top + 1, 9 + 2, "clamped to its share");
+        assert!(top >= 1, "the transcript still has the rows above it");
+    }
+
+    /// The footer's two halves on a real frame: the path and the branch on the
+    /// left, the model, mode and tokens on the right, the id at the far right.
+    #[test]
+    fn the_footer_puts_places_on_the_left_and_state_on_the_right() {
+        let mut a = app();
+        a.header.cwd = "/d/Kaiyo/Project/aivora-code".into();
+        a.header.branch = "main".into();
+        a.header.model = "agnes-3.0-flash".into();
+        a.header.mode = "ask".into();
+        a.header.session = "s1797581500622-21292".into();
+        a.tokens_in = 900;
+        a.tokens_out = 300;
+
+        let rows = drawn(&mut a, 100, 24);
+        let footer = rows.last().expect("a footer").clone();
+        assert!(footer.starts_with("Project/aivora-code"), "{footer:?}");
+        assert!(footer.contains("nhánh main"), "{footer:?}");
+        assert!(footer.contains("agnes-3.0-flash"), "{footer:?}");
+        assert!(footer.contains("mode ask"), "{footer:?}");
+        assert!(footer.contains("tokens 1.2k"), "{footer:?}");
+        assert!(
+            footer.trim_end().ends_with("s1797581500622-21292"),
+            "the id sits at the far right: {footer:?}"
+        );
+        // Keys belong in /help; a footer that lists them is a manual.
+        for gone in ["PgUp", "Ctrl+E", "kéo chuột", "q/Esc"] {
+            assert!(!footer.contains(gone), "{gone} still in {footer:?}");
+        }
+
+        // A narrow frame drops the id before it crowds out the state.
+        let rows = drawn(&mut a, 44, 24);
+        let footer = rows.last().expect("a footer").clone();
+        assert!(!footer.contains("s1797581500622-21292"), "{footer:?}");
+        assert!(footer.contains("tokens 1.2k"), "{footer:?}");
+    }
+
+    /// The frame side of the mouse work: an active drag is painted over the
+    /// finished page, and a plain click paints nothing.
+    #[test]
+    fn an_active_selection_is_painted_over_the_page() {
+        let mut a = app();
+        a.push_streamed(OpenBlock::Assistant, "chọn dòng này");
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).unwrap();
+
+        let mut selection = Selection::new(0, 1);
+        selection.extend(20, 1);
+        a.selection = Some(selection);
+        terminal
+            .draw(|frame| draw_app(frame, &mut a, 1.0))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        for x in 0..=20u16 {
+            assert_eq!(
+                buffer[(x, 1)].bg,
+                SELECT_BG.color(),
+                "column {x} carries the highlight"
+            );
+        }
+        assert_ne!(buffer[(30, 1)].bg, SELECT_BG.color(), "the row ends");
+
+        // A click is not a selection, so it paints nothing at all.
+        a.selection = Some(Selection::new(4, 1));
+        terminal
+            .draw(|frame| draw_app(frame, &mut a, 1.0))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        assert_ne!(
+            buffer[(4, 1)].bg,
+            SELECT_BG.color(),
+            "a click is not a drag"
+        );
+    }
+
+    /// A frame smaller than the chrome still draws: the tiers squeeze rather
+    /// than panic, which is what a resized terminal does on the way down.
+    #[test]
+    fn a_tiny_frame_still_draws() {
+        let mut a = app();
+        a.header.session = "s-1".into();
+        a.input = "một hai ba".into();
+        for (width, height) in [(1u16, 1u16), (4, 3), (10, 6), (30, 8)] {
+            let rows = drawn(&mut a, width, height);
+            assert_eq!(rows.len(), height as usize, "{width}x{height}");
+        }
+    }
+
+    /// The session id sits in the bottom-right corner, so a run can be named
+    /// without asking the store.
     #[test]
     fn the_drawn_frame_puts_the_session_in_the_corner() {
         let mut a = app();
@@ -1436,8 +1846,56 @@ mod stream_blocks {
             .collect();
         assert!(
             row.trim_end().ends_with("s1797581500622-21292"),
-            "status row: {row:?}"
+            "footer row: {row:?}"
         );
+    }
+
+    /// The approval question takes the composer's slot at the composer's
+    /// width, instead of covering the page it is asking about.
+    #[test]
+    fn the_approval_panel_sits_in_the_composer_slot() {
+        let mut a = app();
+        a.push_streamed(OpenBlock::Assistant, "đang chờ duyệt");
+        let (reply, _pending) = std::sync::mpsc::channel();
+        a.approval = Some((
+            "bash".into(),
+            r#"{"command":"rm -rf build"}"#.into(),
+            reply,
+            1,
+        ));
+
+        let rows = drawn(&mut a, 80, 24);
+        let title = rows
+            .iter()
+            .position(|row| row.contains("Agent hỏi cậu"))
+            .expect("the question is on screen");
+        assert!(
+            rows[title].contains('╭'),
+            "in a bordered slot: {:?}",
+            rows[title]
+        );
+        assert!(rows[title + 1].contains("bash"), "{rows:?}");
+        // The choices are the ones the keys answer, with the current one
+        // highlighted.
+        let options: Vec<&String> = rows
+            .iter()
+            .filter(|row| row.contains("[1]") || row.contains("[2]") || row.contains("[3]"))
+            .collect();
+        assert_eq!(options.len(), 3, "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("[2] Cho phép luôn")));
+        // The key hint is on the panel too: it is the last line, so the slot
+        // has to be tall enough not to clip it.
+        assert!(
+            rows.iter().any(|row| row.contains("Esc từ chối")),
+            "{rows:?}"
+        );
+        // The transcript above it is untouched: the page is not covered.
+        assert!(
+            rows.iter().any(|row| row.contains("đang chờ duyệt")),
+            "{rows:?}"
+        );
+        // And the slot is as wide as the composer would have been.
+        assert_eq!(rows[title].chars().count(), 80);
     }
 
     fn screen(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> Vec<String> {
@@ -1484,10 +1942,11 @@ mod stream_blocks {
         }
         app.push_streamed(OpenBlock::Assistant, "done");
         let lines = text(&app, 80);
-        assert_eq!(lines[0], "▾ Suy nghĩ", "reasoning is its own block");
-        assert_eq!(lines[1], "   └ Let me not run tools");
-        assert_eq!(lines[2], "", "a reply gets a gap before it");
-        assert_eq!(lines[3], "done");
+        assert_eq!(lines[0], "▾ Đã suy nghĩ");
+        assert_eq!(lines[1], "│ ▾ Suy nghĩ");
+        assert_eq!(lines[2], "└ └ Let me not run tools");
+        assert_eq!(lines[3], "", "a reply gets a gap before it");
+        assert_eq!(lines[4], "done");
     }
 
     /// A tool call in the middle ends the run of text.
@@ -1508,7 +1967,7 @@ mod stream_blocks {
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(|line| line == "  ▾ read a.txt"),
+            lines.iter().any(|line| line == "│ ▾ read a.txt"),
             "{lines:?}"
         );
         assert_eq!(lines.last().unwrap(), "second");
@@ -1554,10 +2013,10 @@ mod stream_blocks {
             lines,
             vec![
                 "▾ Đã chạy 1 lệnh",
-                "  ▾ bash seq 1 5",
-                "   ├ one",
-                "   ├ two",
-                "   └ … (+3 dòng)",
+                "│ ▾ bash seq 1 5",
+                "│ │ one",
+                "│ │ two",
+                "└ └ … (+3 dòng)",
             ],
             "the output hangs off its own call"
         );
@@ -1586,9 +2045,9 @@ second line"
             lines,
             vec![
                 "▾ Đã chạy 1 lệnh",
-                "  ▾ bash ls /nope",
-                "   ├ ✗ No such file or directory",
-                "   └ second line",
+                "│ ▾ bash ls /nope",
+                "│ │ ✗ No such file or directory",
+                "└ └ second line",
             ],
             "the reason sits under the call that failed"
         );
@@ -1608,14 +2067,26 @@ second line"
             }),
         });
         let open = text(&app, 80);
-        assert_eq!(open[0], "▾ Suy nghĩ", "{open:?}");
-        assert!(open.contains(&"▾ Đã chạy 1 lệnh".to_string()), "{open:?}");
+        assert_eq!(open[0], "▾ Đã chạy 1 lệnh, đã suy nghĩ", "{open:?}");
         assert!(open.len() > 2);
+        // Folding one item hides its rows but leaves the group open.
+        app.headers = vec![(
+            0,
+            transcript::Header {
+                key: 0,
+                group: false,
+            },
+        )];
+        app.toggle_header_at(0);
+        let items_folded = text(&app, 80);
+        assert!(items_folded.iter().any(|line| line == "│ ▸ Suy nghĩ"));
+        assert!(app.folded.is_empty(), "the group is still open");
+        app.folded_items.clear();
         app.fold_all_groups();
         assert_eq!(
             text(&app, 80),
-            vec!["▸ Suy nghĩ", "", "▸ Đã chạy 1 lệnh"],
-            "folded: one line per block, separated"
+            vec!["▸ Đã chạy 1 lệnh, đã suy nghĩ"],
+            "folded: one summary line"
         );
         app.toggle_all_groups();
         assert!(app.folded.is_empty(), "Ctrl+E opens them again");
@@ -1672,13 +2143,19 @@ src"
 ",
         );
         assert!(joined.contains("> quét dự án"), "{joined}");
-        assert!(joined.contains("▾ Suy nghĩ"), "{joined}");
-        assert!(joined.contains("▾ Đã chạy 2 lệnh"), "{joined}");
-        assert!(joined.contains("├ crates"), "{joined}");
-        assert!(joined.contains("✗ No such file or directory"), "{joined}");
+        assert!(joined.contains("▾ Đã chạy 2 lệnh, đã suy nghĩ"), "{joined}");
+        assert!(joined.contains("│ ▾ Suy nghĩ"), "{joined}");
+        assert!(joined.contains("│ └ Cần xem cấu trúc trước."), "{joined}");
+        assert!(joined.contains("│ ▾ ls ."), "{joined}");
+        assert!(joined.contains("│ │ crates"), "{joined}");
+        assert!(joined.contains("│ └ src"), "{joined}");
+        assert!(
+            joined.contains("└ └ ✗ No such file or directory"),
+            "{joined}"
+        );
         assert!(joined.contains("Xong."), "{joined}");
 
-        // 2. A click on the tool header folds it, and only it.
+        // 2. A click on the summary line folds the whole group.
         let row = rows
             .iter()
             .position(|line| line.contains("▾ Đã chạy 2 lệnh"))
@@ -1691,25 +2168,40 @@ src"
 ",
         );
         assert!(joined.contains("▸ Đã chạy 2 lệnh"), "{joined}");
-        assert!(!joined.contains("├ crates"), "its children are gone");
-        assert!(
-            joined.contains("▾ Suy nghĩ"),
-            "the other block is untouched"
-        );
+        // The banner draws its own `│` border, so look for the child glyph,
+        // not for the trunk character.
+        assert!(!joined.contains("│ ▾ "), "the tree is gone: {joined}");
+        assert!(!joined.contains("│ │ crates"), "the output is gone too");
 
-        // 3. Clicking again opens it.
+        // 3. Clicking a child folds only that child; clicking the group opens
+        //    it again and the other children stay as they were.
         let row = rows
             .iter()
             .position(|line| line.contains("▸ Đã chạy 2 lệnh"))
             .expect("still on screen") as u16;
         app.press(4, row);
         app.release(4, row);
-        let joined = draw(&mut app).join(
+        let rows = draw(&mut app);
+        let joined = rows.join(
             "
 ",
         );
         assert!(joined.contains("▾ Đã chạy 2 lệnh"), "{joined}");
-        assert!(joined.contains("├ crates"), "{joined}");
+        assert!(joined.contains("│ ▾ Suy nghĩ"), "{joined}");
+        let row = rows
+            .iter()
+            .position(|line| line.contains("▾ Suy nghĩ"))
+            .expect("the child is on screen") as u16;
+        app.press(4, row);
+        app.release(4, row);
+        let rows = draw(&mut app);
+        let joined = rows.join(
+            "
+",
+        );
+        assert!(joined.contains("│ ▸ Suy nghĩ"), "{joined}");
+        assert!(!joined.contains("Cần xem cấu trúc"), "its text is hidden");
+        assert!(joined.contains("│ │ crates"), "the other child is open");
 
         // 4. Ctrl+E folds everything, and the folded page is four lines.
         app.toggle_all_groups();
@@ -1741,26 +2233,128 @@ src"
         assert!(app.follow);
     }
 
+    /// A drag inside the transcript is a selection clamped to it; a press
+    /// outside is not a selection at all.
+    #[test]
+    fn a_drag_over_the_chat_becomes_a_selection_inside_it() {
+        let mut a = app();
+        a.chat_area = Rect::new(0, 5, 40, 10);
+        a.regions.clear();
+        a.regions.register(a.chat_area, Target::Chat);
+
+        a.press(4, 7);
+        assert!(a.selection.is_some(), "the press starts a selection");
+        a.drag_to(30, 90);
+        let selection = a.selection.expect("still selecting");
+        assert_eq!(selection.bounds().1, (30, 14), "clamped to the last row");
+        assert!(!selection.collapsed());
+
+        // Nothing was drawn on those rows, so the release has nothing to copy.
+        a.chat_rows = Vec::new();
+        a.release(30, 14);
+        assert!(a.selection.is_none(), "the selection is spent");
+        assert_eq!(a.status, "ready", "no copy message");
+
+        // Outside the transcript, a press is not a selection.
+        a.press(4, 2);
+        assert!(a.selection.is_none());
+    }
+
     /// A click on a block header folds it, and a drag past it does not: the
     /// wheel and the click belong to the app, text selection to Shift+drag.
     #[test]
     fn a_click_on_a_header_folds_that_block() {
         let mut app = app();
         app.push_entry(Entry::Thought("thinking".into()));
-        app.headers = vec![(7, 0), (9, 1)];
+        app.headers = vec![
+            (
+                7,
+                transcript::Header {
+                    key: 0,
+                    group: true,
+                },
+            ),
+            (
+                9,
+                transcript::Header {
+                    key: 1,
+                    group: false,
+                },
+            ),
+        ];
         app.press(4, 7);
         app.release(4, 7);
         assert!(app.folded.contains(&0), "the clicked block folded");
         app.press(4, 9);
         app.release(4, 9);
-        assert!(app.folded.contains(&1), "the other block folded too");
+        assert!(
+            app.folded_items.contains(&1),
+            "an item folds on its own set"
+        );
         app.press(4, 9);
         app.release(4, 9);
-        assert!(!app.folded.contains(&1), "clicking again opened it");
+        assert!(!app.folded_items.contains(&1), "clicking again opened it");
         // A release on another row is a drag, not a click.
         app.press(4, 7);
         app.release(4, 9);
         assert!(app.folded.contains(&0), "the drag left the block alone");
+    }
+
+    /// The sketch the tree was asked for, line for line.
+    #[test]
+    fn the_turn_tree_matches_the_sketch() {
+        let mut app = app();
+        app.push_entry(Entry::Thought(
+            "File hello.txt đang chứa hello old, cần sửa thành hello new rồi kiểm tra lại.".into(),
+        ));
+        app.push_entry(Entry::Tool {
+            name: "edit".into(),
+            detail: "/tmp/aivora-face-test/hello.txt".into(),
+            result: Some(ToolResult {
+                ok: true,
+                text: "- hello old
++ hello new"
+                    .into(),
+            }),
+        });
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls /nope".into(),
+            result: Some(ToolResult {
+                ok: false,
+                text: "No such file or directory".into(),
+            }),
+        });
+
+        assert_eq!(
+            text(&app, 100),
+            vec![
+                "▾ Đã chạy 2 lệnh, đã suy nghĩ",
+                "│ ▾ Suy nghĩ",
+                "│ └ File hello.txt đang chứa hello old, cần sửa thành hello new rồi kiểm tra lại.",
+                "│ ▾ edit /tmp/aivora-face-test/hello.txt",
+                "│ │ - hello old",
+                "│ └ + hello new",
+                "│ ▾ bash ls /nope",
+                "└ └ ✗ No such file or directory",
+            ]
+        );
+
+        // Every item folds on its own, and a folded item hides only its rows.
+        app.folded_items = [0, 1, 2].into_iter().collect();
+        assert_eq!(
+            text(&app, 100),
+            vec![
+                "▾ Đã chạy 2 lệnh, đã suy nghĩ",
+                "│ ▸ Suy nghĩ",
+                "│ ▸ edit /tmp/aivora-face-test/hello.txt",
+                "│ ▸ bash ls /nope",
+            ]
+        );
+
+        // Folding the group leaves one line.
+        app.folded.insert(0);
+        assert_eq!(text(&app, 100), vec!["▸ Đã chạy 2 lệnh, đã suy nghĩ"]);
     }
 
     /// The prompt is marked and ruled off; the reply is not.
@@ -1806,9 +2400,9 @@ src"
         assert_eq!(lines[0], "> quét dự án");
         for want in [
             "▾ Đã chạy 3 lệnh",
-            "  ▾ ls .",
-            "  ▾ grep fn main",
-            "  ▾ read src/main.rs",
+            "│ ▾ ls .",
+            "│ ▾ grep fn main",
+            "│ ▾ read src/main.rs",
             "Để tôi xem thêm.",
             "Xong.",
         ] {
