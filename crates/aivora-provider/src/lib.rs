@@ -20,6 +20,13 @@
 //! (default [`DEFAULT_HEADER_TIMEOUT`]); a stream that has
 //! started is bounded only by the caller dropping the future.
 //!
+//! Retry: a request is re-sent with exponential backoff and jitter
+//! only when the failure is transient — a transport error, or HTTP
+//! `429` / `500` / `502` / `503` / `504` — honoring `Retry-After`.
+//! `400` / `401` / `403` / `404` / `422` are never retried, and
+//! neither is a header timeout. Retrying stops at the first delta, so
+//! a stream that already reached the caller is never replayed.
+//!
 //! The API key and base URL come from the caller (config or
 //! environment) only. They are never hardcoded and never logged;
 //! `Debug` output redacts the key.
@@ -36,6 +43,16 @@ use std::time::Duration;
 
 /// Default bound on waiting for response headers.
 pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default attempts per call, the first try included.
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+
+/// Default first backoff delay; doubles per attempt.
+pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+
+/// Ceiling on a single backoff wait, including a server's
+/// `Retry-After`, so no hint can park a turn indefinitely.
+pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -290,6 +307,17 @@ pub struct ProviderConfig {
     /// Bound on waiting for response headers. Does not bound a
     /// stream that has already started.
     pub header_timeout: Duration,
+    /// Attempts for one call, the first try included. `1` disables
+    /// retry.
+    pub max_attempts: u32,
+    /// First backoff delay; doubles per attempt and is capped at
+    /// [`MAX_RETRY_DELAY`].
+    pub retry_base_delay: Duration,
+    /// Sent as `HTTP-Referer` when set. OpenRouter uses it for
+    /// attribution; other endpoints ignore it.
+    pub referer: Option<String>,
+    /// Sent as `X-Title` when set, alongside `referer`.
+    pub title: Option<String>,
 }
 
 impl ProviderConfig {
@@ -299,11 +327,29 @@ impl ProviderConfig {
             api_key: api_key.to_string(),
             model: model.to_string(),
             header_timeout: DEFAULT_HEADER_TIMEOUT,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            referer: None,
+            title: None,
         }
     }
 
     pub fn with_header_timeout(mut self, header_timeout: Duration) -> Self {
         self.header_timeout = header_timeout;
+        self
+    }
+
+    pub fn with_retry(mut self, max_attempts: u32, retry_base_delay: Duration) -> Self {
+        self.max_attempts = max_attempts.max(1);
+        self.retry_base_delay = retry_base_delay;
+        self
+    }
+
+    /// Attribution headers for proxies that want them (OpenRouter).
+    /// Empty strings are treated as unset.
+    pub fn with_app_headers(mut self, referer: &str, title: &str) -> Self {
+        self.referer = non_empty(referer.trim().to_string());
+        self.title = non_empty(title.trim().to_string());
         self
     }
 }
@@ -315,6 +361,10 @@ impl fmt::Debug for ProviderConfig {
             .field("api_key", &"***")
             .field("model", &self.model)
             .field("header_timeout", &self.header_timeout)
+            .field("max_attempts", &self.max_attempts)
+            .field("retry_base_delay", &self.retry_base_delay)
+            .field("referer", &self.referer)
+            .field("title", &self.title)
             .finish()
     }
 }
@@ -328,6 +378,10 @@ pub struct OpenAiCompatibleProvider {
     pub api_key: String,
     pub model: String,
     header_timeout: Duration,
+    max_attempts: u32,
+    retry_base_delay: Duration,
+    referer: Option<String>,
+    title: Option<String>,
     client: reqwest::Client,
 }
 
@@ -338,6 +392,10 @@ impl fmt::Debug for OpenAiCompatibleProvider {
             .field("api_key", &"***")
             .field("model", &self.model)
             .field("header_timeout", &self.header_timeout)
+            .field("max_attempts", &self.max_attempts)
+            .field("retry_base_delay", &self.retry_base_delay)
+            .field("referer", &self.referer)
+            .field("title", &self.title)
             .finish_non_exhaustive()
     }
 }
@@ -353,6 +411,10 @@ impl OpenAiCompatibleProvider {
             api_key: config.api_key,
             model: config.model,
             header_timeout: config.header_timeout,
+            max_attempts: config.max_attempts.max(1),
+            retry_base_delay: config.retry_base_delay,
+            referer: config.referer,
+            title: config.title,
             client: reqwest::Client::new(),
         }
     }
@@ -382,6 +444,20 @@ impl OpenAiCompatibleProvider {
 
     pub fn header_timeout(&self) -> Duration {
         self.header_timeout
+    }
+
+    pub fn with_retry(mut self, max_attempts: u32, retry_base_delay: Duration) -> Self {
+        self.max_attempts = max_attempts.max(1);
+        self.retry_base_delay = retry_base_delay;
+        self
+    }
+
+    /// Attribution headers for proxies that want them (OpenRouter).
+    /// Empty strings are treated as unset.
+    pub fn with_app_headers(mut self, referer: &str, title: &str) -> Self {
+        self.referer = non_empty(referer.trim().to_string());
+        self.title = non_empty(title.trim().to_string());
+        self
     }
 
     /// One model call, deltas discarded. Runs on the streaming
@@ -454,54 +530,38 @@ impl OpenAiCompatibleProvider {
         on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<ChatResponse> {
         let url = format!("{}/chat/completions", self.base_url);
-        let mut body = serde_json::json!({
-            "model": self.model,
-            "messages": messages,
-            "stream": true,
-            "stream_options": { "include_usage": true },
-        });
-        if !tools.is_empty() {
-            body["tools"] = serde_json::json!(tools);
-        }
-        if let Some(max_tokens) = options.max_tokens {
-            body["max_tokens"] = serde_json::json!(max_tokens);
-        }
-        if let Some(temperature) = options.temperature {
-            body["temperature"] = serde_json::json!(temperature);
-        }
-
-        let mut request = self
-            .client
-            .post(&url)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(&body);
-        // Local endpoints often need no key; an empty bearer token
-        // makes some of them reject the request.
-        if !self.api_key.is_empty() {
-            request = request.bearer_auth(&self.api_key);
-        }
-
-        // Header timeout only: once headers arrive, the stream is
-        // bounded by the caller dropping this future.
-        let mut resp = tokio::time::timeout(self.header_timeout, request.send())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "provider response headers timed out after {:?}",
-                    self.header_timeout
-                )
-            })?
-            .context("provider request failed")?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "provider {}: {}",
-                status,
-                self.redact(&truncate(&text, 2000))
-            );
-        }
+        // `stream_options` is optional in the spec, so a proxy that
+        // rejects the whole request over it is worth one narrower
+        // resend instead of a failed turn.
+        let mut include_usage = true;
+        let mut attempt = 0u32;
+        let mut resp = loop {
+            attempt += 1;
+            let body = self.request_body(messages, tools, options, include_usage);
+            match self.send(&url, &body).await {
+                SendOutcome::Ready(resp) => break resp,
+                SendOutcome::StreamOptionsRejected if include_usage => {
+                    include_usage = false;
+                    // Not a failed attempt: the request was refused on
+                    // shape, so the retry budget is untouched.
+                    attempt -= 1;
+                }
+                SendOutcome::StreamOptionsRejected => anyhow::bail!(
+                    "provider rejected stream_options even when omitted; \
+                     its request shape is not OpenAI-compatible"
+                ),
+                SendOutcome::Failed {
+                    error,
+                    retry_after,
+                    retryable,
+                } => {
+                    if !retryable || attempt >= self.max_attempts {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(self.backoff(attempt, retry_after)).await;
+                }
+            }
+        };
 
         // A few endpoints ignore `stream: true` and answer with a
         // plain JSON body. Parse that shape too instead of
@@ -553,6 +613,163 @@ impl OpenAiCompatibleProvider {
             text.replace(&self.api_key, "***")
         }
     }
+
+    /// Request body for one attempt. `include_usage` is cleared after
+    /// a proxy rejects `stream_options`.
+    fn request_body(
+        &self,
+        messages: &[Message],
+        tools: &[serde_json::Value],
+        options: &ChatOptions,
+        include_usage: bool,
+    ) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "model": self.model,
+            "messages": messages,
+            "stream": true,
+        });
+        if include_usage {
+            body["stream_options"] = serde_json::json!({ "include_usage": true });
+        }
+        if !tools.is_empty() {
+            body["tools"] = serde_json::json!(tools);
+        }
+        if let Some(max_tokens) = options.max_tokens {
+            body["max_tokens"] = serde_json::json!(max_tokens);
+        }
+        if let Some(temperature) = options.temperature {
+            body["temperature"] = serde_json::json!(temperature);
+        }
+        body
+    }
+
+    /// One HTTP attempt: classification only, never a wait, so the
+    /// caller owns the retry policy.
+    async fn send(&self, url: &str, body: &serde_json::Value) -> SendOutcome {
+        let mut request = self
+            .client
+            .post(url)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .json(body);
+        if let Some(referer) = &self.referer {
+            request = request.header("HTTP-Referer", referer);
+        }
+        if let Some(title) = &self.title {
+            request = request.header("X-Title", title);
+        }
+        // Local endpoints often need no key; an empty bearer token
+        // makes some of them reject the request.
+        if !self.api_key.is_empty() {
+            request = request.bearer_auth(&self.api_key);
+        }
+
+        // Header timeout only: once headers arrive, the stream is
+        // bounded by the caller dropping this future. A timeout is
+        // never retried — the caller already spent the full budget on
+        // an endpoint that is not answering.
+        let resp = match tokio::time::timeout(self.header_timeout, request.send()).await {
+            Err(_) => {
+                return SendOutcome::Failed {
+                    error: anyhow::anyhow!(
+                        "provider response headers timed out after {:?}",
+                        self.header_timeout
+                    ),
+                    retry_after: None,
+                    retryable: false,
+                }
+            }
+            Ok(Err(e)) => {
+                return SendOutcome::Failed {
+                    error: anyhow::anyhow!(
+                        "provider request failed: {}",
+                        self.redact(&format!("{e:#}"))
+                    ),
+                    retry_after: None,
+                    retryable: true,
+                }
+            }
+            Ok(Ok(resp)) => resp,
+        };
+
+        let status = resp.status();
+        if status.is_success() {
+            return SendOutcome::Ready(resp);
+        }
+        let retry_after = retry_after(&resp);
+        let text = resp.text().await.unwrap_or_default();
+        let detail = self.redact(&truncate(&text, 2000));
+        if status == reqwest::StatusCode::BAD_REQUEST && mentions_stream_options(&detail) {
+            return SendOutcome::StreamOptionsRejected;
+        }
+        SendOutcome::Failed {
+            error: anyhow::anyhow!("provider {status}: {detail}"),
+            retry_after,
+            retryable: is_retryable_status(status),
+        }
+    }
+
+    /// Exponential backoff for the given (1-based) failed attempt,
+    /// jittered and capped at [`MAX_RETRY_DELAY`]. A server
+    /// `Retry-After` wins over the computed delay.
+    fn backoff(&self, attempt: u32, retry_after: Option<Duration>) -> Duration {
+        if let Some(hint) = retry_after {
+            return hint.min(MAX_RETRY_DELAY);
+        }
+        let factor = 1u32 << attempt.saturating_sub(1).min(8);
+        let base = self
+            .retry_base_delay
+            .saturating_mul(factor)
+            .min(MAX_RETRY_DELAY);
+        // Jitter spreads bursts from concurrent sessions. The clock
+        // supplies spread only; it never decides the delay itself.
+        let span = (base.as_millis() / 4).max(1) as u64;
+        let jitter = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::from(d.subsec_nanos()) % span)
+            .unwrap_or(0);
+        (base + Duration::from_millis(jitter)).min(MAX_RETRY_DELAY)
+    }
+}
+
+/// Outcome of one HTTP attempt.
+enum SendOutcome {
+    Ready(reqwest::Response),
+    /// `400` naming `stream_options`: resend once without it.
+    StreamOptionsRejected,
+    Failed {
+        error: anyhow::Error,
+        retry_after: Option<Duration>,
+        retryable: bool,
+    },
+}
+
+/// `Retry-After` in seconds, when the server sent a parseable one.
+/// The HTTP-date form is ignored: the computed backoff substitutes,
+/// and parsing dates would pull in a clock library.
+fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
+    let raw = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    raw.parse::<f64>()
+        .ok()
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .map(Duration::from_secs_f64)
+}
+
+/// Only transient failures are retried. A rejected request — bad
+/// schema, bad key, unknown model — is deterministic, so retrying it
+/// just burns the user's time.
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+}
+
+/// A proxy that does not implement `stream_options` rejects the whole
+/// request and names the field; that is recoverable by dropping it.
+fn mentions_stream_options(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("stream_options")
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {

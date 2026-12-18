@@ -174,6 +174,8 @@ base_url = "https://api.example.com/v1"
 api_key_env = "AIVORA_API_KEY"   # env var holding the key; "" = no key needed
 api_key = ""                     # or the key itself, per profile
 model = "<model-id>"
+referer = ""                     # optional HTTP-Referer (OpenRouter)
+title = ""                       # optional X-Title (OpenRouter)
 
 [permissions]
 mode = "ask"   # read-only | ask | accept-edits | full-access | plan

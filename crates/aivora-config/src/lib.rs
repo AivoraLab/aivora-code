@@ -72,6 +72,13 @@ pub struct ProviderProfile {
     pub model: String,
     #[serde(default = "default_context")]
     pub context_limit: u32,
+    /// Optional `HTTP-Referer` attribution header, for proxies that ask
+    /// for one (OpenRouter). Empty means "send nothing".
+    #[serde(default)]
+    pub referer: String,
+    /// Optional `X-Title` attribution header, paired with `referer`.
+    #[serde(default)]
+    pub title: String,
 }
 
 fn default_api_key_env() -> String {

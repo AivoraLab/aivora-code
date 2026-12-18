@@ -417,7 +417,12 @@ async fn run(args: Args) -> Result<u8> {
         );
     }
 
-    let provider = OpenAiCompatibleProvider::new(&base_url, &api_key, &model);
+    // Attribution headers ride along only when the profile sets them;
+    // OpenRouter uses them, every other endpoint ignores them.
+    let provider = OpenAiCompatibleProvider::new(&base_url, &api_key, &model).with_app_headers(
+        profile.map(|p| p.referer.as_str()).unwrap_or(""),
+        profile.map(|p| p.title.as_str()).unwrap_or(""),
+    );
     let mut agent = Agent::new(provider, cfg.max_rounds);
     agent.cwd = cwd.clone();
     agent.session_id = Some(session.clone());

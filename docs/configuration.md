@@ -57,6 +57,30 @@ With `api_key_env = ""` the endpoint needs no key: the profile's
 not commit it: a project-level `aivora.toml` holding a key is one
 `git add` away from leaking.
 
+### Attribution headers
+
+Two optional keys send attribution headers, which proxies such as
+OpenRouter display in their dashboards. Both are omitted unless set:
+
+```toml
+[providers.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+model = "<model-id>"
+referer = "https://github.com/you/aivora-code"   # -> HTTP-Referer
+title = "Aivora Code"                             # -> X-Title
+```
+
+### Retries
+
+A request is re-sent with exponential backoff and jitter only for a
+transient failure: a transport error, or HTTP `429`, `500`, `502`,
+`503`, `504`. A `Retry-After` header wins over the computed delay,
+capped at 30 seconds. `400`, `401`, `403`, `404` and `422` are never
+retried, and neither is a header timeout. Retrying stops once streaming
+has begun, so a reply is never replayed or duplicated. A proxy that
+rejects `stream_options` with a `400` is asked again without it.
+
 ## Turn limits
 
 ```toml

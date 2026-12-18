@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Transient provider failures are retried: a transport error, or HTTP `429` /
+  `500` / `502` / `503` / `504`, is re-sent with exponential backoff and
+  jitter, honoring `Retry-After`. `400` / `401` / `403` / `404` / `422` are
+  never retried, and neither is a header timeout.
+- `referer` and `title` in a provider profile send `HTTP-Referer` and
+  `X-Title`, for proxies that ask for attribution (OpenRouter).
+
+### Fixed
+
+- A proxy that rejects `stream_options` is asked again without it, instead of
+  the turn failing on a field the spec calls optional.
+
 ## [0.2.2] - 2026-12-18
 
 A display pass over the terminal UI, and one provider fix found while using it.

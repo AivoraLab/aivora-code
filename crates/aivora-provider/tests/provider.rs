@@ -20,6 +20,19 @@ struct Stub {
 /// connection; the last response repeats if more requests arrive.
 /// Bodies are written in small pieces to exercise incremental decoding.
 fn stub(responses: Vec<(u16, &'static str, String)>) -> Stub {
+    stub_with_headers(
+        responses
+            .into_iter()
+            .map(|(status, ctype, body)| (status, ctype, body, Vec::new()))
+            .collect(),
+    )
+}
+
+/// [`stub`] with extra response headers per entry, for things like
+/// `Retry-After`.
+fn stub_with_headers(
+    responses: Vec<(u16, &'static str, String, Vec<(&'static str, String)>)>,
+) -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -33,11 +46,15 @@ fn stub(responses: Vec<(u16, &'static str, String)>) -> Stub {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
             let request = read_request(&mut stream);
             seen.lock().unwrap().push(request);
-            let (status, ctype, body) = &responses[i.min(responses.len() - 1)];
-            let head = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            let (status, ctype, body, extra) = &responses[i.min(responses.len() - 1)];
+            let mut head = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n",
                 body.len()
             );
+            for (name, value) in extra {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            head.push_str("\r\n");
             let _ = stream.write_all(head.as_bytes());
             for piece in body.as_bytes().chunks(7) {
                 if stream.write_all(piece).is_err() {
@@ -641,4 +658,151 @@ fn chat_response_emptiness_and_truncation_flags() {
         ..base
     };
     assert!(!with_text.is_empty());
+}
+
+// ---------------------------------------------------------------- retrying
+
+fn retrying(stub: &Stub) -> OpenAiCompatibleProvider {
+    provider(stub).with_retry(3, Duration::from_millis(1))
+}
+
+fn ok_stream() -> String {
+    sse(&[json!({
+        "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]
+    })])
+}
+
+/// A transport hiccup or an overloaded endpoint is retried; the caller
+/// sees one clean response, not a failure and not a duplicate error.
+#[test]
+fn transient_failures_are_retried() {
+    let stub = stub(vec![
+        (
+            503,
+            "application/json",
+            "{\"error\":\"overloaded\"}".to_string(),
+        ),
+        (200, "text/event-stream", ok_stream()),
+    ]);
+    let p = retrying(&stub);
+    let mut events = Vec::new();
+    let resp = block_on(async {
+        p.chat_stream(&[Message::user("hi")], &[], &mut |e| events.push(e))
+            .await
+    })
+    .expect("retry recovers");
+    assert_eq!(resp.content.as_deref(), Some("ok"));
+    assert_eq!(stub.requests.lock().unwrap().len(), 2, "exactly one retry");
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Error { .. })),
+        "a retried attempt reports nothing to the surface"
+    );
+}
+
+/// A rejected request is deterministic: retrying only wastes the turn.
+#[test]
+fn rejected_requests_are_never_retried() {
+    for status in [400u16, 401, 404, 422] {
+        let stub = stub(vec![(
+            status,
+            "application/json",
+            "{\"error\":\"nope\"}".to_string(),
+        )]);
+        let p = retrying(&stub);
+        let err = block_on(async { p.chat(&[Message::user("hi")], &[]).await })
+            .expect_err("client error must fail");
+        assert!(format!("{err:#}").contains(&status.to_string()), "{err:#}");
+        assert_eq!(
+            stub.requests.lock().unwrap().len(),
+            1,
+            "{status} must not be retried"
+        );
+    }
+}
+
+#[test]
+fn retry_gives_up_after_the_attempt_budget() {
+    let stub = stub(vec![(
+        500,
+        "application/json",
+        "upstream fell over".to_string(),
+    )]);
+    let p = retrying(&stub);
+    let err = block_on(async { p.chat(&[Message::user("hi")], &[]).await })
+        .expect_err("a 500 that never recovers fails");
+    assert!(format!("{err:#}").contains("500"), "{err:#}");
+    assert_eq!(stub.requests.lock().unwrap().len(), 3, "3 attempts total");
+}
+
+/// A server hint wins over the computed backoff, bounded so no hint can
+/// park a turn.
+#[test]
+fn retry_after_header_sets_the_wait() {
+    let stub = stub_with_headers(vec![
+        (
+            429,
+            "application/json",
+            "{\"error\":\"slow down\"}".to_string(),
+            vec![("retry-after", "0.05".to_string())],
+        ),
+        (200, "text/event-stream", ok_stream(), vec![]),
+    ]);
+    // Base delay far larger than the hint, so only the hint can pass.
+    let p = provider(&stub).with_retry(2, Duration::from_secs(10));
+    let start = std::time::Instant::now();
+    let resp = block_on(async { p.chat(&[Message::user("hi")], &[]).await }).expect("recovers");
+    assert_eq!(resp.content.as_deref(), Some("ok"));
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_millis(45), "waited {waited:?}");
+    assert!(waited < Duration::from_secs(5), "hint beaten by base delay");
+}
+
+/// `stream_options` is optional in the spec; a proxy that rejects the
+/// request over it gets one narrower resend instead of a failed turn.
+#[test]
+fn rejected_stream_options_is_retried_without_it() {
+    let stub = stub(vec![
+        (
+            400,
+            "application/json",
+            "{\"error\":{\"message\":\"Unrecognized request argument supplied: stream_options\"}}"
+                .to_string(),
+        ),
+        (200, "text/event-stream", ok_stream()),
+    ]);
+    let p = retrying(&stub);
+    let resp =
+        block_on(async { p.chat(&[Message::user("hi")], &[]).await }).expect("fallback works");
+    assert_eq!(resp.content.as_deref(), Some("ok"));
+
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let body_of = |req: &str| -> Value {
+        serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    let first = body_of(&requests[0]);
+    let second = body_of(&requests[1]);
+    assert_eq!(first["stream_options"]["include_usage"], json!(true));
+    assert!(
+        second.get("stream_options").is_none(),
+        "dropped on the resend: {second}"
+    );
+    assert_eq!(second["stream"], json!(true), "still streaming");
+}
+
+#[test]
+fn app_headers_are_sent_when_configured() {
+    let stub = stub(vec![(200, "text/event-stream", ok_stream())]);
+    let p = provider(&stub).with_app_headers("https://aivora.example", "Aivora Code");
+    block_on(async { p.chat(&[Message::user("hi")], &[]).await }).expect("call succeeds");
+    let requests = stub.requests.lock().unwrap();
+    let lowered = requests[0].to_ascii_lowercase();
+    assert!(
+        lowered.contains("http-referer: https://aivora.example"),
+        "{}",
+        requests[0]
+    );
+    assert!(lowered.contains("x-title: aivora code"), "{}", requests[0]);
 }
