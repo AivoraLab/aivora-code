@@ -275,9 +275,21 @@ impl Agent {
                     continuations,
                 ));
             }
-            let (resp, prefix, used, still_truncated) = self
+            // A cancel during the request drops the connection, so this
+            // returns immediately with nothing to record.
+            let Some((resp, prefix, used, still_truncated)) = self
                 .chat_with_continuation(history, &tool_defs, emit)
-                .await?;
+                .await?
+            else {
+                return Ok(self.finish_cancelled(
+                    emit,
+                    turn,
+                    tools_run,
+                    tools_denied,
+                    tool_errors,
+                    continuations,
+                ));
+            };
             continuations += used;
             // Nothing of this response is in the transcript yet, so a
             // cancel here leaves no orphan tool call behind.
@@ -577,8 +589,18 @@ impl Agent {
 
         // Round cap hit: one last call without tools so the model
         // can summarize instead of being cut off mid-task.
-        let (resp, prefix, used, _still_truncated) =
-            self.chat_with_continuation(history, &[], emit).await?;
+        let Some((resp, prefix, used, _still_truncated)) =
+            self.chat_with_continuation(history, &[], emit).await?
+        else {
+            return Ok(self.finish_cancelled(
+                emit,
+                turn,
+                tools_run,
+                tools_denied,
+                tool_errors,
+                continuations,
+            ));
+        };
         continuations += used;
         let mut text = format!("{}{}", prefix, resp.content.clone().unwrap_or_default());
         match &resp.refusal {
@@ -608,22 +630,29 @@ impl Agent {
     /// Fragments are only joined into history by the caller, as one
     /// assistant message; the continuation prompt itself is sent on
     /// a scratch copy of the history and never persisted.
+    ///
+    /// `None` means a cancel landed while the request was in flight;
+    /// the caller ends the turn.
+    #[allow(clippy::type_complexity)]
     async fn chat_with_continuation(
         &mut self,
         history: &[Message],
         tool_defs: &[serde_json::Value],
         emit: &mut (dyn FnMut(Event) + Send),
-    ) -> Result<(ChatResponse, String, usize, bool)> {
+    ) -> Result<Option<(ChatResponse, String, usize, bool)>> {
         let mut prefix = String::new();
         let mut used = 0usize;
         loop {
-            let resp = if used == 0 {
+            let resp = match if used == 0 {
                 self.chat_once(history, tool_defs, emit).await?
             } else {
                 let mut scratch = history.to_vec();
                 scratch.push(Message::assistant(&prefix));
                 scratch.push(Message::user(CONTINUE_PROMPT));
                 self.chat_once(&scratch, tool_defs, emit).await?
+            } {
+                Some(resp) => resp,
+                None => return Ok(None),
             };
             if let Some(u) = &resp.usage {
                 emit(Event::Usage {
@@ -644,21 +673,30 @@ impl Agent {
                 )));
                 continue;
             }
-            return Ok((resp, prefix, used, truncated));
+            return Ok(Some((resp, prefix, used, truncated)));
         }
     }
 
     /// One provider call. Streaming on: deltas become chunk events
     /// under a fresh message id. Streaming off: the assembled
     /// response only, no chunk events.
+    ///
+    /// `None` means the turn was cancelled while the request was in
+    /// flight. The provider future is dropped, which drops the
+    /// connection: a cancel does not wait for the endpoint to answer.
     async fn chat_once(
         &mut self,
         messages: &[Message],
         tool_defs: &[serde_json::Value],
         emit: &mut (dyn FnMut(Event) + Send),
-    ) -> Result<ChatResponse> {
+    ) -> Result<Option<ChatResponse>> {
         if !self.streaming {
-            return self.provider.chat(messages, tool_defs).await;
+            let cancel = &self.cancel;
+            let call = self.provider.chat(messages, tool_defs);
+            return tokio::select! {
+                result = call => result.map(Some),
+                _ = cancel.cancelled() => Ok(None),
+            };
         }
         self.message_seq += 1;
         let message_id = format!("t{}-m{}", self.turn, self.message_seq);
@@ -666,6 +704,7 @@ impl Agent {
             message_id: message_id.clone(),
             role: Role::Assistant,
         });
+        let cancel = &self.cancel;
         let result = {
             let chunk_id = message_id.clone();
             let mut on_event = |event: StreamEvent| match event {
@@ -683,12 +722,18 @@ impl Agent {
                 // assembled response and the events around it.
                 _ => {}
             };
-            self.provider
-                .chat_stream(messages, tool_defs, &mut on_event)
-                .await
+            tokio::select! {
+                result = self
+                    .provider
+                    .chat_stream(messages, tool_defs, &mut on_event) => Some(result),
+                _ = cancel.cancelled() => None,
+            }
         };
         emit(Event::MessageEnded { message_id });
-        result
+        match result {
+            Some(result) => result.map(Some),
+            None => Ok(None),
+        }
     }
 
     /// End a cancelled turn: close the transcript's call/result pairing,

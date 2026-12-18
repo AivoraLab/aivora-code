@@ -867,3 +867,65 @@ fn app_headers_are_sent_when_configured() {
     );
     assert!(lowered.contains("x-title: aivora code"), "{}", requests[0]);
 }
+
+// ------------------------------------------------------------ cancellation
+
+/// Cancelling drops the future; the connection has to go with it rather
+/// than sitting out the provider's next byte.
+#[test]
+fn dropping_the_stream_closes_the_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let closed = Arc::new(Mutex::new(false));
+    let observed = closed.clone();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = read_request(&mut stream);
+        let head = "HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        let _ = stream.write_all(head.as_bytes());
+        // One delta, then silence: the body ends only when the client
+        // goes away.
+        let first = format!("data: {}\n\n", delta(json!({"content": "x"})));
+        let _ = stream.write_all(first.as_bytes());
+        let _ = stream.flush();
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf);
+        *observed.lock().unwrap() = true;
+    });
+
+    let p = OpenAiCompatibleProvider::new(&format!("http://127.0.0.1:{port}/v1"), "k", "m");
+    let messages = [Message::user("hi")];
+    let mut deltas = 0usize;
+    let mut on_event = |e: StreamEvent| {
+        if matches!(e, StreamEvent::TextDelta { .. }) {
+            deltas += 1;
+        }
+    };
+    let start = std::time::Instant::now();
+    block_on(async {
+        tokio::select! {
+            r = p.chat_stream(&messages, &[], &mut on_event) => {
+                panic!("stream must not finish: {:?}", r.map(|r| r.content))
+            }
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    });
+    assert_eq!(deltas, 1, "the delta before the cancel arrived");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "the cancel did not wait for the provider"
+    );
+    for _ in 0..200 {
+        if *closed.lock().unwrap() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        *closed.lock().unwrap(),
+        "the socket must close when the future is dropped"
+    );
+}

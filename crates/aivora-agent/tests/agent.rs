@@ -113,7 +113,10 @@ struct Harness {
 }
 impl Harness {
     fn new(stub: &Stub, max_rounds: usize) -> Self {
-        let provider = OpenAiCompatibleProvider::new(&stub.base_url, "sk-test", "test-model");
+        Self::with_base_url(&stub.base_url, max_rounds)
+    }
+    fn with_base_url(base_url: &str, max_rounds: usize) -> Self {
+        let provider = OpenAiCompatibleProvider::new(base_url, "sk-test", "test-model");
         let mut agent = Agent::new(provider, max_rounds);
         agent.streaming = false;
         agent.session_id = Some("test-session".to_string());
@@ -502,4 +505,60 @@ fn cancelled_turn_closes_the_transcript_and_reports_cancelled() {
     );
     assert_eq!(stub.requests.lock().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cancel while the provider request is in flight drops the
+/// connection and ends the turn: the agent does not sit waiting for an
+/// endpoint that already owes it an answer.
+#[test]
+fn cancel_mid_request_ends_the_turn_immediately() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = read_request(&mut stream);
+        let head =
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        let _ = stream.write_all(head.as_bytes());
+        let first = format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"content": "x"}}]})
+        );
+        let _ = stream.write_all(first.as_bytes());
+        let _ = stream.flush();
+        // Silence: the body ends only when the client goes away.
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf);
+    });
+
+    let mut h = Harness::with_base_url(&format!("http://127.0.0.1:{port}/v1"), 3);
+    let token = h.agent.begin_turn();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        token.cancel();
+    });
+
+    let start = std::time::Instant::now();
+    let report = h.turn("hello", &mut |_, _| Approval::Deny);
+    let took = start.elapsed();
+
+    assert_eq!(report.stop(), StopReason::Cancelled);
+    assert!(report.text.is_empty(), "no partial reply is recorded");
+    assert!(took < Duration::from_secs(2), "turn waited {took:?}");
+    let events = h.events.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::TurnEnded { stop, .. } if stop == "cancelled")),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AssistantMessage { .. })),
+        "the abandoned reply is not announced"
+    );
 }

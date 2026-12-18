@@ -15,8 +15,10 @@
 //! into the visible text.
 //!
 //! Cancellation: no background task is spawned. Dropping the
-//! returned future drops the HTTP connection with it. Waiting for
-//! response headers is bounded by a configurable timeout
+//! returned future drops the HTTP connection with it, which is how a
+//! cancel cuts an in-flight request — the caller races the future
+//! against its own token (`tokio::select!`), as `aivora-agent` does.
+//! Waiting for response headers is bounded by a configurable timeout
 //! (default [`DEFAULT_HEADER_TIMEOUT`]); a stream that has
 //! started is bounded only by the caller dropping the future.
 //!

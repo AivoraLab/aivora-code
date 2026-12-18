@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Cancelling a turn drops the in-flight provider request instead of waiting
+  for the endpoint to answer, so Ctrl+C returns immediately even on a stream
+  that has gone quiet.
 - A proxy that rejects `stream_options` is asked again without it, instead of
   the turn failing on a field the spec calls optional.
 
