@@ -27,6 +27,10 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+mod dsml;
+
+use dsml::DsmlFilter;
 use std::fmt;
 use std::time::Duration;
 
@@ -636,6 +640,8 @@ struct StreamAccumulator {
     usage: Option<Usage>,
     finish_reason_raw: Option<String>,
     saw_done: bool,
+    /// Removes leaked tool-call markup from `content`, see [`dsml`].
+    dsml: DsmlFilter,
 }
 
 impl StreamAccumulator {
@@ -699,8 +705,12 @@ impl StreamAccumulator {
             }
         }
         if let Some(text) = extract_text(&delta["content"]).filter(|t| !t.is_empty()) {
-            self.text.push_str(&text);
-            on_event(StreamEvent::TextDelta { text });
+            // Some endpoints leak tool calls as markup in `content`; the
+            // filter shows the text and turns complete blocks into calls.
+            for visible in self.dsml.push(&text) {
+                self.text.push_str(&visible);
+                on_event(StreamEvent::TextDelta { text: visible });
+            }
         }
         if let Some(refusal) = extract_text(&delta["refusal"]).filter(|t| !t.is_empty()) {
             self.refusal.push_str(&refusal);
@@ -776,7 +786,36 @@ impl StreamAccumulator {
         Ok(())
     }
 
-    fn finish(self, on_event: &mut (dyn FnMut(StreamEvent) + Send)) -> ChatResponse {
+    fn finish(mut self, on_event: &mut (dyn FnMut(StreamEvent) + Send)) -> ChatResponse {
+        // Flush the markup filter before the response is assembled: any call
+        // it recovered still has to reach `finish_reason` and the echo array.
+        let (visible, recovered) = self.dsml.finish();
+        for text in visible {
+            self.text.push_str(&text);
+            on_event(StreamEvent::TextDelta { text });
+        }
+        let next_index = self
+            .tool_calls
+            .keys()
+            .next_back()
+            .map(|last| last + 1)
+            .unwrap_or(0);
+        for (offset, call) in recovered.into_iter().enumerate() {
+            let index = next_index + offset;
+            let id = format!("dsml_call_{}", index + 1);
+            let arguments = call.arguments.clone();
+            let builder = self.tool_calls.entry(index).or_default();
+            builder.id = id.clone();
+            builder.name = call.name.clone();
+            builder.arguments = arguments.clone();
+            on_event(StreamEvent::ToolCallDelta {
+                index,
+                id: Some(id),
+                name: Some(call.name),
+                arguments_delta: arguments,
+            });
+        }
+
         let mut tool_calls = Vec::new();
         let mut raw = Vec::new();
         for (index, builder) in &self.tool_calls {

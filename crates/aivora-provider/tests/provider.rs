@@ -360,6 +360,59 @@ fn refusal_text_kept_apart() {
 
 // ------------------------------------------------------------- tool calls
 
+/// Some endpoints leak the tool call as markup in `content` instead of
+/// sending a `tool_calls` array. The provider has to recover it and never
+/// show the markup, on both separator spellings.
+#[test]
+fn leaked_call_markup_becomes_a_tool_call() {
+    for sigil in ["|DSML|", "\u{FF5C}DSML\u{FF5C}"] {
+        let open = format!("<{sigil}function_calls>");
+        let close = format!("</{sigil}function_calls>");
+        let invoke = format!(
+            "<{sigil}invoke name=\"bash\">\
+             <{sigil}parameter name=\"command\" string=\"true\">ls -la</{sigil}parameter>\
+             </{sigil}invoke>"
+        );
+        let body = sse(&[
+            delta(json!({"content": "hello "})),
+            delta(json!({"content": format!("{open}{invoke}{close}")})),
+            delta(json!({"content": " bye"})),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ]);
+        let stub = stub(vec![(200, "text/event-stream", body)]);
+        let (resp, events) = chat(&stub);
+
+        assert_eq!(resp.content.as_deref(), Some("hello  bye"), "{sigil}");
+        assert_eq!(resp.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "bash");
+        assert_eq!(resp.tool_calls[0].arguments, json!({"command": "ls -la"}));
+        assert!(
+            resp.tool_calls[0].id.starts_with("dsml_call_"),
+            "{}",
+            resp.tool_calls[0].id
+        );
+        // Echo-ready for the assistant turn.
+        let raw = resp.raw_tool_calls.expect("raw array");
+        assert_eq!(raw[0]["type"], json!("function"));
+        assert_eq!(raw[0]["function"]["name"], json!("bash"));
+        // No fragment ever carried the markup to a surface.
+        let shown: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, "hello  bye");
+        assert!(!shown.contains("DSML"), "{shown}");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::ToolCallDelta { name: Some(name), .. } if name == "bash"
+        )));
+    }
+}
+
 #[test]
 fn tool_call_fragments_accumulate_across_interleaving() {
     let body = sse(&[
