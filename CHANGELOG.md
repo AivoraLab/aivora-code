@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-18
+
+Streaming fixes for the terminal UI, found while using 0.2.0.
+
+### Added
+
+- Transcript scrollback: PgUp/PgDn move through the session, End returns
+  to the live tail, and the status line shows how far back you are.
+
+### Fixed
+
+- Reasoning streamed as one line per fragment, so a thought arrived cut
+  into a stack of short lines instead of one block. Reply and reasoning
+  now share the same rule: consecutive deltas append to the block already
+  open, and switching between them starts a new one.
+- Reasoning deltas were trimmed one by one, which welded neighbouring
+  words together once the fragments were joined.
+
 ## [0.2.0] - 2026-12-18
 
 Closes the M3.5 protocol and async-backend gate: surfaces now drive the
@@ -106,6 +124,7 @@ First release.
 - Windows-first build; CI runs format, clippy, check, and tests on
   Windows and Ubuntu for every push.
 
-[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/AivoraLab/aivora-code/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/AivoraLab/aivora-code/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/AivoraLab/aivora-code/releases/tag/v0.1.0

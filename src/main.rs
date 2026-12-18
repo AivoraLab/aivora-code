@@ -1368,8 +1368,10 @@ async fn run_repl(
 fn forward_ui_event(tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>, event: &Event) {
     use aivora_tui::UiEvent;
     let ev = match event {
+        // Untrimmed: a delta is a fragment, so trimming each one would
+        // weld the words together.
         Event::ThoughtChunk { text, .. } if !text.trim().is_empty() => {
-            Some(UiEvent::Thought(text.trim().to_string()))
+            Some(UiEvent::Thought(text.clone()))
         }
         Event::MessageChunk { text, .. } if !text.is_empty() => {
             Some(UiEvent::Assistant(text.clone()))

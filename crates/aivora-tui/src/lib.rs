@@ -663,39 +663,63 @@ struct App {
     status: String,
     approval: Option<(String, String, Sender<ApprovalChoice>, usize)>,
     shark_error_until: Option<Instant>,
-    /// Whether the last line is the assistant block still receiving
-    /// streamed text. Consecutive deltas append to it instead of opening
-    /// a new `●` line per chunk.
-    assistant_open: bool,
+    /// The streamed block still receiving fragments, when the last line is
+    /// one. Consecutive deltas append to it instead of opening a new line
+    /// per chunk.
+    open_block: Option<OpenBlock>,
+    /// Lines scrolled back from the live tail. Zero follows new output.
+    scroll: u16,
+}
+
+/// Which stream a run of deltas belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenBlock {
+    Assistant,
+    Thought,
+}
+
+fn thought_style() -> Style {
+    Style::default()
+        .fg(Rgb(125, 211, 252).color())
+        .add_modifier(Modifier::ITALIC)
 }
 
 impl App {
+    /// Move the viewport `delta` lines back from the tail, clamped to the
+    /// transcript.
+    fn scroll_by(&mut self, delta: i32) {
+        let max = self.lines.len().min(u16::MAX as usize) as i32;
+        self.scroll = (self.scroll as i32 + delta).clamp(0, max) as u16;
+    }
+
     fn push(&mut self, line: Line<'static>) {
-        self.assistant_open = false;
+        self.open_block = None;
         self.lines.push(line);
     }
 
-    /// Append streamed assistant text to the block that is already open,
-    /// opening one only when the turn starts or after something else was
-    /// printed. A delta is a fragment of a message, not a new message.
-    fn push_assistant(&mut self, text: &str) {
+    /// Append streamed text to the block of that kind when it is still
+    /// open, opening one only at the start of a run. A delta is a fragment
+    /// of a message, not a new message.
+    fn push_streamed(&mut self, block: OpenBlock, text: &str) {
+        let (marker, style) = match block {
+            OpenBlock::Assistant => ("  ● ", Style::default()),
+            OpenBlock::Thought => ("  ┊ ", thought_style()),
+        };
         let mut first = true;
         for part in text.lines() {
             if first {
-                if !self.assistant_open {
-                    self.lines.push(Line::from(vec![Span::styled(
-                        "  ● ",
-                        Style::default().fg(CYAN.color()),
-                    )]));
-                    self.assistant_open = true;
+                if self.open_block != Some(block) {
+                    self.open_block = Some(block);
+                    self.lines
+                        .push(Line::from(vec![Span::styled(marker, style)]));
                 }
             } else {
                 // A newline inside one delta continues the same block,
-                // indented under the bullet.
+                // indented under the marker.
                 self.lines.push(Line::from(vec![Span::raw("    ")]));
             }
             if let Some(last) = self.lines.last_mut() {
-                last.spans.push(Span::raw(part.to_string()));
+                last.spans.push(Span::styled(part.to_string(), style));
             }
             first = false;
         }
@@ -753,7 +777,8 @@ fn run_inner(
         status: "ready".into(),
         approval: None,
         shark_error_until: None,
-        assistant_open: false,
+        open_block: None,
+        scroll: 0,
     };
 
     loop {
@@ -769,13 +794,8 @@ fn run_inner(
         while let Ok(ev) = event_rx.try_recv() {
             match ev {
                 UiEvent::Line(text) => app.push(Line::from(format!("  {text}"))),
-                UiEvent::Thought(text) => app.push(Line::from(Span::styled(
-                    format!("  ┊ {text}"),
-                    Style::default()
-                        .fg(Rgb(125, 211, 252).color())
-                        .add_modifier(Modifier::ITALIC),
-                ))),
-                UiEvent::Assistant(text) => app.push_assistant(&text),
+                UiEvent::Thought(text) => app.push_streamed(OpenBlock::Thought, &text),
+                UiEvent::Assistant(text) => app.push_streamed(OpenBlock::Assistant, &text),
                 UiEvent::Tool { name, detail, ok } => {
                     let (mark, color) = match ok {
                         Some(true) => ("✓", Rgb(74, 222, 128)),
@@ -808,7 +828,7 @@ fn run_inner(
                 }
                 UiEvent::TurnDone => {
                     app.busy = false;
-                    app.assistant_open = false;
+                    app.open_block = None;
                     cancel_sent = false;
                     app.status = "ready".into();
                 }
@@ -839,6 +859,14 @@ fn run_inner(
                         return Ok(());
                     }
                     continue;
+                }
+                // Scrollback. PageUp/PageDown walk the transcript, End
+                // returns to the live tail.
+                match key.code {
+                    KeyCode::PageUp => app.scroll_by(10),
+                    KeyCode::PageDown => app.scroll_by(-10),
+                    KeyCode::End => app.scroll = 0,
+                    _ => {}
                 }
                 if !intro_done {
                     match key.code {
@@ -898,7 +926,8 @@ fn run_inner(
                                 ),
                             ]));
                             app.busy = true;
-                            app.assistant_open = false;
+                            app.open_block = None;
+                            app.scroll = 0;
                             cancel_sent = false;
                             app.status = "working".into();
                             if input_tx.send(text).is_err() {
@@ -981,8 +1010,9 @@ fn draw_app(frame: &mut Frame, app: &App, t: f32) {
             row,
         );
     }
-    // Transcript, auto-scrolled to the newest line.
-    let scroll = (app.lines.len() as u16).saturating_sub(rows[1].height);
+    // Transcript: pinned to the newest line until the reader scrolls back.
+    let tail = (app.lines.len().min(u16::MAX as usize) as u16).saturating_sub(rows[1].height);
+    let scroll = tail.saturating_sub(app.scroll.min(tail));
     frame.render_widget(
         Paragraph::new(app.lines.clone())
             .style(Style::default().bg(Color::Reset))
@@ -1025,8 +1055,13 @@ fn draw_app(frame: &mut Frame, app: &App, t: f32) {
     frame.render_widget(input, rows[3]);
 
     let total = app.tokens_in + app.tokens_out;
+    let back = if app.scroll > 0 {
+        format!(" · ↑{} dòng (End để theo tiếp)", app.scroll)
+    } else {
+        String::new()
+    };
     let status = format!(
-        "  ● {} · {} · mode {} · tokens {:.1}k · q/Esc thoát",
+        "  ● {} · {} · mode {} · tokens {:.1}k{back} · PgUp/PgDn cuộn · q/Esc thoát",
         app.status,
         app.header.model,
         app.header.mode,
@@ -1118,7 +1153,8 @@ mod stream_blocks {
             status: "ready".into(),
             approval: None,
             shark_error_until: None,
-            assistant_open: false,
+            open_block: None,
+            scroll: 0,
         }
     }
 
@@ -1134,7 +1170,7 @@ mod stream_blocks {
     fn streamed_deltas_stay_in_one_block() {
         let mut app = app();
         for delta in ["Hel", "lo", " there"] {
-            app.push_assistant(delta);
+            app.push_streamed(OpenBlock::Assistant, delta);
         }
         assert_eq!(app.lines.len(), 1, "one block, not one line per delta");
         assert_eq!(flat(&app.lines[0]), "  ● Hello there");
@@ -1144,18 +1180,50 @@ mod stream_blocks {
     #[test]
     fn a_tool_call_opens_a_new_block() {
         let mut app = app();
-        app.push_assistant("first");
+        app.push_streamed(OpenBlock::Assistant, "first");
         app.push(Line::from("  ⚙ read"));
-        app.push_assistant("second");
+        app.push_streamed(OpenBlock::Assistant, "second");
         assert_eq!(app.lines.len(), 3);
         assert_eq!(flat(&app.lines[2]), "  ● second");
+    }
+
+    /// Reasoning streams the same way: one `┊` block, and switching to the
+    /// reply opens a new block.
+    #[test]
+    fn streamed_thought_stays_in_one_block() {
+        let mut app = app();
+        for delta in ["Let me ", "not run ", "tools"] {
+            app.push_streamed(OpenBlock::Thought, delta);
+        }
+        assert_eq!(app.lines.len(), 1, "one thought block");
+        assert_eq!(flat(&app.lines[0]), "  ┊ Let me not run tools");
+
+        app.push_streamed(OpenBlock::Assistant, "done");
+        assert_eq!(app.lines.len(), 2);
+        assert_eq!(flat(&app.lines[1]), "  ● done");
+    }
+
+    /// Scrollback clamps to the transcript and returns to the live tail.
+    #[test]
+    fn scroll_clamps_to_the_transcript() {
+        let mut app = app();
+        for i in 0..30 {
+            app.push(Line::from(format!("line {i}")));
+        }
+        app.scroll_by(1000);
+        assert_eq!(app.scroll, 30, "clamped to the line count");
+        app.scroll_by(-5);
+        assert_eq!(app.scroll, 25);
+        app.scroll_by(-1000);
+        assert_eq!(app.scroll, 0, "back at the live tail");
     }
 
     /// A newline inside one delta continues the same block, indented.
     #[test]
     fn newline_inside_a_delta_keeps_the_block_open() {
         let mut app = app();
-        app.push_assistant(
+        app.push_streamed(
+            OpenBlock::Assistant,
             "one
 two",
         );
