@@ -370,10 +370,19 @@ fn shell_hook(name: &str, script_unix: &str, script_windows: &str, timeout_ms: u
 #[test]
 fn command_hook_exit0_json_verdict_and_append_context() {
     let dir = temp_dir("hooks-json");
+    // The verdict travels through a file because cmd.exe cannot carry
+    // quoted JSON in a `/C` argument: Rust escapes the inner quotes as
+    // `\"` and cmd keeps the backslashes.
+    let verdict = dir.join("verdict.json");
+    std::fs::write(
+        &verdict,
+        r#"{"decision":"block","reason":"from hook","appendContext":"extra info"}"#,
+    )
+    .unwrap();
     let hook = shell_hook(
         "verdict",
-        "cat >/dev/null; echo '{\"decision\":\"block\",\"reason\":\"from hook\",\"appendContext\":\"extra info\"}'",
-        "echo {\"decision\":\"block\",\"reason\":\"from hook\",\"appendContext\":\"extra info\"}",
+        r#"cat >/dev/null; cat "$AIVORA_PROJECT_DIR/verdict.json""#,
+        r"type %AIVORA_PROJECT_DIR%\verdict.json",
         5_000,
     );
     let event = serde_json::json!({"tool": "bash", "arguments": {"command": "ls"}});
