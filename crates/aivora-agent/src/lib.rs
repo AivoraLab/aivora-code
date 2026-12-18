@@ -844,14 +844,26 @@ fn synthesize_raw_tool_calls(resp: &ChatResponse) -> serde_json::Value {
         resp.tool_calls
             .iter()
             .map(|call| {
-                serde_json::json!({
+                let mut element = serde_json::json!({
                     "id": call.id,
                     "type": "function",
                     "function": {
                         "name": call.name,
                         "arguments": call.arguments.to_string(),
                     },
-                })
+                });
+                // Provider-specific fields (Gemini's thought signature)
+                // have to survive the rebuild too, or the next request
+                // is rejected.
+                if let (Some(obj), Some(extra)) = (
+                    element.as_object_mut(),
+                    call.extra.as_ref().and_then(|e| e.as_object()),
+                ) {
+                    for (key, value) in extra {
+                        obj.insert(key.clone(), value.clone());
+                    }
+                }
+                element
             })
             .collect(),
     )

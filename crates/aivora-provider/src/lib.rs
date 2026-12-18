@@ -137,6 +137,13 @@ pub struct ToolCall {
     /// Argument text exactly as accumulated from the provider.
     #[serde(default)]
     pub arguments_raw: String,
+    /// Provider-specific fields carried on the call, kept so the
+    /// assistant turn can echo them back verbatim. Gemini's
+    /// OpenAI-compatible port signs every call with
+    /// `extra_content.google.thought_signature` and rejects the next
+    /// request with HTTP 400 when the signature is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -844,6 +851,8 @@ struct ToolCallBuilder {
     id: String,
     name: String,
     arguments: String,
+    /// Provider-specific fields to echo back (see [`ToolCall::extra`]).
+    extra: Option<serde_json::Value>,
 }
 
 /// Assembles deltas into a [`ChatResponse`] while forwarding each
@@ -965,6 +974,12 @@ impl StreamAccumulator {
                     }
                 }
                 builder.arguments.push_str(&arguments_delta);
+                // A call may carry provider-specific fields (Gemini's
+                // `extra_content.google.thought_signature`); they must
+                // ride back out on the next request or it is rejected.
+                if let Some(extra) = extra_fields(call) {
+                    merge_extra(&mut builder.extra, extra);
+                }
                 on_event(StreamEvent::ToolCallDelta {
                     index,
                     id,
@@ -1045,19 +1060,31 @@ impl StreamAccumulator {
             };
             let arguments: serde_json::Value =
                 serde_json::from_str(&builder.arguments).unwrap_or_else(|_| serde_json::json!({}));
-            raw.push(serde_json::json!({
+            let mut element = serde_json::json!({
                 "id": id,
                 "type": "function",
                 "function": {
                     "name": builder.name,
                     "arguments": builder.arguments,
                 },
-            }));
+            });
+            // Echo provider-specific fields at the top level of the
+            // element, exactly where they arrived.
+            if let (Some(obj), Some(extra)) = (
+                element.as_object_mut(),
+                builder.extra.as_ref().and_then(|e| e.as_object()),
+            ) {
+                for (key, value) in extra {
+                    obj.insert(key.clone(), value.clone());
+                }
+            }
+            raw.push(element);
             tool_calls.push(ToolCall {
                 id,
                 name: builder.name.clone(),
                 arguments,
                 arguments_raw: builder.arguments.clone(),
+                extra: builder.extra.clone(),
             });
         }
         let finish_reason =
@@ -1090,6 +1117,50 @@ fn non_empty(s: String) -> Option<String> {
         None
     } else {
         Some(s)
+    }
+}
+
+/// Provider-specific fields carried on a tool-call element that have to
+/// be echoed back verbatim on the assistant turn. Gemini's
+/// OpenAI-compatible port signs every call with
+/// `extra_content.google.thought_signature` and answers the next request
+/// with HTTP 400 (`Function call is missing a thought_signature`) when
+/// the field is dropped.
+fn extra_fields(call: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut out = serde_json::Map::new();
+    for key in ["extra_content", "thought_signature"] {
+        if !call[key].is_null() {
+            out.insert(key.to_string(), call[key].clone());
+        }
+    }
+    // Some ports nest the signature under `function` instead.
+    if !out.contains_key("extra_content") && !call["function"]["extra_content"].is_null() {
+        out.insert(
+            "extra_content".to_string(),
+            call["function"]["extra_content"].clone(),
+        );
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(out))
+    }
+}
+
+/// Merge a fragment's extra fields into the accumulated set. Later
+/// fragments win key by key, so a signature arriving whole in one
+/// fragment after a partial one still ends up complete.
+fn merge_extra(slot: &mut Option<serde_json::Value>, extra: serde_json::Value) {
+    let serde_json::Value::Object(incoming) = extra else {
+        return;
+    };
+    match slot {
+        Some(serde_json::Value::Object(existing)) => {
+            for (key, value) in incoming {
+                existing.insert(key, value);
+            }
+        }
+        _ => *slot = Some(serde_json::Value::Object(incoming)),
     }
 }
 

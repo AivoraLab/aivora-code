@@ -792,6 +792,67 @@ fn rejected_stream_options_is_retried_without_it() {
     assert_eq!(second["stream"], json!(true), "still streaming");
 }
 
+// --------------------------------------------------------- provider extras
+
+/// Gemini's OpenAI-compatible port signs every call and rejects the next
+/// request when the signature is dropped. It has to survive the echo.
+#[test]
+fn gemini_thought_signature_survives_the_echo() {
+    let signature = json!({"google": {"thought_signature": "sig-abc"}});
+    let body = sse(&[
+        delta(json!({"tool_calls": [{
+            "index": 0, "id": "c1", "type": "function",
+            "function": {"name": "read", "arguments": ""},
+            "extra_content": signature,
+        }]})),
+        delta(json!({"tool_calls": [
+            {"index": 0, "function": {"arguments": "{\"path\":\"a.rs\"}"}}
+        ]})),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    ]);
+    let stub1 = stub(vec![(200, "text/event-stream", body)]);
+    let (resp, _) = chat(&stub1);
+
+    assert_eq!(resp.tool_calls[0].arguments, json!({"path": "a.rs"}));
+    let extra = resp.tool_calls[0].extra.as_ref().expect("signature kept");
+    assert_eq!(
+        extra["extra_content"]["google"]["thought_signature"],
+        json!("sig-abc")
+    );
+    // The echo array carries it where it arrived, and the assistant
+    // message serializes back to the same shape.
+    let raw = resp.raw_tool_calls.clone().expect("raw array");
+    assert_eq!(
+        raw[0]["extra_content"]["google"]["thought_signature"],
+        json!("sig-abc")
+    );
+    let echoed = serde_json::to_value(Message::assistant_tool_calls(None, raw)).unwrap();
+    assert_eq!(
+        echoed["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+        json!("sig-abc")
+    );
+
+    // Same for a plain JSON body.
+    let body = json!({
+        "choices": [{
+            "message": {"content": null, "tool_calls": [{
+                "id": "c2", "type": "function",
+                "function": {"name": "bash", "arguments": "{}"},
+                "extra_content": {"google": {"thought_signature": "sig-def"}},
+            }]},
+            "finish_reason": "tool_calls",
+        }],
+    })
+    .to_string();
+    let stub2 = stub(vec![(200, "application/json", body)]);
+    let (resp, _) = chat(&stub2);
+    let raw = resp.raw_tool_calls.expect("raw array");
+    assert_eq!(
+        raw[0]["extra_content"]["google"]["thought_signature"],
+        json!("sig-def")
+    );
+}
+
 #[test]
 fn app_headers_are_sent_when_configured() {
     let stub = stub(vec![(200, "text/event-stream", ok_stream())]);

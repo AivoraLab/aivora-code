@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never retried, and neither is a header timeout.
 - `referer` and `title` in a provider profile send `HTTP-Referer` and
   `X-Title`, for proxies that ask for attribution (OpenRouter).
+- Provider-specific fields on a tool call survive the turn: Gemini's
+  `extra_content.google.thought_signature` is kept on the call and echoed
+  back on the assistant message instead of the next request failing with
+  `400 Function call is missing a thought_signature`.
 
 ### Fixed
 
