@@ -638,9 +638,25 @@ fn bash_cancel(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    // Windows: start suspended, put the process in a job object while it
+    // has run no instruction yet, then resume it. Assigning after a plain
+    // spawn leaves a window in which the shell could start a grandchild
+    // that escapes the job.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        cmd.creation_flags(CREATE_SUSPENDED);
+    }
     let mut child = cmd.spawn().context("bash: failed to start shell")?;
     #[cfg(windows)]
-    let _job = assign_job_object(&child);
+    let _job = match confine_to_job(&child) {
+        Ok(job) => job,
+        Err(e) => {
+            let _ = child.kill();
+            return Err(e);
+        }
+    };
     // Merge stdout+stderr in arrival order via reader threads.
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     if let Some(pipe) = child.stdout.take() {
@@ -817,36 +833,97 @@ unsafe fn libc_kill(pid: i32, sig: i32) {
     unsafe { kill(pid, sig) };
 }
 
-/// Assign the child to a Job Object with
-/// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so grandchildren (npm,
-/// cargo, ...) cannot outlive the shell on Windows.
+/// Put a suspended child in a Job Object with
+/// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so grandchildren (npm, cargo, ...)
+/// cannot outlive the shell, then resume it.
+///
+/// Failing to set the limits or to assign the job is reported: the command
+/// still runs, but its descendants may survive a cancel, and silently
+/// pretending otherwise is how orphan processes get shipped.
 #[cfg(windows)]
-fn assign_job_object(child: &std::process::Child) -> Option<JobHandle> {
+fn confine_to_job(child: &std::process::Child) -> anyhow::Result<Option<JobHandle>> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
-    unsafe {
+    let job = unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if job.is_null() {
-            return None;
+            eprintln!("warning: bash: could not create a job object; descendants may outlive it");
+            resume_suspended(child)?;
+            return Ok(None);
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(
+        let set = SetInformationJobObject(
             job,
             JobObjectExtendedLimitInformation,
             &info as *const _ as *const std::ffi::c_void,
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
-        if AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
-            windows_sys::Win32::Foundation::CloseHandle(job);
-            return None;
+        if set == 0 {
+            eprintln!(
+                "warning: bash: could not set kill-on-close on the job object ({});                  descendants may outlive a cancel",
+                std::io::Error::last_os_error()
+            );
         }
-        Some(JobHandle(job))
+        if AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+            eprintln!(
+                "warning: bash: could not put the shell in a job object ({});                  descendants may outlive a cancel",
+                std::io::Error::last_os_error()
+            );
+            windows_sys::Win32::Foundation::CloseHandle(job);
+            resume_suspended(child)?;
+            return Ok(None);
+        }
+        job
+    };
+    resume_suspended(child)?;
+    Ok(Some(JobHandle(job)))
+}
+
+/// Resume the one thread a `CREATE_SUSPENDED` child starts with. The
+/// standard library does not hand out the thread handle, so find it by
+/// owner pid and resume it.
+#[cfg(windows)]
+fn resume_suspended(child: &std::process::Child) -> anyhow::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    let pid = child.id();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            anyhow::bail!("bash: could not enumerate threads to resume the shell");
+        }
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut resumed = false;
+        if Thread32First(snapshot, &mut entry) != 0 {
+            loop {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if !thread.is_null() {
+                        resumed = ResumeThread(thread) != u32::MAX;
+                        CloseHandle(thread);
+                    }
+                    break;
+                }
+                if Thread32Next(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+        if !resumed {
+            anyhow::bail!("bash: could not resume the suspended shell");
+        }
     }
+    Ok(())
 }
 
 #[cfg(windows)]

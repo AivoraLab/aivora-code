@@ -8,8 +8,8 @@ use aivora_agent::{Agent, PreToolVerdict};
 use aivora_backend::{AgentBackend, BackendError, TurnOutcome};
 use aivora_config::{
     agent_dir, config_candidates, config_path, discover_skills, format_skills_for_prompt,
-    hook_dirs, load_context_files, load_hooks, load_prompt_files, run_hooks, sessions_path,
-    skill_dirs, AivoraConfig, Hook, HookEventKind, Skill,
+    hook_dirs, load_context_files, load_hooks, load_prompt_files, run_hooks_cancellable,
+    sessions_path, skill_dirs, AivoraConfig, Hook, HookEventKind, Skill,
 };
 use aivora_gate::{Gate, GrantSet, Mode as GateMode};
 use aivora_protocol::{
@@ -925,6 +925,9 @@ fn build_gate(
 ) -> Result<Gate> {
     let mut gate = Gate::default();
     gate.set_mode(mode.to_gate());
+    // The gate resolves paths against the session cwd, never the process
+    // cwd, so a resumed session in another directory is judged correctly.
+    gate.set_cwd(cwd.to_path_buf());
     gate.set_workspace_root(Some(workspace_root(cwd)));
     gate.set_approver_available(interactive || yes);
     gate.add_rule_map(&cfg.permissions.rules)
@@ -948,8 +951,11 @@ fn make_pre_tool_hook(
     session: String,
     cwd: PathBuf,
     pending_hook_context: Arc<Mutex<Vec<String>>>,
-) -> impl FnMut(&str, &serde_json::Value) -> PreToolVerdict {
-    move |tool: &str, arguments: &serde_json::Value| -> PreToolVerdict {
+) -> impl FnMut(&str, &serde_json::Value, &std::sync::atomic::AtomicBool) -> PreToolVerdict {
+    move |tool: &str,
+          arguments: &serde_json::Value,
+          cancel: &std::sync::atomic::AtomicBool|
+          -> PreToolVerdict {
         let event = serde_json::json!({
             "event": "tool_call",
             "tool": tool,
@@ -957,7 +963,14 @@ fn make_pre_tool_hook(
             "session_id": session,
             "project_dir": cwd.to_string_lossy(),
         });
-        let outcome = run_hooks(&hooks, HookEventKind::ToolCall, &event, &session, &cwd);
+        let outcome = run_hooks_cancellable(
+            &hooks,
+            HookEventKind::ToolCall,
+            &event,
+            &session,
+            &cwd,
+            Some(cancel),
+        );
         for warning in &outcome.warnings {
             eprintln!("warning: {warning}");
         }

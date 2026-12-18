@@ -36,7 +36,8 @@ member crates inherit both.
 | `aivora-agent` | The turn loop: history, continuation when a reply is truncated, sequential tool dispatch through the gate, protocol event emission. No UI. |
 | `aivora-tools` | The eight tools (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls`, `todo`): definitions, argument validation, execution, 50 KB / 2,000-line output budget. |
 | `aivora-gate` | The single permission gate every tool call passes: five modes, pattern and plain rules, catastrophic-command blocklist, session grants, decision records. |
-| `aivora-runtime` | Durable SQLite sessions under the agent directory: append-only event log, message history, list/prefix-resume, lease, JSONL export/import, Markdown export. |
+| `aivora-backend` | The in-process contract a surface drives: `AgentBackend` (`prompt`, `subscribe`, `cancel`, `resolve_interaction`), `Host`, turn handles and outcomes, and the wake-on-cancel token. Depends on the protocol only, so a daemon client links it without the agent or the store. |
+| `aivora-runtime` | The host layer: owns the agent, transcript and recorder for a turn and runs it, plus durable SQLite sessions under the agent directory — append-only event log, message history, list/prefix-resume, lease, JSONL export/import, Markdown export. |
 | `aivora-telemetry` | Project-local `.aivora/events.sqlite` sink: every protocol event, queryable projections, per-session usage summaries. |
 | `aivora-config` | TOML config and provider profiles, context files (`AGENTS.md` / `CLAUDE.md` ancestor walk, `SYSTEM.md` / `APPEND_SYSTEM.md`), skills discovery, JSON hooks. |
 | `aivora` (binary) | CLI surface only: flags, subcommands, REPL with slash commands, print-mode output contract, wiring context/skills/hooks into a turn. |
@@ -47,19 +48,31 @@ Dependency direction is one-way, no cycles:
 aivora (bin) ──> aivora-agent ──> aivora-provider
       │               ├──────────> aivora-tools
       │               ├──────────> aivora-gate
+      │               ├──────────> aivora-backend ──> aivora-protocol
       │               └──────────> aivora-protocol
+      ├──────────> aivora-runtime ──> aivora-agent
+      │                    ├────────> aivora-backend
+      │                    ├────────> aivora-config
+      │                    ├────────> aivora-provider
+      │                    ├────────> aivora-protocol
+      │                    └────────> aivora-telemetry ──> aivora-protocol
       ├──────────> aivora-provider
       ├──────────> aivora-protocol
       ├──────────> aivora-gate
-      ├──────────> aivora-runtime
-      ├──────────> aivora-telemetry ──> aivora-protocol
+      ├──────────> aivora-tui
       └──────────> aivora-config
 ```
 
-`aivora-tools`, `aivora-gate`, `aivora-runtime`, and `aivora-config`
-depend on no sibling crate. Surfaces render protocol events; they
-never invent their own shapes, and no tool runs except through the
-gate in `aivora-agent`.
+`aivora-protocol` is wire types only and depends on nothing else in the
+workspace. `aivora-backend` sits directly on it and holds the trait a
+surface drives, so a daemon client can link both without the agent, the
+store or a UI. `aivora-tools`, `aivora-gate`, `aivora-config` and
+`aivora-tui` are leaves. `aivora-runtime` is the host layer and owns the
+agent for the length of a turn, which is why it depends on
+`aivora-agent`. Surfaces never touch the agent: they drive
+`AgentBackend`, render the envelopes they subscribe to, and answer
+`InteractionRequested` through `resolve_interaction`. No tool runs
+except through the gate in `aivora-agent`.
 
 ## Milestones
 

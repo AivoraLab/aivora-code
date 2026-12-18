@@ -1,9 +1,11 @@
 # Architecture
 
-Aivora Code is a Cargo workspace: eight library crates plus the
+Aivora Code is a Cargo workspace: nine library crates plus the
 `aivora` binary. The design rule is simple — each concern lives in
-exactly one crate, dependencies point one way, and every surface
-(CLI, REPL, print mode) only renders protocol events.
+exactly one crate and dependencies point one way. Every surface (CLI,
+REPL, TUI, print mode) drives the same `AgentBackend` contract, renders
+the protocol envelopes it subscribes to, and answers approvals through
+`resolve_interaction`; no surface calls the agent directly.
 
 ## Crate map
 
@@ -11,10 +13,11 @@ exactly one crate, dependencies point one way, and every surface
 |---|---|
 | `aivora-provider` | OpenAI-compatible model calls: SSE streaming, reasoning and tool-call fragment assembly, usage accounting. Knows nothing about tools, sessions, or UI. |
 | `aivora-protocol` | Versioned event model and envelope shared by every surface, plus the print-mode result object and exit codes. |
+| `aivora-backend` | The contract surfaces drive: `AgentBackend`, `Host`, turn handles and outcomes, backend errors, and the cancellation token that wakes waiters. Depends on `aivora-protocol` only. |
 | `aivora-agent` | The turn loop: context assembly, continuation on truncation, tool dispatch through the gate, event emission. No UI. |
 | `aivora-tools` | The eight tools (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls`, `todo`): definitions, argument validation, execution, shared output budget. |
 | `aivora-gate` | The single permission gate: modes, pattern/plain rules, catastrophic-command blocklist, session grants, decision records. |
-| `aivora-runtime` | Durable SQLite sessions: append-only event log, message history, list/resume, process lease, export/import. |
+| `aivora-runtime` | The host layer: owns the agent, transcript, recorder and hooks for a turn and publishes its events, plus durable SQLite sessions — append-only event log, message history, list/resume, process lease, export/import. |
 | `aivora-telemetry` | Project-local SQLite event sink (`.aivora/events.sqlite`) with queryable projections and usage summaries. |
 | `aivora-config` | TOML config and provider profiles, context files, skills discovery, JSON hooks. |
 | `aivora` (binary) | CLI surface: flags, subcommands, REPL, print-mode output contract, wiring. |
@@ -26,23 +29,34 @@ aivora (binary)
   ├── aivora-agent ──── aivora-provider
   │       ├──────────── aivora-tools
   │       ├──────────── aivora-gate
+  │       ├──────────── aivora-backend ── aivora-protocol
   │       └──────────── aivora-protocol
-  ├── aivora-runtime ── aivora-protocol
-  ├── aivora-telemetry ─ aivora-protocol
+  ├── aivora-runtime ── aivora-agent
+  │       ├──────────── aivora-backend
+  │       ├──────────── aivora-config
+  │       ├──────────── aivora-provider
+  │       ├──────────── aivora-protocol
+  │       └──────────── aivora-telemetry ── aivora-protocol
+  ├── aivora-tui
   └── aivora-config
 ```
 
 `aivora-protocol` depends on nothing else in the workspace; it is the
-shared vocabulary. The provider never learns about tools or sessions,
-the agent never renders UI, and the binary is the only place that
-wires everything together.
+shared vocabulary. `aivora-backend` depends only on the protocol, so a
+daemon client can link the contract without the agent, the store or a
+UI. The provider never learns about tools or sessions, the agent never
+renders UI, `aivora-runtime` owns the agent for a turn because it is the
+host layer, and the binary is the only place that wires everything
+together.
 
 ## How a turn flows
 
 1. The binary loads config, context files, skills, and hooks, then
-   hands the agent a prompt and a session.
-2. The agent assembles context and calls the provider, streaming
-   text and reasoning deltas back as protocol events.
+   hands the agent, transcript and recorder to `InProcessBackend`.
+2. A surface calls `prompt()` and subscribes to the update stream. The
+   backend starts the turn, and the agent assembles context and calls
+   the provider, publishing text and reasoning deltas as envelopes
+   (stored by the recorder, broadcast to every subscriber).
 3. When the model requests a tool, the call goes through the gate.
    The gate checks the active mode, configured rules, session grants,
    and the blocklist, and records its decision. There is no second
@@ -50,9 +64,13 @@ wires everything together.
 4. Approved tools run in `aivora-tools`; results are bounded by the
    shared output budget and returned to the model. The loop repeats
    up to the configured round limit.
-5. Every event is appended to the session event log in
-   `aivora-runtime` and mirrored into project telemetry, so a session
-   can be resumed, listed, or inspected with plain SQL.
+5. Every event is appended to the session event log and mirrored into
+   project telemetry by the recorder, so a session can be resumed,
+   listed, or inspected with plain SQL. A write that fails is reported,
+   never swallowed.
+6. A cancel is a token, not a dropped future: the turn ends on its own
+   terms, emits `turn_ended { cancelled }`, and answers any tool call it
+   never ran so the transcript stays valid for the next request.
 
 ## Invariants
 

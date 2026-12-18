@@ -66,7 +66,12 @@ pub enum PreToolVerdict {
 /// Callback invoked for every validated tool call, before the
 /// gate's grant/mode/approver layers. See the module docs for the
 /// exact order against blocklist and deny rules.
-pub type PreToolHook = Box<dyn FnMut(&str, &serde_json::Value) -> PreToolVerdict + Send>;
+///
+/// It receives the turn's cancellation flag so a command hook can stop
+/// when the user cancels instead of sitting out its own timeout.
+pub type PreToolHook = Box<
+    dyn FnMut(&str, &serde_json::Value, &std::sync::atomic::AtomicBool) -> PreToolVerdict + Send,
+>;
 
 /// Per-turn tallies: what the turn did beyond producing text.
 /// Surfaces use these for exit codes and summaries: e.g. a `--print`
@@ -167,7 +172,9 @@ impl Agent {
     /// Install the pre-tool hook (see [`PreToolVerdict`]).
     pub fn set_pre_tool_hook(
         &mut self,
-        hook: impl FnMut(&str, &serde_json::Value) -> PreToolVerdict + Send + 'static,
+        hook: impl FnMut(&str, &serde_json::Value, &std::sync::atomic::AtomicBool) -> PreToolVerdict
+            + Send
+            + 'static,
     ) {
         self.pre_tool_hook = Some(Box::new(hook));
     }
@@ -441,7 +448,12 @@ impl Agent {
                 // outranks both its allow and its block reason.
                 let hard_deny = self.gate.hard_deny(&request).is_some();
                 let hook_block = match &mut self.pre_tool_hook {
-                    Some(hook) => match hook(&call.name, &call.arguments) {
+                    Some(hook) => match run_pre_tool_hook(
+                        hook,
+                        &call.name,
+                        &call.arguments,
+                        self.cancel.as_atomic(),
+                    ) {
                         PreToolVerdict::Allow => None,
                         PreToolVerdict::Block(reason) => Some(reason),
                     },
@@ -780,6 +792,25 @@ async fn execute_guarded_in(
     tokio::task::spawn_blocking(move || execute_guarded(&name, &args, &cwd, cancel.as_atomic()))
         .await
         .map_err(|e| anyhow::anyhow!("tool task failed: {e}"))?
+}
+
+/// Run the pre-tool hook off the runtime worker when the runtime can
+/// compensate for it: the hook spawns a subprocess, and holding a worker
+/// for its whole timeout is the stall this hook point is meant to avoid.
+fn run_pre_tool_hook(
+    hook: &mut PreToolHook,
+    name: &str,
+    arguments: &serde_json::Value,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> PreToolVerdict {
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .map(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false);
+    if multi_thread {
+        tokio::task::block_in_place(|| hook(name, arguments, cancel))
+    } else {
+        hook(name, arguments, cancel)
+    }
 }
 
 fn execute_guarded(

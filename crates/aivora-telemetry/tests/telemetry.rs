@@ -105,16 +105,27 @@ fn record_and_recent_queries() {
         0
     );
 
-    // Re-recording the same (session, seq) replaces, not duplicates.
-    sink.record(&Envelope::new(
+    // A second record for the same (session, seq) is a conflict, not a
+    // silent overwrite: a stored event must never change behind a reader.
+    let conflict = sink.record(&Envelope::new(
         "s1",
         0,
         Event::UserMessage {
             text: "edited".into(),
         },
-    ))
-    .unwrap();
-    assert_eq!(sink.recent_by_session("s1", 10).unwrap().len(), 2);
+    ));
+    assert!(
+        conflict.is_err(),
+        "duplicate (session, seq) must be refused: {conflict:?}"
+    );
+    let s1 = sink.recent_by_session("s1", 10).unwrap();
+    assert_eq!(s1.len(), 2, "the refused record added nothing");
+    let oldest: Envelope = serde_json::from_str(&s1[0]).unwrap();
+    assert!(
+        matches!(&oldest.event, Event::UserMessage { text } if text == "hi"),
+        "the original event survives: {:?}",
+        oldest.event
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

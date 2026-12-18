@@ -77,6 +77,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

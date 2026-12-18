@@ -26,7 +26,7 @@
 
 use crate::hook_dirs;
 use serde::Deserialize;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -227,6 +227,19 @@ pub fn run_hooks(
     session_id: &str,
     project_dir: &Path,
 ) -> HookOutcome {
+    run_hooks_cancellable(hooks, kind, event, session_id, project_dir, None)
+}
+
+/// [`run_hooks`] that also stops when `cancel` is set. A command hook
+/// spawns a process, so a cancelled turn must not sit out its timeout.
+pub fn run_hooks_cancellable(
+    hooks: &[Hook],
+    kind: HookEventKind,
+    event: &serde_json::Value,
+    session_id: &str,
+    project_dir: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> HookOutcome {
     let tool = event
         .get("tool")
         .or_else(|| event.get("name"))
@@ -234,7 +247,7 @@ pub fn run_hooks(
         .unwrap_or("");
     let mut outcome = HookOutcome::default();
     for hook in hooks.iter().filter(|h| h.matches(kind, tool)) {
-        match run_one(hook, kind, event, session_id, project_dir) {
+        match run_one(hook, kind, event, session_id, project_dir, cancel) {
             Verdict::Pass { append } => outcome.append_context.extend(append),
             Verdict::Block { reason, append } => {
                 outcome.append_context.extend(append);
@@ -270,6 +283,7 @@ fn run_one(
     event: &serde_json::Value,
     session_id: &str,
     project_dir: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Verdict {
     match &hook.action {
         HookAction::Decision { decision, reason } => match decision {
@@ -289,10 +303,12 @@ fn run_one(
             event,
             session_id,
             project_dir,
+            cancel,
         ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_command(
     hook: &Hook,
     argv: &[String],
@@ -301,6 +317,7 @@ fn run_command(
     event: &serde_json::Value,
     session_id: &str,
     project_dir: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Verdict {
     // Hooks built programmatically (not via load_hooks, which
     // rejects this) can carry an empty argv; fail as a hook error
@@ -310,16 +327,23 @@ fn run_command(
             message: "hook command is empty".to_string(),
         };
     };
-    let mut child = match Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(&argv[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("AIVORA_HOOK_EVENT", kind.as_str())
         .env("AIVORA_SESSION_ID", session_id)
-        .env("AIVORA_PROJECT_DIR", project_dir)
-        .spawn()
+        .env("AIVORA_PROJECT_DIR", project_dir);
+    // Its own process group / job object: a hook that starts helpers has
+    // to be cleaned up as a tree, not by killing one pid.
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
             return Verdict::Error {
@@ -327,6 +351,8 @@ fn run_command(
             }
         }
     };
+    #[cfg(windows)]
+    let _job = assign_job(&child);
 
     if let Some(mut stdin) = child.stdin.take() {
         // The event is small; a hook that exits without reading just
@@ -334,29 +360,31 @@ fn run_command(
         let _ = stdin.write_all(event.to_string().as_bytes());
         let _ = stdin.write_all(b"\n");
     }
-    // Drain both pipes on threads so a chatty hook cannot deadlock us.
-    let stdout_thread = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = pipe.read_to_string(&mut buf);
-            buf
-        })
-    });
-    let stderr_thread = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = pipe.read_to_string(&mut buf);
-            buf
-        })
-    });
+    // Drain both pipes on threads so a chatty hook cannot deadlock us,
+    // keeping only a bounded prefix of each.
+    let stdout_thread = child
+        .stdout
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_capped(pipe)));
+    let stderr_thread = child
+        .stderr
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_capped(pipe)));
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+                    kill_tree(&mut child);
+                    let _ = child.wait();
+                    return Verdict::Error {
+                        message: "cancelled".to_string(),
+                    };
+                }
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
+                    kill_tree(&mut child);
                     let _ = child.wait();
                     return Verdict::Error {
                         message: format!("timed out after {timeout_ms} ms"),
@@ -397,6 +425,93 @@ fn run_command(
                 None => "killed by a signal".to_string(),
             },
         },
+    }
+}
+
+/// Most a command hook may print per stream before we stop keeping it.
+/// The rest is drained and dropped, so a hook that never stops printing
+/// cannot grow this process until the CLI dies.
+const MAX_HOOK_BYTES: usize = 64 * 1024;
+
+fn read_capped(mut pipe: impl std::io::Read) -> String {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = MAX_HOOK_BYTES.saturating_sub(kept.len());
+                if room > 0 {
+                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&kept).to_string()
+}
+
+/// Kill the hook shell and anything it started. `aivora-tools` keeps the
+/// same guard for sandboxed bash; both crates are leaves, so the platform
+/// glue is duplicated rather than dragging one into the other.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        kill(-(child.id() as i32), 9);
+    }
+    let _ = child.kill();
+}
+
+/// A kill-on-close job object reaps the hook's descendants when the handle
+/// drops. A failure here is reported rather than swallowed: the hook still
+/// runs, but its children may outlive a timeout.
+#[cfg(windows)]
+fn assign_job(child: &std::process::Child) -> Option<JobHandle> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            eprintln!("warning: hook: could not create a job object; children may outlive it");
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+        {
+            eprintln!("warning: hook: could not set kill-on-close on the job object");
+        }
+        if AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+            eprintln!(
+                "warning: hook: could not put the hook in a job object; children may outlive it"
+            );
+            windows_sys::Win32::Foundation::CloseHandle(job);
+            return None;
+        }
+        Some(JobHandle(job))
+    }
+}
+
+#[cfg(windows)]
+struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
     }
 }
 

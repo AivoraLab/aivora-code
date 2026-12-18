@@ -139,7 +139,7 @@ impl TelemetrySink {
             _ => (None, None, None),
         };
         self.conn.execute(
-            "INSERT OR REPLACE INTO events
+            "INSERT INTO events
                 (session, seq, json, recorded_at, kind, tool,
                  input_tokens, output_tokens, cached_tokens)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",

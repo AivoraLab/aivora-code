@@ -707,6 +707,10 @@ pub struct Gate {
     fallback: Option<Decision>,
     grants: GrantSet,
     workspace_root: Option<PathBuf>,
+    /// Working directory of the session being gated. Set explicitly by
+    /// the caller: the gate never reads the process cwd, because a daemon
+    /// serves sessions in different directories.
+    cwd: Option<PathBuf>,
     approver_available: bool,
     log: Vec<DecisionRecord>,
 }
@@ -721,6 +725,7 @@ impl Default for Gate {
             fallback: None,
             grants: GrantSet::default(),
             workspace_root: None,
+            cwd: None,
             approver_available: true,
             log: Vec::new(),
         }
@@ -801,6 +806,21 @@ impl Gate {
     /// Workspace root for `accept-edits`. When unset, the effective
     /// root is discovered per call: the nearest ancestor of the cwd
     /// containing `.git`, else the cwd itself.
+    /// The directory tool calls run in. Set it from the session, never
+    /// from the process: two sessions can share one process.
+    pub fn set_cwd(&mut self, cwd: PathBuf) {
+        self.cwd = Some(cwd);
+    }
+
+    /// The directory to resolve relative paths against: the session's own
+    /// cwd, else the workspace root, else "." — never the process cwd.
+    pub fn effective_cwd(&self) -> PathBuf {
+        self.cwd
+            .clone()
+            .or_else(|| self.workspace_root.clone())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
     pub fn set_workspace_root(&mut self, root: Option<PathBuf>) {
         self.workspace_root = root;
     }
@@ -812,7 +832,7 @@ impl Gate {
     pub fn effective_workspace_root(&self) -> PathBuf {
         match &self.workspace_root {
             Some(root) => root.clone(),
-            None => discover_workspace_root(),
+            None => discover_workspace_root(&self.effective_cwd()),
         }
     }
 
@@ -1323,7 +1343,7 @@ impl Gate {
         };
         push(subject.to_string());
         push(expand_home_str(subject));
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = self.effective_cwd();
         let resolved = resolve_path(subject, &cwd);
         push(resolved.to_string_lossy().to_string());
         for base in [self.effective_workspace_root(), cwd] {
@@ -1356,7 +1376,10 @@ impl Gate {
                         ),
                     ),
                     ToolKind::Bash => match req.subject.as_deref() {
-                        Some(command) => match shell::check_read_only_bash(command) {
+                        Some(command) => match shell::check_read_only_bash_in(
+                            command,
+                            Some(self.effective_cwd().as_path()),
+                        ) {
                             Ok(()) => (Decision::Allow, format!("{mode} mode: read-only command")),
                             Err(why) => (Decision::Deny, format!("{mode} mode: {why}")),
                         },
@@ -1440,7 +1463,7 @@ impl Gate {
                 )
             }
         };
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = self.effective_cwd();
         let resolved = resolve_path(subject, &cwd);
         if is_sensitive_path(subject) || is_sensitive_path(&resolved.to_string_lossy()) {
             return (
@@ -1645,16 +1668,18 @@ fn is_sensitive_path(path: &str) -> bool {
         .any(|component| component == ".git" || component.starts_with(".env"))
 }
 
-fn discover_workspace_root() -> PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut dir: &Path = &cwd;
+/// Walk up from `start` to the nearest `.git`; `start` itself when there
+/// is none. Takes the directory explicitly so nothing here depends on the
+/// process cwd.
+fn discover_workspace_root(start: &Path) -> PathBuf {
+    let mut dir: &Path = start;
     loop {
         if dir.join(".git").exists() {
             return dir.to_path_buf();
         }
         match dir.parent() {
             Some(parent) => dir = parent,
-            None => return cwd,
+            None => return start.to_path_buf(),
         }
     }
 }

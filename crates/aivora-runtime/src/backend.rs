@@ -14,7 +14,7 @@ use aivora_backend::{
     AgentBackend, BackendError, BackendFuture, CancellationToken, ErrorInfo, Host, TurnHandle,
     TurnOutcome,
 };
-use aivora_config::{run_hooks, Hook, HookEventKind};
+use aivora_config::{run_hooks_cancellable, Hook, HookEventKind};
 use aivora_protocol::{ApprovalOutcome, Envelope, Event, Origin, PromptRequest};
 use aivora_provider::Message;
 use aivora_telemetry::TelemetrySink;
@@ -77,16 +77,33 @@ impl Recorder {
         let json = envelope.to_json();
         {
             let store = self.store.lock().unwrap();
-            let _ = store.append_event(&self.session, envelope.seq, &json);
+            // A lost event is not fatal mid-turn, but it must not be
+            // silent: a session that cannot record cannot be replayed.
+            if let Err(error) = store.append_event(&self.session, envelope.seq, &json) {
+                eprintln!(
+                    "warning: session {}: could not record event {}: {error:#}",
+                    self.session, envelope.seq
+                );
+            }
             // Belt and braces next to the heartbeat task: event flow
             // (streaming chunks included) also refreshes the lease.
             if self.lease_held && self.last_heartbeat.elapsed().as_secs() >= 20 {
-                let _ = store.heartbeat_lease(&self.session, std::process::id());
+                if let Err(error) = store.heartbeat_lease(&self.session, std::process::id()) {
+                    eprintln!(
+                        "warning: session {}: could not refresh the lease: {error:#}",
+                        self.session
+                    );
+                }
                 self.last_heartbeat = std::time::Instant::now();
             }
         }
         if let Some(t) = &self.telemetry {
-            let _ = t.record(&envelope);
+            if let Err(error) = t.record(&envelope) {
+                eprintln!(
+                    "warning: session {}: telemetry could not record event {}: {error:#}",
+                    self.session, envelope.seq
+                );
+            }
         }
         envelope
     }
@@ -98,7 +115,12 @@ impl Recorder {
             .filter_map(|m| serde_json::to_string(m).ok())
             .collect();
         let store = self.store.lock().unwrap();
-        let _ = store.replace_messages(&self.session, &lines);
+        if let Err(error) = store.replace_messages(&self.session, &lines) {
+            eprintln!(
+                "warning: session {}: could not save the transcript: {error:#}",
+                self.session
+            );
+        }
     }
 
     /// Persist the gate's session grants so a resumed session keeps its
@@ -106,7 +128,12 @@ impl Recorder {
     pub fn persist_grants(&self, agent: &Agent) {
         if let Ok(json) = serde_json::to_string(&agent.gate.grants()) {
             let store = self.store.lock().unwrap();
-            let _ = store.set_permission_grants(&self.session, Some(&json));
+            if let Err(error) = store.set_permission_grants(&self.session, Some(&json)) {
+                eprintln!(
+                    "warning: session {}: could not save permission grants: {error:#}",
+                    self.session
+                );
+            }
         }
     }
 }
@@ -115,7 +142,12 @@ impl Drop for Recorder {
     fn drop(&mut self) {
         if self.lease_held {
             let store = self.store.lock().unwrap();
-            let _ = store.release_lease(&self.session, std::process::id());
+            if let Err(error) = store.release_lease(&self.session, std::process::id()) {
+                eprintln!(
+                    "warning: session {}: could not release the lease: {error:#}",
+                    self.session
+                );
+            }
         }
     }
 }
@@ -249,7 +281,7 @@ async fn execute_turn(shared: Arc<Shared>, state: State, content: String) -> (St
     } = state;
 
     let token = agent.begin_turn();
-    *shared.cancel.lock().unwrap() = Some(token);
+    *shared.cancel.lock().unwrap() = Some(token.clone());
 
     let result = {
         let updates = shared.updates.clone();
@@ -258,6 +290,7 @@ async fn execute_turn(shared: Arc<Shared>, state: State, content: String) -> (St
         let session_id = shared.session.clone();
         let cwd = shared.cwd.clone();
         let recorder_ref = &mut recorder;
+        let hook_cancel = token.clone();
         let mut emit = move |event: Event| {
             if let Event::ToolResult {
                 name, ok, output, ..
@@ -272,12 +305,13 @@ async fn execute_turn(shared: Arc<Shared>, state: State, content: String) -> (St
                         "session_id": session_id,
                         "project_dir": cwd.to_string_lossy(),
                     });
-                    let outcome = run_hooks(
+                    let outcome = run_hooks_cancellable(
                         &hooks,
                         HookEventKind::ToolResult,
                         &hook_event,
                         &session_id,
                         &cwd,
+                        Some(hook_cancel.as_atomic()),
                     );
                     for warning in &outcome.warnings {
                         eprintln!("warning: {warning}");

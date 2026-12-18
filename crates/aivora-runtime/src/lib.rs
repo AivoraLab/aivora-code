@@ -326,7 +326,7 @@ impl SessionStore {
 
     pub fn append_event(&self, session: &str, seq: u64, json: &str) -> Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO events (session, seq, json) VALUES (?1, ?2, ?3)",
+            "INSERT INTO events (session, seq, json) VALUES (?1, ?2, ?3)",
             params![session, seq as i64, json],
         )?;
         self.conn.execute(
@@ -827,7 +827,7 @@ impl SessionStore {
         }
         for (seq, event) in &events {
             tx.execute(
-                "INSERT OR REPLACE INTO events (session, seq, json) VALUES (?1, ?2, ?3)",
+                "INSERT INTO events (session, seq, json) VALUES (?1, ?2, ?3)",
                 params![new_id, seq, event],
             )?;
         }

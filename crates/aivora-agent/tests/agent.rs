@@ -460,7 +460,7 @@ fn cancelled_turn_closes_the_transcript_and_reports_cancelled() {
     // still pending when the loop notices.
     let token = h.agent.begin_turn();
     let hook_token = token.clone();
-    h.agent.set_pre_tool_hook(move |_, _| {
+    h.agent.set_pre_tool_hook(move |_, _, _| {
         hook_token.cancel();
         PreToolVerdict::Allow
     });

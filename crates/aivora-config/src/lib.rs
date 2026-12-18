@@ -19,7 +19,8 @@ pub use context::{
     load_context_files, load_prompt_files, ContextFile, PromptFiles, CONTEXT_FILE_NAMES,
 };
 pub use hooks::{
-    glob_match, load_hooks, run_hooks, Hook, HookAction, HookDecision, HookEventKind, HookLoad, HookOutcome,
+    glob_match, load_hooks, run_hooks, run_hooks_cancellable, Hook, HookAction, HookDecision,
+    HookEventKind, HookLoad, HookOutcome,
 };
 pub use skills::{discover_skills, format_skills_for_prompt, Skill};
 

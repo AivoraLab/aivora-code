@@ -31,6 +31,8 @@
 //! entry ahead of the system one can still shim an allowlisted
 //! name. Treat read-only bash as a guardrail, not a sandbox.
 
+use std::path::Path;
+
 /// Which shell dialect a command line will be parsed by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellKind {
@@ -356,13 +358,28 @@ const READ_ONLY_GIT: &[&str] = &["status", "log", "diff", "show", "branch"];
 /// cannot hide a second command behind the other shell's quoting
 /// (`echo a \& del file.txt`, `echo ' & del file.txt`).
 pub fn check_read_only_bash(command: &str) -> Result<(), String> {
-    check_read_only_bash_for(command, ShellKind::Sh)?;
-    check_read_only_bash_for(command, ShellKind::Cmd)
+    check_read_only_bash_in(command, None)
+}
+
+/// [`check_read_only_bash`] with the directory the command will run in.
+/// The gate passes the session's cwd so the check never has to read the
+/// process cwd; `None` skips the directory-shadowing check.
+pub fn check_read_only_bash_in(command: &str, cwd: Option<&Path>) -> Result<(), String> {
+    check_read_only_bash_for_in(command, ShellKind::Sh, cwd)?;
+    check_read_only_bash_for_in(command, ShellKind::Cmd, cwd)
 }
 
 /// [`check_read_only_bash`] for one explicit dialect, so tests (and
 /// a future runner with a known shell) can exercise each reading.
 pub fn check_read_only_bash_for(command: &str, kind: ShellKind) -> Result<(), String> {
+    check_read_only_bash_for_in(command, kind, None)
+}
+
+fn check_read_only_bash_for_in(
+    command: &str,
+    kind: ShellKind,
+    cwd: Option<&Path>,
+) -> Result<(), String> {
     if command.trim().is_empty() {
         return Err("empty command".to_string());
     }
@@ -377,12 +394,16 @@ pub fn check_read_only_bash_for(command: &str, kind: ShellKind) -> Result<(), St
         return Err("empty command".to_string());
     }
     for segment in &segments {
-        check_read_only_segment(segment, kind)?;
+        check_read_only_segment(segment, kind, cwd)?;
     }
     Ok(())
 }
 
-fn check_read_only_segment(segment: &str, kind: ShellKind) -> Result<(), String> {
+fn check_read_only_segment(
+    segment: &str,
+    kind: ShellKind,
+    cwd: Option<&Path>,
+) -> Result<(), String> {
     let words = tokenize_words_for(segment, kind);
     let first = match words.first() {
         Some(w) => w,
@@ -407,7 +428,7 @@ fn check_read_only_segment(segment: &str, kind: ShellKind) -> Result<(), String>
     if !READ_ONLY_PROGRAMS.contains(&program.as_str()) && program != "git" {
         return Err(format!("`{program}` is not a read-only command"));
     }
-    check_program_path(first, &program, kind)?;
+    check_program_path(first, &program, kind, cwd)?;
     if program == "git" {
         return check_git(&words[1..]);
     }
@@ -427,7 +448,12 @@ fn check_read_only_segment(segment: &str, kind: ShellKind) -> Result<(), String>
 ///
 /// Bare names still resolve through `PATH`; see the module docs
 /// for that residual risk.
-fn check_program_path(word: &str, program: &str, kind: ShellKind) -> Result<(), String> {
+fn check_program_path(
+    word: &str,
+    program: &str,
+    kind: ShellKind,
+    cwd: Option<&Path>,
+) -> Result<(), String> {
     if word.contains('/') || word.contains('\\') {
         if is_trusted_absolute_program_path(word) {
             return Ok(());
@@ -439,7 +465,7 @@ fn check_program_path(word: &str, program: &str, kind: ShellKind) -> Result<(), 
         ));
     }
     if kind == ShellKind::Cmd && !CMD_BUILTINS.contains(&program) {
-        if let Ok(cwd) = std::env::current_dir() {
+        if let Some(cwd) = cwd {
             for ext in ["com", "exe", "bat", "cmd"] {
                 if cwd.join(format!("{program}.{ext}")).exists() {
                     return Err(format!(
