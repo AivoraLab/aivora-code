@@ -663,11 +663,42 @@ struct App {
     status: String,
     approval: Option<(String, String, Sender<ApprovalChoice>, usize)>,
     shark_error_until: Option<Instant>,
+    /// Whether the last line is the assistant block still receiving
+    /// streamed text. Consecutive deltas append to it instead of opening
+    /// a new `●` line per chunk.
+    assistant_open: bool,
 }
 
 impl App {
     fn push(&mut self, line: Line<'static>) {
+        self.assistant_open = false;
         self.lines.push(line);
+    }
+
+    /// Append streamed assistant text to the block that is already open,
+    /// opening one only when the turn starts or after something else was
+    /// printed. A delta is a fragment of a message, not a new message.
+    fn push_assistant(&mut self, text: &str) {
+        let mut first = true;
+        for part in text.lines() {
+            if first {
+                if !self.assistant_open {
+                    self.lines.push(Line::from(vec![Span::styled(
+                        "  ● ",
+                        Style::default().fg(CYAN.color()),
+                    )]));
+                    self.assistant_open = true;
+                }
+            } else {
+                // A newline inside one delta continues the same block,
+                // indented under the bullet.
+                self.lines.push(Line::from(vec![Span::raw("    ")]));
+            }
+            if let Some(last) = self.lines.last_mut() {
+                last.spans.push(Span::raw(part.to_string()));
+            }
+            first = false;
+        }
     }
     fn shark(&self) -> SharkState {
         if self.shark_error_until.is_some_and(|t| Instant::now() < t) {
@@ -722,6 +753,7 @@ fn run_inner(
         status: "ready".into(),
         approval: None,
         shark_error_until: None,
+        assistant_open: false,
     };
 
     loop {
@@ -743,14 +775,7 @@ fn run_inner(
                         .fg(Rgb(125, 211, 252).color())
                         .add_modifier(Modifier::ITALIC),
                 ))),
-                UiEvent::Assistant(text) => {
-                    for part in text.lines() {
-                        app.push(Line::from(vec![
-                            Span::styled("  ● ", Style::default().fg(CYAN.color())),
-                            Span::raw(part.to_string()),
-                        ]));
-                    }
-                }
+                UiEvent::Assistant(text) => app.push_assistant(&text),
                 UiEvent::Tool { name, detail, ok } => {
                     let (mark, color) = match ok {
                         Some(true) => ("✓", Rgb(74, 222, 128)),
@@ -783,6 +808,7 @@ fn run_inner(
                 }
                 UiEvent::TurnDone => {
                     app.busy = false;
+                    app.assistant_open = false;
                     cancel_sent = false;
                     app.status = "ready".into();
                 }
@@ -872,6 +898,7 @@ fn run_inner(
                                 ),
                             ]));
                             app.busy = true;
+                            app.assistant_open = false;
                             cancel_sent = false;
                             app.status = "working".into();
                             if input_tx.send(text).is_err() {
@@ -1073,5 +1100,67 @@ fn truncate(s: &str, max: usize) -> String {
             "{}…",
             s.chars().take(max.saturating_sub(1)).collect::<String>()
         )
+    }
+}
+
+#[cfg(test)]
+mod stream_blocks {
+    use super::*;
+
+    fn app() -> App {
+        App {
+            header: HeaderInfo::default(),
+            lines: Vec::new(),
+            input: String::new(),
+            busy: false,
+            tokens_in: 0,
+            tokens_out: 0,
+            status: "ready".into(),
+            approval: None,
+            shark_error_until: None,
+            assistant_open: false,
+        }
+    }
+
+    fn flat(line: &Line<'static>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    /// A streamed reply arrives one fragment at a time; it is one message.
+    #[test]
+    fn streamed_deltas_stay_in_one_block() {
+        let mut app = app();
+        for delta in ["Hel", "lo", " there"] {
+            app.push_assistant(delta);
+        }
+        assert_eq!(app.lines.len(), 1, "one block, not one line per delta");
+        assert_eq!(flat(&app.lines[0]), "  ● Hello there");
+    }
+
+    /// A tool call in the middle ends the block; the next text starts one.
+    #[test]
+    fn a_tool_call_opens_a_new_block() {
+        let mut app = app();
+        app.push_assistant("first");
+        app.push(Line::from("  ⚙ read"));
+        app.push_assistant("second");
+        assert_eq!(app.lines.len(), 3);
+        assert_eq!(flat(&app.lines[2]), "  ● second");
+    }
+
+    /// A newline inside one delta continues the same block, indented.
+    #[test]
+    fn newline_inside_a_delta_keeps_the_block_open() {
+        let mut app = app();
+        app.push_assistant(
+            "one
+two",
+        );
+        assert_eq!(app.lines.len(), 2);
+        assert_eq!(flat(&app.lines[0]), "  ● one");
+        assert_eq!(flat(&app.lines[1]), "    two");
     }
 }
