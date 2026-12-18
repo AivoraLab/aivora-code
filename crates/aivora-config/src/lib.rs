@@ -19,12 +19,11 @@ pub use context::{
     load_context_files, load_prompt_files, ContextFile, PromptFiles, CONTEXT_FILE_NAMES,
 };
 pub use hooks::{
-    glob_match, load_hooks, run_hooks, Hook, HookAction, HookDecision, HookEventKind, HookLoad,
-    HookOutcome,
+    glob_match, load_hooks, run_hooks, Hook, HookAction, HookDecision, HookEventKind, HookLoad, HookOutcome,
 };
 pub use skills::{discover_skills, format_skills_for_prompt, Skill};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -41,6 +40,11 @@ use std::path::{Path, PathBuf};
 /// model = "some-model-id"
 ///
 /// # named profiles; the table key is the id `--provider` selects
+/// [providers.deepseek]
+/// base_url = "https://api.deepseek.com/v1"
+/// api_key = "sk-..."          # or name an env var with api_key_env
+/// model = "deepseek-chat"
+///
 /// [providers.local]
 /// base_url = "http://localhost:1234/v1"
 /// api_key_env = ""            # empty = endpoint needs no key
@@ -57,6 +61,12 @@ pub struct ProviderProfile {
     /// endpoint needs no key (typical for a local server).
     #[serde(default = "default_api_key_env")]
     pub api_key_env: String,
+    /// The key itself, for setups that keep one profile per provider
+    /// instead of one env var each. [`AivoraConfig::api_key_for`] still
+    /// prefers the env var named by `api_key_env` when it is set and
+    /// non-empty, so a temporary override stays possible.
+    #[serde(default)]
+    pub api_key: String,
     #[serde(default)]
     pub model: String,
     #[serde(default = "default_context")]
@@ -208,18 +218,37 @@ impl AivoraConfig {
         }
     }
 
-    /// API key for `profile`: reads the env var the profile names.
-    /// An empty `api_key_env` means "no key needed" and yields "".
-    /// With no profile at all, falls back to `AIVORA_API_KEY`.
+    /// API key for `profile`, in priority order: the env var the profile
+    /// names when it is set and non-empty (so a temporary override
+    /// works), then the key written in the profile itself. With neither,
+    /// the error names all three ways to supply one.
+    ///
+    /// An empty `api_key_env` means "no key needed" and yields the
+    /// profile's own key, or "" — typical for a local server. With no
+    /// profile at all, falls back to `AIVORA_API_KEY`.
     pub fn api_key_for(&self, profile: Option<&ProviderProfile>) -> Result<String> {
         let env_name = profile
             .map(|p| p.api_key_env.clone())
             .unwrap_or_else(default_api_key_env);
+        let from_profile = profile.map(|p| p.api_key.clone()).unwrap_or_default();
         if env_name.is_empty() {
-            return Ok(String::new());
+            return Ok(from_profile);
         }
-        std::env::var(&env_name)
-            .with_context(|| format!("missing env {env_name} (set it, or pass --api-key)"))
+        match std::env::var(&env_name) {
+            Ok(key) if !key.is_empty() => Ok(key),
+            _ if !from_profile.is_empty() => Ok(from_profile),
+            _ => {
+                let which = profile
+                    .map(|p| p.id.clone())
+                    .filter(|id| !id.is_empty())
+                    .map(|id| format!(" for provider `{id}`"))
+                    .unwrap_or_default();
+                Err(anyhow!(
+                    "missing API key{which}: set {env_name}, write api_key in its \
+                     profile, or pass --api-key"
+                ))
+            }
+        }
     }
 
     /// Back-compat helper: key for the default profile.

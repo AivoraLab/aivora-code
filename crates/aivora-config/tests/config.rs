@@ -473,3 +473,86 @@ fn hook_glob_match_basics() {
     assert_eq!(HookEventKind::ToolCall.as_str(), "tool_call");
     assert_eq!(HookEventKind::ToolResult.as_str(), "tool_result");
 }
+
+/// A profile can carry its own key, so several providers work without
+/// any env var; an env var that is set and non-empty still wins, so a
+/// temporary override stays possible.
+#[test]
+fn profile_api_key_is_used_and_the_env_overrides_it() {
+    let dir = temp_dir("profile-key");
+    std::fs::write(
+        dir.join("aivora.toml"),
+        r#"
+[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key = "sk-from-profile"
+api_key_env = "AIVORA_TEST_KEY_PROFILE_ONLY"
+model = "deepseek-chat"
+
+[providers.inline]
+base_url = "http://localhost:1234/v1"
+api_key_env = ""
+api_key = "sk-local-inline"
+model = "local-model"
+
+[providers.keyless]
+base_url = "http://localhost:1234/v1"
+api_key_env = ""
+model = "local-model"
+"#,
+    )
+    .unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    std::env::remove_var("AIVORA_TEST_KEY_PROFILE_ONLY");
+
+    let deepseek = cfg.profile(Some("deepseek")).unwrap().unwrap();
+    assert_eq!(cfg.api_key_for(Some(deepseek)).unwrap(), "sk-from-profile");
+
+    // An empty api_key_env still hands back the profile's own key.
+    let inline = cfg.profile(Some("inline")).unwrap().unwrap();
+    assert_eq!(cfg.api_key_for(Some(inline)).unwrap(), "sk-local-inline");
+
+    // ... and "" when the profile carries none either.
+    let keyless = cfg.profile(Some("keyless")).unwrap().unwrap();
+    assert_eq!(cfg.api_key_for(Some(keyless)).unwrap(), "");
+
+    // The env var wins over the profile.
+    std::env::set_var("AIVORA_TEST_KEY_PROFILE_ONLY", "sk-from-env");
+    assert_eq!(cfg.api_key_for(Some(deepseek)).unwrap(), "sk-from-env");
+
+    // An env var that is present but empty is not an override.
+    std::env::set_var("AIVORA_TEST_KEY_PROFILE_ONLY", "");
+    assert_eq!(cfg.api_key_for(Some(deepseek)).unwrap(), "sk-from-profile");
+    std::env::remove_var("AIVORA_TEST_KEY_PROFILE_ONLY");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With neither an env var nor a profile key, the error has to name every
+/// way to supply one.
+#[test]
+fn missing_key_names_every_way_to_supply_one() {
+    let dir = temp_dir("profile-key-missing");
+    std::fs::write(
+        dir.join("aivora.toml"),
+        r#"
+[providers.blank]
+base_url = "https://example.invalid/v1"
+api_key_env = "AIVORA_TEST_KEY_MISSING"
+model = "m"
+"#,
+    )
+    .unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    std::env::remove_var("AIVORA_TEST_KEY_MISSING");
+
+    let blank = cfg.profile(Some("blank")).unwrap().unwrap();
+    let err = cfg.api_key_for(Some(blank)).unwrap_err().to_string();
+    assert!(err.contains("AIVORA_TEST_KEY_MISSING"), "{err}");
+    assert!(err.contains("api_key"), "{err}");
+    assert!(err.contains("--api-key"), "{err}");
+    assert!(err.contains("blank"), "the profile is named: {err}");
+
+    // A profile key makes the same config load fine.
+    let _ = std::fs::remove_dir_all(&dir);
+}

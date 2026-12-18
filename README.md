@@ -163,8 +163,8 @@ Configuration is TOML. The first file found wins:
 Environment variables `AIVORA_BASE_URL` and `AIVORA_API_KEY` (or the
 `--base-url` / `--api-key` flags) cover the simple case. For named
 endpoints, define provider profiles and select one with
-`--provider <id>`; the key itself stays in the environment variable
-the profile names:
+`--provider <id>`; each profile names an environment variable for its
+key, or carries the key itself:
 
 ```toml
 max_rounds = 3
@@ -172,6 +172,7 @@ max_rounds = 3
 [providers.example]
 base_url = "https://api.example.com/v1"
 api_key_env = "AIVORA_API_KEY"   # env var holding the key; "" = no key needed
+api_key = ""                     # or the key itself, per profile
 model = "<model-id>"
 
 [permissions]

@@ -20,20 +20,42 @@ Run `aivora config` to see the paths the binary resolved, and add
 
 The matching flags `--base-url`, `--api-key`, and `--model` override
 the environment. For anything beyond a single endpoint, prefer
-provider profiles so keys stay in the environment.
+provider profiles: each one carries its own endpoint, model and key, so
+they cannot drift apart.
 
 ## Provider profiles
 
 ```toml
-[providers.example]
-base_url = "https://api.example.com/v1"
-api_key_env = "AIVORA_API_KEY"   # env var holding the key; "" = no key needed
-model = "<model-id>"
+[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key = "sk-..."               # the key itself, kept with the profile
+model = "deepseek-chat"
+
+[providers.local]
+base_url = "http://localhost:1234/v1"
+api_key_env = ""                 # "" = the endpoint needs no key
+model = "local-model"
 ```
 
-Select a profile with `--provider <id>`. The key itself is never
-stored in the config file; the profile only names the environment
-variable that holds it.
+Select a profile with `--provider <id>`. Because a profile can carry its
+own `api_key`, several providers work without any environment variable.
+
+The key is resolved in this order:
+
+1. the env var named by `api_key_env`, when it is set and non-empty —
+   this wins so a temporary override does not need editing the file;
+2. `api_key` in the profile;
+3. otherwise the run fails, and the error names all three ways to fix
+   it: set the env var, write `api_key` in the profile, or pass
+   `--api-key`.
+
+With `api_key_env = ""` the endpoint needs no key: the profile's
+`api_key` is used when present, otherwise the key is empty.
+
+`api_key` is stored in plain text. Keep a config that carries keys at
+`%USERPROFILE%\.aivora\config.toml` (or `~/.aivora/config.toml`) and do
+not commit it: a project-level `aivora.toml` holding a key is one
+`git add` away from leaking.
 
 ## Turn limits
 
