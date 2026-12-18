@@ -409,7 +409,7 @@ impl OpenAiCompatibleProvider {
         &self,
         messages: &[Message],
         tools: &[serde_json::Value],
-        on_event: &mut dyn FnMut(StreamEvent),
+        on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<ChatResponse> {
         self.chat_stream_with_options(messages, tools, &ChatOptions::default(), on_event)
             .await
@@ -420,7 +420,7 @@ impl OpenAiCompatibleProvider {
         messages: &[Message],
         tools: &[serde_json::Value],
         options: &ChatOptions,
-        on_event: &mut dyn FnMut(StreamEvent),
+        on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<ChatResponse> {
         match self
             .chat_stream_inner(messages, tools, options, &mut *on_event)
@@ -447,7 +447,7 @@ impl OpenAiCompatibleProvider {
         messages: &[Message],
         tools: &[serde_json::Value],
         options: &ChatOptions,
-        on_event: &mut dyn FnMut(StreamEvent),
+        on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<ChatResponse> {
         let url = format!("{}/chat/completions", self.base_url);
         let mut body = serde_json::json!({
@@ -642,7 +642,7 @@ impl StreamAccumulator {
     fn apply_payload(
         &mut self,
         payload: &str,
-        on_event: &mut dyn FnMut(StreamEvent),
+        on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<()> {
         let payload = payload.trim();
         if payload.is_empty() {
@@ -663,7 +663,7 @@ impl StreamAccumulator {
     fn apply_chunk(
         &mut self,
         v: &serde_json::Value,
-        on_event: &mut dyn FnMut(StreamEvent),
+        on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<()> {
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             let message = err["message"]
@@ -754,7 +754,7 @@ impl StreamAccumulator {
     fn apply_non_streaming(
         &mut self,
         v: &serde_json::Value,
-        on_event: &mut dyn FnMut(StreamEvent),
+        on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<()> {
         let choice = &v["choices"][0];
         let message = &choice["message"];
@@ -776,7 +776,7 @@ impl StreamAccumulator {
         Ok(())
     }
 
-    fn finish(self, on_event: &mut dyn FnMut(StreamEvent)) -> ChatResponse {
+    fn finish(self, on_event: &mut (dyn FnMut(StreamEvent) + Send)) -> ChatResponse {
         let mut tool_calls = Vec::new();
         let mut raw = Vec::new();
         for (index, builder) in &self.tool_calls {

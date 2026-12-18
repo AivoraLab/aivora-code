@@ -4,16 +4,21 @@
 //! print-mode output contract, permission-mode mapping onto the gate,
 //! and wiring context files / skills / hooks into a turn.
 
-use aivora_agent::{Agent, Approval, PreToolVerdict, TurnOutcome as AgentTurnOutcome};
+use aivora_agent::{Agent, PreToolVerdict};
+use aivora_backend::{AgentBackend, BackendError, TurnOutcome};
 use aivora_config::{
     agent_dir, config_candidates, config_path, discover_skills, format_skills_for_prompt,
     hook_dirs, load_context_files, load_hooks, load_prompt_files, run_hooks, sessions_path,
     skill_dirs, AivoraConfig, Hook, HookEventKind, Skill,
 };
 use aivora_gate::{Gate, GrantSet, Mode as GateMode};
-use aivora_protocol::{Envelope, Event, Origin, PrintResult, ResultUsage, StopReason};
+use aivora_protocol::{
+    ApprovalOutcome, Envelope, Event, PrintResult, PromptRequest, ResultUsage, StopReason,
+};
 use aivora_provider::{Message, OpenAiCompatibleProvider};
-use aivora_runtime::{LeaseOutcome, SessionInfo, SessionStore, TurnState};
+use aivora_runtime::{
+    InProcessBackend, LeaseOutcome, Recorder, SessionInfo, SessionStore, TurnState,
+};
 use aivora_telemetry::TelemetrySink;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -457,16 +462,6 @@ async fn run(args: Args) -> Result<u8> {
     }
 
     let output_format = args.output_format.unwrap_or(OutputFormat::Text);
-    let mut recorder = Recorder {
-        session: session.clone(),
-        seq,
-        store,
-        telemetry,
-        stream_json: !interactive && output_format == OutputFormat::StreamJson,
-        turn: None,
-        lease_held: true,
-        last_heartbeat: std::time::Instant::now(),
-    };
     let stats = Arc::new(Mutex::new(TurnStats::default()));
     let pending_hook_context: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     // tool_call hooks run through the agent's pre-tool hook point,
@@ -482,65 +477,91 @@ async fn run(args: Args) -> Result<u8> {
             pending_hook_context.clone(),
         ));
     }
-    let backend = aivora_runtime::InProcessBackend::new(agent.cancel.clone());
-    let mut approve = make_approver(mode, args.yes, interactive);
+
+    // Everything a turn needs is handed to the backend, which owns the
+    // agent, the transcript and the recorder from here on. Surfaces only
+    // see the `AgentBackend` contract.
+    let header = header_info(&agent, &cwd, mode);
+    let store = Arc::new(Mutex::new(store));
+    let recorder = Recorder::new(session.clone(), seq, store.clone(), telemetry);
+    let backend = Arc::new(InProcessBackend::new(
+        session.clone(),
+        cwd.clone(),
+        store,
+        agent,
+        history,
+        recorder,
+        hooks.clone(),
+        pending_hook_context.clone(),
+    ));
 
     if let Some(prompt) = args.print.clone() {
-        let outcome = backend_prompt(
-            &backend,
-            &mut agent,
-            &mut history,
-            &prompt,
-            &mut recorder,
-            &mut approve,
-            &stats,
-            &hooks,
+        let text = Arc::new(Mutex::new(String::new()));
+        let text_emit = text.clone();
+        let stats_emit = stats.clone();
+        let stream_json = output_format == OutputFormat::StreamJson;
+        let outcome = drive_turn(
+            backend.clone(),
             &session,
-            &cwd,
-            &pending_hook_context,
-            false,
-            None,
+            prompt,
+            args.yes,
+            Arc::new(|_, _| ApprovalOutcome::Deny),
+            move |envelope| {
+                match &envelope.event {
+                    Event::Usage { usage } => {
+                        let mut s = stats_emit.lock().unwrap();
+                        s.input_tokens += usage.input_tokens;
+                        s.output_tokens += usage.output_tokens;
+                    }
+                    Event::MessageChunk { text, .. } if !text.is_empty() => {
+                        stats_emit.lock().unwrap().streamed_text = true;
+                    }
+                    Event::ToolResult { .. } => {
+                        stats_emit.lock().unwrap().tool_results += 1;
+                    }
+                    Event::AssistantMessage { text } => {
+                        *text_emit.lock().unwrap() = text.clone();
+                    }
+                    _ => {}
+                }
+                if stream_json {
+                    println!("{}", envelope.to_json());
+                    let _ = std::io::stdout().flush();
+                }
+            },
         )
         .await;
-        save_history(&recorder, &history);
-        persist_grants(&recorder, &agent);
+        let text = text.lock().unwrap().clone();
         return Ok(print_result(
             output_format,
             &session,
             outcome,
+            text,
             &stats.lock().unwrap(),
         ));
     }
 
     if interactive && std::io::stdout().is_terminal() {
         return run_tui(
-            &backend,
-            &mut agent,
-            &mut history,
-            &mut recorder,
+            backend.clone(),
             &stats,
-            &hooks,
             &skills,
             &session,
             &cwd,
-            mode,
             args.yes,
             &pending_hook_context,
+            header,
         )
         .await;
     }
     run_repl(
-        &backend,
-        &mut agent,
-        &mut history,
-        &mut recorder,
-        &mut approve,
+        backend,
         &stats,
-        &hooks,
         &skills,
         &session,
         &cwd,
         mode,
+        args.yes,
         &pending_hook_context,
     )
     .await
@@ -959,46 +980,23 @@ fn make_pre_tool_hook(
 /// approves, otherwise the user is prompted y/N/a. `a` becomes a
 /// session grant for the tool's group in the agent. (`tool_call`
 /// hooks already ran earlier, in the pre-tool hook point.)
-fn make_approver(
-    mode: PermissionMode,
-    yes: bool,
-    interactive: bool,
-) -> impl FnMut(&str, &serde_json::Value) -> Approval {
-    move |tool: &str, arguments: &serde_json::Value| -> Approval {
-        let restrictive = matches!(mode, PermissionMode::ReadOnly | PermissionMode::Plan);
-        if restrictive {
-            eprintln!(
-                "gate: {} denied ({} mode is read-only)",
-                tool,
-                mode.as_str()
-            );
-            return Approval::Deny;
-        }
-        if yes {
-            return Approval::Once;
-        }
-        if !interactive {
-            // Unreachable while the gate knows no approver is
-            // available in print mode without --yes; refuse anyway
-            // rather than hang on a prompt nobody can answer.
-            eprintln!(
-                "gate: {tool} refused in print mode; pass --yes or \
-                 --permission-mode accept-edits/full-access to allow it"
-            );
-            return Approval::Deny;
-        }
+/// The terminal approver: a gate ask is printed and answered on stdin.
+/// It runs on a blocking thread, so the turn keeps running — and stays
+/// cancellable — while the prompt is on screen.
+fn stdin_approver() -> Approver {
+    Arc::new(|tool: &str, arguments: &str| {
         eprint!("gate: allow {tool} {arguments} ? [y/N/a=always] ");
         let _ = std::io::stderr().flush();
         let mut line = String::new();
         if std::io::stdin().lock().read_line(&mut line).is_err() {
-            return Approval::Deny;
+            return ApprovalOutcome::Deny;
         }
         match line.trim().to_lowercase().as_str() {
-            "y" | "yes" => Approval::Once,
-            "a" | "always" => Approval::Always,
-            _ => Approval::Deny,
+            "y" | "yes" => ApprovalOutcome::Once,
+            "a" | "always" => ApprovalOutcome::Always,
+            _ => ApprovalOutcome::Deny,
         }
-    }
+    })
 }
 
 // ---------------------------------------------------------------------
@@ -1007,6 +1005,10 @@ fn make_approver(
 
 /// Per-turn tallies gathered from protocol events, for the print-mode
 /// result object and the empty-response rule.
+/// Answers one gate ask. Runs on a blocking thread, so it may read
+/// stdin or wait on a UI reply without stalling the turn.
+type Approver = Arc<dyn Fn(&str, &str) -> ApprovalOutcome + Send + Sync>;
+
 #[derive(Default)]
 struct TurnStats {
     input_tokens: u64,
@@ -1014,193 +1016,80 @@ struct TurnStats {
     /// Assistant text already rendered live from message chunks, so
     /// the surface must not print the final text again.
     streamed_text: bool,
+    /// Tool results observed this turn, for the empty-response rule.
+    tool_results: usize,
 }
 
-struct Recorder {
-    session: String,
-    seq: u64,
-    store: SessionStore,
-    telemetry: Option<TelemetrySink>,
-    stream_json: bool,
-    /// Turn the current events belong to, tracked from
-    /// turn_started/turn_ended so envelopes carry it.
-    turn: Option<u64>,
-    /// This process holds the session lease; Drop releases it.
-    lease_held: bool,
-    last_heartbeat: std::time::Instant,
-}
-
-impl Recorder {
-    fn record(&mut self, event: Event) {
-        if let Event::TurnStarted { turn } = &event {
-            self.turn = Some(*turn);
-        }
-        let turn_ended = matches!(event, Event::TurnEnded { .. });
-        let mut envelope = Envelope::new(&self.session, self.seq, event).with_origin(Origin::Live);
-        if let Some(turn) = self.turn {
-            envelope = envelope.with_turn(turn);
-        }
-        if turn_ended {
-            self.turn = None;
-        }
-        self.seq += 1;
-        let json = envelope.to_json();
-        let _ = self.store.append_event(&self.session, envelope.seq, &json);
-        if let Some(t) = &self.telemetry {
-            let _ = t.record(&envelope);
-        }
-        if self.stream_json {
-            println!("{json}");
-            let _ = std::io::stdout().flush();
-        }
-        // Belt and braces next to the heartbeat task: event flow
-        // (streaming chunks included) also refreshes the lease.
-        if self.lease_held && self.last_heartbeat.elapsed().as_secs() >= 20 {
-            let _ = self
-                .store
-                .heartbeat_lease(&self.session, std::process::id());
-            self.last_heartbeat = std::time::Instant::now();
-        }
-    }
-}
-
-impl Drop for Recorder {
-    fn drop(&mut self) {
-        if self.lease_held {
-            let _ = self.store.release_lease(&self.session, std::process::id());
-        }
-    }
-}
-
-enum TurnRun {
-    Done(Result<AgentTurnOutcome>),
-    Cancelled,
-}
-
-/// Every surface (print, REPL, TUI) drives turns through the
-/// backend; nothing calls `Agent` directly from a surface.
-#[allow(clippy::too_many_arguments)]
-async fn backend_prompt(
-    backend: &aivora_runtime::InProcessBackend,
-    agent: &mut Agent,
-    history: &mut Vec<Message>,
-    input: &str,
-    recorder: &mut Recorder,
-    approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
-    stats: &Arc<Mutex<TurnStats>>,
-    hooks: &[Hook],
+/// Drive one turn for any surface.
+///
+/// Rendering happens on this task through `on_event`; an approval ask is
+/// answered on a blocking thread so Ctrl+C still reaches the turn while
+/// the prompt is on screen. Events are read from the backend's stream,
+/// which is subscribed before `prompt` so nothing is missed.
+async fn drive_turn(
+    backend: Arc<InProcessBackend>,
     session: &str,
-    cwd: &Path,
-    pending_hook_context: &Arc<Mutex<Vec<String>>>,
-    interactive: bool,
-    ui: Option<std::sync::mpsc::Sender<aivora_tui::UiEvent>>,
-) -> TurnRun {
-    let _ = backend;
-    run_one_turn(
-        agent,
-        history,
-        input,
-        recorder,
-        approve,
-        stats,
-        hooks,
-        session,
-        cwd,
-        pending_hook_context,
-        interactive,
-        ui,
-    )
-    .await
-}
-
-/// Run one turn, racing it against Ctrl+C (exit 130 when cancelled).
-/// The emit closure also tallies stats and fires `tool_result` hooks;
-/// their appendContext is queued for the next user turn because the
-/// agent API has no mid-turn context injection point yet.
-#[allow(clippy::too_many_arguments)]
-async fn run_one_turn(
-    agent: &mut Agent,
-    history: &mut Vec<Message>,
-    input: &str,
-    recorder: &mut Recorder,
-    approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
-    stats: &Arc<Mutex<TurnStats>>,
-    hooks: &[Hook],
-    session: &str,
-    cwd: &Path,
-    pending_hook_context: &Arc<Mutex<Vec<String>>>,
-    render_chunks: bool,
-    ui: Option<std::sync::mpsc::Sender<aivora_tui::UiEvent>>,
-) -> TurnRun {
-    *stats.lock().unwrap() = TurnStats::default();
-    let stats_emit = stats.clone();
-    let pending_emit = pending_hook_context.clone();
-    let hooks_emit: Vec<Hook> = hooks.to_vec();
-    let session_emit = session.to_string();
-    let cwd_emit = cwd.to_path_buf();
-    let mut emit = move |event: Event| {
-        match &event {
-            Event::Usage { usage } => {
-                let mut s = stats_emit.lock().unwrap();
-                s.input_tokens += usage.input_tokens;
-                s.output_tokens += usage.output_tokens;
-            }
-            Event::MessageChunk { text, .. } => {
-                if !text.is_empty() {
-                    stats_emit.lock().unwrap().streamed_text = true;
-                    if render_chunks {
-                        print!("{text}");
-                        let _ = std::io::stdout().flush();
-                    }
-                }
-            }
-            Event::ToolResult {
-                name, ok, output, ..
-            } if !hooks_emit.is_empty() => {
-                let hook_event = serde_json::json!({
-                    "event": "tool_result",
-                    "tool": name,
-                    "ok": ok,
-                    "output": output,
-                    "session_id": session_emit,
-                    "project_dir": cwd_emit.to_string_lossy(),
-                });
-                let outcome = run_hooks(
-                    &hooks_emit,
-                    HookEventKind::ToolResult,
-                    &hook_event,
-                    &session_emit,
-                    &cwd_emit,
-                );
-                for warning in &outcome.warnings {
-                    eprintln!("warning: {warning}");
-                }
-                for context in outcome.append_context {
-                    eprintln!("hook context: {context}");
-                    pending_emit.lock().unwrap().push(context);
-                }
-                if let Some(reason) = outcome.blocked {
-                    // The tool already ran; a block here can only be
-                    // reported, not enforced.
-                    eprintln!("hook: tool_result for {name} flagged: {reason}");
-                }
-            }
-            _ => {}
-        }
-        if let Some(tx) = &ui {
-            forward_ui_event(tx, &event);
-        }
-        recorder.record(event);
+    content: String,
+    auto_approve: bool,
+    ask: Approver,
+    mut on_event: impl FnMut(&Envelope),
+) -> Result<TurnOutcome, BackendError> {
+    let mut updates = backend.subscribe();
+    let request = PromptRequest {
+        session: session.to_string(),
+        content,
     };
-
-    tokio::select! {
-        biased;
-        _ = tokio::signal::ctrl_c() => {
-            agent.cancel.cancel();
-            TurnRun::Cancelled
-        }
-        result = agent.run_turn_detailed(history, input, &mut emit, &mut *approve) => {
-            TurnRun::Done(result)
+    let handle = backend.prompt(request).await?;
+    let mut settled = Box::pin(handle.outcome());
+    let mut prompts: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
+    let mut cancelled = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut ctrl_c, if !cancelled => {
+                backend.cancel(session);
+                cancelled = true;
+            }
+            outcome = &mut settled => {
+                // Everything already queued belongs to this turn.
+                while let Ok(envelope) = updates.try_recv() {
+                    on_event(&envelope);
+                }
+                for prompt in prompts.drain(..) {
+                    let _ = prompt.await;
+                }
+                return Ok(outcome);
+            }
+            received = updates.recv() => match received {
+                Ok(envelope) => {
+                    if let Event::InteractionRequested { id, tool, arguments, .. } = &envelope.event
+                    {
+                        let backend = backend.clone();
+                        let ask = ask.clone();
+                        let answer_id = id.clone();
+                        let tool = tool.clone();
+                        let detail = arguments.to_string();
+                        prompts.push(tokio::spawn(async move {
+                            let outcome = if auto_approve {
+                                ApprovalOutcome::Once
+                            } else {
+                                tokio::task::spawn_blocking(move || ask(&tool, &detail))
+                                    .await
+                                    .unwrap_or(ApprovalOutcome::Deny)
+                            };
+                            backend.resolve_interaction(&answer_id, outcome);
+                        }));
+                    }
+                    on_event(&envelope);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    eprintln!("warning: dropped {missed} update(s) while rendering");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    return Ok(TurnOutcome::Uncertain);
+                }
+            },
         }
     }
 }
@@ -1215,34 +1104,40 @@ async fn run_one_turn(
 /// calls is a failure (exit 1); an incomplete stop (token/turn cap,
 /// refusal) exits 1 via the result object's exit code; cancelled
 /// exits 130.
-fn print_result(format: OutputFormat, session: &str, outcome: TurnRun, stats: &TurnStats) -> u8 {
-    let (text, stop, error): (String, String, Option<String>) = match outcome {
-        TurnRun::Done(Ok(outcome)) => {
-            let error = if outcome.empty_final && outcome.tools_run == 0 {
-                Some("empty response from model".to_string())
-            } else {
-                None
+fn print_result(
+    format: OutputFormat,
+    session: &str,
+    outcome: Result<TurnOutcome, BackendError>,
+    text: String,
+    stats: &TurnStats,
+) -> u8 {
+    let (text, stop, error): (String, StopReason, Option<String>) = match outcome {
+        Ok(outcome) => {
+            let error = match &outcome {
+                TurnOutcome::Failed(info) => Some(info.message.clone()),
+                TurnOutcome::Cancelled => Some("cancelled".to_string()),
+                _ if text.trim().is_empty() && stats.tool_results == 0 => {
+                    Some("empty response from model".to_string())
+                }
+                _ => None,
             };
-            (outcome.text, outcome.stop_reason, error)
+            match &outcome {
+                TurnOutcome::Cancelled => eprintln!("cancelled"),
+                TurnOutcome::Failed(info) => eprintln!("error: {}", info.message),
+                _ => {}
+            }
+            (text, outcome.stop_reason(), error)
         }
-        TurnRun::Done(Err(e)) => {
-            let message = format!("{:#}", e);
+        Err(e) => {
+            let message = e.to_string();
             eprintln!("error: {message}");
-            (String::new(), "error".to_string(), Some(message))
-        }
-        TurnRun::Cancelled => {
-            eprintln!("cancelled");
-            (
-                String::new(),
-                "cancelled".to_string(),
-                Some("cancelled".to_string()),
-            )
+            (String::new(), StopReason::Error, Some(message))
         }
     };
 
     let result = PrintResult::new(
         session,
-        StopReason::parse(&stop),
+        stop,
         text.clone(),
         ResultUsage::new(stats.input_tokens, stats.output_tokens),
         error.clone(),
@@ -1259,7 +1154,7 @@ fn print_result(format: OutputFormat, session: &str, outcome: TurnRun, stats: &T
                 let _ = std::io::stdout().flush();
             }
             match &error {
-                Some(message) if exit_code == 1 && stop != "error" => {
+                Some(message) if exit_code == 1 && stop != StopReason::Error => {
                     eprintln!("error: {message}");
                 }
                 _ => {}
@@ -1272,47 +1167,25 @@ fn print_result(format: OutputFormat, session: &str, outcome: TurnRun, stats: &T
     exit_code
 }
 
-/// Persist the gate's session grants so a resumed session keeps
-/// its "always" answers. The blob is opaque to the runtime store.
-fn persist_grants(recorder: &Recorder, agent: &Agent) {
-    if let Ok(json) = serde_json::to_string(&agent.gate.grants()) {
-        let _ = recorder
-            .store
-            .set_permission_grants(&recorder.session, Some(&json));
-    }
-}
-
-fn save_history(recorder: &Recorder, history: &[Message]) {
-    let lines: Vec<String> = history
-        .iter()
-        .filter_map(|m| serde_json::to_string(m).ok())
-        .collect();
-    let _ = recorder.store.replace_messages(&recorder.session, &lines);
-}
-
 // ---------------------------------------------------------------------
 // REPL
 // ---------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
 async fn run_repl(
-    backend: &aivora_runtime::InProcessBackend,
-    agent: &mut Agent,
-    history: &mut Vec<Message>,
-    recorder: &mut Recorder,
-    approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
+    backend: Arc<InProcessBackend>,
     stats: &Arc<Mutex<TurnStats>>,
-    hooks: &[Hook],
     skills: &[Skill],
     session: &str,
     cwd: &Path,
     mode: PermissionMode,
+    yes: bool,
     pending_hook_context: &Arc<Mutex<Vec<String>>>,
 ) -> Result<u8> {
     println!(
         "aivora-code {} — model: {} — session: {} — mode: {}",
         VERSION,
-        agent.provider.model,
+        backend.model().unwrap_or_default(),
         session,
         mode.as_str()
     );
@@ -1349,29 +1222,35 @@ async fn run_repl(
                 "quit" | "exit" => break,
                 "model" => {
                     if arg.is_empty() {
-                        println!("model: {}", agent.provider.model);
+                        match backend.model() {
+                            Some(model) => println!("model: {model}"),
+                            None => println!("model: (a turn is running)"),
+                        }
                     } else {
-                        agent.provider.model = arg.to_string();
-                        let _ = recorder.store.set_model(session, Some(arg));
-                        println!("model: {}", agent.provider.model);
+                        backend.set_model(arg);
+                        println!("model: {arg}");
                     }
                 }
-                "sessions" => match list_sessions(&recorder.store, Some(cwd), 20) {
-                    Ok(rows) if rows.is_empty() => println!("no sessions in this directory"),
-                    Ok(rows) => {
-                        for row in rows {
-                            let marker = if row.id == session { "*" } else { " " };
-                            println!(
-                                "{} {}  {}  {}",
-                                marker,
-                                row.id,
-                                row.updated_at,
-                                row.display_title()
-                            );
+                "sessions" => {
+                    let store = backend.store();
+                    let store = store.lock().unwrap();
+                    match list_sessions(&store, Some(cwd), 20) {
+                        Ok(rows) if rows.is_empty() => println!("no sessions in this directory"),
+                        Ok(rows) => {
+                            for row in rows {
+                                let marker = if row.id == session { "*" } else { " " };
+                                println!(
+                                    "{} {}  {}  {}",
+                                    marker,
+                                    row.id,
+                                    row.updated_at,
+                                    row.display_title()
+                                );
+                            }
                         }
+                        Err(e) => eprintln!("error: {:#}", e),
                     }
-                    Err(e) => eprintln!("error: {:#}", e),
-                },
+                }
                 "skills" => {
                     if skills.is_empty() {
                         println!("no skills discovered");
@@ -1403,44 +1282,66 @@ async fn run_repl(
             format!("[hook context]\n{}\n\n{}", queued.join("\n"), input)
         };
 
-        let outcome = backend_prompt(
-            backend,
-            agent,
-            history,
-            &prompt,
-            recorder,
-            approve,
-            stats,
-            hooks,
-            session,
-            cwd,
-            pending_hook_context,
-            true,
-            None,
-        )
-        .await;
-        save_history(recorder, history);
-        persist_grants(recorder, agent);
+        let outcome = {
+            *stats.lock().unwrap() = TurnStats::default();
+            let text = Arc::new(Mutex::new(String::new()));
+            let text_emit = text.clone();
+            let stats_emit = stats.clone();
+            let outcome = drive_turn(
+                backend.clone(),
+                session,
+                prompt,
+                yes,
+                stdin_approver(),
+                move |envelope| match &envelope.event {
+                    Event::Usage { usage } => {
+                        let mut s = stats_emit.lock().unwrap();
+                        s.input_tokens += usage.input_tokens;
+                        s.output_tokens += usage.output_tokens;
+                    }
+                    Event::MessageChunk { text, .. } => {
+                        if !text.is_empty() {
+                            stats_emit.lock().unwrap().streamed_text = true;
+                            print!("{text}");
+                            let _ = std::io::stdout().flush();
+                        }
+                    }
+                    Event::ToolResult { .. } => {
+                        stats_emit.lock().unwrap().tool_results += 1;
+                    }
+                    Event::AssistantMessage { text } => {
+                        *text_emit.lock().unwrap() = text.clone();
+                    }
+                    _ => {}
+                },
+            )
+            .await;
+            let final_text = text.lock().unwrap().clone();
+            (outcome, final_text)
+        };
         match outcome {
-            TurnRun::Done(Ok(out)) => {
+            (Ok(TurnOutcome::Cancelled), _) => {
+                eprintln!("cancelled");
+                return Ok(130);
+            }
+            (Ok(outcome), final_text) => {
+                if let TurnOutcome::Failed(info) = &outcome {
+                    eprintln!("error: {}", info.message);
+                }
                 if stats.lock().unwrap().streamed_text {
                     // Final text already rendered chunk by chunk.
                     println!("\n");
-                } else if out.text.trim().is_empty() {
+                } else if final_text.trim().is_empty() {
                     eprintln!("(empty response)");
                 } else {
-                    println!("\n{}\n", out.text);
+                    println!("\n{final_text}\n");
                 }
             }
-            TurnRun::Done(Err(e)) => {
+            (Err(e), _) => {
                 if stats.lock().unwrap().streamed_text {
                     println!();
                 }
-                eprintln!("error: {:#}", e);
-            }
-            TurnRun::Cancelled => {
-                eprintln!("cancelled");
-                return Ok(130);
+                eprintln!("error: {e}");
             }
         }
     }
@@ -1545,35 +1446,34 @@ fn header_info(agent: &Agent, cwd: &Path, mode: PermissionMode) -> aivora_tui::H
 
 #[allow(clippy::too_many_arguments)]
 async fn run_tui(
-    backend: &aivora_runtime::InProcessBackend,
-    agent: &mut Agent,
-    history: &mut Vec<Message>,
-    recorder: &mut Recorder,
+    backend: Arc<InProcessBackend>,
     stats: &Arc<Mutex<TurnStats>>,
-    hooks: &[Hook],
     skills: &[Skill],
     session: &str,
     cwd: &Path,
-    mode: PermissionMode,
     yes: bool,
     pending_hook_context: &Arc<Mutex<Vec<String>>>,
+    header: aivora_tui::HeaderInfo,
 ) -> Result<u8> {
     let (input_tx, input_rx) = std::sync::mpsc::channel::<String>();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<aivora_tui::UiEvent>();
-    let header = header_info(agent, cwd, mode);
-    let ui = std::thread::spawn(move || aivora_tui::run(header, input_tx, event_rx));
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+    let ui = std::thread::spawn(move || aivora_tui::run(header, input_tx, event_rx, cancel_tx));
+    // Ctrl+C in the app asks the backend to stop the running turn; the
+    // app only exits on Ctrl+C when no turn is running.
+    let cancel_backend = backend.clone();
+    let cancel_session = session.to_string();
+    let canceller = tokio::task::spawn_blocking(move || {
+        while cancel_rx.recv().is_ok() {
+            cancel_backend.cancel(&cancel_session);
+        }
+    });
 
-    // Approver: restrictive modes and --yes keep their meaning; an
-    // ask goes to the TUI popup and the choice comes back here.
-    // The gate still decides every call; this is only its prompt.
+    // An ask reaches the TUI popup and the answer comes back on the reply
+    // channel. This runs on a blocking thread, so the turn keeps running
+    // — and stays cancellable — while the popup is up.
     let approve_tx = event_tx.clone();
-    let mut approve = move |tool: &str, arguments: &serde_json::Value| -> Approval {
-        if matches!(mode, PermissionMode::ReadOnly | PermissionMode::Plan) {
-            return Approval::Deny;
-        }
-        if yes {
-            return Approval::Once;
-        }
+    let ask: Approver = Arc::new(move |tool: &str, arguments: &str| -> ApprovalOutcome {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let sent = approve_tx.send(aivora_tui::UiEvent::Approval {
             tool: tool.to_string(),
@@ -1581,14 +1481,14 @@ async fn run_tui(
             reply: reply_tx,
         });
         if sent.is_err() {
-            return Approval::Deny;
+            return ApprovalOutcome::Deny;
         }
         match reply_rx.recv() {
-            Ok(aivora_tui::ApprovalChoice::Once) => Approval::Once,
-            Ok(aivora_tui::ApprovalChoice::Always) => Approval::Always,
-            _ => Approval::Deny,
+            Ok(aivora_tui::ApprovalChoice::Once) => ApprovalOutcome::Once,
+            Ok(aivora_tui::ApprovalChoice::Always) => ApprovalOutcome::Always,
+            _ => ApprovalOutcome::Deny,
         }
-    };
+    });
 
     while let Ok(input) = input_rx.recv() {
         let input = input.trim().to_string();
@@ -1604,11 +1504,13 @@ async fn run_tui(
                 "help" => "/help · /model [id] · /sessions · /skills · /quit".to_string(),
                 "model" => {
                     if arg.is_empty() {
-                        format!("model: {}", agent.provider.model)
+                        match backend.model() {
+                            Some(model) => format!("model: {model}"),
+                            None => "model: (a turn is running)".to_string(),
+                        }
                     } else {
-                        agent.provider.model = arg.to_string();
-                        let _ = recorder.store.set_model(session, Some(arg));
-                        format!("model: {}", agent.provider.model)
+                        backend.set_model(arg);
+                        format!("model: {arg}")
                     }
                 }
                 "skills" => skills
@@ -1616,14 +1518,18 @@ async fn run_tui(
                     .map(|s| format!("- {}: {}", s.name, s.description))
                     .collect::<Vec<_>>()
                     .join("\n"),
-                "sessions" => match list_sessions(&recorder.store, Some(cwd), 20) {
-                    Ok(rows) => rows
-                        .iter()
-                        .map(|r| format!("{} {}", r.id, r.display_title()))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    Err(e) => format!("error: {e:#}"),
-                },
+                "sessions" => {
+                    let store = backend.store();
+                    let store = store.lock().unwrap();
+                    match list_sessions(&store, Some(cwd), 20) {
+                        Ok(rows) => rows
+                            .iter()
+                            .map(|r| format!("{} {}", r.id, r.display_title()))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        Err(e) => format!("error: {e:#}"),
+                    }
+                }
                 other => format!("unknown command /{other} — try /help"),
             };
             for part in line.lines() {
@@ -1638,41 +1544,65 @@ async fn run_tui(
         } else {
             format!("[hook context]\n{}\n\n{}", queued.join("\n"), input)
         };
-        let outcome = backend_prompt(
-            backend,
-            agent,
-            history,
-            &prompt,
-            recorder,
-            &mut approve,
-            stats,
-            hooks,
+        *stats.lock().unwrap() = TurnStats::default();
+        let text = Arc::new(Mutex::new(String::new()));
+        let text_emit = text.clone();
+        let stats_emit = stats.clone();
+        let ui_tx = event_tx.clone();
+        let outcome = drive_turn(
+            backend.clone(),
             session,
-            cwd,
-            pending_hook_context,
-            false,
-            Some(event_tx.clone()),
+            prompt,
+            yes,
+            ask.clone(),
+            move |envelope| {
+                match &envelope.event {
+                    Event::Usage { usage } => {
+                        let mut s = stats_emit.lock().unwrap();
+                        s.input_tokens += usage.input_tokens;
+                        s.output_tokens += usage.output_tokens;
+                    }
+                    Event::MessageChunk { text, .. } if !text.is_empty() => {
+                        stats_emit.lock().unwrap().streamed_text = true;
+                    }
+                    Event::ToolResult { .. } => {
+                        stats_emit.lock().unwrap().tool_results += 1;
+                    }
+                    Event::AssistantMessage { text } => {
+                        *text_emit.lock().unwrap() = text.clone();
+                    }
+                    _ => {}
+                }
+                forward_ui_event(&ui_tx, &envelope.event);
+            },
         )
         .await;
-        save_history(recorder, history);
-        persist_grants(recorder, agent);
         match outcome {
-            TurnRun::Done(Ok(out)) => {
-                if !stats.lock().unwrap().streamed_text && !out.text.trim().is_empty() {
-                    let _ = event_tx.send(aivora_tui::UiEvent::Assistant(out.text));
+            Ok(TurnOutcome::Cancelled) => {
+                let _ = event_tx.send(aivora_tui::UiEvent::Line("cancelled".into()));
+            }
+            Ok(TurnOutcome::Failed(info)) => {
+                let _ = event_tx.send(aivora_tui::UiEvent::Line(format!(
+                    "error: {}",
+                    info.message
+                )));
+            }
+            Ok(_) => {
+                let final_text = text.lock().unwrap().clone();
+                if !stats.lock().unwrap().streamed_text && !final_text.trim().is_empty() {
+                    let _ = event_tx.send(aivora_tui::UiEvent::Assistant(final_text));
                 }
             }
-            TurnRun::Done(Err(e)) => {
-                let _ = event_tx.send(aivora_tui::UiEvent::Line(format!("error: {e:#}")));
-            }
-            TurnRun::Cancelled => {
-                let _ = event_tx.send(aivora_tui::UiEvent::Line("cancelled".into()));
+            Err(e) => {
+                let _ = event_tx.send(aivora_tui::UiEvent::Line(format!("error: {e}")));
             }
         }
         let _ = event_tx.send(aivora_tui::UiEvent::TurnDone);
     }
     drop(event_tx);
-    match ui.join() {
+    let joined = ui.join();
+    let _ = canceller.await;
+    match joined {
         Ok(Ok(())) => Ok(0),
         Ok(Err(e)) => Err(e.into()),
         Err(_) => Err(anyhow::anyhow!("tui thread panicked")),

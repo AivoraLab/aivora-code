@@ -26,10 +26,11 @@
 //! call. Surfaces that only want the final text turn it off and get
 //! the plain assembled response instead.
 
+use aivora_backend::{BackendFuture, CancellationToken, Host, TurnOutcome};
 use aivora_gate::{
     classify_tool, CallContext, CallRequest, Decision, Gate, GrantGroup, ToolKind as GateToolKind,
 };
-use aivora_protocol::{ApprovalOutcome, CancellationToken, Event, Host, Role, Usage};
+use aivora_protocol::{ApprovalOutcome, Event, Role, StopReason, Usage};
 use aivora_provider::{ChatResponse, FinishReason, Message, OpenAiCompatibleProvider, StreamEvent};
 use aivora_tools as tools;
 use anyhow::Result;
@@ -67,13 +68,12 @@ pub enum PreToolVerdict {
 /// exact order against blocklist and deny rules.
 pub type PreToolHook = Box<dyn FnMut(&str, &serde_json::Value) -> PreToolVerdict + Send>;
 
-/// What one turn did, beyond the final text. Surfaces use this for
-/// exit codes and summaries: e.g. a `--print` run whose final text
-/// is empty (`empty_final`) after tools ran is a failure even
-/// though the turn itself completed.
-#[derive(Debug, Clone)]
-pub struct TurnOutcome {
-    pub text: String,
+/// Per-turn tallies: what the turn did beyond producing text.
+/// Surfaces use these for exit codes and summaries: e.g. a `--print`
+/// run whose final text is empty (`empty_final`) after tools ran is a
+/// failure even though the turn itself completed.
+#[derive(Debug, Clone, Default)]
+pub struct TurnStats {
     /// Tool calls that passed validation and the gate and executed
     /// (whether they succeeded or returned an error).
     pub tools_run: usize,
@@ -84,13 +84,27 @@ pub struct TurnOutcome {
     pub tool_errors: usize,
     /// Auto-continuations after length-truncated replies.
     pub continuations: usize,
-    /// Provider stop mapped to protocol vocabulary: "end_turn",
-    /// "max_tokens" (still truncated after all continuations),
-    /// "tool_calls", "refusal", "error", "other", or "max_rounds"
-    /// when the tool-round cap ended the turn.
-    pub stop_reason: String,
     /// Final text is empty or whitespace only.
     pub empty_final: bool,
+}
+
+/// What one turn did: how it ended, its final text, and the tallies.
+///
+/// The contract's [`aivora_backend::TurnOutcome`] carries no text —
+/// surfaces read it from the event stream — but the in-process path
+/// returns it here as well, because `--print` has no stream to read.
+#[derive(Debug, Clone)]
+pub struct TurnReport {
+    pub outcome: TurnOutcome,
+    pub text: String,
+    pub stats: TurnStats,
+}
+
+impl TurnReport {
+    /// The outcome in the protocol's stop vocabulary.
+    pub fn stop(&self) -> StopReason {
+        self.outcome.stop_reason()
+    }
 }
 
 pub struct Agent {
@@ -110,9 +124,9 @@ pub struct Agent {
     /// Forward model deltas as chunk events (default true). Turn
     /// off for surfaces that only render the final text.
     pub streaming: bool,
-    /// Outcome of the most recent turn, for callers using the
+    /// Report of the most recent turn, for callers using the
     /// text-only `run_turn`.
-    pub last_outcome: Option<TurnOutcome>,
+    pub last_outcome: Option<TurnReport>,
     /// Explicit working directory for tools; never the process cwd.
     pub cwd: std::path::PathBuf,
     /// Cooperative cancellation for the running turn.
@@ -142,6 +156,14 @@ impl Agent {
         }
     }
 
+    /// Install a fresh cancellation token for the turn about to run and
+    /// hand it back, so a cancel meant for the previous turn cannot leak
+    /// into this one. The caller races the returned token against Ctrl+C.
+    pub fn begin_turn(&mut self) -> CancellationToken {
+        self.cancel = CancellationToken::new();
+        self.cancel.clone()
+    }
+
     /// Install the pre-tool hook (see [`PreToolVerdict`]).
     pub fn set_pre_tool_hook(
         &mut self,
@@ -161,7 +183,7 @@ impl Agent {
         &mut self,
         history: &mut Vec<Message>,
         user_input: &str,
-        emit: &mut dyn FnMut(Event),
+        emit: &mut (dyn FnMut(Event) + Send),
         approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
     ) -> Result<String> {
         Ok(self
@@ -178,9 +200,9 @@ impl Agent {
         &mut self,
         history: &mut Vec<Message>,
         user_input: &str,
-        emit: &mut dyn FnMut(Event),
+        emit: &mut (dyn FnMut(Event) + Send),
         approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
-    ) -> Result<TurnOutcome> {
+    ) -> Result<TurnReport> {
         // Legacy closure surface, adapted to the async Host trait.
         type Approver<'a> = &'a mut dyn FnMut(&str, &serde_json::Value) -> Approval;
         struct ClosureHost<'a> {
@@ -196,7 +218,7 @@ impl Agent {
                 _id: &'a str,
                 tool: &'a str,
                 arguments: &'a serde_json::Value,
-            ) -> aivora_protocol::BackendFuture<'a, ApprovalOutcome> {
+            ) -> BackendFuture<'a, ApprovalOutcome> {
                 let outcome = match (self.approve.lock().unwrap())(tool, arguments) {
                     Approval::Once => ApprovalOutcome::Once,
                     Approval::Always => ApprovalOutcome::Always,
@@ -218,9 +240,9 @@ impl Agent {
         &mut self,
         history: &mut Vec<Message>,
         user_input: &str,
-        emit: &mut dyn FnMut(Event),
+        emit: &mut (dyn FnMut(Event) + Send),
         host: &dyn Host,
-    ) -> Result<TurnOutcome> {
+    ) -> Result<TurnReport> {
         self.turn += 1;
         let turn = self.turn;
         emit(Event::TurnStarted { turn });
@@ -236,10 +258,32 @@ impl Agent {
 
         let tool_defs = tools::definitions();
         for _ in 0..self.max_rounds {
+            if self.cancel.is_cancelled() {
+                return Ok(self.finish_cancelled(
+                    emit,
+                    turn,
+                    tools_run,
+                    tools_denied,
+                    tool_errors,
+                    continuations,
+                ));
+            }
             let (resp, prefix, used, still_truncated) = self
                 .chat_with_continuation(history, &tool_defs, emit)
                 .await?;
             continuations += used;
+            // Nothing of this response is in the transcript yet, so a
+            // cancel here leaves no orphan tool call behind.
+            if self.cancel.is_cancelled() {
+                return Ok(self.finish_cancelled(
+                    emit,
+                    turn,
+                    tools_run,
+                    tools_denied,
+                    tool_errors,
+                    continuations,
+                ));
+            }
             let mut text = format!("{}{}", prefix, resp.content.clone().unwrap_or_default());
 
             if resp.tool_calls.is_empty() {
@@ -332,7 +376,31 @@ impl Agent {
                     .with_reasoning_content(resp.reasoning_content.clone()),
             );
 
-            for call in &resp.tool_calls {
+            for (index, call) in resp.tool_calls.iter().enumerate() {
+                // A cancel between calls: answer every call that did not
+                // run, so the transcript keeps its call/result pairing and
+                // the next request is valid.
+                if self.cancel.is_cancelled() {
+                    let result = "cancelled before this call could run".to_string();
+                    for pending in &resp.tool_calls[index..] {
+                        emit(Event::ToolResult {
+                            id: pending.id.clone(),
+                            name: pending.name.clone(),
+                            ok: false,
+                            output: result.clone(),
+                        });
+                        history.push(Message::tool_result(&pending.id, &result));
+                    }
+                    tool_errors += resp.tool_calls.len() - index;
+                    return Ok(self.finish_cancelled(
+                        emit,
+                        turn,
+                        tools_run,
+                        tools_denied,
+                        tool_errors,
+                        continuations,
+                    ));
+                }
                 emit(Event::ToolCall {
                     id: call.id.clone(),
                     name: call.name.clone(),
@@ -387,6 +455,7 @@ impl Agent {
                 // recorded (audit log included) and emitted.
                 let audit_path = self.audit_log_path.as_deref();
                 let mut always = false;
+                let mut asked = false;
                 let (mut verdict, audit_error) = if let Some(reason) =
                     hook_block.filter(|_| !hard_deny)
                 {
@@ -395,6 +464,7 @@ impl Agent {
                     && !hard_deny
                     && self.gate.preview(&request).decision == Decision::Ask
                 {
+                    asked = true;
                     emit(Event::InteractionRequested {
                         id: call.id.clone(),
                         tool: call.name.clone(),
@@ -403,11 +473,7 @@ impl Agent {
                     });
                     let outcome = tokio::select! {
                         outcome = host.interact(&call.id, &call.name, &call.arguments) => outcome,
-                        _ = async {
-                            while !self.cancel.is_cancelled() {
-                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                            }
-                        } => ApprovalOutcome::Deny,
+                        _ = self.cancel.cancelled() => ApprovalOutcome::Deny,
                     };
                     always = outcome == ApprovalOutcome::Always;
                     self.gate.decide_resolved(
@@ -449,16 +515,18 @@ impl Agent {
                 if let Some(group) = grant_group {
                     self.gate.grant(group);
                 }
-                emit(Event::InteractionResolved {
-                    id: call.id.clone(),
-                    outcome: if always {
-                        "always".to_string()
-                    } else if verdict.decision == Decision::Allow {
-                        "once".to_string()
-                    } else {
-                        "deny".to_string()
-                    },
-                });
+                if asked {
+                    emit(Event::InteractionResolved {
+                        id: call.id.clone(),
+                        outcome: if always {
+                            "always".to_string()
+                        } else if verdict.decision == Decision::Allow {
+                            "once".to_string()
+                        } else {
+                            "deny".to_string()
+                        },
+                    });
+                }
                 emit(Event::ToolGate {
                     id: call.id.clone(),
                     name: call.name.clone(),
@@ -532,7 +600,7 @@ impl Agent {
         &mut self,
         history: &[Message],
         tool_defs: &[serde_json::Value],
-        emit: &mut dyn FnMut(Event),
+        emit: &mut (dyn FnMut(Event) + Send),
     ) -> Result<(ChatResponse, String, usize, bool)> {
         let mut prefix = String::new();
         let mut used = 0usize;
@@ -575,7 +643,7 @@ impl Agent {
         &mut self,
         messages: &[Message],
         tool_defs: &[serde_json::Value],
-        emit: &mut dyn FnMut(Event),
+        emit: &mut (dyn FnMut(Event) + Send),
     ) -> Result<ChatResponse> {
         if !self.streaming {
             return self.provider.chat(messages, tool_defs).await;
@@ -611,11 +679,42 @@ impl Agent {
         result
     }
 
+    /// End a cancelled turn: close the transcript's call/result pairing,
+    /// say the turn ended, and report `Cancelled`. Nothing drops the
+    /// turn future, so callers always see one settled outcome.
+    fn finish_cancelled(
+        &mut self,
+        emit: &mut (dyn FnMut(Event) + Send),
+        turn: u64,
+        tools_run: usize,
+        tools_denied: usize,
+        tool_errors: usize,
+        continuations: usize,
+    ) -> TurnReport {
+        emit(Event::TurnEnded {
+            turn,
+            stop: "cancelled".to_string(),
+        });
+        let report = TurnReport {
+            outcome: TurnOutcome::Cancelled,
+            text: String::new(),
+            stats: TurnStats {
+                tools_run,
+                tools_denied,
+                tool_errors,
+                continuations,
+                empty_final: true,
+            },
+        };
+        self.last_outcome = Some(report.clone());
+        report
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish(
         &mut self,
         history: &mut Vec<Message>,
-        emit: &mut dyn FnMut(Event),
+        emit: &mut (dyn FnMut(Event) + Send),
         turn: u64,
         text: String,
         stop: &str,
@@ -623,7 +722,7 @@ impl Agent {
         tools_denied: usize,
         tool_errors: usize,
         continuations: usize,
-    ) -> TurnOutcome {
+    ) -> TurnReport {
         let empty_final = text.trim().is_empty();
         history.push(Message::assistant(&text));
         emit(Event::AssistantMessage { text: text.clone() });
@@ -636,17 +735,19 @@ impl Agent {
             turn,
             stop: stop.to_string(),
         });
-        let outcome = TurnOutcome {
+        let report = TurnReport {
+            outcome: TurnOutcome::Completed(StopReason::parse(stop)),
             text,
-            tools_run,
-            tools_denied,
-            tool_errors,
-            continuations,
-            stop_reason: stop.to_string(),
-            empty_final,
+            stats: TurnStats {
+                tools_run,
+                tools_denied,
+                tool_errors,
+                continuations,
+                empty_final,
+            },
         };
-        self.last_outcome = Some(outcome.clone());
-        outcome
+        self.last_outcome = Some(report.clone());
+        report
     }
 }
 

@@ -1261,34 +1261,8 @@ impl PrintResult {
 // answers with `Event`s. Nothing here knows about terminals.
 // ---------------------------------------------------------------------
 
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-
-/// Cooperative cancellation for one turn: stream, tool execution
-/// and a pending approval all observe the same token.
-#[derive(Clone, Default, Debug)]
-pub struct CancellationToken {
-    cancelled: Arc<AtomicBool>,
-}
-
-impl CancellationToken {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-    }
-    pub fn as_atomic(&self) -> &AtomicBool {
-        &self.cancelled
-    }
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ApprovalOutcome {
     Once,
     Always,
@@ -1305,10 +1279,29 @@ impl ApprovalOutcome {
     }
 }
 
-/// Commands a client sends to the core. Serializable shapes mirror
-/// these variants on the wire (M4); in-process surfaces use them
-/// directly.
-#[derive(Debug, Clone, PartialEq)]
+/// The payload of [`ClientCommand::Prompt`], kept as its own type so a
+/// backend's `prompt()` takes exactly what the wire carries and an M4
+/// dispatcher maps between them field for field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptRequest {
+    pub session: String,
+    pub content: String,
+}
+
+impl From<PromptRequest> for ClientCommand {
+    fn from(request: PromptRequest) -> Self {
+        ClientCommand::Prompt {
+            session: request.session,
+            content: request.content,
+        }
+    }
+}
+
+/// Commands a client sends to the core, serialized as internally
+/// tagged JSON (`{"type":"prompt", …}`) so a wire client and an
+/// in-process surface speak the same shapes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientCommand {
     Prompt {
         session: String,
@@ -1321,35 +1314,15 @@ pub enum ClientCommand {
         id: String,
         outcome: ApprovalOutcome,
     },
+    /// Queue a message for the next tool round. Steering has no
+    /// mid-turn injection point in the agent yet, so a backend answers
+    /// `Unsupported` instead of dropping it silently.
     Steer {
         session: String,
         content: String,
     },
 }
 
-pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// The backend every surface drives. In-process today
-/// (`InProcessBackend` in the binary), a daemon client at M4; the
-/// surface code does not change when the transport does.
-pub trait AgentBackend: Send + Sync {
-    fn prompt<'a>(
-        &'a mut self,
-        command: ClientCommand,
-        emit: &'a mut (dyn FnMut(Event) + Send),
-    ) -> BackendFuture<'a, Result<String, String>>;
-    fn cancel(&self, session: &str);
-    fn resolve_interaction(&self, id: &str, outcome: ApprovalOutcome);
-}
-
-/// Host services the core asks the surface for. Approval is async:
-/// the surface renders `InteractionRequested`, the user answers,
-/// and this future resolves — no thread is held while waiting.
-pub trait Host: Send + Sync {
-    fn interact<'a>(
-        &'a self,
-        id: &'a str,
-        tool: &'a str,
-        arguments: &'a serde_json::Value,
-    ) -> BackendFuture<'a, ApprovalOutcome>;
-}
+// The `AgentBackend` and `Host` traits, and the boxed future they
+// return, live in `aivora-backend`: they need tokio's sync primitives,
+// and this crate stays wire types only.

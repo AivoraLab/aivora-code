@@ -10,6 +10,7 @@ members = [
   "crates/aivora-telemetry",
   "crates/aivora-config",
   "crates/aivora-tui",
+  "crates/aivora-backend",
 ]
 resolver = "2"
 
@@ -35,6 +36,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tachyonfx = "0.25"
+thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 toml = "0.8"
 tui-big-text = "0.8"
@@ -48,6 +50,7 @@ rust-version.workspace = true
 
 [dependencies]
 aivora-agent = { path = "crates/aivora-agent" }
+aivora-backend = { path = "crates/aivora-backend" }
 aivora-provider = { path = "crates/aivora-provider" }
 aivora-protocol = { path = "crates/aivora-protocol" }
 aivora-runtime = { path = "crates/aivora-runtime" }

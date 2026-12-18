@@ -1,0 +1,380 @@
+//! In-process backend: owns the turn state (agent, history, recorder,
+//! hooks) and drives `Agent::run_turn_host` for every surface.
+//!
+//! Surfaces never touch the agent. They call `prompt`, read the update
+//! stream from `subscribe`, answer approvals through
+//! `resolve_interaction`, and stop a turn through `cancel`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use aivora_agent::Agent;
+use aivora_backend::{
+    AgentBackend, BackendError, BackendFuture, CancellationToken, ErrorInfo, Host, TurnHandle,
+    TurnOutcome,
+};
+use aivora_config::{run_hooks, Hook, HookEventKind};
+use aivora_protocol::{ApprovalOutcome, Envelope, Event, Origin, PromptRequest};
+use aivora_provider::Message;
+use aivora_telemetry::TelemetrySink;
+use tokio::sync::{broadcast, oneshot};
+
+use crate::SessionStore;
+
+/// Events kept per subscriber before it lags. Wide enough that a fast
+/// streaming turn does not drop frames for a surface rendering them.
+const UPDATE_BUFFER: usize = 1024;
+
+/// Records one session: assigns sequence numbers, stores each envelope,
+/// mirrors it to telemetry, and holds the session lease.
+pub struct Recorder {
+    session: String,
+    seq: u64,
+    store: Arc<Mutex<SessionStore>>,
+    telemetry: Option<TelemetrySink>,
+    /// Turn the current events belong to, tracked from
+    /// turn_started/turn_ended so envelopes carry it.
+    turn: Option<u64>,
+    /// This process holds the session lease; Drop releases it.
+    lease_held: bool,
+    last_heartbeat: std::time::Instant,
+}
+
+impl Recorder {
+    pub fn new(
+        session: String,
+        seq: u64,
+        store: Arc<Mutex<SessionStore>>,
+        telemetry: Option<TelemetrySink>,
+    ) -> Self {
+        Self {
+            session,
+            seq,
+            store,
+            telemetry,
+            turn: None,
+            lease_held: true,
+            last_heartbeat: std::time::Instant::now(),
+        }
+    }
+
+    /// Assign an envelope to `event`, persist it, and hand it back so the
+    /// caller broadcasts exactly what was stored.
+    pub fn record(&mut self, event: Event) -> Envelope {
+        if let Event::TurnStarted { turn } = &event {
+            self.turn = Some(*turn);
+        }
+        let turn_ended = matches!(event, Event::TurnEnded { .. });
+        let mut envelope = Envelope::new(&self.session, self.seq, event).with_origin(Origin::Live);
+        if let Some(turn) = self.turn {
+            envelope = envelope.with_turn(turn);
+        }
+        if turn_ended {
+            self.turn = None;
+        }
+        self.seq += 1;
+        let json = envelope.to_json();
+        {
+            let store = self.store.lock().unwrap();
+            let _ = store.append_event(&self.session, envelope.seq, &json);
+            // Belt and braces next to the heartbeat task: event flow
+            // (streaming chunks included) also refreshes the lease.
+            if self.lease_held && self.last_heartbeat.elapsed().as_secs() >= 20 {
+                let _ = store.heartbeat_lease(&self.session, std::process::id());
+                self.last_heartbeat = std::time::Instant::now();
+            }
+        }
+        if let Some(t) = &self.telemetry {
+            let _ = t.record(&envelope);
+        }
+        envelope
+    }
+
+    /// Replace the stored transcript with `history`.
+    pub fn save_history(&self, history: &[Message]) {
+        let lines: Vec<String> = history
+            .iter()
+            .filter_map(|m| serde_json::to_string(m).ok())
+            .collect();
+        let store = self.store.lock().unwrap();
+        let _ = store.replace_messages(&self.session, &lines);
+    }
+
+    /// Persist the gate's session grants so a resumed session keeps its
+    /// "always" answers. The blob is opaque to the store.
+    pub fn persist_grants(&self, agent: &Agent) {
+        if let Ok(json) = serde_json::to_string(&agent.gate.grants()) {
+            let store = self.store.lock().unwrap();
+            let _ = store.set_permission_grants(&self.session, Some(&json));
+        }
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if self.lease_held {
+            let store = self.store.lock().unwrap();
+            let _ = store.release_lease(&self.session, std::process::id());
+        }
+    }
+}
+
+/// Everything one running turn needs; `None` in [`Shared::state`] means
+/// a turn is in flight.
+struct State {
+    agent: Agent,
+    history: Vec<Message>,
+    recorder: Recorder,
+}
+
+struct Shared {
+    session: String,
+    cwd: PathBuf,
+    store: Arc<Mutex<SessionStore>>,
+    updates: broadcast::Sender<Envelope>,
+    pending: Mutex<HashMap<String, oneshot::Sender<ApprovalOutcome>>>,
+    state: Mutex<Option<State>>,
+    cancel: Mutex<Option<CancellationToken>>,
+    hooks: Vec<Hook>,
+    pending_hook_context: Arc<Mutex<Vec<String>>>,
+}
+
+/// The in-process backend shared by the CLI surfaces today and the M4
+/// daemon tomorrow.
+pub struct InProcessBackend {
+    shared: Arc<Shared>,
+}
+
+impl InProcessBackend {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        session: String,
+        cwd: PathBuf,
+        store: Arc<Mutex<SessionStore>>,
+        agent: Agent,
+        history: Vec<Message>,
+        recorder: Recorder,
+        hooks: Vec<Hook>,
+        pending_hook_context: Arc<Mutex<Vec<String>>>,
+    ) -> Self {
+        let (updates, _) = broadcast::channel(UPDATE_BUFFER);
+        Self {
+            shared: Arc::new(Shared {
+                session,
+                cwd,
+                store,
+                updates,
+                pending: Mutex::new(HashMap::new()),
+                state: Mutex::new(Some(State {
+                    agent,
+                    history,
+                    recorder,
+                })),
+                cancel: Mutex::new(None),
+                hooks,
+                pending_hook_context,
+            }),
+        }
+    }
+
+    pub fn session(&self) -> &str {
+        &self.shared.session
+    }
+
+    /// The session store, shared with the recorder.
+    pub fn store(&self) -> Arc<Mutex<SessionStore>> {
+        self.shared.store.clone()
+    }
+
+    /// The model the next turn will use, when no turn is running.
+    pub fn model(&self) -> Option<String> {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|state| state.agent.provider.model.clone())
+    }
+
+    /// Point the agent and the stored session at `model`. Returns false
+    /// while a turn is running, since the agent is out of the lock.
+    pub fn set_model(&self, model: &str) -> bool {
+        let mut guard = self.shared.state.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        state.agent.provider.model = model.to_string();
+        let store = self.shared.store.lock().unwrap();
+        let _ = store.set_model(&self.shared.session, Some(model));
+        true
+    }
+}
+
+/// Bridges the core's `Host::interact` to whoever answers the
+/// `InteractionRequested` event published for the same id.
+struct SharedHost {
+    shared: Arc<Shared>,
+}
+
+impl Host for SharedHost {
+    fn interact<'a>(
+        &'a self,
+        id: &'a str,
+        _tool: &'a str,
+        _arguments: &'a serde_json::Value,
+    ) -> BackendFuture<'a, ApprovalOutcome> {
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            self.shared
+                .pending
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), tx);
+            // A dropped sender means the surface went away; refusing is
+            // the only safe answer.
+            rx.await.unwrap_or(ApprovalOutcome::Deny)
+        })
+    }
+}
+
+/// Run one turn to completion, restoring the state afterwards. The turn
+/// owns the agent for its whole duration, which is why `prompt` takes it
+/// out of the lock rather than holding a guard across an await.
+async fn execute_turn(shared: Arc<Shared>, state: State, content: String) -> (State, TurnOutcome) {
+    let State {
+        mut agent,
+        mut history,
+        mut recorder,
+    } = state;
+
+    let token = agent.begin_turn();
+    *shared.cancel.lock().unwrap() = Some(token);
+
+    let result = {
+        let updates = shared.updates.clone();
+        let hooks = shared.hooks.clone();
+        let pending_context = shared.pending_hook_context.clone();
+        let session_id = shared.session.clone();
+        let cwd = shared.cwd.clone();
+        let recorder_ref = &mut recorder;
+        let mut emit = move |event: Event| {
+            if let Event::ToolResult {
+                name, ok, output, ..
+            } = &event
+            {
+                if !hooks.is_empty() {
+                    let hook_event = serde_json::json!({
+                        "event": "tool_result",
+                        "tool": name,
+                        "ok": ok,
+                        "output": output,
+                        "session_id": session_id,
+                        "project_dir": cwd.to_string_lossy(),
+                    });
+                    let outcome = run_hooks(
+                        &hooks,
+                        HookEventKind::ToolResult,
+                        &hook_event,
+                        &session_id,
+                        &cwd,
+                    );
+                    for warning in &outcome.warnings {
+                        eprintln!("warning: {warning}");
+                    }
+                    for context in outcome.append_context {
+                        eprintln!("hook context: {context}");
+                        pending_context.lock().unwrap().push(context);
+                    }
+                    if let Some(reason) = outcome.blocked {
+                        // The tool already ran; a block here can only be
+                        // reported, not enforced.
+                        eprintln!("hook: tool_result for {name} flagged: {reason}");
+                    }
+                }
+            }
+            let envelope = recorder_ref.record(event);
+            let _ = updates.send(envelope);
+        };
+
+        let host = SharedHost {
+            shared: shared.clone(),
+        };
+        agent
+            .run_turn_host(&mut history, &content, &mut emit, &host)
+            .await
+    };
+
+    *shared.cancel.lock().unwrap() = None;
+
+    let outcome = match &result {
+        Ok(report) => report.outcome.clone(),
+        Err(error) => TurnOutcome::Failed(ErrorInfo {
+            code: "internal".to_string(),
+            message: format!("{error:#}"),
+        }),
+    };
+
+    recorder.save_history(&history);
+    recorder.persist_grants(&agent);
+
+    (
+        State {
+            agent,
+            history,
+            recorder,
+        },
+        outcome,
+    )
+}
+
+impl AgentBackend for InProcessBackend {
+    fn subscribe(&self) -> broadcast::Receiver<Envelope> {
+        self.shared.updates.subscribe()
+    }
+
+    fn prompt<'a>(
+        &'a self,
+        request: PromptRequest,
+    ) -> BackendFuture<'a, Result<TurnHandle, BackendError>> {
+        Box::pin(async move {
+            let state = {
+                let mut guard = self.shared.state.lock().unwrap();
+                match guard.take() {
+                    Some(state) => state,
+                    None => return Err(BackendError::Busy(self.shared.session.clone())),
+                }
+            };
+            let (completion, handle) = TurnHandle::channel();
+            let shared = self.shared.clone();
+            let content = request.content;
+            tokio::spawn(async move {
+                let (state, outcome) = execute_turn(shared.clone(), state, content).await;
+                *shared.state.lock().unwrap() = Some(state);
+                completion.complete(outcome);
+            });
+            Ok(handle)
+        })
+    }
+
+    fn cancel(&self, _session: &str) {
+        if let Some(token) = self.shared.cancel.lock().unwrap().as_ref() {
+            token.cancel();
+        }
+    }
+
+    fn resolve_interaction(&self, id: &str, outcome: ApprovalOutcome) {
+        if let Some(tx) = self.shared.pending.lock().unwrap().remove(id) {
+            let _ = tx.send(outcome);
+        }
+    }
+
+    fn is_busy(&self, _session: &str) -> bool {
+        self.shared.state.lock().unwrap().is_none()
+    }
+
+    fn shutdown<'a>(&'a self) -> BackendFuture<'a, ()> {
+        self.cancel(&self.shared.session);
+        Box::pin(async {})
+    }
+}

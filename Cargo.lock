@@ -28,6 +28,7 @@ dependencies = [
 name = "aivora-agent"
 version = "0.1.0"
 dependencies = [
+ "aivora-backend",
  "aivora-gate",
  "aivora-protocol",
  "aivora-provider",
@@ -38,10 +39,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aivora-backend"
+version = "0.1.0"
+dependencies = [
+ "aivora-protocol",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "aivora-code"
 version = "0.1.0"
 dependencies = [
  "aivora-agent",
+ "aivora-backend",
  "aivora-config",
  "aivora-gate",
  "aivora-protocol",
@@ -97,10 +110,16 @@ dependencies = [
 name = "aivora-runtime"
 version = "0.1.0"
 dependencies = [
+ "aivora-agent",
+ "aivora-backend",
+ "aivora-config",
  "aivora-protocol",
+ "aivora-provider",
+ "aivora-telemetry",
  "anyhow",
  "rusqlite",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

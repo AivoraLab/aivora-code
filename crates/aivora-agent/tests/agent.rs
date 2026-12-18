@@ -5,16 +5,14 @@
 //! per request. Assertions cover the outcome, the emitted protocol
 //! events, the history, and what the model is told next.
 
-use aivora_agent::{Agent, Approval};
+use aivora_agent::{Agent, Approval, PreToolVerdict};
 use aivora_gate::{Decision, Gate, Mode};
-use aivora_protocol::Event;
+use aivora_protocol::{Event, StopReason};
 use aivora_provider::{Message, OpenAiCompatibleProvider};
 use serde_json::{json, Value};
-use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -111,7 +109,7 @@ fn tool_reply(id: &str, name: &str, arguments: Value) -> String {
 struct Harness {
     agent: Agent,
     history: Vec<Message>,
-    events: Rc<RefCell<Vec<Event>>>,
+    events: Arc<Mutex<Vec<Event>>>,
 }
 impl Harness {
     fn new(stub: &Stub, max_rounds: usize) -> Self {
@@ -122,16 +120,16 @@ impl Harness {
         Self {
             agent,
             history: vec![Message::system("you are a test agent")],
-            events: Rc::new(RefCell::new(Vec::new())),
+            events: Arc::new(Mutex::new(Vec::new())),
         }
     }
     fn turn(
         &mut self,
         input: &str,
         approve: &mut dyn FnMut(&str, &Value) -> Approval,
-    ) -> aivora_agent::TurnOutcome {
+    ) -> aivora_agent::TurnReport {
         let events = self.events.clone();
-        let mut emit = move |e: Event| events.borrow_mut().push(e);
+        let mut emit = move |e: Event| events.lock().unwrap().push(e);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -165,11 +163,11 @@ fn plain_text_turn_outcome_events_and_history() {
     let mut h = Harness::new(&stub, 3);
     let outcome = h.turn("hi", &mut |_, _| Approval::Deny);
     assert_eq!(outcome.text, "hello there");
-    assert_eq!(outcome.stop_reason, "end_turn");
-    assert!(!outcome.empty_final);
-    assert_eq!(outcome.tools_run, 0);
+    assert_eq!(outcome.stop().as_str(), "end_turn");
+    assert!(!outcome.stats.empty_final);
+    assert_eq!(outcome.stats.tools_run, 0);
     assert_eq!(h.agent.last_outcome.as_ref().unwrap().text, "hello there");
-    let events = h.events.borrow();
+    let events = h.events.lock().unwrap();
     let tags: Vec<&str> = events.iter().map(|e| e.type_tag()).collect();
     assert_eq!(tags.first(), Some(&"turn_started"));
     assert!(tags.contains(&"user_message"));
@@ -193,8 +191,8 @@ fn gate_deny_reaches_model_as_error_text() {
     let mut h = Harness::new(&stub, 3);
     // Ask mode: write asks, approver says no.
     let outcome = h.turn("write it", &mut |_, _| Approval::Deny);
-    assert_eq!(outcome.tools_run, 0);
-    assert_eq!(outcome.tools_denied, 1);
+    assert_eq!(outcome.stats.tools_run, 0);
+    assert_eq!(outcome.stats.tools_denied, 1);
     assert!(!dir.join("x.txt").exists(), "denied tool must not run");
     let results = h.tool_results();
     assert_eq!(results.len(), 1);
@@ -213,7 +211,7 @@ fn gate_deny_reaches_model_as_error_text() {
         "paired by id: {second}"
     );
     // Gate event + failed tool result were emitted.
-    let events = h.events.borrow();
+    let events = h.events.lock().unwrap();
     assert!(events.iter().any(|e| matches!(
         e,
         Event::ToolGate { decision, .. } if decision == "deny"
@@ -237,7 +235,7 @@ fn no_approver_deny_reason_reaches_model() {
         approve_calls += 1;
         Approval::Once
     });
-    assert_eq!(outcome.tools_denied, 1);
+    assert_eq!(outcome.stats.tools_denied, 1);
     assert_eq!(approve_calls, 0, "nobody to ask: callback not consulted");
     let results = h.tool_results();
     assert!(results[0].contains("no approver"), "{}", results[0]);
@@ -259,8 +257,8 @@ fn allowed_read_tool_executes_and_result_returns() {
     ]);
     let mut h = Harness::new(&stub, 3);
     let outcome = h.turn("read the note", &mut |_, _| Approval::Deny);
-    assert_eq!(outcome.tools_run, 1);
-    assert_eq!(outcome.tools_denied, 0);
+    assert_eq!(outcome.stats.tools_run, 1);
+    assert_eq!(outcome.stats.tools_denied, 0);
     assert!(h.tool_results()[0].contains("banana"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -277,8 +275,8 @@ fn malformed_tool_call_bounces_without_asking() {
         approve_calls += 1;
         Approval::Once
     });
-    assert_eq!(outcome.tools_run, 0);
-    assert_eq!(outcome.tool_errors, 1);
+    assert_eq!(outcome.stats.tools_run, 0);
+    assert_eq!(outcome.stats.tool_errors, 1);
     assert_eq!(
         approve_calls, 0,
         "user is never asked to approve a malformed call"
@@ -306,7 +304,7 @@ fn always_approval_grants_the_group_for_the_session() {
         approve_calls += 1;
         Approval::Always
     });
-    assert_eq!(outcome.tools_run, 2);
+    assert_eq!(outcome.stats.tools_run, 2);
     assert_eq!(
         approve_calls, 1,
         "second write covered by the session grant"
@@ -324,9 +322,9 @@ fn max_rounds_cap_then_final_tool_less_call() {
     let stub = stub(vec![read.clone(), read, text_reply("summary of findings")]);
     let mut h = Harness::new(&stub, 2);
     let outcome = h.turn("keep reading", &mut |_, _| Approval::Once);
-    assert_eq!(outcome.stop_reason, "max_rounds");
+    assert_eq!(outcome.stop().as_str(), "max_turn_requests");
     assert_eq!(outcome.text, "summary of findings");
-    assert_eq!(outcome.tools_run, 2);
+    assert_eq!(outcome.stats.tools_run, 2);
     let requests = stub.requests.lock().unwrap();
     assert_eq!(requests.len(), 3, "2 tool rounds + 1 final call");
     assert!(requests[0].get("tools").is_some());
@@ -342,11 +340,11 @@ fn empty_final_is_flagged() {
     let stub = stub(vec![text_reply("")]);
     let mut h = Harness::new(&stub, 3);
     let outcome = h.turn("say nothing", &mut |_, _| Approval::Once);
-    assert!(outcome.empty_final);
-    assert_eq!(outcome.stop_reason, "end_turn");
-    assert_eq!(outcome.tools_run, 0);
+    assert!(outcome.stats.empty_final);
+    assert_eq!(outcome.stop().as_str(), "end_turn");
+    assert_eq!(outcome.stats.tools_run, 0);
     // A notice explains the empty final to the surface.
-    assert!(h.events.borrow().iter().any(|e| matches!(
+    assert!(h.events.lock().unwrap().iter().any(|e| matches!(
         e,
         Event::Notice { text, .. } if text.contains("empty final")
     )));
@@ -362,8 +360,8 @@ fn refusal_text_surfaces_as_final() {
     let mut h = Harness::new(&stub, 3);
     let outcome = h.turn("do the thing", &mut |_, _| Approval::Once);
     assert_eq!(outcome.text, "I cannot do that.");
-    assert_eq!(outcome.stop_reason, "refusal");
-    assert!(!outcome.empty_final);
+    assert_eq!(outcome.stop().as_str(), "refusal");
+    assert!(!outcome.stats.empty_final);
 }
 
 #[test]
@@ -375,8 +373,8 @@ fn truncated_reply_auto_continues() {
     let mut h = Harness::new(&stub, 3);
     let outcome = h.turn("write a lot", &mut |_, _| Approval::Once);
     assert_eq!(outcome.text, "first half second half");
-    assert_eq!(outcome.continuations, 1);
-    assert_eq!(outcome.stop_reason, "end_turn");
+    assert_eq!(outcome.stats.continuations, 1);
+    assert_eq!(outcome.stop().as_str(), "end_turn");
     // The continuation prompt is scratch-only, never persisted.
     assert!(!h.history.iter().any(|m| {
         m.content
@@ -398,7 +396,7 @@ fn streaming_emits_chunks_between_started_and_ended() {
     h.agent.streaming = true;
     let outcome = h.turn("hi", &mut |_, _| Approval::Once);
     assert_eq!(outcome.text, "visible");
-    let events = h.events.borrow();
+    let events = h.events.lock().unwrap();
     let tags: Vec<&str> = events.iter().map(|e| e.type_tag()).collect();
     let started = tags.iter().position(|t| *t == "message_started").unwrap();
     let thought = tags.iter().position(|t| *t == "thought_chunk").unwrap();
@@ -425,12 +423,83 @@ fn read_only_gate_blocks_write_without_approver_prompt() {
         approve_calls += 1;
         Approval::Once
     });
-    assert_eq!(outcome.tools_denied, 1);
+    assert_eq!(outcome.stats.tools_denied, 1);
     assert_eq!(
         approve_calls, 0,
         "a deny verdict never reaches the approver"
     );
     assert!(!dir.join("x.txt").exists());
     assert_eq!(h.agent.gate.log().last().unwrap().decision, Decision::Deny);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cancel between tool calls must end the turn cleanly: no orphan
+/// tool call in the transcript (a strict provider would 400 on the
+/// next request), a `turn_ended` event, and a `Cancelled` report — the
+/// turn future is never dropped mid-flight.
+#[test]
+fn cancelled_turn_closes_the_transcript_and_reports_cancelled() {
+    let dir = temp_dir("cancel-turn");
+    let first = dir.join("a.txt");
+    let second = dir.join("b.txt");
+    std::fs::write(&first, "a").unwrap();
+    std::fs::write(&second, "b").unwrap();
+    let body = sse(&[
+        json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_a", "function": {"name": "read", "arguments": json!({"path": first.to_string_lossy()}).to_string()}}
+        ]}}]}),
+        json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 1, "id": "call_b", "function": {"name": "read", "arguments": json!({"path": second.to_string_lossy()}).to_string()}}
+        ]}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    ]);
+    let stub = stub(vec![body, text_reply("must not be reached")]);
+    let mut h = Harness::new(&stub, 3);
+
+    // Cancel while the first call is being decided, so the second one is
+    // still pending when the loop notices.
+    let token = h.agent.begin_turn();
+    let hook_token = token.clone();
+    h.agent.set_pre_tool_hook(move |_, _| {
+        hook_token.cancel();
+        PreToolVerdict::Allow
+    });
+
+    let report = h.turn("read both files", &mut |_, _| Approval::Once);
+
+    assert_eq!(report.stop(), StopReason::Cancelled);
+    assert!(report.text.is_empty());
+    assert_eq!(report.stats.tools_run, 1, "the first call still ran");
+    assert_eq!(report.stats.tool_errors, 1, "the second was answered");
+
+    // The turn said how it ended.
+    let events = h.events.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::TurnEnded { stop, .. } if stop == "cancelled")),
+        "turn_ended must carry the cancelled stop"
+    );
+    let answered: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answered, vec!["call_a", "call_b"], "no orphan tool call");
+    drop(events);
+
+    // Every call has a result message in the transcript, and the turn did
+    // not ask the model for another round.
+    let results = h.tool_results();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results
+            .iter()
+            .any(|r| r.contains("cancelled before this call could run")),
+        "{results:?}"
+    );
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }

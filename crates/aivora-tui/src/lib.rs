@@ -690,9 +690,10 @@ pub fn run(
     header: HeaderInfo,
     input_tx: Sender<String>,
     event_rx: Receiver<UiEvent>,
+    cancel_tx: Sender<()>,
 ) -> io::Result<()> {
     let mut terminal = ratatui::init();
-    let result = run_inner(&mut terminal, header, input_tx, event_rx);
+    let result = run_inner(&mut terminal, header, input_tx, event_rx, cancel_tx);
     ratatui::restore();
     result
 }
@@ -702,9 +703,13 @@ fn run_inner(
     header: HeaderInfo,
     input_tx: Sender<String>,
     event_rx: Receiver<UiEvent>,
+    cancel_tx: Sender<()>,
 ) -> io::Result<()> {
     let start = Instant::now();
     let mut intro_done = false;
+    // Whether this turn already asked to be cancelled: a second Ctrl+C
+    // leaves the app instead of asking again.
+    let mut cancel_sent = false;
     let mut fx: EffectManager<()> = EffectManager::default();
     let mut last = Instant::now();
     let mut app = App {
@@ -778,6 +783,7 @@ fn run_inner(
                 }
                 UiEvent::TurnDone => {
                     app.busy = false;
+                    cancel_sent = false;
                     app.status = "ready".into();
                 }
             }
@@ -799,7 +805,14 @@ fn run_inner(
                     continue;
                 }
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                    return Ok(());
+                    if app.busy && !cancel_sent {
+                        cancel_sent = true;
+                        app.status = "cancelling…".into();
+                        let _ = cancel_tx.send(());
+                    } else {
+                        return Ok(());
+                    }
+                    continue;
                 }
                 if !intro_done {
                     match key.code {
@@ -859,6 +872,7 @@ fn run_inner(
                                 ),
                             ]));
                             app.busy = true;
+                            cancel_sent = false;
                             app.status = "working".into();
                             if input_tx.send(text).is_err() {
                                 return Ok(());

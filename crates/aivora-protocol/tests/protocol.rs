@@ -489,3 +489,76 @@ fn tool_kind_from_name_is_token_based() {
     assert_eq!(ToolKind::parse("execute"), ToolKind::Execute);
     assert_eq!(ToolKind::parse("dance"), ToolKind::Other);
 }
+
+#[test]
+fn client_command_wire_shapes() {
+    let cases = [
+        (
+            ClientCommand::Prompt {
+                session: "s1".to_string(),
+                content: "hello".to_string(),
+            },
+            json!({"type": "prompt", "session": "s1", "content": "hello"}),
+        ),
+        (
+            ClientCommand::Cancel {
+                session: "s1".to_string(),
+            },
+            json!({"type": "cancel", "session": "s1"}),
+        ),
+        (
+            ClientCommand::ApprovalResponse {
+                id: "i1".to_string(),
+                outcome: ApprovalOutcome::Always,
+            },
+            json!({"type": "approval_response", "id": "i1", "outcome": "always"}),
+        ),
+        (
+            ClientCommand::Steer {
+                session: "s1".to_string(),
+                content: "also check the tests".to_string(),
+            },
+            json!({"type": "steer", "session": "s1", "content": "also check the tests"}),
+        ),
+    ];
+    for (command, wire_value) in cases {
+        let encoded = serde_json::to_value(&command).expect("command serializes");
+        assert_eq!(encoded, wire_value, "{command:?}");
+        let decoded: ClientCommand = serde_json::from_value(encoded).expect("command parses");
+        assert_eq!(decoded, command);
+    }
+}
+
+#[test]
+fn prompt_request_maps_to_its_command() {
+    let request = PromptRequest {
+        session: "s1".to_string(),
+        content: "hi".to_string(),
+    };
+    assert_eq!(
+        ClientCommand::from(request.clone()),
+        ClientCommand::Prompt {
+            session: "s1".to_string(),
+            content: "hi".to_string(),
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(&request).expect("request serializes"),
+        json!({"session": "s1", "content": "hi"})
+    );
+}
+
+#[test]
+fn approval_outcome_wire_names() {
+    for (outcome, name) in [
+        (ApprovalOutcome::Once, "once"),
+        (ApprovalOutcome::Always, "always"),
+        (ApprovalOutcome::Deny, "deny"),
+    ] {
+        assert_eq!(outcome.as_str(), name);
+        assert_eq!(
+            serde_json::to_value(outcome).expect("outcome serializes"),
+            json!(name)
+        );
+    }
+}

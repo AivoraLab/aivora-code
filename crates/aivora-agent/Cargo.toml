@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aivora-backend = { path = "../aivora-backend" }
 aivora-provider = { path = "../aivora-provider" }
 aivora-protocol = { path = "../aivora-protocol" }
 aivora-tools = { path = "../aivora-tools" }
