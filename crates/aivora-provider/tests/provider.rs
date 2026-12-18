@@ -382,7 +382,11 @@ fn refusal_text_kept_apart() {
 /// show the markup, on both separator spellings.
 #[test]
 fn leaked_call_markup_becomes_a_tool_call() {
-    for sigil in ["|DSML|", "\u{FF5C}DSML\u{FF5C}"] {
+    for sigil in [
+        "|DSML|",
+        "\u{FF5C}DSML\u{FF5C}",
+        "\u{FF5C}\u{FF5C}DSML\u{FF5C}\u{FF5C}",
+    ] {
         let open = format!("<{sigil}function_calls>");
         let close = format!("</{sigil}function_calls>");
         let invoke = format!(
@@ -427,6 +431,46 @@ fn leaked_call_markup_becomes_a_tool_call() {
             e,
             StreamEvent::ToolCallDelta { name: Some(name), .. } if name == "bash"
         )));
+    }
+}
+
+/// The same leak also arrives as `<|DSML| calls>`, with a space after the
+/// separator and a shorter block name. One live session showed it in the
+/// transcript as raw text, so the whole path is covered here: no text delta
+/// may carry the markup and the call has to come back real.
+#[test]
+fn spaced_leak_spelling_becomes_a_tool_call() {
+    for sigil in [
+        "|DSML|",
+        "\u{FF5C}DSML\u{FF5C}",
+        "\u{FF5C}\u{FF5C}DSML\u{FF5C}\u{FF5C}",
+    ] {
+        let body = sse(&[
+            delta(json!({"content": "checking "})),
+            delta(json!({"content": format!("<{sigil} calls>\n")})),
+            delta(json!({"content": format!("<{sigil} invoke name=\"bash\">\n")})),
+            delta(json!({"content": format!(
+                "<{sigil} parameter name=\"command\" string=\"true\">dir /b</{sigil} parameter>\n"
+            )})),
+            delta(json!({"content": format!("</{sigil} invoke>\n</{sigil} calls>")})),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ]);
+        let stub = stub(vec![(200, "text/event-stream", body)]);
+        let (resp, events) = chat(&stub);
+
+        assert_eq!(resp.content.as_deref(), Some("checking "), "{sigil}");
+        assert_eq!(resp.finish_reason, FinishReason::ToolCalls, "{sigil}");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "bash");
+        assert_eq!(resp.tool_calls[0].arguments, json!({"command": "dir /b"}));
+        let shown: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, "checking ", "no markup reached a surface");
     }
 }
 
