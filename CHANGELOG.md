@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-18
+
+A display pass over the terminal UI, and one provider fix found while using it.
+
+### Added
+
+- Transcript scrollback: the mouse wheel (three lines a notch), PgUp/PgDn,
+  Ctrl+U/Ctrl+D, Shift+Up/Down (or plain Up/Down while the input is empty),
+  Home for the top and End for the tail. The view follows new output until
+  the reader scrolls away, then holds its place, and the status line says
+  which it is doing.
+- Minimal Markdown in assistant replies: headings, `**bold**`, inline code,
+  fenced blocks with a left bar, and lists. The markers are rendered rather
+  than printed.
+
+### Changed
+
+- The transcript is a semantic model rendered at draw time and wrapped to
+  the real terminal width, instead of pre-built lines that were cut off at
+  the right edge. Continuations line up under their marker, the wrapped line
+  count is what the scroll keys use, and a blank line separates each user
+  turn from the reply that follows.
+- Tool lines read as one line of intent: the argument that matters (command,
+  pattern or path) instead of the raw JSON object. The result is indented
+  under the call, keeps its first two lines and says `… (+N dòng)` for the
+  rest, cut at a word boundary.
+- One ocean palette across the transcript: bright user turns, ice-white
+  replies, cyan tool names, muted reasoning, soft green and red results.
+
+### Fixed
+
+- Tool calls that a provider leaks as markup in `content` instead of a
+  `tool_calls` array are recovered by `aivora-provider`, for streaming and
+  non-streaming responses. Both separator spellings are accepted (the
+  full-width bar and ASCII bars). Each `invoke` becomes a real call with a
+  synthesized id and arguments built from its `parameter` children —
+  `string="true"` stays a string, anything else is parsed as JSON — and
+  `finish_reason` reports `tool_calls`, so the turn runs the tool loop as
+  usual. The markup never reaches a surface; a truncated block salvages the
+  invokes that did complete and is otherwise dropped.
+- Tabs in streamed text pushed it past the measured width and broke the
+  column alignment; they are expanded before wrapping.
+- The tool marker ran into its tool name on terminals that draw the gear two
+  columns wide.
+
 ## [0.2.1] - 2026-12-18
 
 Streaming fixes for the terminal UI, found while using 0.2.0.
@@ -124,7 +169,8 @@ First release.
 - Windows-first build; CI runs format, clippy, check, and tests on
   Windows and Ubuntu for every push.
 
-[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/AivoraLab/aivora-code/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/AivoraLab/aivora-code/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/AivoraLab/aivora-code/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/AivoraLab/aivora-code/releases/tag/v0.1.0
