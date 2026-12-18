@@ -458,7 +458,7 @@ fn title_area(area: Rect) -> Rect {
     }
 }
 
-fn draw_splash(frame: &mut Frame, ms: u128, t: f32) {
+fn draw_splash(frame: &mut Frame, version: &str, ms: u128, t: f32) {
     let area = frame.area();
     let ta = title_area(area);
     let wide = area.width >= 96;
@@ -570,7 +570,7 @@ fn draw_splash(frame: &mut Frame, ms: u128, t: f32) {
             let c = SKY_LOW
                 .lerp(Rgb(186, 230, 253), sub_p)
                 .lerp(Rgb(51, 65, 85), dawn_p(ms));
-            let sub = Paragraph::new("AI coding agent  ·  v0.1.0")
+            let sub = Paragraph::new(format!("AI coding agent  ·  v{version}"))
                 .alignment(Alignment::Center)
                 .style(
                     Style::default().fg(c.color()).bg(sky_color(
@@ -817,7 +817,7 @@ fn run_inner(
 
         terminal.draw(|frame| {
             if !intro_done {
-                draw_splash(frame, ms, t);
+                draw_splash(frame, &app.header.version, ms, t);
             } else {
                 draw_app(frame, &app, t);
                 let area = frame.area();

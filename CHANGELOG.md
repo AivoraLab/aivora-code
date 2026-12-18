@@ -7,6 +7,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
+Closes the M3.5 protocol and async-backend gate: surfaces now drive the
+core through one contract, a turn is one settled outcome, and cancelling
+it no longer means dropping a future. Process, hook and storage handling
+was hardened in the same pass. This is not M3: there is no OS-level
+sandbox yet, so the milestone mapping in `BUILD-PLAN.md` still stands.
+
+### Added
+
+- Full-screen terminal UI (`aivora-tui`): live transcript with streamed
+  text and reasoning, tool cards, a usage footer, a splash, slash
+  commands, and an approval popup. Ctrl+C cancels a running turn and only
+  leaves the app when idle; a second Ctrl+C always leaves.
+- `aivora-backend`: the contract every surface drives — `prompt`,
+  `subscribe`, `cancel`, `resolve_interaction`, `is_busy`, `steer`,
+  `shutdown` — plus `Host`, turn handles and outcomes, and a cancellation
+  token that wakes waiters instead of being polled. It depends on
+  `aivora-protocol` only, so a daemon client can link it without the
+  agent, the store or a UI.
+- A provider profile can carry its own `api_key`, so several providers
+  work with no environment variable at all. An env var named by
+  `api_key_env` still wins when it is set and non-empty.
+- `ClientCommand` and `ApprovalOutcome` serialize as internally tagged
+  JSON, and `PromptRequest` carries the prompt payload, so the in-process
+  path and a future wire client speak the same shapes.
+
+### Changed
+
+- Every surface — print, REPL and TUI — drives the core through
+  `AgentBackend`. `aivora-runtime` owns the agent, transcript, recorder
+  and hooks for a turn and publishes its events on a broadcast stream;
+  no surface calls the agent directly any more.
+- Approvals are asynchronous: the core emits `InteractionRequested`, the
+  surface answers through `resolve_interaction`, and the turn keeps
+  running (and cancellable) while the prompt is on screen.
+- Stop reasons are typed. A turn that hits the tool-round cap now reports
+  `max_turn_requests` instead of `max_rounds`, the protocol's canonical
+  spelling; `max_rounds` is still accepted on read.
+- Windows: a shell command starts suspended, is placed in a job object
+  with `KILL_ON_JOB_CLOSE` before it runs an instruction, and is then
+  resumed. A failure at any of those steps is reported rather than
+  swallowed.
+- Command hooks keep at most 64 KB per stream and drain the rest, run in
+  their own process group or job object, are killed as a tree on timeout
+  and on cancel, and no longer hold a Tokio worker while they run.
+- The gate resolves paths against the session's cwd instead of the process
+  cwd, including workspace-root discovery and the shell's
+  cwd-shadowing check.
+- A second event row for the same `(session, seq)` is now a conflict
+  rather than a silent overwrite, and every failed store, telemetry or
+  lease write is reported instead of dropped.
+- Streaming reply deltas append to the block already on screen instead
+  of opening one `●` line per fragment.
+
+### Fixed
+
+- Ctrl+C while an approval prompt was open did not cancel the turn.
+- A cancelled turn could leave an assistant message whose tool calls had
+  no results, which a strict provider rejects on the next request.
+- `interaction_resolved` was emitted for tool calls that were never asked
+  about, so request/response counting drifted.
+- A hook command that printed without end could hang the CLI.
+- A `bash` grandchild could escape the job and outlive a cancel on
+  Windows.
+
 ## [0.1.0] - 2026-12-17
 
 First release.
@@ -40,5 +106,6 @@ First release.
 - Windows-first build; CI runs format, clippy, check, and tests on
   Windows and Ubuntu for every push.
 
-[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/AivoraLab/aivora-code/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/AivoraLab/aivora-code/releases/tag/v0.1.0
