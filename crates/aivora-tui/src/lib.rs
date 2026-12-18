@@ -234,7 +234,7 @@ fn paint_beach(cv: &mut Canvas, t: f32, splash_ms: u128) {
                 if yf - shore < 1.5 {
                     c = c.lerp(SEA_TOP, 0.18);
                 }
-                if hash(x, y) % 23 == 0 {
+                if hash(x, y).is_multiple_of(23) {
                     c = c.lerp(SAND_DARK, 0.5);
                 }
                 cv.set(x, y, c);
@@ -245,18 +245,20 @@ fn paint_beach(cv: &mut Canvas, t: f32, splash_ms: u128) {
                     .lerp(Rgb(45, 212, 191), dawn * 0.35);
                 // Foam cap on the big wave and on rolling crests.
                 let foam_band = if hump > 3.0 { 2.6 } else { 1.2 };
-                if yf - sea_top < foam_band && hash(x, y / 2) % 3 != 0 {
+                if yf - sea_top < foam_band && !hash(x, y / 2).is_multiple_of(3) {
                     c = c.lerp(FOAM, 0.8 * (1.0 - (yf - sea_top) / foam_band));
                 }
                 // Sparkle.
-                if hash(x, y + (t * 6.0) as i32) % 131 == 0 {
+                if hash(x, y + (t * 6.0) as i32).is_multiple_of(131) {
                     c = c.lerp(FOAM, 0.7);
                 }
                 // Sunlight glitter path on the water.
                 if dawn > 0.0 {
                     let sun_x = w as f32 * 0.86;
                     let spread = 4.0 + depth * 14.0;
-                    if (xf - sun_x).abs() < spread && hash(x, y + (t * 9.0) as i32) % 5 == 0 {
+                    if (xf - sun_x).abs() < spread
+                        && hash(x, y + (t * 9.0) as i32).is_multiple_of(5)
+                    {
                         c = c.lerp(Rgb(253, 224, 71), 0.55 * dawn);
                     }
                 }
@@ -268,7 +270,7 @@ fn paint_beach(cv: &mut Canvas, t: f32, splash_ms: u128) {
             let wash = ((wave_p - 0.55) / 0.45 * std::f32::consts::PI).sin() * 3.0;
             let mut y = shore as i32;
             while (y as f32) < shore + wash {
-                if hash(x, y) % 4 != 0 {
+                if !hash(x, y).is_multiple_of(4) {
                     cv.blend(x, y, FOAM, 0.55);
                 }
                 y += 1;
@@ -296,16 +298,11 @@ fn paint_beach(cv: &mut Canvas, t: f32, splash_ms: u128) {
     }
 }
 
-fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let (dx, dy) = (bx - ax, by - ay);
-    let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-    ((px - (ax + dx * t)).powi(2) + (py - (ay + dy * t)).powi(2)).sqrt()
-}
-
 /// The opening "A": the exact font8x8 glyph tui-big-text renders
 /// the wordmark with, scaled up and shrunk back into place, so it
 /// is the same font at every size. `scale` 1.0 = one glyph cell
 /// per bitmap pixel; `mix` morphs coral into the wordmark gradient.
+#[allow(clippy::too_many_arguments)]
 fn draw_font_a(
     cv: &mut Canvas,
     cx: f32,
@@ -350,6 +347,10 @@ fn draw_font_a(
 // ---------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq)]
+#[allow(
+    dead_code,
+    reason = "Done and Sleeping are drawn but not yet picked by App::shark"
+)]
 enum SharkState {
     Idle,
     Thinking,

@@ -1077,11 +1077,6 @@ enum TurnRun {
     Cancelled,
 }
 
-/// Run one turn, racing it against Ctrl+C (exit 130 when cancelled).
-/// The emit closure also tallies stats and fires `tool_result` hooks;
-/// their appendContext is queued for the next user turn because the
-/// agent API has no mid-turn context injection point yet.
-#[allow(clippy::too_many_arguments)]
 /// Every surface (print, REPL, TUI) drives turns through the
 /// backend; nothing calls `Agent` directly from a surface.
 #[allow(clippy::too_many_arguments)]
@@ -1118,6 +1113,11 @@ async fn backend_prompt(
     .await
 }
 
+/// Run one turn, racing it against Ctrl+C (exit 130 when cancelled).
+/// The emit closure also tallies stats and fires `tool_result` hooks;
+/// their appendContext is queued for the next user turn because the
+/// agent API has no mid-turn context injection point yet.
+#[allow(clippy::too_many_arguments)]
 async fn run_one_turn(
     agent: &mut Agent,
     history: &mut Vec<Message>,
@@ -1404,7 +1404,7 @@ async fn run_repl(
         };
 
         let outcome = backend_prompt(
-            &backend,
+            backend,
             agent,
             history,
             &prompt,
@@ -1639,7 +1639,7 @@ async fn run_tui(
             format!("[hook context]\n{}\n\n{}", queued.join("\n"), input)
         };
         let outcome = backend_prompt(
-            &backend,
+            backend,
             agent,
             history,
             &prompt,

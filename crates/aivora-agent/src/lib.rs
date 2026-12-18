@@ -182,8 +182,9 @@ impl Agent {
         approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
     ) -> Result<TurnOutcome> {
         // Legacy closure surface, adapted to the async Host trait.
+        type Approver<'a> = &'a mut dyn FnMut(&str, &serde_json::Value) -> Approval;
         struct ClosureHost<'a> {
-            approve: std::sync::Mutex<&'a mut dyn FnMut(&str, &serde_json::Value) -> Approval>,
+            approve: std::sync::Mutex<Approver<'a>>,
         }
         // SAFETY: the closure is only ever called from this turn's
         // future; the Mutex serialises access.
