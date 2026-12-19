@@ -4,7 +4,7 @@
 //! print-mode output contract, permission-mode mapping onto the gate,
 //! and wiring context files / skills / hooks into a turn.
 
-use aivora_agent::{Agent, PreToolVerdict};
+use aivora_agent::{Agent, PreToolVerdict, ToolExecutionMode};
 use aivora_backend::{AgentBackend, BackendError, TurnOutcome};
 use aivora_config::{
     agent_dir, config_candidates, config_path, discover_skills, format_skills_for_prompt,
@@ -34,6 +34,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_SYSTEM_PROMPT: &str = "You are Aivora Code, a coding agent running in the \
     user's project directory. Use the tools to read and edit files instead of guessing. \
     Keep changes small and verify them. Answer in the user's language.";
+
+/// Left after a turn that stopped on the round cap. The model never got to
+/// finish, so the partial answer must not read like the whole one.
+const MAX_ROUNDS_NOTE: &str =
+    "Lượt bị dừng vì chạm trần vòng tool đã đặt (max_rounds). Gửi tiếp nếu cần làm nốt.";
 
 // ValueEnum names default to kebab-case: text, json, stream-json.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -419,11 +424,26 @@ async fn run(args: Args) -> Result<u8> {
 
     // Attribution headers ride along only when the profile sets them;
     // OpenRouter uses them, every other endpoint ignores them.
-    let provider = OpenAiCompatibleProvider::new(&base_url, &api_key, &model).with_app_headers(
-        profile.map(|p| p.referer.as_str()).unwrap_or(""),
-        profile.map(|p| p.title.as_str()).unwrap_or(""),
-    );
+    let provider = OpenAiCompatibleProvider::new(&base_url, &api_key, &model)
+        .with_app_headers(
+            profile.map(|p| p.referer.as_str()).unwrap_or(""),
+            profile.map(|p| p.title.as_str()).unwrap_or(""),
+        )
+        .with_reasoning_effort(
+            profile
+                .map(|p| p.reasoning_effort.as_str())
+                .unwrap_or_default(),
+        );
+    // `None` is a turn with no round cap, the way loop runs a turn.
     let mut agent = Agent::new(provider, cfg.max_rounds);
+    // Tool calls of one message may run side by side, but only when the batch
+    // is read-only; the config can insist on sequential for everything.
+    agent.tool_execution = match cfg.tool_execution.as_deref() {
+        Some("sequential") => ToolExecutionMode::Sequential,
+        _ => ToolExecutionMode::Parallel,
+    };
+    // Wall clock for the whole turn, tools and approvals included.
+    agent.run_budget = cfg.run_budget_ms.map(std::time::Duration::from_millis);
     agent.cwd = cwd.clone();
     agent.session_id = Some(session.clone());
     // Every gate decision is appended to the audit log; a write
@@ -836,8 +856,9 @@ fn spawn_lease_heartbeat(session: String) {
 // ---------------------------------------------------------------------
 
 /// Replace channel first (`--system-prompt` > SYSTEM.md > built-in),
-/// then context files (unless `-c`), the skill index, APPEND_SYSTEM.md
-/// files, `--append-system-prompt`, and the plan-mode note last.
+/// then where the session stands, context files (unless `-c`), the
+/// skill index, APPEND_SYSTEM.md files, `--append-system-prompt`, and
+/// the plan-mode note last.
 /// Returns the prompt plus the context paths used (for `--debug`).
 fn build_system_prompt(
     args: &Args,
@@ -854,6 +875,7 @@ fn build_system_prompt(
         .or_else(|| prompt_files.replace.as_ref().map(|f| f.content.clone()))
         .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
     parts.push(base.trim().to_string());
+    parts.push(working_directory_section(cwd));
 
     let mut context_paths = Vec::new();
     if !args.no_context_files {
@@ -892,6 +914,41 @@ fn build_system_prompt(
     }
 
     (parts.join("\n\n"), context_paths)
+}
+
+/// Where the session stands: the directory it was started in, and the
+/// git root above it. Without this a model reads its own build output
+/// as the project and answers "I am in target/debug" instead of
+/// looking at the source tree.
+fn working_directory_section(cwd: &Path) -> String {
+    let mut lines = vec![format!("Current working directory: {}", cwd.display())];
+    let root = git_out(cwd, &["rev-parse", "--show-toplevel"]);
+    if root.is_empty() {
+        return lines.join("\n");
+    }
+    lines.push(format!("Git root: {root}"));
+    if is_build_dir(cwd) {
+        lines.push(
+            "This directory is build output, not the project: the project root is the git \
+             root above, so list that directory instead of treating this one as the \
+             source tree."
+                .to_string(),
+        );
+    }
+    lines.join("\n")
+}
+
+/// Whether `cwd` is a `target/debug` or `target/release` directory, or
+/// sits below one.
+fn is_build_dir(cwd: &Path) -> bool {
+    let parts: Vec<String> = cwd
+        .components()
+        .filter_map(|component| component.as_os_str().to_str())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    parts
+        .windows(2)
+        .any(|pair| pair[0] == "target" && (pair[1] == "debug" || pair[1] == "release"))
 }
 
 // ---------------------------------------------------------------------
@@ -1400,7 +1457,16 @@ fn forward_ui_event(tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>, event: &E
             input: usage.input_tokens,
             output: usage.output_tokens,
         }),
+        // Where the prompt enters the conversation, which is also where a
+        // steered message lands: the surface draws one block, not two.
+        Event::UserMessage { text } => Some(UiEvent::User(text.clone())),
         Event::Notice { text, .. } => Some(UiEvent::Line(text.clone())),
+        // A turn that ran out of rounds stopped short of finishing: say
+        // so, or the last thing it wrote reads like a complete answer.
+        // Both spellings mean that one reason (see `StopReason::parse`).
+        Event::TurnEnded { stop, .. } if stop == "max_rounds" || stop == "max_turn_requests" => {
+            Some(UiEvent::Line(MAX_ROUNDS_NOTE.to_string()))
+        }
         _ => None,
     };
     if let Some(ev) = ev {
@@ -1471,6 +1537,56 @@ fn header_info(
     }
 }
 
+/// A slash command typed while a turn runs is held, not run: the agent is
+/// busy with the turn, and answering the command must not clear the TUI's busy
+/// state, which belongs to that turn.
+fn slash_while_busy(command: &str) -> String {
+    let name = command.split_whitespace().next().unwrap_or("").to_string();
+    format!(
+        "/{name}: lượt đang chạy nên lệnh chưa chạy được. Gõ chữ thường để chèn vào lượt, hoặc đợi lượt xong."
+    )
+}
+
+/// Report a finished turn on the surface: the cancellation, the failure, or the
+/// answer when it never streamed.
+fn report_turn(
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    stats: &Arc<Mutex<TurnStats>>,
+    finished: Result<
+        (Result<TurnOutcome, aivora_backend::BackendError>, String),
+        tokio::task::JoinError,
+    >,
+) {
+    let (outcome, final_text) = match finished {
+        Ok(pair) => pair,
+        Err(join) => {
+            let _ = event_tx.send(aivora_tui::UiEvent::Line(format!(
+                "error: turn task failed: {join}"
+            )));
+            return;
+        }
+    };
+    match outcome {
+        Ok(TurnOutcome::Cancelled) => {
+            let _ = event_tx.send(aivora_tui::UiEvent::Line("cancelled".into()));
+        }
+        Ok(TurnOutcome::Failed(info)) => {
+            let _ = event_tx.send(aivora_tui::UiEvent::Line(format!(
+                "error: {}",
+                info.message
+            )));
+        }
+        Ok(_) => {
+            if !stats.lock().unwrap().streamed_text && !final_text.trim().is_empty() {
+                let _ = event_tx.send(aivora_tui::UiEvent::Assistant(final_text));
+            }
+        }
+        Err(e) => {
+            let _ = event_tx.send(aivora_tui::UiEvent::Line(format!("error: {e}")));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_tui(
     backend: Arc<InProcessBackend>,
@@ -1517,7 +1633,70 @@ async fn run_tui(
         }
     });
 
-    while let Ok(input) = input_rx.recv() {
+    // The TUI hands text over on a blocking channel; turns are async. Pump the
+    // channel into the runtime so a message typed mid-turn can be steered into
+    // the turn instead of waiting for it to finish.
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let pump = tokio::task::spawn_blocking(move || {
+        while let Ok(line) = input_rx.recv() {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut running: Option<
+        tokio::task::JoinHandle<(Result<TurnOutcome, aivora_backend::BackendError>, String)>,
+    > = None;
+
+    loop {
+        // Wait for the next line, or for the running turn to finish, whichever
+        // comes first: that is what lets a message reach a turn in progress.
+        let mut still_running = None;
+        let line = match running.take() {
+            Some(mut handle) => {
+                tokio::select! {
+                    line = line_rx.recv() => {
+                        still_running = Some(handle);
+                        line
+                    }
+                    finished = &mut handle => {
+                        report_turn(&event_tx, stats, finished);
+                        let _ = event_tx.send(aivora_tui::UiEvent::TurnDone);
+                        continue;
+                    }
+                }
+            }
+            None => line_rx.recv().await,
+        };
+        running = still_running;
+        let Some(input) = line else { break };
+        let input = input.trim().to_string();
+        if input.is_empty() {
+            continue;
+        }
+
+        // A turn is running: a plain message steers into it, and a slash
+        // command waits — running it now would either lie about the state or
+        // take the agent out from under the turn.
+        if running.is_some() {
+            if let Some(command) = input.strip_prefix('/') {
+                let _ = event_tx.send(aivora_tui::UiEvent::Line(slash_while_busy(command)));
+            } else {
+                match backend.steer(session, input.clone()) {
+                    Ok(()) => {
+                        let _ = event_tx.send(aivora_tui::UiEvent::Line(format!(
+                            "↳ đã chèn vào lượt đang chạy: {input}"
+                        )));
+                    }
+                    Err(e) => {
+                        let _ = event_tx
+                            .send(aivora_tui::UiEvent::Line(format!("không chèn được: {e}")));
+                    }
+                }
+            }
+            continue;
+        }
+
         let input = input.trim().to_string();
         if input.is_empty() {
             continue;
@@ -1573,6 +1752,8 @@ async fn run_tui(
             let _ = event_tx.send(aivora_tui::UiEvent::TurnDone);
             continue;
         }
+        // Idle: start the turn in its own task, so input keeps arriving while
+        // it runs. `running` is what the top of the loop selects on.
         let queued: Vec<String> = pending_hook_context.lock().unwrap().drain(..).collect();
         let prompt = if queued.is_empty() {
             input.clone()
@@ -1582,64 +1763,221 @@ async fn run_tui(
         *stats.lock().unwrap() = TurnStats::default();
         let text = Arc::new(Mutex::new(String::new()));
         let text_emit = text.clone();
+        let text_done = text.clone();
         let stats_emit = stats.clone();
         let ui_tx = event_tx.clone();
-        let outcome = drive_turn(
-            backend.clone(),
-            session,
-            prompt,
-            yes,
-            ask.clone(),
-            move |envelope| {
-                match &envelope.event {
-                    Event::Usage { usage } => {
-                        let mut s = stats_emit.lock().unwrap();
-                        s.input_tokens += usage.input_tokens;
-                        s.output_tokens += usage.output_tokens;
+        let backend_turn = backend.clone();
+        let ask_turn = ask.clone();
+        let session_turn = session.to_string();
+        running = Some(tokio::spawn(async move {
+            let outcome = drive_turn(
+                backend_turn,
+                &session_turn,
+                prompt,
+                yes,
+                ask_turn,
+                move |envelope| {
+                    match &envelope.event {
+                        Event::Usage { usage } => {
+                            let mut s = stats_emit.lock().unwrap();
+                            s.input_tokens += usage.input_tokens;
+                            s.output_tokens += usage.output_tokens;
+                        }
+                        Event::MessageChunk { text, .. } if !text.is_empty() => {
+                            stats_emit.lock().unwrap().streamed_text = true;
+                        }
+                        Event::ToolResult { .. } => {
+                            stats_emit.lock().unwrap().tool_results += 1;
+                        }
+                        Event::AssistantMessage { text } => {
+                            *text_emit.lock().unwrap() = text.clone();
+                        }
+                        _ => {}
                     }
-                    Event::MessageChunk { text, .. } if !text.is_empty() => {
-                        stats_emit.lock().unwrap().streamed_text = true;
-                    }
-                    Event::ToolResult { .. } => {
-                        stats_emit.lock().unwrap().tool_results += 1;
-                    }
-                    Event::AssistantMessage { text } => {
-                        *text_emit.lock().unwrap() = text.clone();
-                    }
-                    _ => {}
-                }
-                forward_ui_event(&ui_tx, &envelope.event);
-            },
-        )
-        .await;
-        match outcome {
-            Ok(TurnOutcome::Cancelled) => {
-                let _ = event_tx.send(aivora_tui::UiEvent::Line("cancelled".into()));
-            }
-            Ok(TurnOutcome::Failed(info)) => {
-                let _ = event_tx.send(aivora_tui::UiEvent::Line(format!(
-                    "error: {}",
-                    info.message
-                )));
-            }
-            Ok(_) => {
-                let final_text = text.lock().unwrap().clone();
-                if !stats.lock().unwrap().streamed_text && !final_text.trim().is_empty() {
-                    let _ = event_tx.send(aivora_tui::UiEvent::Assistant(final_text));
-                }
-            }
-            Err(e) => {
-                let _ = event_tx.send(aivora_tui::UiEvent::Line(format!("error: {e}")));
-            }
-        }
-        let _ = event_tx.send(aivora_tui::UiEvent::TurnDone);
+                    forward_ui_event(&ui_tx, &envelope.event);
+                },
+            )
+            .await;
+            let final_text = text_done.lock().unwrap().clone();
+            (outcome, final_text)
+        }));
     }
+
     drop(event_tx);
+    // The pump ends when the UI drops its sender; letting it finish keeps the
+    // blocking channel from outliving the thread that reads it.
+    let _ = pump.await;
     let joined = ui.join();
     let _ = canceller.await;
     match joined {
         Ok(Ok(())) => Ok(0),
         Ok(Err(e)) => Err(e.into()),
         Err(_) => Err(anyhow::anyhow!("tui thread panicked")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    /// A slash command typed during a turn is held with a reason, not run: the
+    /// agent is busy, and the TUI's busy state belongs to the running turn.
+    #[test]
+    fn a_slash_command_waits_while_a_turn_runs() {
+        let line = slash_while_busy("model agnes-3.0-flash");
+        assert!(line.starts_with("/model:"), "{line}");
+        assert!(line.contains("lượt đang chạy"), "{line}");
+        assert!(
+            line.contains("chèn vào lượt"),
+            "it says how to reach the turn instead: {line}"
+        );
+    }
+
+    /// A throwaway directory under the system temp dir, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("aivora-prompt-{tag}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+
+        /// Make this directory a repo root. `false` when git is not
+        /// installed, so the caller can skip what needs one.
+        fn git_init(&self) -> bool {
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(&self.0)
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn prompt_at(cwd: &Path) -> String {
+        let args = Args::parse_from(["aivora", "--no-context-files"]);
+        build_system_prompt(&args, cwd, &[], PermissionMode::Ask).0
+    }
+
+    /// The model is told the directory it stands in, and the git root
+    /// `git` itself reports above it.
+    #[test]
+    fn the_prompt_names_the_directory_it_stands_in() {
+        let dir = TempDir::new("cwd");
+        let in_git = dir.git_init();
+
+        let prompt = prompt_at(&dir.0);
+        assert!(
+            prompt.contains(&format!("Current working directory: {}", dir.0.display())),
+            "the prompt must name the cwd: {prompt}"
+        );
+        if in_git {
+            let root = git_out(&dir.0, &["rev-parse", "--show-toplevel"]);
+            assert!(!root.is_empty(), "git init but no root reported");
+            assert!(
+                prompt.contains(&format!("Git root: {root}")),
+                "the prompt must name the root git reports: {prompt}"
+            );
+            // A source checkout is not build output: no nudge to look elsewhere.
+            assert!(!prompt.contains("build output"), "{prompt}");
+        }
+    }
+
+    /// Started from `target/debug`, the model is told that is build output
+    /// and that the project root is up at the git root.
+    #[test]
+    fn a_build_directory_is_pointed_at_the_git_root() {
+        let dir = TempDir::new("build");
+        let build = dir.0.join("target").join("debug");
+        std::fs::create_dir_all(&build).expect("build dir");
+        let in_git = dir.git_init();
+
+        let prompt = prompt_at(&build);
+        assert!(prompt.contains("Current working directory:"), "{prompt}");
+        if in_git {
+            let root = git_out(&build, &["rev-parse", "--show-toplevel"]);
+            assert!(!root.is_empty());
+            assert!(
+                prompt.contains(&format!("Git root: {root}")),
+                "the build dir still reports the project root: {prompt}"
+            );
+            assert!(
+                prompt.contains("build output"),
+                "a build dir must say so: {prompt}"
+            );
+        }
+    }
+
+    /// Outside a repository there is no root to name, so none is invented.
+    #[test]
+    fn a_directory_outside_git_gets_no_invented_root() {
+        let dir = TempDir::new("nogit");
+        if !git_out(&dir.0, &["rev-parse", "--show-toplevel"]).is_empty() {
+            // The system temp dir sits inside a repo here; nothing to assert.
+            return;
+        }
+
+        let prompt = prompt_at(&dir.0);
+        assert!(prompt.contains("Current working directory:"), "{prompt}");
+        assert!(
+            !prompt.contains("Git root:"),
+            "no git root may be made up: {prompt}"
+        );
+        assert!(!prompt.contains("build output"), "{prompt}");
+    }
+
+    /// A turn that ran out of rounds leaves a note, so its last words do not
+    /// pass for a finished answer.
+    #[test]
+    fn a_round_capped_turn_says_so() {
+        // The agent says `max_rounds`; the canonical spelling of the same
+        // reason must not slip through as a normal finish.
+        for stop in ["max_rounds", "max_turn_requests"] {
+            let (tx, rx) = mpsc::channel();
+            forward_ui_event(
+                &tx,
+                &Event::TurnEnded {
+                    turn: 1,
+                    stop: stop.into(),
+                },
+            );
+            match rx.try_recv() {
+                Ok(aivora_tui::UiEvent::Line(text)) => assert_eq!(text, MAX_ROUNDS_NOTE),
+                Ok(_) => panic!("a capped turn must leave a line, not another event"),
+                Err(e) => panic!("a capped turn must leave a note: {e}"),
+            }
+        }
+    }
+
+    /// Every other stop is a normal finish: no note, nothing said.
+    #[test]
+    fn a_finished_turn_leaves_no_note() {
+        let (tx, rx) = mpsc::channel();
+        for stop in ["end_turn", "cancelled", "max_tokens", "refusal"] {
+            forward_ui_event(
+                &tx,
+                &Event::TurnEnded {
+                    turn: 1,
+                    stop: stop.into(),
+                },
+            );
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "only max_rounds earns a note, and {rx:?} says otherwise"
+        );
     }
 }
