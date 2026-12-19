@@ -48,6 +48,8 @@ mod layout;
     reason = "hit, WHEEL_STEP, Selection::text and copy are called from the event wiring"
 )]
 mod mouse;
+pub mod palette;
+mod palette_view;
 mod selection;
 mod transcript;
 
