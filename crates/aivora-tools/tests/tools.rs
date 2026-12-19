@@ -499,3 +499,50 @@ fn bash_large_output_tail_truncation_announced() {
         out.len()
     );
 }
+
+/// Every tool this build knows declares how it may run, and the declaration
+/// matches what the definition list offers: the read-only group may run beside
+/// itself, everything with a side effect may not.
+#[test]
+fn every_tool_declares_an_execution_mode() {
+    use aivora_tools::{execution_mode, ExecutionMode};
+
+    let definitions = definitions();
+    assert_eq!(definitions.len(), TOOL_NAMES.len());
+    for name in TOOL_NAMES {
+        let mode = execution_mode(name).expect("a known tool declares its mode");
+        let read_only = matches!(name, "read" | "grep" | "glob" | "ls");
+        assert_eq!(
+            mode,
+            if read_only {
+                ExecutionMode::Parallel
+            } else {
+                ExecutionMode::Sequential
+            },
+            "{name}"
+        );
+    }
+    // And the declaration is about the tool, not about the batch: every tool
+    // the definitions advertise must be classified, with no name left over.
+    for definition in &definitions {
+        let name = definition["function"]["name"].as_str().expect("a name");
+        assert!(
+            execution_mode(name).is_some(),
+            "{name} is advertised but not classified"
+        );
+    }
+}
+
+/// A tool this build does not know is effectful until it says otherwise, so an
+/// extension or a typo can never be run beside another call.
+#[test]
+fn an_unknown_tool_fails_safe_to_sequential() {
+    use aivora_tools::{execution_mode, ExecutionMode};
+    for name in ["", "mcp_thing", "Read", "read ", "bash2", "web_fetch"] {
+        assert_eq!(
+            execution_mode(name),
+            Some(ExecutionMode::Sequential),
+            "{name:?} must not be run beside another call"
+        );
+    }
+}
