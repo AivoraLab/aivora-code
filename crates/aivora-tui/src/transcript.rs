@@ -14,8 +14,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::{
-    ASSIST_TEXT, CODE_BAR, CODE_BG, CODE_TEXT, CYAN, ERR, GROUP, GROUP_BAR, NOTE, OK, PROMPT, RULE,
-    THOUGHT_TEXT, TOOL_DETAIL, TOOL_NAME, USER_TEXT,
+    ASSIST_TEXT, CODE_TEXT, CYAN, ERR, GROUP, GROUP_BAR, NOTE, OK, PROMPT, RULE, THOUGHT_TEXT,
+    TOOL_DETAIL, TOOL_NAME, USER_TEXT,
 };
 
 /// One entry in the transcript: a user prompt, a reply, reasoning, a tool
@@ -762,7 +762,6 @@ fn push_markdown(
     width: usize,
 ) {
     let body = width.saturating_sub(indent).max(8);
-    let mut in_fence = false;
     let mut first = true;
     let mark = |first: &mut bool| -> &'static str {
         if *first {
@@ -773,47 +772,79 @@ fn push_markdown(
         }
     };
 
-    for raw in text.split('\n') {
-        let line = raw.trim_end();
+    let lines: Vec<&str> = text.split('\n').map(|raw| raw.trim_end()).collect();
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at];
+        at += 1;
         let trimmed = line.trim_start();
 
+        // A fence opens a block that is drawn as one frame, so its lines are
+        // gathered before anything is emitted.
         if trimmed.starts_with("```") {
-            in_fence = !in_fence;
+            // The first token of the info string names the language; Vibe puts
+            // it in the top rule rather than inside the block.
+            let lang = trimmed
+                .trim_start_matches('`')
+                .split([',', ' ', '\t'])
+                .next()
+                .unwrap_or("");
+            let mut block: Vec<&str> = Vec::new();
+            while at < lines.len() && !lines[at].trim_start().starts_with("```") {
+                block.push(lines[at]);
+                at += 1;
+            }
+            // A fence nobody closed still draws what it has.
+            if at < lines.len() {
+                at += 1;
+            }
+            push_fence(
+                out,
+                mark(&mut first),
+                marker_style,
+                indent,
+                body,
+                &block,
+                lang,
+            );
             continue;
         }
 
-        if in_fence {
-            for piece in wrap(line, body.saturating_sub(2)) {
-                emit(
-                    out,
-                    mark(&mut first),
-                    marker_style,
-                    indent,
-                    vec![
-                        Span::styled("│ ", Style::default().fg(CODE_BAR.color())),
-                        Span::styled(
-                            piece,
-                            Style::default().fg(CODE_TEXT.color()).bg(CODE_BG.color()),
-                        ),
-                    ],
-                );
+        // A GFM table: a row line, then a separator, then its body. Gathered
+        // before anything is drawn, so the columns can be measured against
+        // each other. This sits after the fence branch, so a table inside a
+        // code block stays code.
+        if is_table_row(line) && at < lines.len() && is_table_separator(lines[at]) {
+            let mut rows = vec![table_cells(line)];
+            at += 1; // the separator carries alignment, not text
+            while at < lines.len() && is_table_row(lines[at]) {
+                rows.push(table_cells(lines[at]));
+                at += 1;
             }
+            push_table(out, mark(&mut first), marker_style, indent, body, &rows);
             continue;
         }
 
         if let Some(rest) = heading(line) {
+            // A heading is weight and colour, never an underline: under a line
+            // it reads as a link, and the palette's cyan already lifts it off
+            // the page.
             let style = Style::default()
-                .fg(ASSIST_TEXT.color())
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-            for piece in wrap(&rest, body) {
-                emit(
-                    out,
-                    mark(&mut first),
-                    marker_style,
-                    indent,
-                    vec![Span::styled(piece, style)],
-                );
+                .fg(CYAN.color())
+                .add_modifier(Modifier::BOLD);
+            // One row of air above and below, so a heading is not glued to the
+            // paragraph it belongs to. The tightening pass collapses a run of
+            // blanks and trims the tail, so this cannot leave a gap behind.
+            if out.last().is_some_and(|last| !is_blank(last)) {
+                out.push(Line::default());
             }
+            // A heading is markdown like any paragraph: `code` and **bold**
+            // inside it are parsed, never printed.
+            let pieces = inline(&rest, style);
+            for row in wrap_pieces(&pieces, body) {
+                emit(out, mark(&mut first), marker_style, indent, spans_of(row));
+            }
+            out.push(Line::default());
             continue;
         }
 
@@ -843,6 +874,222 @@ fn push_markdown(
             emit(out, mark(&mut first), marker_style, indent, spans_of(row));
         }
     }
+}
+
+/// A fenced block as one thin frame across the available width: `┌───┐`,
+/// `│ code │`, `└───┘`.
+///
+/// Nothing is painted behind the code. The page sits on a wallpaper often
+/// enough that a highlight block reads as a hole in it, so the frame carries
+/// the block and the text keeps its own colour.
+fn push_fence(
+    out: &mut Vec<Line<'static>>,
+    marker: &'static str,
+    marker_style: Style,
+    indent: usize,
+    width: usize,
+    block: &[&str],
+    lang: &str,
+) {
+    let frame = width.max(8);
+    let inner = frame.saturating_sub(4).max(1);
+    let border = Style::default().fg(GROUP_BAR.color());
+    let code = Style::default().fg(CODE_TEXT.color());
+    // `─ lang ` after the top-left corner, dropped when it would crowd the
+    // rule: the box has to close on the full width either way.
+    let label = format!("─ {lang} ");
+    let label = if lang.is_empty() || label.chars().count() + 4 > frame {
+        String::new()
+    } else {
+        label
+    };
+    let top = "─".repeat(frame.saturating_sub(2 + label.chars().count()));
+    let bottom = "─".repeat(frame.saturating_sub(2));
+    emit(
+        out,
+        marker,
+        marker_style,
+        indent,
+        vec![Span::styled(format!("┌{label}{top}┐"), border)],
+    );
+    for raw in block {
+        for piece in wrap(raw, inner) {
+            let pad = inner.saturating_sub(piece.chars().count());
+            emit(
+                out,
+                "",
+                marker_style,
+                indent,
+                vec![
+                    Span::styled("│ ", border),
+                    Span::styled(piece, code),
+                    Span::styled(format!("{} │", " ".repeat(pad)), border),
+                ],
+            );
+        }
+    }
+    emit(
+        out,
+        "",
+        marker_style,
+        indent,
+        vec![Span::styled(format!("└{bottom}┘"), border)],
+    );
+}
+
+/// A GFM row: a line that opens with `|`, holds at least one cell, and is not
+/// the separator under the header.
+fn is_table_row(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('|') && t.matches('|').count() >= 2 && !is_table_separator(t)
+}
+
+/// `|---|:--:|` — what makes a row above it the header. Every cell is a run of
+/// dashes and optional colons.
+fn is_table_separator(line: &str) -> bool {
+    let t = line.trim();
+    if !t.starts_with('|') || !t.contains('-') {
+        return false;
+    }
+    let inner = t.trim_matches('|');
+    !inner.is_empty()
+        && inner.split('|').all(|cell| {
+            let c = cell.trim();
+            !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
+        })
+}
+
+/// The cells of one row, with the outer pipes dropped.
+fn table_cells(line: &str) -> Vec<String> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = t.strip_suffix('|').unwrap_or(t);
+    t.split('|').map(|cell| cell.trim().to_string()).collect()
+}
+
+/// Narrow the widest columns first, so a long trailing column is not crushed
+/// to the floor while a short one keeps width it does not use.
+fn balance_columns(natural: &[usize], available: usize, floor: usize) -> Vec<usize> {
+    if natural.is_empty() {
+        return Vec::new();
+    }
+    let floor = floor.max(1);
+    let natural: Vec<usize> = natural.iter().map(|&width| width.max(1)).collect();
+    if natural.iter().sum::<usize>() <= available {
+        return natural;
+    }
+    let available = available.max(floor.saturating_mul(natural.len()));
+    let mut widths: Vec<usize> = natural.iter().map(|&width| width.max(floor)).collect();
+    let mut sum: usize = widths.iter().sum();
+    while sum > available {
+        let Some(index) = widths
+            .iter()
+            .enumerate()
+            .filter(|(_, &width)| width > floor)
+            .max_by_key(|(_, &width)| width)
+            .map(|(index, _)| index)
+        else {
+            break;
+        };
+        widths[index] -= 1;
+        sum -= 1;
+    }
+    widths
+}
+
+/// A GFM table as a thin frame: `┌─┬─┐`, `│ … │`, `├─┼─┤`, `└─┴─┘`.
+///
+/// Cells are parsed as inline markdown before the columns are measured, so
+/// `**bold**` and a code span are counted at their rendered width and never
+/// show their markers. A cell that does not fit wraps inside its own column.
+fn push_table(
+    out: &mut Vec<Line<'static>>,
+    marker: &'static str,
+    marker_style: Style,
+    indent: usize,
+    width: usize,
+    rows: &[Vec<String>],
+) {
+    // Narrow enough to fit three readable columns in an 80 column page.
+    const FLOOR: usize = 6;
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let border = Style::default().fg(GROUP_BAR.color());
+    let body_style = Style::default().fg(ASSIST_TEXT.color());
+    let header_style = body_style.add_modifier(Modifier::BOLD);
+    let cells: Vec<Vec<Vec<Piece>>> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let base = if index == 0 { header_style } else { body_style };
+            (0..columns)
+                .map(|column| inline(row.get(column).map(String::as_str).unwrap_or(""), base))
+                .collect()
+        })
+        .collect();
+    let natural: Vec<usize> = (0..columns)
+        .map(|column| {
+            cells
+                .iter()
+                .map(|row| {
+                    row[column]
+                        .iter()
+                        .map(|piece| piece.text.chars().count())
+                        .sum()
+                })
+                .max()
+                .unwrap_or(0)
+                .max(1)
+        })
+        .collect();
+    // One border per column plus the closing one, and one space of padding
+    // either side of every cell.
+    let overhead = columns * 3 + 1;
+    let available = width.saturating_sub(overhead).max(columns * FLOOR);
+    let widths = balance_columns(&natural, available, FLOOR);
+    let rule = |left: char, middle: char, right: char| -> Vec<Span<'static>> {
+        let mut spans = vec![Span::styled(left.to_string(), border)];
+        for (column, column_width) in widths.iter().enumerate() {
+            if column > 0 {
+                spans.push(Span::styled(middle.to_string(), border));
+            }
+            spans.push(Span::styled("─".repeat(column_width + 2), border));
+        }
+        spans.push(Span::styled(right.to_string(), border));
+        spans
+    };
+
+    emit(out, marker, marker_style, indent, rule('┌', '┬', '┐'));
+    for (index, row) in cells.iter().enumerate() {
+        let wrapped: Vec<Vec<Vec<Piece>>> = row
+            .iter()
+            .enumerate()
+            .map(|(column, cell)| wrap_pieces(cell, widths[column]))
+            .collect();
+        let height = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        for line in 0..height {
+            let mut spans: Vec<Span<'static>> = vec![Span::styled("│".to_string(), border)];
+            for (column, cell) in wrapped.iter().enumerate() {
+                spans.push(Span::styled(" ".to_string(), border));
+                let mut used = 0;
+                if let Some(pieces) = cell.get(line) {
+                    let rendered = spans_of(pieces.clone());
+                    used = rendered
+                        .iter()
+                        .map(|span| span.content.chars().count())
+                        .sum();
+                    spans.extend(rendered);
+                }
+                let pad = widths[column].saturating_sub(used);
+                spans.push(Span::styled(" ".repeat(pad + 1), border));
+                spans.push(Span::styled("│".to_string(), border));
+            }
+            emit(out, "", marker_style, indent, spans);
+        }
+        if index == 0 {
+            emit(out, "", marker_style, indent, rule('├', '┼', '┤'));
+        }
+    }
+    emit(out, "", marker_style, indent, rule('└', '┴', '┘'));
 }
 
 /// `# heading` → its text, without the markers.
