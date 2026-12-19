@@ -31,7 +31,9 @@ use aivora_gate::{
     classify_tool, CallContext, CallRequest, Decision, Gate, GrantGroup, ToolKind as GateToolKind,
 };
 use aivora_protocol::{ApprovalOutcome, Event, Role, StopReason, Usage};
-use aivora_provider::{ChatResponse, FinishReason, Message, OpenAiCompatibleProvider, StreamEvent};
+use aivora_provider::{
+    ChatResponse, FinishReason, Message, OpenAiCompatibleProvider, StreamEvent, ToolCall,
+};
 use aivora_tools as tools;
 use anyhow::Result;
 
@@ -49,6 +51,116 @@ pub enum Approval {
     Once,
     Always,
     Deny,
+}
+
+/// How the tool calls of one assistant message are executed.
+///
+/// The preflight — validate, gate, approvals, audit, grants — is always
+/// sequential and in the order the model called: two approvals must never be
+/// in flight at once (the surface holds one box, the gate mutates grants one
+/// at a time), and the events must read in call order. Only the execution of
+/// calls that are already allowed runs concurrently, and only for calls with
+/// no side effects; see [`Agent::tool_execution`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolExecutionMode {
+    /// Prepare, run and finish each call before the next one starts.
+    Sequential,
+    /// Prepare in order, run allowed read-only calls together, then report
+    /// every result in the order the model asked for.
+    #[default]
+    Parallel,
+}
+
+/// How many queued steering messages one step takes.
+///
+/// A steering message is a user message that arrives while a turn runs; the
+/// turn folds it into the conversation instead of starting another one. This is
+/// loop's [`QueueMode`]: `OneAtATime` (the default) hands the model one message
+/// per round, `All` hands it everything queued so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QueueMode {
+    /// Take every queued message in one go.
+    All,
+    /// Take one message per round, in arrival order.
+    #[default]
+    OneAtATime,
+}
+
+/// The queue steering messages land in, shared with whoever accepts them.
+///
+/// A surface cannot reach the agent while a turn holds it, so the queue is a
+/// handle: an `Arc<Mutex<..>>` that a backend clones and pushes into from
+/// another task, and the turn drains at its next round.
+#[derive(Debug, Clone, Default)]
+pub struct SteeringQueue {
+    inner: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+}
+
+impl SteeringQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queue one user message. It is picked up at the next round, never mid
+    /// model call: a request already sent cannot be changed.
+    pub fn push(&self, text: impl Into<String>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push_back(text.into());
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_empty()
+    }
+
+    /// Take what this round gets, in arrival order.
+    fn drain(&self, mode: QueueMode) -> Vec<String> {
+        let mut queue = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match mode {
+            QueueMode::All => queue.drain(..).collect(),
+            QueueMode::OneAtATime => queue.pop_front().into_iter().collect(),
+        }
+    }
+}
+
+/// What one tool call produced, and whether it asks the turn to stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallOutcome {
+    pub id: String,
+    pub name: String,
+    pub ok: bool,
+    pub output: String,
+    /// `Some(true)` asks the loop to stop after this batch. It only counts
+    /// when every call in the batch agrees; `None` is "no opinion".
+    pub terminate: Option<bool>,
+}
+
+/// Patches one call's outcome before it is emitted: the after-tool hook.
+pub type AfterToolCallHook = Box<dyn FnMut(&mut ToolCallOutcome) + Send>;
+
+/// Whether the batch asked the turn to stop: non-empty and unanimous, the
+/// all-agree rule loop uses. One `None` or `Some(false)` keeps the turn going.
+pub fn should_terminate_tool_batch(outcomes: &[ToolCallOutcome]) -> bool {
+    !outcomes.is_empty()
+        && outcomes
+            .iter()
+            .all(|outcome| outcome.terminate == Some(true))
+}
+
+/// Whether a call has no side effects, so running it beside another is safe.
+/// Anything unknown is treated as effectful.
+fn is_read_only(name: &str) -> bool {
+    matches!(
+        classify_tool(name),
+        GateToolKind::Read | GateToolKind::Search | GateToolKind::List
+    )
 }
 
 /// A pre-tool hook's answer for one validated tool call.
@@ -115,7 +227,27 @@ impl TurnReport {
 pub struct Agent {
     pub provider: OpenAiCompatibleProvider,
     pub gate: Gate,
-    pub max_rounds: usize,
+    /// Cap on tool rounds in one turn. `None` means no cap: the turn runs as
+    /// long as the model keeps calling tools, which is what loop does.
+    pub max_rounds: Option<usize>,
+    /// Whether a batch's allowed calls may run side by side. Default
+    /// [`ToolExecutionMode::Parallel`], and even then a batch holding any
+    /// effectful call runs sequentially: later calls may depend on earlier
+    /// writes.
+    pub tool_execution: ToolExecutionMode,
+    /// Wall-clock budget for one user turn, tools included. `None` (default)
+    /// means no budget; on elapse the turn stops and reports a timeout.
+    pub run_budget: Option<std::time::Duration>,
+    /// Called once per tool call, before its result is emitted, so a surface
+    /// can patch the outcome or ask the batch to stop (see
+    /// [`ToolCallOutcome::terminate`]).
+    pub after_tool_call: Option<AfterToolCallHook>,
+    /// User messages arriving while a turn runs. The turn folds them into the
+    /// conversation at its next round instead of making the user wait for a
+    /// new turn, the way loop drains `pending_messages`.
+    pub steering: SteeringQueue,
+    /// How many queued steering messages one round takes.
+    pub queue_mode: QueueMode,
     /// Session id copied onto gate decision records, when the
     /// surface has one.
     pub session_id: Option<String>,
@@ -141,14 +273,19 @@ pub struct Agent {
 }
 
 impl Agent {
-    /// `max_rounds` is clamped to at least 1: a turn that can
-    /// never call a tool is a config error, not a mode (the config
-    /// loader rejects 0 outright).
-    pub fn new(provider: OpenAiCompatibleProvider, max_rounds: usize) -> Self {
+    /// `max_rounds` is the cap the user asked for, or `None` for no cap. A cap
+    /// of 0 is not a mode (the config loader rejects it): it would be a turn
+    /// that can never call a tool.
+    pub fn new(provider: OpenAiCompatibleProvider, max_rounds: Option<usize>) -> Self {
         Self {
             provider,
             gate: Gate::default(),
-            max_rounds: max_rounds.max(1),
+            max_rounds: max_rounds.filter(|rounds| *rounds > 0),
+            tool_execution: ToolExecutionMode::default(),
+            run_budget: None,
+            after_tool_call: None,
+            steering: SteeringQueue::new(),
+            queue_mode: QueueMode::default(),
             session_id: None,
             pre_tool_hook: None,
             audit_log_path: None,
@@ -240,10 +377,63 @@ impl Agent {
         self.run_turn_host(history, user_input, emit, &host).await
     }
 
+    /// One user turn, with the run budget applied around it when one is set.
+    ///
+    /// The budget is wall clock: model calls, tool calls and a pending
+    /// approval all count, the way loop's `run_budget_ms` covers the whole
+    /// run. When it expires the turn is cancelled (in-flight tools see the
+    /// token), any tool call left without an answer is answered with the
+    /// timeout text so the history stays a valid pairing, and the turn reports
+    /// [`TurnOutcome::Failed`] with `run_budget timeout after {ms}ms`.
+    pub async fn run_turn_host(
+        &mut self,
+        history: &mut Vec<Message>,
+        user_input: &str,
+        emit: &mut (dyn FnMut(Event) + Send),
+        host: &dyn Host,
+    ) -> Result<TurnReport> {
+        let Some(budget) = self.run_budget else {
+            return self.run_turn_inner(history, user_input, emit, host).await;
+        };
+        let millis = budget.as_millis();
+        let attempt =
+            tokio::time::timeout(budget, self.run_turn_inner(history, user_input, emit, host))
+                .await;
+        match attempt {
+            Ok(report) => report,
+            Err(_) => {
+                // Stop anything still in flight before touching history: a
+                // tool that honours the token winds down on its own.
+                self.cancel.cancel();
+                let message = format!("run_budget timeout after {millis}ms");
+                repair_orphan_tool_calls(history, &message);
+                let stats = self.last_stats();
+                Ok(self.finish_failed(
+                    emit,
+                    self.turn,
+                    message,
+                    stats.tools_run,
+                    stats.tools_denied,
+                    stats.tool_errors,
+                    stats.continuations,
+                ))
+            }
+        }
+    }
+
+    /// Stats of the turn that just ran, when it got far enough to report
+    /// nothing else: the budget path uses them so the report is not a lie.
+    fn last_stats(&self) -> TurnStats {
+        self.last_outcome
+            .as_ref()
+            .map(|report| report.stats.clone())
+            .unwrap_or_default()
+    }
+
     /// Turn loop with async host interaction: approval awaits
     /// `host.interact(..)` racing the cancellation token, so no
     /// thread is held while the user decides.
-    pub async fn run_turn_host(
+    async fn run_turn_inner(
         &mut self,
         history: &mut Vec<Message>,
         user_input: &str,
@@ -264,7 +454,19 @@ impl Agent {
         let mut continuations = 0usize;
 
         let tool_defs = tools::definitions();
-        for _ in 0..self.max_rounds {
+        // One turn runs as long as the model keeps calling tools. A cap, when
+        // the user set one, ends it early and the final call below lets the
+        // model summarize with no tools. With no cap the only exits are the
+        // model answering, a cancel, and a provider error.
+        let mut round = 0usize;
+        loop {
+            if self.max_rounds.is_some_and(|cap| round >= cap) {
+                break;
+            }
+            // A message that arrived while the last round ran is part of this
+            // turn, not the next one: fold it in before asking the model.
+            self.inject_steering(history, emit);
+            round += 1;
             if self.cancel.is_cancelled() {
                 return Ok(self.finish_cancelled(
                     emit,
@@ -319,6 +521,13 @@ impl Agent {
                 } else {
                     stop_string(&resp.finish_reason)
                 };
+                // The model thinks it is done, but a message arrived while it
+                // was answering: answer that instead of ending. loop's
+                // `while has_more_tool_calls || !pending_messages.is_empty()`
+                // does the same.
+                if self.inject_steering(history, emit) {
+                    continue;
+                }
                 return Ok(self.finish(
                     history,
                     emit,
@@ -395,200 +604,39 @@ impl Agent {
                     .with_reasoning_content(resp.reasoning_content.clone()),
             );
 
-            for (index, call) in resp.tool_calls.iter().enumerate() {
-                // A cancel between calls: answer every call that did not
-                // run, so the transcript keeps its call/result pairing and
-                // the next request is valid.
-                if self.cancel.is_cancelled() {
-                    let result = "cancelled before this call could run".to_string();
-                    for pending in &resp.tool_calls[index..] {
-                        emit(Event::ToolResult {
-                            id: pending.id.clone(),
-                            name: pending.name.clone(),
-                            ok: false,
-                            output: result.clone(),
-                        });
-                        history.push(Message::tool_result(&pending.id, &result));
-                    }
-                    tool_errors += resp.tool_calls.len() - index;
-                    return Ok(self.finish_cancelled(
-                        emit,
-                        turn,
-                        tools_run,
-                        tools_denied,
-                        tool_errors,
-                        continuations,
-                    ));
-                }
-                emit(Event::ToolCall {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
-                });
-
-                // Malformed calls bounce straight back to the model;
-                // the user is never asked to approve one.
-                if let Err(e) = tools::validate(&call.name, &call.arguments) {
-                    tool_errors += 1;
-                    emit(Event::ToolResult {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        ok: false,
-                        output: e.clone(),
-                    });
-                    history.push(Message::tool_result(&call.id, &e));
-                    continue;
-                }
-
-                // Full request, not just the tool name: pattern
-                // rules, the blocklist, the read-only bash allowlist
-                // and workspace checks all need the subject/args.
-                let mut context = CallContext::new()
-                    .with_turn(turn)
-                    .with_call(call.id.clone());
-                if let Some(session) = &self.session_id {
-                    context = context.with_session(session.clone());
-                }
-                let request = CallRequest::new(call.name.clone())
-                    .with_args(call.arguments.clone())
-                    .with_context(context);
-
-                // Order: blocklist + deny rules, then the pre-tool
-                // hook, then grants/mode/approver. The hook fires
-                // for every validated call — including ones the
-                // gate would allow outright — but a hard deny
-                // outranks both its allow and its block reason.
-                let hard_deny = self.gate.hard_deny(&request).is_some();
-                let hook_block = match &mut self.pre_tool_hook {
-                    Some(hook) => match run_pre_tool_hook(
-                        hook,
-                        &call.name,
-                        &call.arguments,
-                        self.cancel.as_atomic(),
-                    ) {
-                        PreToolVerdict::Allow => None,
-                        PreToolVerdict::Block(reason) => Some(reason),
-                    },
-                    None => None,
-                };
-
-                // An ask goes to the approver callback only when
-                // somebody can answer; otherwise the gate denies it
-                // itself, with the reason (and how to allow it) in
-                // the verdict. The final decision is what gets
-                // recorded (audit log included) and emitted.
-                let audit_path = self.audit_log_path.as_deref();
-                let mut always = false;
-                let mut asked = false;
-                let (mut verdict, audit_error) = if let Some(reason) =
-                    hook_block.filter(|_| !hard_deny)
-                {
-                    self.gate.decide_hook_blocked(&request, &reason, audit_path)
-                } else if self.gate.approver_available()
-                    && !hard_deny
-                    && self.gate.preview(&request).decision == Decision::Ask
-                {
-                    asked = true;
-                    emit(Event::InteractionRequested {
-                        id: call.id.clone(),
-                        tool: call.name.clone(),
-                        arguments: call.arguments.clone(),
-                        options: vec!["once".to_string(), "always".to_string(), "deny".to_string()],
-                    });
-                    let outcome = tokio::select! {
-                        outcome = host.interact(&call.id, &call.name, &call.arguments) => outcome,
-                        _ = self.cancel.cancelled() => ApprovalOutcome::Deny,
-                    };
-                    always = outcome == ApprovalOutcome::Always;
-                    self.gate.decide_resolved(
-                        &request,
-                        outcome != ApprovalOutcome::Deny,
-                        audit_path,
-                    )
-                } else {
-                    self.gate.decide_audited(&request, None, audit_path)
-                };
-
-                // Audit failure policy: an effectful call whose
-                // decision could not be recorded does not run
-                // (fail-closed); a purely reading call proceeds
-                // with the failure surfaced as a notice.
-                if let Some(error) = audit_error {
-                    let effectful = matches!(
-                        classify_tool(&call.name),
-                        GateToolKind::Write
-                            | GateToolKind::Bash
-                            | GateToolKind::Web
-                            | GateToolKind::Unknown
-                    );
-                    if effectful && verdict.decision == Decision::Allow {
-                        verdict.decision = Decision::Deny;
-                        verdict.reason = format!(
-                            "audit log write failed ({error}); refusing \
-                             effectful tool call (fail-closed)"
-                        );
-                    } else {
-                        emit(Event::notice(format!(
-                            "warning: audit log write failed: {error}"
-                        )));
-                    }
-                }
-
-                let grant_group = GrantGroup::for_tool(&call.name)
-                    .filter(|_| always && verdict.decision == Decision::Allow);
-                if let Some(group) = grant_group {
-                    self.gate.grant(group);
-                }
-                if asked {
-                    emit(Event::InteractionResolved {
-                        id: call.id.clone(),
-                        outcome: if always {
-                            "always".to_string()
-                        } else if verdict.decision == Decision::Allow {
-                            "once".to_string()
-                        } else {
-                            "deny".to_string()
-                        },
-                    });
-                }
-                emit(Event::ToolGate {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    decision: verdict.decision.as_str().to_string(),
-                });
-
-                let (ok, result) = if verdict.decision == Decision::Allow {
-                    tools_run += 1;
-                    match execute_guarded_in(&call.name, &call.arguments, &self.cwd, &self.cancel)
-                        .await
-                    {
-                        Ok(out) => (true, out),
-                        Err(e) => {
-                            tool_errors += 1;
-                            (false, format!("tool error: {e}"))
-                        }
-                    }
-                } else {
-                    tools_denied += 1;
-                    // The gate's own reason, so the model can adapt
-                    // (and the user can see what would allow it).
-                    (
-                        false,
-                        format!("denied by permission gate: {}", verdict.reason),
-                    )
-                };
-                emit(Event::ToolResult {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    ok,
-                    output: result.clone(),
-                });
-                history.push(Message::tool_result(&call.id, &result));
+            let calls = resp.tool_calls.clone();
+            let batch = self
+                .run_tool_batch(turn, &calls, history, emit, host)
+                .await?;
+            tools_run += batch.tools_run;
+            tools_denied += batch.tools_denied;
+            tool_errors += batch.tool_errors;
+            if batch.cancelled {
+                return Ok(self.finish_cancelled(
+                    emit,
+                    turn,
+                    tools_run,
+                    tools_denied,
+                    tool_errors,
+                    continuations,
+                ));
+            }
+            // Every call in the batch asked for the turn to stop: do not ask
+            // the model again. loop reports this as an ordinary turn end.
+            if should_terminate_tool_batch(&batch.outcomes) {
+                return Ok(self.finish_terminated(
+                    emit,
+                    turn,
+                    tools_run,
+                    tools_denied,
+                    tool_errors,
+                    continuations,
+                ));
             }
         }
 
-        // Round cap hit: one last call without tools so the model
-        // can summarize instead of being cut off mid-task.
+        // The cap was asked for and reached: one last call without tools so
+        // the model can summarize instead of being cut off mid-task.
         let Some((resp, prefix, used, _still_truncated)) =
             self.chat_with_continuation(history, &[], emit).await?
         else {
@@ -664,7 +712,14 @@ impl Agent {
                 });
             }
             let truncated = resp.is_truncated();
-            if truncated && resp.tool_calls.is_empty() && used < MAX_CONTINUATIONS {
+            // A half answer is worth continuing only while nothing else is
+            // waiting to be said: steering wins, the way loop skips its length
+            // continuation when `pending_messages` is non-empty.
+            if truncated
+                && resp.tool_calls.is_empty()
+                && used < MAX_CONTINUATIONS
+                && self.steering.is_empty()
+            {
                 prefix.push_str(resp.content.as_deref().unwrap_or(""));
                 used += 1;
                 emit(Event::notice(format!(
@@ -808,9 +863,503 @@ impl Agent {
     }
 }
 
+/// What a batch of tool calls produced, and what it cost.
+struct BatchReport {
+    outcomes: Vec<ToolCallOutcome>,
+    tools_run: usize,
+    tools_denied: usize,
+    tool_errors: usize,
+    cancelled: bool,
+}
+
+/// What the preflight decided for one call.
+enum Prepared {
+    /// Answered without running: malformed, blocked by a hook, or denied.
+    Answered {
+        outcome: ToolCallOutcome,
+        denied: bool,
+        error: bool,
+    },
+    /// The gate allowed it, so it still has to run.
+    Allowed,
+}
+
+/// One call's outcome, before any after-tool hook patches it.
+fn outcome_of(id: &str, name: &str, ok: bool, output: String) -> ToolCallOutcome {
+    ToolCallOutcome {
+        id: id.to_string(),
+        name: name.to_string(),
+        ok,
+        output,
+        terminate: None,
+    }
+}
+
+impl Agent {
+    /// Run one assistant message's tool calls.
+    ///
+    /// The preflight is strictly sequential and in call order — the gate's
+    /// grants mutate one at a time, a surface shows one approval box, and the
+    /// events must read in the order the model asked.
+    ///
+    /// Sequential mode (and any batch holding an effectful call, whatever the
+    /// mode says) interleaves: prepare, run and report one call before the
+    /// next is even asked about, so the reader answers the second prompt
+    /// knowing what the first one did.
+    ///
+    /// Parallel mode prepares every call first, then runs the allowed ones
+    /// together, then reports them in the model's own order: the provider
+    /// pairs results to calls, and strict endpoints reject a batch reported
+    /// out of order.
+    ///
+    /// Every call is answered whatever happens: a cancelled batch still
+    /// reports a result for each remaining call, so the history keeps its
+    /// tool_call/tool_result pairing and the next request is valid.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_tool_batch(
+        &mut self,
+        turn: u64,
+        calls: &[ToolCall],
+        history: &mut Vec<Message>,
+        emit: &mut (dyn FnMut(Event) + Send),
+        host: &dyn Host,
+    ) -> Result<BatchReport> {
+        let mut outcomes: Vec<Option<ToolCallOutcome>> = vec![None; calls.len()];
+        let mut ordered: Vec<ToolCallOutcome> = Vec::with_capacity(calls.len());
+        let mut tools_run = 0usize;
+        let mut tools_denied = 0usize;
+        let mut tool_errors = 0usize;
+        let mut cancelled = false;
+        // How many leading calls have already been reported, in order.
+        let mut reported = 0usize;
+
+        // Parallel only when the whole batch is read-only and the mode allows
+        // it: one effectful call anywhere in the batch settles it for the batch.
+        let parallel = self.tool_execution == ToolExecutionMode::Parallel
+            && !calls.is_empty()
+            && calls.iter().all(|call| is_read_only(&call.name));
+
+        if parallel {
+            let mut to_run: Vec<usize> = Vec::new();
+            for (index, call) in calls.iter().enumerate() {
+                if self.cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                emit(Event::ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                });
+                match self.preflight_call(turn, call, emit, host).await {
+                    Prepared::Answered {
+                        outcome,
+                        denied,
+                        error,
+                    } => {
+                        tools_denied += usize::from(denied);
+                        tool_errors += usize::from(error);
+                        // Reported in order by the pass at the end of the batch.
+                        outcomes[index] = Some(outcome);
+                    }
+                    Prepared::Allowed => to_run.push(index),
+                }
+            }
+
+            let mut set = tokio::task::JoinSet::new();
+            for index in to_run.iter().copied() {
+                let call = calls[index].clone();
+                let cwd = self.cwd.clone();
+                let cancel = self.cancel.clone();
+                set.spawn(async move {
+                    let result =
+                        execute_guarded_in(&call.name, &call.arguments, &cwd, &cancel).await;
+                    (index, result)
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                // A task torn down with the runtime is left unanswered here and
+                // reported below, so no pairing hole survives.
+                let Ok((index, result)) = joined else {
+                    continue;
+                };
+                let call = &calls[index];
+                tools_run += 1;
+                outcomes[index] = Some(match result {
+                    Ok(output) => outcome_of(&call.id, &call.name, true, output),
+                    Err(e) => {
+                        tool_errors += 1;
+                        outcome_of(&call.id, &call.name, false, format!("tool error: {e}"))
+                    }
+                });
+            }
+        } else {
+            for call in calls {
+                if self.cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                emit(Event::ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                });
+                let mut outcome = match self.preflight_call(turn, call, emit, host).await {
+                    Prepared::Answered {
+                        outcome,
+                        denied,
+                        error,
+                    } => {
+                        tools_denied += usize::from(denied);
+                        tool_errors += usize::from(error);
+                        outcome
+                    }
+                    Prepared::Allowed => {
+                        tools_run += 1;
+                        match execute_guarded_in(
+                            &call.name,
+                            &call.arguments,
+                            &self.cwd,
+                            &self.cancel,
+                        )
+                        .await
+                        {
+                            Ok(output) => outcome_of(&call.id, &call.name, true, output),
+                            Err(e) => {
+                                tool_errors += 1;
+                                outcome_of(&call.id, &call.name, false, format!("tool error: {e}"))
+                            }
+                        }
+                    }
+                };
+                self.report(&mut outcome, history, emit);
+                ordered.push(outcome);
+                reported += 1;
+            }
+        }
+
+        // Calls the cancel cut off are still answered, one by one, in order.
+        for (call, slot) in calls.iter().zip(outcomes.iter_mut()).skip(reported) {
+            if slot.is_none() {
+                tool_errors += 1;
+                cancelled = true;
+                *slot = Some(outcome_of(
+                    &call.id,
+                    &call.name,
+                    false,
+                    "cancelled before this call could run".to_string(),
+                ));
+            }
+        }
+        for slot in outcomes.iter_mut().skip(reported) {
+            let mut outcome = slot
+                .take()
+                .expect("every call is answered before it is reported");
+            self.report(&mut outcome, history, emit);
+            ordered.push(outcome);
+        }
+
+        Ok(BatchReport {
+            outcomes: ordered,
+            tools_run,
+            tools_denied,
+            tool_errors,
+            cancelled,
+        })
+    }
+
+    /// Emit one call's result and record it, after the after-tool hook has had
+    /// its say. Results are reported one at a time, in call order.
+    fn report(
+        &mut self,
+        outcome: &mut ToolCallOutcome,
+        history: &mut Vec<Message>,
+        emit: &mut (dyn FnMut(Event) + Send),
+    ) {
+        if let Some(hook) = self.after_tool_call.as_mut() {
+            hook(outcome);
+        }
+        emit(Event::ToolResult {
+            id: outcome.id.clone(),
+            name: outcome.name.clone(),
+            ok: outcome.ok,
+            output: outcome.output.clone(),
+        });
+        history.push(Message::tool_result(&outcome.id, &outcome.output));
+    }
+
+    /// One call, from validation to the gate's final decision.
+    ///
+    /// Order: validate, hard deny, pre-tool hook, approver (only when the gate
+    /// would ask and somebody can answer), audit, session grant, gate event.
+    /// Nothing here runs two approvals at once because nothing here runs
+    /// concurrently.
+    async fn preflight_call(
+        &mut self,
+        turn: u64,
+        call: &ToolCall,
+        emit: &mut (dyn FnMut(Event) + Send),
+        host: &dyn Host,
+    ) -> Prepared {
+        // Malformed calls bounce straight back to the model; the user is
+        // never asked to approve one.
+        if let Err(e) = tools::validate(&call.name, &call.arguments) {
+            return Prepared::Answered {
+                outcome: outcome_of(&call.id, &call.name, false, e),
+                denied: false,
+                error: true,
+            };
+        }
+
+        let mut context = CallContext::new()
+            .with_turn(turn)
+            .with_call(call.id.clone());
+        if let Some(session) = &self.session_id {
+            context = context.with_session(session.clone());
+        }
+        let request = CallRequest::new(call.name.clone())
+            .with_args(call.arguments.clone())
+            .with_context(context);
+
+        // Order: blocklist + deny rules, then the pre-tool hook, then
+        // grants/mode/approver. The hook fires for every validated call —
+        // including ones the gate would allow outright — but a hard deny
+        // outranks both its allow and its block reason.
+        let hard_deny = self.gate.hard_deny(&request).is_some();
+        let hook_block = match &mut self.pre_tool_hook {
+            Some(hook) => {
+                match run_pre_tool_hook(hook, &call.name, &call.arguments, self.cancel.as_atomic())
+                {
+                    PreToolVerdict::Allow => None,
+                    PreToolVerdict::Block(reason) => Some(reason),
+                }
+            }
+            None => None,
+        };
+
+        let audit_path = self.audit_log_path.as_deref();
+        let mut always = false;
+        let mut asked = false;
+        let (mut verdict, audit_error) = if let Some(reason) = hook_block.filter(|_| !hard_deny) {
+            self.gate.decide_hook_blocked(&request, &reason, audit_path)
+        } else if self.gate.approver_available()
+            && !hard_deny
+            && self.gate.preview(&request).decision == Decision::Ask
+        {
+            asked = true;
+            emit(Event::InteractionRequested {
+                id: call.id.clone(),
+                tool: call.name.clone(),
+                arguments: call.arguments.clone(),
+                options: vec!["once".to_string(), "always".to_string(), "deny".to_string()],
+            });
+            let outcome = tokio::select! {
+                outcome = host.interact(&call.id, &call.name, &call.arguments) => outcome,
+                _ = self.cancel.cancelled() => ApprovalOutcome::Deny,
+            };
+            always = outcome == ApprovalOutcome::Always;
+            self.gate
+                .decide_resolved(&request, outcome != ApprovalOutcome::Deny, audit_path)
+        } else {
+            self.gate.decide_audited(&request, None, audit_path)
+        };
+
+        // Audit failure policy: an effectful call whose decision could not be
+        // recorded does not run (fail-closed); a purely reading call proceeds
+        // with the failure surfaced as a notice.
+        if let Some(error) = audit_error {
+            let effectful = !is_read_only(&call.name);
+            if effectful && verdict.decision == Decision::Allow {
+                verdict.decision = Decision::Deny;
+                verdict.reason = format!(
+                    "audit log write failed ({error}); refusing \
+                     effectful tool call (fail-closed)"
+                );
+            } else {
+                emit(Event::notice(format!(
+                    "warning: audit log write failed: {error}"
+                )));
+            }
+        }
+
+        let grant_group = GrantGroup::for_tool(&call.name)
+            .filter(|_| always && verdict.decision == Decision::Allow);
+        if let Some(group) = grant_group {
+            self.gate.grant(group);
+        }
+        if asked {
+            emit(Event::InteractionResolved {
+                id: call.id.clone(),
+                outcome: if always {
+                    "always".to_string()
+                } else if verdict.decision == Decision::Allow {
+                    "once".to_string()
+                } else {
+                    "deny".to_string()
+                },
+            });
+        }
+        emit(Event::ToolGate {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            decision: verdict.decision.as_str().to_string(),
+        });
+
+        if verdict.decision == Decision::Allow {
+            return Prepared::Allowed;
+        }
+        Prepared::Answered {
+            outcome: outcome_of(
+                &call.id,
+                &call.name,
+                false,
+                format!("denied by permission gate: {}", verdict.reason),
+            ),
+            denied: true,
+            error: false,
+        }
+    }
+
+    /// Move queued steering messages into the conversation, the way loop drains
+    /// `pending_messages` at the top of a round. Returns true when it injected
+    /// anything, which is also the signal for a turn to keep going.
+    fn inject_steering(
+        &mut self,
+        history: &mut Vec<Message>,
+        emit: &mut (dyn FnMut(Event) + Send),
+    ) -> bool {
+        let queued = self.steering.drain(self.queue_mode);
+        if queued.is_empty() {
+            return false;
+        }
+        for text in queued {
+            // The surface shows the prompt where it enters the conversation,
+            // not where it was typed: one block, at the point it took effect.
+            emit(Event::UserMessage { text: text.clone() });
+            history.push(Message::user(&text));
+        }
+        true
+    }
+
+    /// End a turn whose batch asked to stop: no further model request.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_terminated(
+        &mut self,
+        emit: &mut (dyn FnMut(Event) + Send),
+        turn: u64,
+        tools_run: usize,
+        tools_denied: usize,
+        tool_errors: usize,
+        continuations: usize,
+    ) -> TurnReport {
+        emit(Event::notice(
+            "every tool call in the batch asked to stop; ending the turn here".to_string(),
+        ));
+        emit(Event::TurnEnded {
+            turn,
+            stop: "end_turn".to_string(),
+        });
+        let report = TurnReport {
+            outcome: TurnOutcome::Completed(StopReason::EndTurn),
+            text: String::new(),
+            stats: TurnStats {
+                tools_run,
+                tools_denied,
+                tool_errors,
+                continuations,
+                empty_final: true,
+            },
+        };
+        self.last_outcome = Some(report.clone());
+        report
+    }
+
+    /// End a turn that failed for a reason outside the model: the run budget
+    /// expiring, today. `Failed` is the same outcome a provider error reports.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_failed(
+        &mut self,
+        emit: &mut (dyn FnMut(Event) + Send),
+        turn: u64,
+        message: String,
+        tools_run: usize,
+        tools_denied: usize,
+        tool_errors: usize,
+        continuations: usize,
+    ) -> TurnReport {
+        emit(Event::notice(format!("error: {message}")));
+        emit(Event::TurnEnded {
+            turn,
+            stop: "error".to_string(),
+        });
+        let report = TurnReport {
+            outcome: TurnOutcome::Failed(aivora_backend::ErrorInfo {
+                code: "run_budget".to_string(),
+                message,
+            }),
+            text: String::new(),
+            stats: TurnStats {
+                tools_run,
+                tools_denied,
+                tool_errors,
+                continuations,
+                empty_final: true,
+            },
+        };
+        self.last_outcome = Some(report.clone());
+        report
+    }
+}
+
 /// Provider finish reason in protocol stop vocabulary. The
 /// provider's `as_str` already uses these names; mapping explicitly
 /// keeps the agent's contract stable if either side renames.
+/// Answer every tool call the last assistant message left without a result.
+///
+/// A budget that expires mid-turn drops the turn future, which can leave an
+/// assistant message whose tool_calls have no answers. Strict providers reject
+/// the next request over that, so the calls are answered here — with the
+/// timeout text, which is also what the transcript then shows.
+fn repair_orphan_tool_calls(history: &mut Vec<Message>, message: &str) -> usize {
+    let Some(last_assistant) = history
+        .iter()
+        .rposition(|m| m.role == "assistant" && m.tool_calls.is_some())
+    else {
+        return 0;
+    };
+    // A later assistant message means that batch was already settled.
+    if history[last_assistant + 1..]
+        .iter()
+        .any(|m| m.role == "assistant")
+    {
+        return 0;
+    }
+    let answered: std::collections::HashSet<String> = history[last_assistant + 1..]
+        .iter()
+        .filter_map(|m| m.tool_call_id.clone())
+        .collect();
+    let ids: Vec<String> = history[last_assistant]
+        .tool_calls
+        .as_ref()
+        .and_then(|calls| calls.as_array())
+        .map(|calls| {
+            calls
+                .iter()
+                .filter_map(|call| call.get("id").and_then(|id| id.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut repaired = 0;
+    for id in ids {
+        if !answered.contains(&id) {
+            history.push(Message::tool_result(&id, message));
+            repaired += 1;
+        }
+    }
+    repaired
+}
+
 fn stop_string(reason: &FinishReason) -> &'static str {
     match reason {
         FinishReason::EndTurn => "end_turn",
@@ -920,5 +1469,93 @@ mod send_gate {
     fn agent_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<super::Agent>();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(id: &str, terminate: Option<bool>) -> ToolCallOutcome {
+        ToolCallOutcome {
+            id: id.to_string(),
+            name: "read".to_string(),
+            ok: true,
+            output: String::new(),
+            terminate,
+        }
+    }
+
+    /// The all-agree rule: every call has to ask, and an empty batch never
+    /// stops a turn. `None` is "no opinion" and defeats the rule.
+    #[test]
+    fn a_batch_terminates_only_when_every_call_agrees() {
+        assert!(should_terminate_tool_batch(&[
+            outcome("a", Some(true)),
+            outcome("b", Some(true)),
+        ]));
+        assert!(!should_terminate_tool_batch(&[
+            outcome("a", Some(true)),
+            outcome("b", None),
+        ]));
+        assert!(!should_terminate_tool_batch(&[
+            outcome("a", Some(true)),
+            outcome("b", Some(false)),
+        ]));
+        assert!(!should_terminate_tool_batch(&[]));
+    }
+
+    /// Only tools with no side effects may run beside each other; anything
+    /// unknown is treated as effectful.
+    #[test]
+    fn only_read_only_tools_may_run_in_parallel() {
+        for name in ["read", "grep", "glob", "ls"] {
+            assert!(is_read_only(name), "{name} reads");
+        }
+        for name in ["write", "edit", "bash", "todo", "mcp_thing"] {
+            assert!(!is_read_only(name), "{name} does not read");
+        }
+    }
+
+    /// A timeout leaves the assistant's tool calls unanswered; the repair is
+    /// what keeps the next request a valid pairing.
+    #[test]
+    fn a_timed_out_batch_is_answered_for_every_call() {
+        let calls = serde_json::json!([
+            {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+            {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": "{}"}},
+        ]);
+        let mut history = vec![
+            Message::user("go"),
+            Message::assistant_tool_calls(Some("looking".into()), calls),
+            Message::tool_result("c1", "already answered"),
+        ];
+
+        let repaired = repair_orphan_tool_calls(&mut history, "run_budget timeout after 5ms");
+
+        assert_eq!(repaired, 1, "only the call without a result is answered");
+        let answered: Vec<&str> = history
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(answered, vec!["c1", "c2"]);
+        assert_eq!(
+            history.last().unwrap().content.as_deref(),
+            Some("run_budget timeout after 5ms")
+        );
+    }
+
+    /// A settled batch is left alone: a later assistant message means those
+    /// calls already had their answers.
+    #[test]
+    fn a_settled_batch_is_not_touched() {
+        let calls = serde_json::json!([{"id": "c1", "function": {"name": "read"}}]);
+        let mut history = vec![
+            Message::assistant_tool_calls(None, calls),
+            Message::tool_result("c1", "ok"),
+            Message::assistant("done"),
+        ];
+        assert_eq!(repair_orphan_tool_calls(&mut history, "timeout"), 0);
+        assert_eq!(history.len(), 3);
     }
 }
