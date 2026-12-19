@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-19
+
+A reading pass: a turn folds to what it did, code is boxed instead of washed,
+tables hold their columns, and a heading no longer prints its own markup.
+
+### Added
+
+- GFM tables render as a thin frame: `┌─┬─┐`, `│ … │`, `├─┼─┤`, `└─┴─┘`, full
+  width, header row bold. Column widths come from the rendered cell text, so
+  `**bold**` and a code span are measured without their markers; when the table
+  does not fit, the widest column gives way first instead of the last one being
+  crushed, and a long cell wraps inside its own column.
+- Two test layers, documented in `docs/testing.md`: rendering tests read a
+  `TestBackend` frame back cell by cell with `insta` baselines, and surface
+  smoke tests in `tests/tui_pty.rs` drive the real binary through a ConPTY —
+  it starts and paints, it serves `/help` and still answers after a resize, and
+  it leaves on `/exit`.
+
+### Changed
+
+- A turn arrives folded: `▸ Đã chạy 1 lệnh, đã suy nghĩ · 7s` and nothing else
+  until the reader clicks the summary. Its items stay folded inside it.
+- A fenced block is a thin transparent frame. The background wash is gone, so
+  the page shows through, and the language tags the top rule (`┌─ rust ─────┐`).
+- A heading is bold and takes the palette's cyan, with a row of air above and
+  below it, instead of an underline.
+
+### Fixed
+
+- A heading printed its own markup: a title that carried a code span showed the
+  backticks around it, because the heading branch wrapped the raw string.
+- `/help` said `q/Esc thoát` although `q` only leaves the splash; it now lists
+  `Esc`, which is what the page does.
+
 ## [0.2.3] - 2026-12-18
 
 A rebuilt terminal layout, and a provider fix for the tool-call markup that kept
@@ -223,7 +257,8 @@ First release.
 - Windows-first build; CI runs format, clippy, check, and tests on
   Windows and Ubuntu for every push.
 
-[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/AivoraLab/aivora-code/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/AivoraLab/aivora-code/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/AivoraLab/aivora-code/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/AivoraLab/aivora-code/compare/v0.2.0...v0.2.1
