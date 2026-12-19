@@ -97,8 +97,6 @@ const TOOL_DETAIL: Rgb = Rgb(148, 163, 184);
 const OK: Rgb = Rgb(134, 239, 172);
 const ERR: Rgb = Rgb(252, 165, 165);
 const CODE_TEXT: Rgb = Rgb(165, 243, 252);
-const CODE_BG: Rgb = Rgb(8, 47, 73);
-const CODE_BAR: Rgb = Rgb(56, 189, 248);
 /// The prompt marker and the rule under it: warm, so a turn starts clearly.
 const PROMPT: Rgb = Rgb(251, 146, 60);
 const RULE: Rgb = Rgb(30, 64, 88);
@@ -1025,9 +1023,11 @@ impl App {
         let index = self.entries.len();
         let folds = matches!(entry, Entry::Thought(_) | Entry::Tool { .. });
         self.entries.push(entry);
-        // Items arrive folded: a turn is one line per thing it did, and the
-        // reader opens the one whose output they want.
+        // A turn arrives folded, and so does the group holding it: what it did
+        // is one line until the reader asks for more. The first index of a run
+        // is the key its summary writes, so both sets carry it.
         if folds {
+            self.folded.insert(index);
             self.folded_items.insert(index);
         }
     }
@@ -1052,6 +1052,7 @@ impl App {
         self.open_block = Some(kind);
         self.entries.push(entry);
         if kind == OpenBlock::Thought {
+            self.folded.insert(index);
             self.folded_items.insert(index);
         }
     }
@@ -2356,6 +2357,8 @@ mod stream_blocks {
             }),
         });
         app.durations.insert(1, std::time::Duration::from_secs(72));
+        // A turn arrives folded; this test is about the opened one.
+        open_turn(&mut app);
 
         let lines = text(&app, 80);
 
@@ -2523,7 +2526,16 @@ second line"
             }),
         });
 
-        // The page arrives as one line per item, closed.
+        // A finished turn arrives as one line: the turn is closed, and so is
+        // everything in it.
+        assert_eq!(
+            text(&app, 80),
+            vec!["▸ Đã chạy 1 lệnh, đã suy nghĩ"],
+            "closed: what it did is one line"
+        );
+
+        // Opened, one line per item, each still folded.
+        open_turn(&mut app);
         assert_eq!(
             text(&app, 80),
             vec![
@@ -2576,8 +2588,8 @@ second line"
         });
         app.busy = true;
 
-        // While the turn runs its own line wears the pulse, and every item is
-        // one line: the reading stays quiet until asked.
+        // While the turn runs its own line wears the pulse, and nothing hangs
+        // off it: the reading stays one line until asked.
         let lines = text(&app, 80);
         assert!(
             lines
@@ -2585,20 +2597,26 @@ second line"
                 .any(|line| line == "■ Đã chạy 1 lệnh, đã suy nghĩ"),
             "{lines:?}"
         );
-        assert!(lines.iter().any(|line| line == "│ ▸ Suy nghĩ"), "{lines:?}");
-        assert!(
-            lines.iter().any(|line| line == "└ ■ bash ls"),
-            "the call being made pulses, and closes the run: {lines:?}"
-        );
         assert!(
             !lines
                 .iter()
-                .any(|line| line.contains("│ │") || line.contains("└ └")),
-            "no body row is dumped unasked: {lines:?}"
+                .any(|line| line.starts_with("│ ") || line.starts_with("└ ")),
+            "a closed turn draws no child row: {lines:?}"
         );
 
-        // The turn settles: the pulse becomes a fold handle.
+        // The turn settles: the pulse becomes a fold handle, and the turn is
+        // still that one line.
         app.busy = false;
+        let lines = text(&app, 80);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "▸ Đã chạy 1 lệnh, đã suy nghĩ"),
+            "{lines:?}"
+        );
+
+        // Opened, each item wears the marker its own state earns.
+        open_turn(&mut app);
         let lines = text(&app, 80);
         assert!(
             lines
@@ -2606,6 +2624,7 @@ second line"
                 .any(|line| line == "▾ Đã chạy 1 lệnh, đã suy nghĩ"),
             "{lines:?}"
         );
+        assert!(lines.iter().any(|line| line == "│ ▸ Suy nghĩ"), "{lines:?}");
         assert!(
             lines.iter().any(|line| line == "└ ▪ bash ls"),
             "a call with nothing to open says so, and closes the run: {lines:?}"
@@ -2653,19 +2672,32 @@ second line"
             screen(&terminal)
         };
 
-        // 1. A settled turn: one line for what it did, one per item, then the
-        //    answer. Nothing is dumped on screen unasked.
+        // 1. A settled turn is one line: what it did, then the answer. Nothing
+        //    is dumped on screen unasked.
         let rows = draw(&mut app);
         let joined = rows.join("\n");
         assert!(joined.contains("> quét dự án"), "{joined}");
+        assert!(joined.contains("▸ Đã chạy 2 lệnh, đã suy nghĩ"), "{joined}");
+        assert!(!joined.contains("│ ▸ ls ."), "folded: {joined}");
+        assert!(joined.contains("Xong."), "{joined}");
+
+        // 2. A click on the summary opens the turn: one line per item, each
+        //    still folded.
+        let row = rows
+            .iter()
+            .position(|line| line.contains("▸ Đã chạy 2 lệnh"))
+            .expect("the summary is on screen") as u16;
+        app.press(4, row);
+        app.release(4, row);
+        let rows = draw(&mut app);
+        let joined = rows.join("\n");
         assert!(joined.contains("▾ Đã chạy 2 lệnh, đã suy nghĩ"), "{joined}");
         assert!(joined.contains("│ ▸ Suy nghĩ"), "{joined}");
         assert!(joined.contains("│ ▸ ls ."), "{joined}");
         assert!(joined.contains("└ ▸ bash ls /nope"), "{joined}");
-        assert!(!joined.contains("│ crates"), "folded: {joined}");
-        assert!(joined.contains("Xong."), "{joined}");
+        assert!(!joined.contains("│ crates"), "items stay folded: {joined}");
 
-        // 2. A click on an item opens only that item's body.
+        // 3. A click on an item opens only that item's body.
         let row = rows
             .iter()
             .position(|line| line.contains("▸ ls ."))
@@ -2682,20 +2714,20 @@ second line"
             "the sibling stayed closed"
         );
 
-        // 3. A click on the turn closes it: one line, the items gone.
+        // 4. A click on the summary closes the turn again: one line, the items
+        //    gone, the answer kept.
         let row = rows
             .iter()
             .position(|line| line.contains("▾ Đã chạy 2 lệnh"))
             .expect("the turn header is on screen") as u16;
         app.press(4, row);
         app.release(4, row);
-        let rows = draw(&mut app);
-        let joined = rows.join("\n");
+        let joined = draw(&mut app).join("\n");
         assert!(joined.contains("▸ Đã chạy 2 lệnh"), "{joined}");
         assert!(!joined.contains("│ ▸ ls ."), "the items are gone: {joined}");
         assert!(joined.contains("Xong."), "the answer stays: {joined}");
 
-        // 4. Ctrl+E opens everything, and again closes it all.
+        // 5. Ctrl+E opens everything, and again closes it all.
         app.toggle_all_groups();
         let joined = draw(&mut app).join("\n");
         assert!(joined.contains("│ ▾ ls ."), "{joined}");
@@ -2703,7 +2735,7 @@ second line"
         let joined = draw(&mut app).join("\n");
         assert!(!joined.contains("│ ▾ ls ."), "closed: {joined}");
 
-        // 5. The wheel scrolls: the page has to overflow first.
+        // 6. The wheel scrolls: the page has to overflow first.
         for line in 0..40 {
             app.push_streamed(OpenBlock::Assistant, &format!("dòng {line}\n"));
         }
@@ -2816,8 +2848,14 @@ second line"
             }),
         });
 
-        // A settled turn: one line for what it did, then one line per item
-        // hanging from a single bar — Vibe's shape.
+        // A settled turn is one line. Opened, it is one line per item hanging
+        // from a single bar — Vibe's shape.
+        assert_eq!(
+            text(&app, 100),
+            vec!["▸ Đã chạy 2 lệnh, đã suy nghĩ"],
+            "closed: one line"
+        );
+        open_turn(&mut app);
         assert_eq!(
             text(&app, 100),
             vec![
@@ -2932,6 +2970,8 @@ second line"
             result: None,
         });
         app.push_entry(Entry::Assistant("Xong.".into()));
+        // The turn arrives folded; open it to see the group it is.
+        open_turn(&mut app);
         let lines = text(&app, 80);
         assert_eq!(
             lines.iter().filter(|line| line.starts_with("▾ ")).count(),
@@ -2988,14 +3028,33 @@ hai",
         assert!(joined.contains("1. first"), "{joined}");
     }
 
-    /// A fenced block gets a sea-blue left bar.
+    /// A fenced block is one thin frame across the width, and nothing is
+    /// painted behind the code.
     #[test]
-    fn fenced_code_keeps_a_bar() {
+    fn fenced_code_draws_a_thin_frame() {
         let mut app = app();
-        app.push_streamed(OpenBlock::Assistant, "```\nfn main() {}\n```");
+        app.push_streamed(
+            OpenBlock::Assistant,
+            "```rust\nfn main() {}\nlet x = 1;\n```",
+        );
         let lines = text(&app, 80);
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert_eq!(lines[0], "│ fn main() {}");
+        assert_eq!(lines.len(), 4, "top, two rows, bottom: {lines:?}");
+        assert!(lines[0].starts_with('┌'), "{lines:?}");
+        assert!(
+            lines[0].contains("─ rust "),
+            "the language tags the top rule: {lines:?}"
+        );
+        assert!(lines[0].ends_with('┐'), "{lines:?}");
+        assert!(lines[1].starts_with("│ fn main() {}"), "{lines:?}");
+        assert!(
+            lines[1].ends_with('│'),
+            "the right border closes: {lines:?}"
+        );
+        assert!(lines[2].starts_with("│ let x = 1;"), "{lines:?}");
+        assert!(lines[3].starts_with('└'), "{lines:?}");
+        assert!(lines[3].ends_with('┘'), "{lines:?}");
+        assert_eq!(lines[0].chars().count(), 80, "the frame spans the width");
+        assert_eq!(lines[1].chars().count(), 80, "and so does its body");
     }
 
     /// A tab is not one column: expanding it keeps the measured width honest.
@@ -3094,6 +3153,12 @@ hai",
             }
         }
         panic!("{needle:?} is on screen: {rows:#?}");
+    }
+
+    /// A turn arrives folded to its summary line. Open the turn but leave its
+    /// items folded: this is the tree a reader sees after one click.
+    fn open_turn(a: &mut App) {
+        a.folded.clear();
     }
 
     /// A turn that ran one tool and thought once, with a recorded duration, so
@@ -3247,5 +3312,234 @@ hai",
             modifier.contains(Modifier::BOLD),
             "the bold run carries through the code: {modifier:?}"
         );
+    }
+
+    /// A finished turn is one line until the reader asks for the tree. The
+    /// summary is the only handle, so a click on it has to be enough.
+    #[test]
+    fn a_finished_turn_stays_closed_until_it_is_clicked() {
+        let mut a = app();
+        turn(&mut a);
+
+        let rows = drawn(&mut a, 80, 24);
+        let header = rows
+            .iter()
+            .position(|row| row.contains("Đã chạy 1 lệnh, đã suy nghĩ"))
+            .expect("the summary is on screen");
+        assert!(
+            rows[header].contains('▸'),
+            "it arrives closed: {:?}",
+            rows[header]
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("xem thư mục trước")),
+            "and draws nothing inside itself: {rows:#?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("bash ls build")),
+            "not even the name of what it ran: {rows:#?}"
+        );
+        insta::assert_snapshot!("finished_turn_closed", rows.join("\n"));
+
+        a.press(4, header as u16);
+        a.release(4, header as u16);
+        let rows = drawn(&mut a, 80, 24);
+        let header = rows
+            .iter()
+            .position(|row| row.contains("Đã chạy 1 lệnh, đã suy nghĩ"))
+            .expect("the summary is still on screen");
+        assert!(
+            rows[header].contains('▾'),
+            "one click opens it: {:?}",
+            rows[header]
+        );
+        // Opened, the turn is a tree of folded items: a reader sees what ran,
+        // and still has to open the one whose body they want.
+        assert!(
+            rows.iter().any(|row| row.contains("Suy nghĩ")),
+            "the thinking row is on the page: {rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("bash ls build")),
+            "and the call it made: {rows:#?}"
+        );
+    }
+
+    /// A fenced block is a thin frame and nothing else: not one cell behind the
+    /// code carries a background, so the page shows through it.
+    #[test]
+    fn a_fenced_block_is_a_frame_with_nothing_painted_behind_it() {
+        let mut a = app();
+        a.push_entry(Entry::User("xem đi".into()));
+        a.push_entry(Entry::Assistant(
+            "```\nfn main() {}\nlet x = 1;\n```".into(),
+        ));
+        let terminal = frame(&mut a, 60, 24);
+        let rows = screen(&terminal);
+
+        let top = rows
+            .iter()
+            .position(|row| row.contains('┌'))
+            .expect("the frame opens");
+        let bottom = rows
+            .iter()
+            .position(|row| row.contains('└'))
+            .expect("the frame closes");
+        assert!(rows[top].contains('┐'), "{rows:#?}");
+        assert!(rows[bottom].contains('┘'), "{rows:#?}");
+        assert!(rows[top + 1].contains("│ fn main() {}"), "{rows:#?}");
+        assert!(rows[top + 2].contains("│ let x = 1;"), "{rows:#?}");
+
+        for y in top..=bottom {
+            for x in 0..60u16 {
+                let (_, _, bg, _) = cell_at(&terminal, x, y as u16);
+                assert_eq!(bg, Color::Reset, "no highlight at ({x}, {y}): {rows:#?}");
+            }
+        }
+        insta::assert_snapshot!("fence_frame", rows.join("\n"));
+    }
+
+    /// A heading is weight and colour, never an underline, and it keeps a row of
+    /// air above and below so it is not glued to its paragraph.
+    #[test]
+    fn a_heading_is_bold_and_never_underlined() {
+        let mut a = app();
+        a.push_entry(Entry::User("giải thích đi".into()));
+        a.push_entry(Entry::Assistant("Mở đầu.\n## Phần hai\nNội dung.".into()));
+        let terminal = frame(&mut a, 60, 24);
+        let rows = screen(&terminal);
+
+        let (x, y) = find(&rows, "Phần hai");
+        let (_, fg, _, modifier) = cell_at(&terminal, x, y);
+        assert_eq!(fg, CYAN.color(), "the heading takes the accent colour");
+        assert!(
+            modifier.contains(Modifier::BOLD),
+            "and the weight: {modifier:?}"
+        );
+        assert!(
+            !modifier.contains(Modifier::UNDERLINED),
+            "with no rule under it: {modifier:?}"
+        );
+
+        assert_eq!(
+            rows[y as usize - 1].trim(),
+            "",
+            "a row of air above: {rows:#?}"
+        );
+        assert_eq!(rows[y as usize + 1].trim(), "", "and below: {rows:#?}");
+        insta::assert_snapshot!("heading_air", rows.join("\n"));
+    }
+
+    /// A heading's inline code is parsed, not printed: the page must never show
+    /// a backtick in a title.
+    #[test]
+    fn a_heading_parses_its_inline_markdown() {
+        let mut a = app();
+        a.push_entry(Entry::User("tra cứu đi".into()));
+        a.push_entry(Entry::Assistant(
+            "### Chi tiết trong `.aivora/events.sqlite`".into(),
+        ));
+        let terminal = frame(&mut a, 80, 24);
+        let rows = screen(&terminal);
+        let page = rows.join("\n");
+
+        assert!(!page.contains('`'), "no backtick reaches the page: {page}");
+        assert!(
+            page.contains("Chi tiết trong .aivora/events.sqlite"),
+            "the title reads whole: {page}"
+        );
+
+        let (x, y) = find(&rows, "events.sqlite");
+        let (_, fg, _, modifier) = cell_at(&terminal, x, y);
+        assert_eq!(fg, CYAN.color(), "the code keeps the accent colour");
+        assert!(
+            modifier.contains(Modifier::BOLD),
+            "and the heading's weight: {modifier:?}"
+        );
+    }
+
+    /// A GFM table: one frame, columns measured from the rendered text, cells
+    /// wrapping inside their own column, nothing painted behind them.
+    #[test]
+    fn a_gfm_table_keeps_its_frame_and_its_columns() {
+        let mut a = app();
+        a.push_entry(Entry::User("bảng đi".into()));
+        a.push_entry(Entry::Assistant(
+            "| Mục | Chi tiết |\n|---|---|\n| Sự kiện | `events.sqlite` giữ mọi envelope, truy vấn được bằng SQL thường |\n| Phiên | `sessions.db` nằm trong thư mục agent, có lease chống hai tiến trình |\n| Cấu hình | `aivora.toml` hoặc `config.toml` trong thư mục agent |".into(),
+        ));
+        let terminal = frame(&mut a, 60, 24);
+        let rows = screen(&terminal);
+        let page = rows.join("\n");
+
+        // The frame, and no raw pipes anywhere.
+        assert!(page.contains('┌'), "the frame opens: {page}");
+        assert!(page.contains('┬'), "with its first joint: {page}");
+        assert!(page.contains('┼'), "and the header rule: {page}");
+        assert!(page.contains('└'), "and closes: {page}");
+        assert!(page.contains('┴'), "{page}");
+        assert!(page.contains('┘'), "{page}");
+        assert!(!page.contains('|'), "no raw pipe: {page}");
+        assert!(!page.contains('`'), "no raw backtick: {page}");
+        assert!(!page.contains("**"), "no raw bold marker: {page}");
+
+        // Every drawn row of the table agrees on where its verticals are, which
+        // is what "aligned" means: a wrapped cell must not push its column.
+        // The table is the run between its top and bottom rule; the composer
+        // below draws rails of its own and must not be counted.
+        let top = rows
+            .iter()
+            .position(|row| row.contains('┌'))
+            .expect("the frame opens");
+        let bottom = rows
+            .iter()
+            .rposition(|row| row.contains('└'))
+            .expect("the frame closes");
+        let table: Vec<(usize, &String)> = rows
+            .iter()
+            .enumerate()
+            .skip(top)
+            .take(bottom - top + 1)
+            .collect();
+        assert!(table.len() >= 7, "three cells wrapped: {page}");
+        let rails: Vec<Vec<usize>> = table
+            .iter()
+            .map(|(_, row)| {
+                row.char_indices()
+                    .filter(|(_, ch)| {
+                        matches!(
+                            ch,
+                            '│' | '┌' | '┬' | '┐' | '├' | '┼' | '┤' | '└' | '┴' | '┘'
+                        )
+                    })
+                    .map(|(index, _)| row[..index].chars().count())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            rails.iter().all(|rail| *rail == rails[0]),
+            "every row has its borders in the same columns: {rails:?}"
+        );
+
+        // Nothing is painted behind the table.
+        for (y, _) in &table {
+            let y = *y as u16;
+            for x in 0..60u16 {
+                let (_, _, bg, _) = cell_at(&terminal, x, y);
+                assert_eq!(bg, Color::Reset, "no highlight at ({x}, {y}): {page}");
+            }
+        }
+
+        // The header is bold, and the code inside a cell keeps its colour.
+        let (x, y) = find(&rows, "Mục");
+        let (_, _, _, modifier) = cell_at(&terminal, x, y);
+        assert!(
+            modifier.contains(Modifier::BOLD),
+            "the header row is bold: {modifier:?}"
+        );
+        let (x, y) = find(&rows, "events.sqlite");
+        let (_, fg, _, _) = cell_at(&terminal, x, y);
+        assert_eq!(fg, CYAN.color(), "inline code keeps its colour in a cell");
+
+        insta::assert_snapshot!("gfm_table", page);
     }
 }
