@@ -81,6 +81,44 @@ retried, and neither is a header timeout. Retrying stops once streaming
 has begun, so a reply is never replayed or duplicated. A proxy that
 rejects `stream_options` with a `400` is asked again without it.
 
+## Context window and compaction
+
+```toml
+[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+model = "deepseek-chat"
+context_limit = 131072          # tokens; the documented default is 131072
+```
+
+`context_limit` is the model's window in tokens, and it is what
+compaction measures the conversation against. A value of `0`, or one
+under 4096, is rejected when the config is loaded: such a window cannot
+hold a system prompt, the tool definitions and one exchange, so it is a
+typo rather than a setting. Omit the key for the default.
+
+With a window known, a turn compacts on its own:
+
+- before a model request, when the estimated context plus a 16384-token
+  reserve reaches the window (the notice says how many tokens it
+  thinks the context holds);
+- after a request the endpoint refused as too long, once per turn: the
+  conversation is compacted and the request is retried exactly once.
+
+Compaction replaces the older part of the conversation with one summary
+the model writes, keeping the system prompt, the last ~20000 tokens and
+the turn that is running. It never cuts between an assistant message
+carrying tool calls and the results answering it, so the pairing a
+strict endpoint requires survives. A turn may compact at most 8 times;
+past that it fails with the provider's reason instead of looping. With
+no profile — flags or environment only — the window is unknown and
+nothing is compacted automatically.
+
+`/compact` runs the same path on demand, from the REPL or the TUI, and
+reports what it did. The summary is stored with the transcript, so a
+resumed session continues from it and only the system prompt is
+refreshed.
+
 ## Turn limits
 
 ```toml
@@ -129,6 +167,12 @@ batch still reports a result for each remaining call, so the history
 keeps its `tool_call`/`tool_result` pairing and the next request is
 valid.
 
+A tool also declares its own mode, and that declaration settles the
+batch: `read`, `grep`, `glob` and `ls` say they may run beside another
+call, `write`, `edit`, `bash` and `todo` say they may not, and a tool
+this build does not know is treated as effectful. The declaration can
+never widen what the permission gate allows.
+
 ## Run budget
 
 ```toml
@@ -136,8 +180,9 @@ run_budget_ms = 240000   # optional; omit this key for no time budget
 ```
 
 Wall-clock budget for one user turn, model calls, tool calls and a
-pending approval all included. Omitted means no budget, which is the
-default and the only setting portable to every workload.
+pending approval all included, covering any follow-up turn that queued
+work starts. Omitted means no budget, which is the default and the only
+setting portable to every workload.
 
 When the budget expires the turn is cancelled (in-flight tools see the
 token), every tool call left without an answer is answered with

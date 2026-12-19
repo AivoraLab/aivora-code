@@ -12,7 +12,7 @@ code that builds and passes its tests. Rows still flip to demonstrated
 only when a milestone's pass criteria are actually run; see the status
 section of `BUILD-PLAN.md`.
 
-**Counts: 174 behaviors — 84 done, 29 partial, 61 missing.**
+**Counts: 177 behaviors — 92 done, 30 partial, 55 missing.**
 
 Status key: `done` = implemented in the user-facing surface,
 `partial` = partly implemented or library-only, `missing` = not
@@ -170,7 +170,8 @@ items it is the milestone that delivered them.
 | Image/PDF/binary file reading | missing | M3 | |
 | Notebook editing | missing | M5+ | |
 | Parallel tool execution | done | M3 | Read-only calls in one message run together after a sequential preflight; a batch holding any effectful call stays sequential, and results are always reported in call order. |
-| Steering/follow-up queue while a turn runs | partial | M3 | Steering is wired end to end: a message typed mid-turn is folded into the running turn at its next round, `QueueMode::OneAtATime` (default) or `All`, through `AgentBackend::steer`; a turn with nothing to fold is refused with `Idle` rather than queued silently. Follow-up after the turn (loop's separate queue) is not implemented. |
+| Steering queue while a turn runs | done | M3 | A message typed mid-turn is folded into the running turn at its next round, `QueueMode::OneAtATime` (default) or `All`, through `AgentBackend::steer`; a session with no turn is refused with `Idle` rather than queued silently. Leftovers are dropped when the turn ends. |
+| Follow-up queue (the next turn, not this one) | done | M3 | `ClientCommand::FollowUp` and `AgentBackend::follow_up` push onto the agent's follow-up queue; each queued message becomes its own turn after the running one ends, with its own `turn_started`. A cancelled, failed or budget-ended turn drops the queue and says so. |
 
 ## Streaming, reasoning, provider
 
@@ -195,17 +196,19 @@ items it is the milestone that delivered them.
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| Manual `/compact` | missing | M2 | The slash command exists as a stub that says so. |
-| Automatic compaction near the context limit | missing | M2 | `context_limit` is parsed from profiles but unused. |
-| Context-usage display / token meter | missing | M2 | |
-| Summarize-and-resume handoff | missing | M2 | |
+| Manual `/compact` | done | M2 | In both the REPL and the TUI, on the same path an automatic compaction takes; it reports how many messages went, or why there was nothing to cut. |
+| Automatic compaction near the context limit | done | M2 | Threshold check before each request using `profile.context_limit` (a window under 4096 is rejected) and the latest reported `usage.input_tokens` as the anchor; 16384-token reserve, ~20000 kept. |
+| Recovery from a provider context-overflow error | done | M2 | A refusal that reads as too long compacts once and retries exactly once; quota, timeout and auth errors never trigger it. Bounded at 8 compactions per turn. |
+| Context-usage display / token meter | partial | M2 | The footer shows reported usage per turn, and a compaction announces its estimate; there is no live meter for the whole conversation. |
+| Summarize-and-resume handoff | done | M2 | The summary is stored with the transcript (one message after the system prompt), so a resume continues from it and refreshes only `history[0]`. |
+| Cutting never splits a tool call from its results | done | M2 | A cut lands only on a user message or a final assistant one; when no clean cut exists, older tool output is shortened in place and the pairing survives. |
 
 ## TUI, slash commands, keybindings, themes
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
 | Full-screen TUI | done | M3 | Delivered in 0.2.0: live transcript, tool lines, usage footer, splash, approval popup. Default surface when stdout is a terminal. |
-| Slash commands: help, model, sessions, skills, quit | done | M0 | In both the TUI and the REPL. |
+| Slash commands: help, model, sessions, skills, compact, quit | done | M0 | In both the TUI and the REPL. One list (in `aivora-tui::commands`) drives the banner, the TUI `/help` and the REPL `/help`, and a test keeps every advertised command matched to a handler in both surfaces. |
 | Slash commands: clear/new, resume, export, config, permissions, cost | missing | M1 | |
 | Multiline input, input history, completion | missing | M3 | Line-based stdin. |
 | Keybindings (mode cycling, editor, interrupt) | partial | M3 | Ctrl+C cancels, F2 toggles mouse capture, Ctrl+E toggles tool groups, PgUp/PgDn/Ctrl+U/Ctrl+D/Shift+Arrows/Home/End scroll. No mode cycling and no external editor. |

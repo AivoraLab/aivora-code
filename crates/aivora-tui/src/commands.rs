@@ -1,0 +1,175 @@
+//! The slash commands a surface offers, in one place.
+//!
+//! The banner, the TUI's `/help` and the REPL's `/help` used to keep three
+//! separate copies of this list, and they drifted: the banner promised
+//! commands and `/help` described others. Both now read [`COMMANDS`], and each
+//! surface has a test that every name here reaches a handler.
+//!
+//! The list is data, not behaviour: who answers a command, and how it is
+//! drawn, stays with the surface.
+
+/// One command as the reader sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Command {
+    /// Name without the leading slash.
+    pub name: &'static str,
+    /// Argument sketch shown after the name, empty when it takes none.
+    pub args: &'static str,
+    /// One line saying what it does.
+    pub summary: &'static str,
+}
+
+impl Command {
+    /// The command as it is typed, e.g. `/model [id]`.
+    pub fn usage(&self) -> String {
+        if self.args.is_empty() {
+            format!("/{}", self.name)
+        } else {
+            format!("/{} {}", self.name, self.args)
+        }
+    }
+}
+
+/// Every slash command this build answers, in the order `/help` lists them.
+pub const COMMANDS: &[Command] = &[
+    Command {
+        name: "help",
+        args: "",
+        summary: "this list",
+    },
+    Command {
+        name: "model",
+        args: "[id]",
+        summary: "show or switch the model",
+    },
+    Command {
+        name: "sessions",
+        args: "",
+        summary: "recent sessions in this directory",
+    },
+    Command {
+        name: "skills",
+        args: "",
+        summary: "discovered skills",
+    },
+    Command {
+        name: "compact",
+        args: "",
+        summary: "replace the older part of the conversation with a summary",
+    },
+    Command {
+        name: "quit",
+        args: "",
+        summary: "exit",
+    },
+];
+
+/// Whether `name` is a command this build answers. `exit` is accepted as a
+/// synonym of `quit` by both surfaces, and is not listed separately.
+pub fn is_known(name: &str) -> bool {
+    COMMANDS.iter().any(|command| command.name == name) || name == "exit"
+}
+
+/// The serialized line the transcript banner opens with: every command, in one
+/// row. Short on purpose — it sits under the greeting, not in a help page.
+pub fn banner() -> String {
+    banner_lines(usize::MAX).concat()
+}
+
+/// The banner's command row, wrapped to `width` columns.
+///
+/// The row lists every command, so it outgrew the column beside the shark once
+/// `/compact` arrived; wrapping keeps the whole list readable instead of
+/// clipping the tail mid-name.
+pub fn banner_lines(width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for command in COMMANDS {
+        let item = format!("/{}", command.name);
+        let candidate = if current.is_empty() {
+            item.clone()
+        } else {
+            format!("{current} · {item}")
+        };
+        if !current.is_empty() && candidate.chars().count() > width {
+            lines.push(current);
+            current = item;
+        } else {
+            current = candidate;
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// The `/help` answer: one line per command.
+pub fn help() -> String {
+    COMMANDS
+        .iter()
+        .map(|command| format!("{:<16}{}", command.usage(), command.summary))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The banner and the help page are generated from the same list, so a
+    /// command cannot be advertised in one and missing from the other.
+    #[test]
+    fn the_banner_and_the_help_page_list_the_same_commands() {
+        let banner = banner();
+        let help = help();
+        for command in COMMANDS {
+            assert!(
+                banner.contains(&format!("/{}", command.name)),
+                "banner is missing /{}: {banner}",
+                command.name
+            );
+            assert!(
+                help.contains(&command.usage()),
+                "help is missing {}: {help}",
+                command.usage()
+            );
+            assert!(is_known(command.name), "{} must be known", command.name);
+        }
+        // And nothing else sneaks in: one slash-name per command plus "exit".
+        assert_eq!(banner.matches('/').count(), COMMANDS.len());
+        assert_eq!(help.lines().count(), COMMANDS.len());
+    }
+
+    /// The banner wraps instead of clipping: a narrow column still shows every
+    /// command, and no line runs past the width it was given.
+    #[test]
+    fn the_banner_wraps_to_the_width_it_is_given() {
+        for width in [24usize, 32, 40, 60] {
+            let lines = banner_lines(width);
+            let joined = lines.join(" ");
+            for command in COMMANDS {
+                assert!(
+                    joined.contains(&format!("/{}", command.name)),
+                    "width {width} lost /{}: {lines:?}",
+                    command.name
+                );
+            }
+            for line in &lines {
+                assert!(
+                    line.chars().count() <= width.max(8),
+                    "width {width}: {line:?} is {} wide",
+                    line.chars().count()
+                );
+            }
+        }
+    }
+
+    /// `exit` is the one accepted synonym, and it is not advertised twice.
+    #[test]
+    fn exit_is_a_synonym_that_is_not_listed_twice() {
+        assert!(is_known("exit"));
+        assert!(!banner().contains("/exit"));
+        assert!(!is_known("nonsense"));
+    }
+}

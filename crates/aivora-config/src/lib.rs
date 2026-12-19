@@ -95,6 +95,12 @@ fn default_context() -> u32 {
     131072
 }
 
+/// Smallest `context_limit` a profile may declare. Below this the window
+/// cannot hold a system prompt, the tool definitions and one exchange, so a
+/// value under it is a typo rather than a setting: compaction would either
+/// never stop or have nothing left to say.
+pub const MIN_CONTEXT_LIMIT: u32 = 4096;
+
 /// Permission posture from config. The binary maps this onto the
 /// gate: `mode` is the default session mode (a CLI flag wins), and
 /// `rules` is a rule-key -> `allow`|`ask`|`deny` map, e.g.
@@ -186,6 +192,12 @@ impl AivoraConfig {
                             p.display()
                         );
                     }
+                }
+                if let Some(profile) = &cfg.provider {
+                    check_context_limit(&p, "provider", profile)?;
+                }
+                for (id, profile) in cfg.providers.iter() {
+                    check_context_limit(&p, &format!("providers.{id}"), profile)?;
                 }
                 if cfg.max_rounds == Some(0) {
                     anyhow::bail!(
@@ -283,6 +295,25 @@ impl AivoraConfig {
         let profile = self.profile(None)?;
         self.api_key_for(profile)
     }
+}
+
+/// Refuse a `context_limit` that cannot be a window.
+///
+/// A written 0 would mean "unknown" if it were allowed, but the documented way
+/// to say that is to omit the key and let the default stand; accepting 0 here
+/// would make compaction divide by a window of nothing.
+fn check_context_limit(path: &Path, label: &str, profile: &ProviderProfile) -> Result<()> {
+    if profile.context_limit >= MIN_CONTEXT_LIMIT {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "parse config {}: {label}.context_limit = {} is too small; use at least \
+         {MIN_CONTEXT_LIMIT} tokens, or omit the key for the documented default \
+         of {}",
+        path.display(),
+        profile.context_limit,
+        default_context()
+    )
 }
 
 /// Agent dir: `%USERPROFILE%\.aivora` on Windows, `~/.aivora` elsewhere.

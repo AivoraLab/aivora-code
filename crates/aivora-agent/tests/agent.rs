@@ -1107,3 +1107,67 @@ fn cancel_mid_request_ends_the_turn_immediately() {
         "the abandoned reply is not announced"
     );
 }
+
+/// `tool_execution = "sequential"` settles even a read-only batch: each call is
+/// prepared and reported before the next one is asked about, so a reader
+/// answering a prompt sees what the previous call did.
+#[test]
+fn a_sequential_mode_reports_each_read_before_the_next() {
+    use aivora_agent::ToolExecutionMode;
+
+    let dir = temp_dir("forced-sequential");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, "alpha").unwrap();
+    std::fs::write(&b, "beta").unwrap();
+    let stub = stub(vec![
+        tool_reply_many(&[
+            ("c1", "read", json!({"path": a.to_string_lossy()})),
+            ("c2", "read", json!({"path": b.to_string_lossy()})),
+        ]),
+        text_reply("both read"),
+    ]);
+    let mut h = Harness::new(&stub, Some(3));
+    h.agent.tool_execution = ToolExecutionMode::Sequential;
+
+    h.turn("read both", &mut |_, _| Approval::Once);
+
+    let events = h.events.lock().unwrap();
+    let tags: Vec<&str> = events.iter().map(|e| e.type_tag()).collect();
+    let first_result = tags.iter().position(|t| *t == "tool_result").unwrap();
+    let second_call = tags
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| **t == "tool_call")
+        .nth(1)
+        .map(|(i, _)| i)
+        .expect("two calls");
+    assert!(
+        first_result < second_call,
+        "the first result is reported before the second call is asked about: {tags:?}"
+    );
+    drop(events);
+    assert_eq!(h.tool_results().len(), 2, "both calls still ran");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tool's own declaration and the gate's classification must agree on which
+/// calls have no side effects: two sources of "read-only" that disagreed would
+/// let one of them run a write beside a read.
+#[test]
+fn the_tool_declaration_agrees_with_the_gate_classification() {
+    use aivora_gate::{classify_tool, ToolKind};
+    use aivora_tools::{execution_mode, ExecutionMode, TOOL_NAMES};
+
+    for name in TOOL_NAMES {
+        let gate_says_read_only = matches!(
+            classify_tool(name),
+            ToolKind::Read | ToolKind::Search | ToolKind::List
+        );
+        let tool_says_parallel = execution_mode(name) == Some(ExecutionMode::Parallel);
+        assert_eq!(
+            gate_says_read_only, tool_says_parallel,
+            "{name}: the gate and the tool disagree about running beside another call"
+        );
+    }
+}

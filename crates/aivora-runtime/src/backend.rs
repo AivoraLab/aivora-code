@@ -171,6 +171,9 @@ struct Shared {
     /// The running turn's steering queue: a message accepted here is folded
     /// into the conversation at the turn's next round.
     steering: aivora_agent::SteeringQueue,
+    /// The queue a follow-up lands in: it starts the next turn, once the
+    /// running one has ended.
+    follow_up: aivora_agent::SteeringQueue,
     hooks: Vec<Hook>,
     pending_hook_context: Arc<Mutex<Vec<String>>>,
 }
@@ -194,9 +197,10 @@ impl InProcessBackend {
         pending_hook_context: Arc<Mutex<Vec<String>>>,
     ) -> Self {
         let (updates, _) = broadcast::channel(UPDATE_BUFFER);
-        // The turn owns the agent; the queue is the handle a surface reaches
-        // it through.
+        // The turn owns the agent; the queues are the handles a surface
+        // reaches it through.
         let steering = agent.steering.clone();
+        let follow_up = agent.follow_up.clone();
         Self {
             shared: Arc::new(Shared {
                 session,
@@ -211,6 +215,7 @@ impl InProcessBackend {
                 })),
                 cancel: Mutex::new(None),
                 steering,
+                follow_up,
                 hooks,
                 pending_hook_context,
             }),
@@ -247,6 +252,59 @@ impl InProcessBackend {
         let store = self.shared.store.lock().unwrap();
         let _ = store.set_model(&self.shared.session, Some(model));
         true
+    }
+
+    /// The context window the next turn will compact against, in tokens.
+    pub fn context_window(&self) -> Option<u32> {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|state| state.agent.context_window)
+    }
+
+    /// Compact the stored conversation now: what `/compact` asks for.
+    ///
+    /// The same path an automatic compaction takes, so the summary and the
+    /// stored transcript agree whichever way it was triggered. Refused while
+    /// a turn runs — the agent belongs to that turn, and rewriting history
+    /// underneath it would lose whatever it is in the middle of.
+    ///
+    /// Returns the one line to show the reader; an error carries the reason
+    /// as plain text, since the two expected ones ("nothing to compact",
+    /// "still too large") are not failures of the session.
+    pub async fn compact_now(&self) -> Result<String, String> {
+        let mut state = {
+            let mut guard = self.shared.state.lock().unwrap();
+            guard
+                .take()
+                .ok_or_else(|| "a turn is running; compact when it ends".to_string())?
+        };
+        let result = {
+            let State {
+                agent,
+                history,
+                recorder,
+            } = &mut state;
+            let updates = self.shared.updates.clone();
+            // The closure borrows the recorder, so the compaction runs inside
+            // its own block and the borrow ends before the transcript is saved.
+            let result = {
+                let mut emit = |event: Event| {
+                    let envelope = recorder.record(event);
+                    let _ = updates.send(envelope);
+                };
+                agent.compact_now(history, &mut emit).await
+            };
+            recorder.save_history(history);
+            result
+        };
+        *self.shared.state.lock().unwrap() = Some(state);
+        match result {
+            Ok(report) => Ok(report.describe()),
+            Err(error) => Err(format!("{error:#}")),
+        }
     }
 }
 
@@ -412,6 +470,22 @@ impl AgentBackend for InProcessBackend {
             return Err(BackendError::Idle(self.shared.session.clone()));
         }
         self.shared.steering.push(content);
+        Ok(())
+    }
+
+    /// Start a turn from `content` once the running one has ended.
+    ///
+    /// Refused when nothing is running: a follow-up has nothing to follow, and
+    /// queueing it behind the user's back would deliver it later, out of
+    /// nowhere.
+    fn follow_up(&self, session: &str, content: String) -> Result<(), BackendError> {
+        if session != self.shared.session {
+            return Err(BackendError::NoSession(session.to_string()));
+        }
+        if !self.is_busy(session) {
+            return Err(BackendError::Idle(self.shared.session.clone()));
+        }
+        self.shared.follow_up.push(content);
         Ok(())
     }
 

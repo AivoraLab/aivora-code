@@ -263,6 +263,52 @@ impl ChatResponse {
     }
 }
 
+/// Whether a provider error message says the request did not fit the
+/// model's context window.
+///
+/// Every vendor words this differently, and the distinction matters: a
+/// rate-limit or quota error must never trigger a compaction (the
+/// conversation is fine, the account is not), and a context overflow must
+/// not be retried blindly. The patterns below cover OpenAI, Azure,
+/// DeepSeek, vLLM, llama.cpp, Ollama and Anthropic's compatible gateways;
+/// the exclusions run first because a quota message often says "tokens"
+/// and "too long" in the same sentence.
+///
+/// Pure text in, bool out: the caller decides whether to compact.
+pub fn is_context_overflow_text(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    // Not a context problem: the account, the clock or the credentials.
+    const NOT_OVERFLOW: [&str; 8] = [
+        "rate limit",
+        "tokens per minute",
+        "requests per minute",
+        "tpm",
+        "rpm",
+        "timed out",
+        "timeout",
+        "unauthorized",
+    ];
+    if NOT_OVERFLOW.iter().any(|pattern| lower.contains(pattern)) {
+        return false;
+    }
+    const OVERFLOW: [&str; 13] = [
+        "maximum context length",
+        "context length",
+        "context_length_exceeded",
+        "model_context_window_exceeded",
+        "context window",
+        "prompt is too long",
+        "input is too long",
+        "too long for this model",
+        "reduce the length of the messages",
+        "exceeds the available context",
+        "maximum number of tokens",
+        "too many tokens",
+        "string too long",
+    ];
+    OVERFLOW.iter().any(|pattern| lower.contains(pattern))
+}
+
 /// One typed delta from a streaming model call.
 ///
 /// Ordering: any number of text / thinking / refusal / tool-call
@@ -305,6 +351,11 @@ pub enum StreamEvent {
 pub struct ChatOptions {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
+    /// Override the provider's `reasoning_effort` for this one call.
+    /// `Some(None)` sends no effort at all — a summariser does not
+    /// need thinking — `Some(Some(effort))` sets one, and `None`
+    /// keeps whatever the provider was configured with.
+    pub reasoning_effort: Option<Option<String>>,
 }
 
 /// Caller-supplied provider configuration.
@@ -674,7 +725,11 @@ impl OpenAiCompatibleProvider {
         if let Some(temperature) = options.temperature {
             body["temperature"] = serde_json::json!(temperature);
         }
-        if let Some(effort) = &self.reasoning_effort {
+        let effort = match &options.reasoning_effort {
+            Some(override_effort) => override_effort.as_deref(),
+            None => self.reasoning_effort.as_deref(),
+        };
+        if let Some(effort) = effort {
             body["reasoning_effort"] = serde_json::json!(effort);
         }
         body

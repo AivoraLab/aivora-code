@@ -34,11 +34,13 @@ jobs:
       - name: Format check
         run: cargo fmt --check
 
+      # `--workspace` on every step: without it cargo runs only the root
+      # package, so a crate member's tests would never run on CI at all.
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Check
-        run: cargo check --all-targets
+        run: cargo check --workspace --all-targets
 
       - name: Test
-        run: cargo test
+        run: cargo test --workspace

@@ -444,6 +444,11 @@ async fn run(args: Args) -> Result<u8> {
     };
     // Wall clock for the whole turn, tools and approvals included.
     agent.run_budget = cfg.run_budget_ms.map(std::time::Duration::from_millis);
+    // The profile's window is what compaction measures the conversation
+    // against. No profile (flags or environment only) means no window, and an
+    // unknown window means no automatic compaction: guessing one is how a
+    // conversation gets summarised for no reason.
+    agent.context_window = profile.map(|p| p.context_limit).filter(|limit| *limit > 0);
     agent.cwd = cwd.clone();
     agent.session_id = Some(session.clone());
     // Every gate decision is appended to the audit log; a write
@@ -1285,14 +1290,17 @@ async fn run_repl(
                 Some((c, a)) => (c, a.trim()),
                 None => (rest, ""),
             };
+            // What exists is one list (`aivora_tui::commands`), shared with the
+            // TUI and its banner; this constant is what the match below
+            // answers, and a test keeps the two in step.
+            if !REPL_COMMANDS.contains(&command) {
+                println!("unknown command /{command} — try /help");
+                continue;
+            }
             match command {
                 "help" => {
-                    println!("/help            this list");
-                    println!("/model [id]      show or switch the model");
-                    println!("/sessions        recent sessions in this directory");
-                    println!("/skills          discovered skills");
-                    println!("/compact         shrink context (not built yet)");
-                    println!("/quit            exit");
+                    println!("{}", aivora_tui::commands::help());
+                    println!("Type a task, or /quit to exit.");
                 }
                 "quit" | "exit" => break,
                 "model" => {
@@ -1340,9 +1348,10 @@ async fn run_repl(
                         );
                     }
                 }
-                "compact" => {
-                    println!("compaction is not built yet; context is sent as-is");
-                }
+                "compact" => match backend.compact_now().await {
+                    Ok(report) => println!("{report}"),
+                    Err(error) => println!("compaction: {error}"),
+                },
                 other => println!("unknown command /{other} — try /help"),
             }
             continue;
@@ -1547,6 +1556,22 @@ fn slash_while_busy(command: &str) -> String {
     )
 }
 
+/// The slash commands the REPL answers, by name.
+///
+/// The list a reader sees lives in `aivora_tui::commands` so the banner and
+/// both help pages cannot drift apart; these constants name the match arms that
+/// answer them, and `every_advertised_command_has_a_handler_in_both_surfaces`
+/// keeps the two in step.
+const REPL_COMMANDS: &[&str] = &[
+    "help", "model", "sessions", "skills", "compact", "quit", "exit",
+];
+
+/// The same for the TUI. `quit` and `exit` are answered by the widget itself —
+/// it closes the screen on them — which still counts as handled here.
+const TUI_COMMANDS: &[&str] = &[
+    "help", "model", "sessions", "skills", "compact", "quit", "exit",
+];
+
 /// Report a finished turn on the surface: the cancellation, the failure, or the
 /// answer when it never streamed.
 fn report_turn(
@@ -1706,14 +1731,22 @@ async fn run_tui(
                 Some((c, a)) => (c, a.trim()),
                 None => (rest, ""),
             };
+            if !TUI_COMMANDS.contains(&command) {
+                let line = format!("unknown command /{command} — try /help");
+                let _ = event_tx.send(aivora_tui::UiEvent::Line(line));
+                let _ = event_tx.send(aivora_tui::UiEvent::TurnDone);
+                continue;
+            }
             let line = match command {
-                // The footer carries state only, so the keys live here.
+                // The command list comes from one place, so the banner and
+                // both help pages cannot drift apart. The footer carries state
+                // only, so the keys live here.
                 "help" => [
-                    "/help · /model [id] · /sessions · /skills · /quit",
-                    "phím: Enter gửi · Ctrl+C dừng lượt (lần nữa để thoát) · Esc thoát",
-                    "cuộn: PgUp/PgDn · Ctrl+U/Ctrl+D · Shift+↑/↓ · Home đầu · End cuối",
-                    "nhóm / từng mục: bấm dòng ▸/▾ để mở/gập · Ctrl+E mở/gập tất cả",
-                    "chuột: con lăn 3 dòng · kéo để bôi đen rồi copy tự động · Shift+kéo: chọn của terminal",
+                    aivora_tui::commands::help(),
+                    "phím: Enter gửi · Ctrl+C dừng lượt (lần nữa để thoát) · Esc thoát".to_string(),
+                    "cuộn: PgUp/PgDn · Ctrl+U/Ctrl+D · Shift+↑/↓ · Home đầu · End cuối".to_string(),
+                    "nhóm / từng mục: bấm dòng ▸/▾ để mở/gập · Ctrl+E mở/gập tất cả".to_string(),
+                    "chuột: con lăn 3 dòng · kéo để bôi đen rồi copy tự động · Shift+kéo: chọn của terminal".to_string(),
                 ]
                 .join(&'\n'.to_string()),
                 "model" => {
@@ -1744,6 +1777,10 @@ async fn run_tui(
                         Err(e) => format!("error: {e:#}"),
                     }
                 }
+                "compact" => match backend.compact_now().await {
+                    Ok(report) => report,
+                    Err(error) => format!("compaction: {error}"),
+                },
                 other => format!("unknown command /{other} — try /help"),
             };
             for part in line.lines() {
@@ -1835,6 +1872,33 @@ mod tests {
             line.contains("chèn vào lượt"),
             "it says how to reach the turn instead: {line}"
         );
+    }
+
+    /// Both surfaces answer every command the shared list advertises. The list
+    /// is one source (`aivora_tui::commands`), so this is what keeps the two
+    /// matches — and the banner — in step with it.
+    #[test]
+    fn every_advertised_command_has_a_handler_in_both_surfaces() {
+        for command in aivora_tui::commands::COMMANDS {
+            assert!(
+                REPL_COMMANDS.contains(&command.name),
+                "the REPL has no arm for /{}",
+                command.name
+            );
+            assert!(
+                TUI_COMMANDS.contains(&command.name),
+                "the TUI has no arm for /{}",
+                command.name
+            );
+        }
+        // And nothing is handled that the list does not advertise, so a command
+        // cannot exist while the banner hides it.
+        for name in REPL_COMMANDS.iter().chain(TUI_COMMANDS.iter()) {
+            assert!(
+                aivora_tui::commands::is_known(name),
+                "/{name} is handled but never advertised"
+            );
+        }
     }
 
     /// A throwaway directory under the system temp dir, removed on drop.

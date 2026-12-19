@@ -1314,10 +1314,21 @@ pub enum ClientCommand {
         id: String,
         outcome: ApprovalOutcome,
     },
-    /// Queue a message for the next tool round. Steering has no
-    /// mid-turn injection point in the agent yet, so a backend answers
-    /// `Unsupported` instead of dropping it silently.
+    /// Fold a message into the turn that is running. The core picks it up at
+    /// its next tool round — a request already sent cannot be changed — and a
+    /// session with no turn running refuses it with `Idle` rather than
+    /// queueing it silently.
     Steer {
+        session: String,
+        content: String,
+    },
+    /// Start a new turn from `content` once the running turn has ended.
+    ///
+    /// The difference from [`ClientCommand::Steer`] is timing, not intent: a
+    /// steered message is part of the turn in flight, a follow-up is the next
+    /// one, with its own `turn_started`. A session with no turn running
+    /// refuses it with `Idle`, because there is nothing to follow.
+    FollowUp {
         session: String,
         content: String,
     },

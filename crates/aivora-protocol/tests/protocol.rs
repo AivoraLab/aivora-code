@@ -520,6 +520,13 @@ fn client_command_wire_shapes() {
             },
             json!({"type": "steer", "session": "s1", "content": "also check the tests"}),
         ),
+        (
+            ClientCommand::FollowUp {
+                session: "s1".to_string(),
+                content: "and then the changelog".to_string(),
+            },
+            json!({"type": "follow_up", "session": "s1", "content": "and then the changelog"}),
+        ),
     ];
     for (command, wire_value) in cases {
         let encoded = serde_json::to_value(&command).expect("command serializes");

@@ -628,3 +628,41 @@ model = "m"
     // A profile key makes the same config load fine.
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A context window that cannot hold a prompt is a typo, not a setting: the
+/// loader refuses it instead of letting compaction divide by nothing.
+#[test]
+fn a_context_limit_that_cannot_be_a_window_is_refused() {
+    for written in [0u32, 1, 4095] {
+        let dir = temp_dir(&format!("ctx-{written}"));
+        std::fs::write(
+            dir.join("aivora.toml"),
+            format!(
+                "[providers.local]\nbase_url = \"http://localhost:1234/v1\"\napi_key_env = \"\"\nmodel = \"m\"\ncontext_limit = {written}\n"
+            ),
+        )
+        .unwrap();
+        let err = AivoraConfig::load_from(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("context_limit") && err.contains("too small"),
+            "{written}: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The smallest acceptable window, and the documented default, both load.
+    for written in [4096u32, 131_072] {
+        let dir = temp_dir(&format!("ctx-ok-{written}"));
+        std::fs::write(
+            dir.join("aivora.toml"),
+            format!(
+                "[providers.local]\nbase_url = \"http://localhost:1234/v1\"\napi_key_env = \"\"\nmodel = \"m\"\ncontext_limit = {written}\n"
+            ),
+        )
+        .unwrap();
+        let cfg = AivoraConfig::load_from(&dir).unwrap();
+        let profile = cfg.profile(Some("local")).unwrap().unwrap();
+        assert_eq!(profile.context_limit, written);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
