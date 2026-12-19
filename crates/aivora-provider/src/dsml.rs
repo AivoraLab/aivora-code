@@ -464,20 +464,12 @@ mod tests {
     }
 
     fn invoke(sigil: &str, name: &str, params: &str) -> String {
-        format!(
-            "{}{}{}",
-            format!("<{sigil}invoke name=\"{name}\">"),
-            params,
-            format!("</{sigil}invoke>")
-        )
+        format!("<{sigil}invoke name=\"{name}\">{params}</{sigil}invoke>")
     }
 
     fn param(sigil: &str, name: &str, as_string: bool, value: &str) -> String {
         format!(
-            "{}{}{}",
-            format!("<{sigil}parameter name=\"{name}\" string=\"{as_string}\">"),
-            value,
-            format!("</{sigil}parameter>")
+            "<{sigil}parameter name=\"{name}\" string=\"{as_string}\">{value}</{sigil}parameter>"
         )
     }
 
