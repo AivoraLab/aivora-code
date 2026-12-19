@@ -66,3 +66,9 @@ serde_json.workspace = true
 [[bin]]
 name = "aivora"
 path = "src/main.rs"
+
+# Tests only: a real ConPTY and a throwaway home directory. Neither is
+# linked into the `aivora` binary.
+[dev-dependencies]
+tempfile = "3"
+termlens = "0.11"
