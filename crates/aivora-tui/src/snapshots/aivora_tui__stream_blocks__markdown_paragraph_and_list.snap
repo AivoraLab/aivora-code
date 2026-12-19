@@ -1,0 +1,28 @@
+---
+source: crates/aivora-tui/src/lib.rs
+expression: page
+---
+       ▄▀▀          AIVORA CODE v
+   ▄▄▀▀▀▀▀▄▄   ▄▀   Chào cậu. Kaiyo Shark đang trông chừng phiên này.
+ ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  /help · /model · /sessions · /skills
+  ▀▀▀▀▀▀▀▀▀▀▀▀   ▀
+    ▀▀▀▀▀▀▀
+
+> giải thích giúp
+────────────────────────────────────────────────────────────────────────────────
+
+Đây là chữ đậm cùng cargo test trong một câu đủ dài để phải xuống dòng, và đậm
+có code bên trong cũng vậy.
+• gạch đầu dòng có đậm
+• sao cũng là bullet với code
+1. mục số một có đậm
+
+
+
+
+
+
+╭──────────────────────────────────────────────────────────────────────────────╮
+│  ❯                                                                           │
+╰──────────────────────────────────────────────────────────────────────────────╯
+                                                           · mode  · tokens 0.0k
