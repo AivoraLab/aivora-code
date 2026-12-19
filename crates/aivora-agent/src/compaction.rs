@@ -264,13 +264,26 @@ fn is_boundary(message: &Message) -> bool {
     message.role == "user" || (message.role == "assistant" && message.tool_calls.is_none())
 }
 
-/// The index of the current turn's user message: the last one in the history.
-/// Everything from here on is what the running turn is doing.
+/// Where the trailing turn starts: the first message after the last settled
+/// answer. Everything from there on is what the turn is doing.
+///
+/// A steered message lands in the history as a `user` message too, so "the last
+/// user message" is not where the turn began — treating it as the start would
+/// let a cut summarise away the request the turn is actually working on. The
+/// only marker that cannot be a steered message or a half-finished round is an
+/// assistant answer with no tool calls, sitting before the final one.
+///
+/// The running turn knows its own start exactly and passes it instead; this is
+/// the fallback for a surface compacting between turns (`/compact`).
 pub fn current_turn_start(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .rposition(|message| message.role == "user")
-        .unwrap_or(messages.len())
+    let end = messages.len();
+    for index in (1..end).rev() {
+        let message = &messages[index];
+        if message.role == "assistant" && message.tool_calls.is_none() && index + 1 < end {
+            return index + 1;
+        }
+    }
+    1
 }
 
 /// Where to cut so that about `keep_recent_tokens` stay, or `None` when the
@@ -472,6 +485,39 @@ mod tests {
         assert_eq!(protect, history.len() - 1);
         let cut = cut_point(&history, 0, protect).expect("earlier turns can go");
         assert!(cut < protect, "cut {cut} must stay before {protect}");
+    }
+
+    /// A steered message arrives as a user message in the middle of a turn, so
+    /// it must not be mistaken for where the turn started: compacting from
+    /// there would summarise the request the turn is working on.
+    #[test]
+    fn a_steered_message_is_not_mistaken_for_the_turn_start() {
+        let mut history = history_with_rounds("system", 2, "output");
+        history.push(Message::user("the request this turn is on"));
+        history.extend(tool_pair("c9", "tool output"));
+        history.push(Message::user("a steered note"));
+        history.push(Message::assistant("the answer"));
+
+        let start = current_turn_start(&history);
+        assert_eq!(
+            history[start].content.as_deref(),
+            Some("the request this turn is on"),
+            "the turn starts at its own request, not at the steered note"
+        );
+        let cut = cut_point(&history, 0, start).expect("earlier turns can go");
+        assert!(cut < start, "cut {cut} must stay before {start}");
+        assert!(
+            history[cut..]
+                .iter()
+                .any(|message| message.content.as_deref() == Some("the request this turn is on")),
+            "the request stays in the kept tail"
+        );
+        assert!(
+            history[cut..]
+                .iter()
+                .any(|message| message.content.as_deref() == Some("a steered note")),
+            "and so does the steered note"
+        );
     }
 
     /// Nothing before the running turn means nothing to compact.
