@@ -11,6 +11,9 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// One scripted response: status, content type, body, extra headers.
+type Responses = Vec<(u16, &'static str, String, Vec<(&'static str, String)>)>;
+
 struct Stub {
     base_url: String,
     requests: Arc<Mutex<Vec<String>>>,
@@ -30,9 +33,7 @@ fn stub(responses: Vec<(u16, &'static str, String)>) -> Stub {
 
 /// [`stub`] with extra response headers per entry, for things like
 /// `Retry-After`.
-fn stub_with_headers(
-    responses: Vec<(u16, &'static str, String, Vec<(&'static str, String)>)>,
-) -> Stub {
+fn stub_with_headers(responses: Responses) -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -204,6 +205,34 @@ fn request_shape_stream_options_tools_and_auth() {
     assert_eq!(body["max_tokens"], json!(99));
     assert_eq!(body["temperature"], json!(0.5));
     assert_eq!(body["messages"][0]["content"], json!("hi"));
+}
+
+/// Endpoints that only reason when asked (Agnes) get the switch when the
+/// profile sets one, and the plain body when it does not.
+#[test]
+fn reasoning_effort_is_sent_only_when_asked_for() {
+    let body = sse(&[json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]})]);
+    let stub = stub(vec![(200, "text/event-stream", body)]);
+
+    let asked = OpenAiCompatibleProvider::new(&stub.base_url, "sk-test-key-123", "test-model")
+        .with_reasoning_effort(" HIGH ");
+    block_on(async { asked.chat(&[Message::user("hi")], &[]).await }).unwrap();
+
+    let blank = OpenAiCompatibleProvider::new(&stub.base_url, "sk-test-key-123", "test-model")
+        .with_reasoning_effort("  ");
+    block_on(async { blank.chat(&[Message::user("hi")], &[]).await }).unwrap();
+
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let sent = |request: &str| -> Value {
+        serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    assert_eq!(sent(&requests[0])["reasoning_effort"], json!("high"));
+    assert!(
+        sent(&requests[1]).get("reasoning_effort").is_none(),
+        "an unset profile must send no switch: {}",
+        sent(&requests[1])
+    );
 }
 
 #[test]
