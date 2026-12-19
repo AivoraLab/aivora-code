@@ -79,6 +79,12 @@ pub struct ProviderProfile {
     /// Optional `X-Title` attribution header, paired with `referer`.
     #[serde(default)]
     pub title: String,
+    /// Ask the endpoint to reason out loud (`low`, `medium`, `high`).
+    /// Empty sends nothing: endpoints that reason on request, Agnes
+    /// included, then return no thinking at all, and the transcript
+    /// shows no `Suy nghĩ` row.
+    #[serde(default)]
+    pub reasoning_effort: String,
 }
 
 fn default_api_key_env() -> String {
@@ -113,7 +119,9 @@ pub struct PermissionsConfig {
     pub rules: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// No field defaults to anything but its type default: no round cap, no
+/// provider, no permission rules. That is the documented out-of-the-box shape.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AivoraConfig {
     /// Legacy single profile (`[provider]`).
     #[serde(default)]
@@ -121,34 +129,29 @@ pub struct AivoraConfig {
     /// Named profiles (`[providers.<id>]`), selectable via `--provider`.
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderProfile>,
-    /// Max tool rounds per turn. Must be at least 1; a config
-    /// file setting 0 is rejected at load instead of silently
-    /// running a turn that can never call a tool.
-    #[serde(default = "default_rounds")]
-    pub max_rounds: usize,
+    /// Cap on tool rounds in one user turn. Omitted means no cap: the turn
+    /// keeps going as long as the model calls tools, which is how loop behaves.
+    /// A written value of 1 or more is kept; a written 0 is rejected — omit the
+    /// key to get no cap rather than spelling it 0.
+    #[serde(default)]
+    pub max_rounds: Option<usize>,
+    /// How the tool calls of one assistant message are executed:
+    /// `"parallel"` (default) runs allowed read-only calls side by side;
+    /// `"sequential"` runs every call one at a time. A batch holding any
+    /// effectful call is always sequential, whatever this says.
+    #[serde(default)]
+    pub tool_execution: Option<String>,
+    /// Wall-clock budget for one user turn, tools included, in milliseconds.
+    /// Omitted (or null) means no budget. A written 0 is rejected: omit the
+    /// key for "no budget" rather than spelling it 0.
+    #[serde(default)]
+    pub run_budget_ms: Option<u64>,
     /// Default permission mode and gate rules (`[permissions]`).
     #[serde(default)]
     pub permissions: PermissionsConfig,
     /// File this config was read from, for `--debug` / `aivora config`.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
-}
-
-fn default_rounds() -> usize {
-    3
-}
-
-impl Default for AivoraConfig {
-    fn default() -> Self {
-        // Derived Default would give max_rounds = 0 (agent never calls tools).
-        Self {
-            provider: None,
-            providers: BTreeMap::new(),
-            max_rounds: default_rounds(),
-            permissions: PermissionsConfig::default(),
-            source_path: None,
-        }
-    }
 }
 
 impl AivoraConfig {
@@ -168,12 +171,28 @@ impl AivoraConfig {
                     .with_context(|| format!("read config {}", p.display()))?;
                 let mut cfg: AivoraConfig = toml::from_str(&text)
                     .with_context(|| format!("parse config {}", p.display()))?;
-                if cfg.max_rounds == 0 {
+                if cfg.run_budget_ms == Some(0) {
                     anyhow::bail!(
-                        "parse config {}: max_rounds must be at least 1 (got 0); \
-                         omit it for the default of {}",
-                        p.display(),
-                        default_rounds()
+                        "parse config {}: run_budget_ms = 0 is not a budget; omit run_budget_ms \
+                         entirely for a turn with no time budget, or set it to 1 or more",
+                        p.display()
+                    );
+                }
+                if let Some(mode) = cfg.tool_execution.as_deref() {
+                    if !matches!(mode, "parallel" | "sequential") {
+                        anyhow::bail!(
+                            "parse config {}: tool_execution = {mode:?} is not a mode; \
+                             use \"parallel\" (the default) or \"sequential\"",
+                            p.display()
+                        );
+                    }
+                }
+                if cfg.max_rounds == Some(0) {
+                    anyhow::bail!(
+                        "parse config {}: max_rounds = 0 is not a cap; omit max_rounds \
+                         entirely for a turn with no round cap, or set it to 1 or more \
+                         to stop after that many tool rounds",
+                        p.display()
                     );
                 }
                 for (id, profile) in cfg.providers.iter_mut() {
