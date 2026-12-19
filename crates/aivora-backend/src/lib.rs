@@ -210,15 +210,26 @@ pub trait AgentBackend: Send + Sync {
     /// Whether the session has a turn running.
     fn is_busy(&self, session: &str) -> bool;
 
-    /// Queue a message for the core to inject at the next tool round.
+    /// Fold a message into the turn that is running.
     ///
-    /// Steering is not implemented yet: the agent has no mid-turn
-    /// injection point. Backends answer
-    /// [`BackendError::Unsupported`] rather than silently dropping the
-    /// message, so a client sees the difference.
+    /// The in-process backend implements this (`InProcessBackend::steer`): it
+    /// queues the text on the agent's steering queue and the turn drains it at
+    /// its next round. The default here stays `Unsupported` so a backend that
+    /// has not wired a queue says so instead of dropping the message.
     fn steer(&self, session: &str, content: String) -> Result<(), BackendError> {
         let _ = (session, content);
         Err(BackendError::Unsupported("steering"))
+    }
+
+    /// Queue a message that becomes its own turn once the running one ends.
+    ///
+    /// Steering folds into the turn in flight; a follow-up is the next turn,
+    /// with its own `turn_started`. Like [`AgentBackend::steer`], the default
+    /// is `Unsupported`; `InProcessBackend` implements it and answers `Idle`
+    /// when no turn is running.
+    fn follow_up(&self, session: &str, content: String) -> Result<(), BackendError> {
+        let _ = (session, content);
+        Err(BackendError::Unsupported("follow_up"))
     }
 
     /// Stop all work and release the backend's resources.
