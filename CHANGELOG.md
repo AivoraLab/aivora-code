@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+A long session stops dying: the conversation is compacted when it approaches
+the window or when the endpoint refuses it, and a message typed mid-turn now
+has a queue for "after this turn" as well as "into this turn".
+
+### Added
+
+- Compaction: a conversation near the model's window is replaced by a summary
+  the model writes, keeping the system prompt, the last ~20000 tokens and the
+  running turn. A refusal that reads as too long compacts and retries once; a
+  turn may compact at most 8 times before failing with the real reason.
+- `/compact` in the REPL and the TUI, on the same path, reporting how many
+  messages went or why there was nothing to cut. The summary is stored with
+  the transcript, so a resume continues from it.
+- `ClientCommand::FollowUp` and `AgentBackend::follow_up`: a message that
+  becomes its own turn once the running one has ended, with its own
+  `turn_started`. A cancelled, failed or budget-ended turn drops the queue and
+  says so.
+- Every tool declares an `ExecutionMode`: one `Sequential` call anywhere in a
+  batch settles it, and an unknown tool counts as effectful.
+
+### Changed
+
+- The banner, the TUI `/help` and the REPL `/help` read one command list
+  (`aivora-tui::commands`), which now includes `/compact` and `/quit`; the
+  banner wraps to the width it is given instead of clipping its tail. A test
+  keeps every advertised command matched to a handler in both surfaces.
+- `context_limit` is what compaction measures against, and a value under 4096
+  is rejected when the config is loaded.
+
+### Fixed
+
+- Steering documentation claimed the feature was unimplemented in three places
+  (`aivora-backend`, `aivora-protocol`, the `aivora-agent` module docs) while
+  the runtime had been folding messages into running turns for a release.
+- A provider failure or cancel mid-turn can no longer leave an assistant
+  message whose tool calls have no results: the history is repaired before the
+  turn reports the error.
+
+### Build
+
+- CI runs `fmt`, `clippy`, `check` and `test` with `--workspace`, so a crate
+  member's tests run on both operating systems instead of only the root
+  package's.
+
 ## [0.2.4] - 2026-12-19
 
 A reading pass: a turn folds to what it did, code is boxed instead of washed,
