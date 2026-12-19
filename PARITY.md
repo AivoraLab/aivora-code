@@ -5,13 +5,14 @@ for a modern terminal coding agent Aivora Code reproduces, behavior by
 behavior. It describes behaviors generically and judges them against
 the code as written in this repository. "Done" means the behavior is
 implemented in the shipped surface (CLI/binary), not only as a library
-API; library-only pieces are marked partial and say so. Because the
-codebase has not been compiled yet (see the status section of
-`BUILD-PLAN.md`), every row is "as written, not yet demonstrated";
-rows flip to demonstrated only when a milestone's pass criteria are
-actually run.
+API; library-only pieces are marked partial and say so. The workspace
+compiles and CI — format check, clippy with warnings denied, check and
+tests on Windows and Linux — is green, so a `done` row is backed by
+code that builds and passes its tests. Rows still flip to demonstrated
+only when a milestone's pass criteria are actually run; see the status
+section of `BUILD-PLAN.md`.
 
-**Counts: 174 behaviors — 82 done, 28 partial, 64 missing.**
+**Counts: 174 behaviors — 84 done, 29 partial, 61 missing.**
 
 Status key: `done` = implemented in the user-facing surface,
 `partial` = partly implemented or library-only, `missing` = not
@@ -23,7 +24,7 @@ items it is the milestone that delivered them.
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| Interactive REPL as the default surface | done | M0 | Line-based; streamed replies, gate prompts inline. |
+| Interactive surface: full-screen TUI, line REPL as fallback | done | M0 | TUI when stdout is a terminal, REPL when it is redirected; streamed replies, gate prompts inline. |
 | `--print <prompt>` one-shot turn, then exit | done | M0 | Empty prompt is a usage error. |
 | `--output-format text\|json\|stream-json` | done | M0 | Requires `--print`. |
 | `--cwd <dir>` working-directory selection | done | M0 | Validated; stored session cwd agrees run to run. |
@@ -44,7 +45,7 @@ items it is the milestone that delivered them.
 | Session export/import/rename/delete subcommands | partial | M1 | Runtime library implements export/import/rename; no CLI surface, no delete anywhere. |
 | Prompt from stdin / piped input | missing | M1 | `--print` takes an argument only. |
 | `@file` mentions expanding into the prompt | missing | M2 | |
-| `--max-turns` / `--max-tokens` / temperature flags | missing | M1 | `max_rounds` exists in config; provider options exist but are unwired. |
+| `--max-turns` / `--max-tokens` / temperature flags | missing | M1 | An optional `max_rounds` cap exists in config; provider options exist but are unwired. |
 | Allowed/disallowed tool list flags | missing | M2 | Rules can approximate this in config. |
 | Extra workspace directories (`--add-dir` style) | missing | M3 | Single cwd; accept-edits root is the git root. |
 | Verbose/quiet levels beyond `--debug` | partial | M1 | One diagnostics flag; no verbosity scale. |
@@ -60,7 +61,7 @@ items it is the milestone that delivered them.
 | Exit codes 0 completed / 1 failed-or-incomplete / 2 usage / 130 cancelled | done | M0 | Mirrored in the result object's `exit_code`. |
 | Empty final response with no tool calls is a failure | done | M0 | Exit 1 with an explicit error. |
 | Incomplete stops (token cap, refusal, round cap) exit non-zero | done | M0 | Stop reason names which. |
-| Ctrl+C cancels the turn, exit 130 | partial | M0 | Cancels at provider await points; exits the REPL instead of returning to the prompt, and cannot cancel while a tool runs or an approval is pending. |
+| Ctrl+C cancels the turn, exit 130 | done | M0 | Cancels the stream, a running tool and a pending approval; a second Ctrl+C exits, and print mode exits 130. |
 | Ask-tier calls denied in print mode without opt-in | done | M0 | Deny reason names the flag/mode that would allow it. |
 | Cost, duration, and turn count in the result object | missing | M1 | Usage tokens only. |
 | Bidirectional stream-json input format | missing | M4 | Arrives with the daemon/wire work. |
@@ -132,14 +133,14 @@ items it is the milestone that delivered them.
 | TOML config with project-over-user locations | done | M0 | `<cwd>/aivora.toml`, `<cwd>/.aivora/config.toml`, agent-dir config; first found wins. Deliberate divergence. |
 | Provider profiles with per-profile model and key env var | done | M0 | Empty key env var means a keyless local endpoint. |
 | API key indirection (key never in config) | done | M0 | Config names the env var; flags/env supply the key. |
-| `max_rounds` tool-round cap in config | done | M0 | Default 3. Deliberate divergence; see below. |
+| `max_rounds` optional tool-round cap in config | done | M0 | Omitted = no cap, as loop runs. A set cap keeps one final tool-less call. |
 | Context files: `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md` | done | M0 | Agent dir first, then ancestors root-to-cwd; path/content dedupe. |
 | `SYSTEM.md` replace and `APPEND_SYSTEM.md` append channels | done | M0 | Project and agent-dir variants. |
 | Skills discovery (`SKILL.md` frontmatter index in prompt) | done | M0 | Global and project roots; closer root wins name clashes; `disable-model-invocation` honored. |
 | Skill body loading | partial | M2 | Model reads the file with the read tool; no native invocation or arguments. |
 | User-invoked skills as slash commands | missing | M2 | Disabled-for-model skills have no invocation surface yet. |
 | JSON hooks on tool call and tool result | partial | M1 | Command or fixed-decision actions, tool glob match, timeout, exit-2 block; but tool-call hooks only fire for ask-tier calls. |
-| Hook context injection | partial | M1 | `appendContext` queues into the next user turn, not mid-turn. |
+| Hook context injection | partial | M1 | `appendContext` queues into the next user turn, not mid-turn; steering carries what the user types, not what a hook appends. |
 | Hook lifecycle events (session start/end, prompt submit, stop, compaction) | missing | M2 | Only tool call/result exist. |
 | Hook matchers beyond tool name (arguments, paths) | missing | M2 | |
 | Config scope merging and environment block | partial | M2 | Single winning file; no env injection from config. |
@@ -168,8 +169,8 @@ items it is the milestone that delivered them.
 | Diff rendering for edits | partial | M3 | Text report of replaced lines; no rendered diff view. |
 | Image/PDF/binary file reading | missing | M3 | |
 | Notebook editing | missing | M5+ | |
-| Parallel tool execution | missing | M3 | Calls in one message run sequentially, in order. |
-| Steering/follow-up queue while a turn runs | missing | M3 | |
+| Parallel tool execution | done | M3 | Read-only calls in one message run together after a sequential preflight; a batch holding any effectful call stays sequential, and results are always reported in call order. |
+| Steering/follow-up queue while a turn runs | partial | M3 | Steering is wired end to end: a message typed mid-turn is folded into the running turn at its next round, `QueueMode::OneAtATime` (default) or `All`, through `AgentBackend::steer`; a turn with nothing to fold is refused with `Idle` rather than queued silently. Follow-up after the turn (loop's separate queue) is not implemented. |
 
 ## Streaming, reasoning, provider
 
@@ -183,8 +184,8 @@ items it is the milestone that delivered them.
 | Automatic continuation on output truncation | done | M0 | Up to 3 continuations, joined into one assistant message. |
 | Header timeout | done | M0 | 120s default bound on waiting for response headers. |
 | Stream idle timeout | missing | M1 | A started stream is bounded only by cancellation. |
-| Retries with backoff on rate-limit/server errors | missing | M1 | Errors surface immediately. |
-| Model switching in session | done | M0 | `/model [id]` in the REPL; persisted on the session. |
+| Retries with backoff on rate-limit/server errors | done | M1 | Transport errors and 429/500/502/503/504 are re-sent with exponential backoff and jitter, honoring `Retry-After`; 400/401/403/404/422 and header timeouts are never retried. |
+| Model switching in session | done | M0 | `/model [id]` in the TUI and the REPL; persisted on the session. |
 | Model listing/picker | missing | M2 | Model ids are typed, not enumerated. |
 | Multimodal input (images) | missing | M3 | Text-only messages. |
 | Native per-vendor provider APIs | missing | M5+ | Deliberate divergence: one OpenAI-compatible path. |
@@ -203,13 +204,13 @@ items it is the milestone that delivered them.
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| Full-screen TUI | missing | M3 | The REPL is the only interactive surface. |
-| Slash commands: help, model, sessions, skills, quit | done | M0 | In the REPL. |
+| Full-screen TUI | done | M3 | Delivered in 0.2.0: live transcript, tool lines, usage footer, splash, approval popup. Default surface when stdout is a terminal. |
+| Slash commands: help, model, sessions, skills, quit | done | M0 | In both the TUI and the REPL. |
 | Slash commands: clear/new, resume, export, config, permissions, cost | missing | M1 | |
 | Multiline input, input history, completion | missing | M3 | Line-based stdin. |
-| Keybindings (mode cycling, editor, interrupt) | partial | M3 | Ctrl+C cancels; nothing else is bound. |
+| Keybindings (mode cycling, editor, interrupt) | partial | M3 | Ctrl+C cancels, F2 toggles mouse capture, Ctrl+E toggles tool groups, PgUp/PgDn/Ctrl+U/Ctrl+D/Shift+Arrows/Home/End scroll. No mode cycling and no external editor. |
 | Themes and color schemes | missing | M3 | |
-| Markdown rendering, diff view, tool-call cards, spinner | missing | M3 | Plain text output. |
+| Markdown rendering, diff view, tool-call cards, spinner | partial | M3 | Headings, bold, inline code, fenced blocks and lists render (0.2.2), and a tool call shows the argument that matters with its result indented under it. No diff view, no bordered cards, no spinner. |
 | External editor integration | missing | M4 | |
 | Clipboard and image paste | missing | M4 | |
 
@@ -253,7 +254,7 @@ items it is the milestone that delivered them.
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| Subagent delegation | missing | M5 | Single agent until then. |
+| Subagent delegation | missing | M5 | Single agent until then. The `max_turns` cap only makes sense with subagents, so it stays an M5 item. |
 | Parallel agents in isolated worktrees | missing | M5+ | |
 | Agent teams / coordinator hierarchies | missing | M5+ | |
 | Background tasks with completion notifications | missing | M4 | |
@@ -301,8 +302,11 @@ rows above that they affect are marked accordingly.
   `.aivora/events.sqlite` inside the project and nowhere else: no
   remote collection, no account, and the directory guards itself
   against being committed.
-- **`max_rounds` cap.** A turn runs at most `max_rounds` tool rounds
-  (default 3, configurable), then makes one final tool-less call so
-  the model summarizes instead of being cut off mid-task. The cap is a
-  deliberate bound on runaway loops with weak models, not a missing
-  unlimited mode.
+- **`max_rounds` cap.** A user turn has no round cap by default: it
+  runs as long as the model keeps calling tools, which is the shape
+  soketlabs/loop uses (its turn loop is `while has_more_tool_calls ||
+  !pending_messages.is_empty()`, with no per-turn counter). Setting
+  `max_rounds` in config opts into a bound: that many tool rounds,
+  then one final tool-less call so the model summarizes instead of
+  being cut off mid-task. A written `0` is rejected at load — omit the
+  key for no cap.
