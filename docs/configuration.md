@@ -84,11 +84,66 @@ rejects `stream_options` with a `400` is asked again without it.
 ## Turn limits
 
 ```toml
-max_rounds = 3
+max_rounds = 8   # optional; omit this key for a turn with no cap
 ```
 
-`max_rounds` caps how many tool rounds one user turn may take before
-the agent stops and reports back. The default is 3.
+A user turn keeps going as long as the model calls tools, then ends
+when the model answers with no tool call — no round cap by default.
+This is the shape of soketlabs/loop's turn loop, which counts rounds
+only to number spans, never to stop.
+
+Set `max_rounds` to opt into a bound: that many tool rounds run and
+then one final call is made with no tools offered, so the model can
+summarize instead of being cut off mid-task. A turn stopped that way
+reports `max_rounds` (wire name `max_turn_requests`) and the surfaces
+say so.
+
+`max_rounds = 0` is rejected when the config is loaded: `0` is not a
+cap, and omitting the key is how "no cap" is spelled.
+
+## Tool execution
+
+```toml
+tool_execution = "parallel"   # or "sequential"; parallel is the default
+```
+
+The calls in one assistant message are always *prepared* one at a time
+and in the model's order: validation, the gate, a hook block, the
+approval prompt, the audit record and the session grant all happen in
+that order. Two approvals are never in flight at once — a surface shows
+one box, and the gate's grants are recorded one call at a time.
+
+Only execution can overlap, and only for calls with no side effects:
+
+- `"parallel"` (default): when every call in the batch is a read, a
+  search or a listing, the allowed ones run together and their results
+  are reported afterwards, in the order the model asked. A batch
+  holding any write, edit, shell command or unknown tool runs
+  sequentially instead, because a later call may read what an earlier
+  one wrote.
+- `"sequential"`: every call is prepared, run and reported before the
+  next one is even asked about.
+
+Every call is answered in both modes, cancel included: a cancelled
+batch still reports a result for each remaining call, so the history
+keeps its `tool_call`/`tool_result` pairing and the next request is
+valid.
+
+## Run budget
+
+```toml
+run_budget_ms = 240000   # optional; omit this key for no time budget
+```
+
+Wall-clock budget for one user turn, model calls, tool calls and a
+pending approval all included. Omitted means no budget, which is the
+default and the only setting portable to every workload.
+
+When the budget expires the turn is cancelled (in-flight tools see the
+token), every tool call left without an answer is answered with
+`run_budget timeout after {ms}ms`, and the turn ends as a failed turn
+with that message. `run_budget_ms = 0` is rejected like
+`max_rounds = 0`: omit the key instead.
 
 ## Permissions
 
