@@ -48,6 +48,8 @@ mod layout;
     reason = "hit, WHEEL_STEP, Selection::text and copy are called from the event wiring"
 )]
 mod mouse;
+pub mod palette;
+mod palette_view;
 mod selection;
 mod transcript;
 
@@ -57,6 +59,9 @@ use selection::Selection;
 use transcript::{Entry, ToolResult};
 
 const SPLASH_MS: u128 = 8000;
+/// The most rows the palette lists before it scrolls: enough to see the
+/// commands this build answers, short enough to leave the page readable.
+const PALETTE_ROWS: usize = 8;
 const WAVE_START_MS: u128 = 2400;
 const WAVE_END_MS: u128 = 4600;
 
@@ -789,6 +794,10 @@ struct App {
     /// Where the mouse went down, so a release on the same header is a click
     /// and a drag is not.
     pressed: Option<(u16, u16)>,
+    /// Every slash command and skill the run can offer, fixed at start-up.
+    commands: Vec<palette::Item>,
+    /// The popup, while the composer holds a command being typed.
+    palette: Option<palette::Palette>,
 }
 
 /// Which stream a run of deltas belongs to.
@@ -912,6 +921,13 @@ impl App {
     /// turns that into a copy or, if the hand never moved, a click on a block
     /// header.
     fn press(&mut self, x: u16, y: u16) {
+        // The popup is painted over the page, so a press there must not start a
+        // selection or reach the block underneath it.
+        if self.palette.is_some() {
+            self.pressed = None;
+            self.selection = None;
+            return;
+        }
         self.pressed = Some((x, y));
         let in_chat = matches!(self.regions.hit(x, y), Some(Target::Chat));
         self.selection = in_chat.then(|| Selection::new(x, y));
@@ -1033,6 +1049,75 @@ impl App {
         }
     }
 
+    /// Re-derive the popup from the composer's text.
+    ///
+    /// A line that opens with `/` is a command being typed, so the popup opens
+    /// and filters; anything else closes it. Called after every edit, so the
+    /// marker and the popup cannot disagree with the text.
+    fn refresh_palette(&mut self) {
+        if palette::Palette::query_of(&self.input).is_none() {
+            self.palette = None;
+            return;
+        }
+        if self.palette.is_none() {
+            let mut open = palette::Palette::new(self.commands.clone());
+            open.set_height(PALETTE_ROWS);
+            self.palette = Some(open);
+        }
+        let stay = self
+            .palette
+            .as_mut()
+            .is_some_and(|open| open.sync(&self.input));
+        if !stay {
+            self.palette = None;
+        }
+    }
+
+    /// Move the highlight, clamped at both ends of the filtered list.
+    fn palette_step(&mut self, forward: bool) {
+        if let Some(open) = self.palette.as_mut() {
+            open.set_height(PALETTE_ROWS);
+            if forward {
+                open.select_next();
+            } else {
+                open.select_previous();
+            }
+        }
+    }
+
+    /// `Tab`: type the highlighted entry into the composer and close the popup.
+    fn palette_complete(&mut self) {
+        if let Some(done) = self.palette.as_ref().and_then(palette::Palette::completion) {
+            self.input = done;
+            self.palette = None;
+        }
+    }
+
+    /// `Enter` with the popup open: type the entry, then answer whether it can
+    /// run as it stands.
+    ///
+    /// A built-in runs when it takes no arguments — Enter on `/help` should
+    /// answer — or when the reader has already typed it in full, which is how
+    /// `/model` asks for the current model without a second keypress. A
+    /// half-typed command, and every skill, is a name to build on: it lands in
+    /// the composer for the reader to finish.
+    fn palette_enter(&mut self) -> bool {
+        let Some(item) = self.palette.as_ref().and_then(|open| open.selected_item()) else {
+            // Nothing matched, so there is no popup on screen and no entry to
+            // type: Enter is the composer's again, and the line goes out as
+            // written. Swallowing it left the reader pressing a key at a popup
+            // they could not see.
+            self.palette = None;
+            return true;
+        };
+        let typed = palette::Palette::query_of(&self.input).unwrap_or("");
+        let exact = typed.trim_end() == item.name;
+        let runnable = item.source == palette::Source::Builtin && (item.args.is_empty() || exact);
+        self.palette_complete();
+        self.input = self.input.trim_end().to_string();
+        runnable
+    }
+
     /// Append streamed text to the entry of that kind when it is still open,
     /// opening one only at the start of a run. A delta is a fragment of a
     /// message, not a new message.
@@ -1097,6 +1182,7 @@ pub fn run(
     input_tx: Sender<String>,
     event_rx: Receiver<UiEvent>,
     cancel_tx: Sender<()>,
+    commands: Vec<palette::Item>,
 ) -> io::Result<()> {
     let mut terminal = ratatui::init();
     // The app takes the mouse, so a click can open a block and the wheel can
@@ -1119,7 +1205,14 @@ pub fn run(
         // What the console input mode actually is, once, for the log.
         trace_mode();
     }
-    let result = run_inner(&mut terminal, header, input_tx, event_rx, cancel_tx);
+    let result = run_inner(
+        &mut terminal,
+        header,
+        input_tx,
+        event_rx,
+        cancel_tx,
+        commands,
+    );
     let _ = ratatui::crossterm::execute!(io::stdout(), DisableMouseCapture);
     console::restore_vt_input(vt_input);
     if cfg!(windows) {
@@ -1189,6 +1282,7 @@ fn run_inner(
     input_tx: Sender<String>,
     event_rx: Receiver<UiEvent>,
     cancel_tx: Sender<()>,
+    commands: Vec<palette::Item>,
 ) -> io::Result<()> {
     let start = Instant::now();
     let mut intro_done = false;
@@ -1222,6 +1316,8 @@ fn run_inner(
         chat_area: Rect::default(),
         chat_rows: Vec::new(),
         pressed: None,
+        commands,
+        palette: None,
     };
 
     loop {
@@ -1383,6 +1479,38 @@ fn run_inner(
                     }
                     continue;
                 }
+                // The palette owns the keys that steer it, before the page
+                // sees them: Up/Down (and Ctrl+P/Ctrl+N) move the highlight,
+                // Tab types the entry, Esc closes the popup without touching
+                // the input or the running turn.
+                if app.palette.is_some() {
+                    let up = key.code == KeyCode::Up || (ctrl && key.code == KeyCode::Char('p'));
+                    let down =
+                        key.code == KeyCode::Down || (ctrl && key.code == KeyCode::Char('n'));
+                    if up {
+                        app.palette_step(false);
+                        continue;
+                    }
+                    if down {
+                        app.palette_step(true);
+                        continue;
+                    }
+                    match key.code {
+                        KeyCode::Tab => {
+                            app.palette_complete();
+                            continue;
+                        }
+                        KeyCode::Esc => {
+                            app.palette = None;
+                            continue;
+                        }
+                        // A command that takes no arguments runs as it
+                        // stands; anything else is typed for the reader to
+                        // finish, so the keypress ends here.
+                        KeyCode::Enter if !app.palette_enter() => continue,
+                        _ => {}
+                    }
+                }
                 match key.code {
                     KeyCode::Enter => {
                         let text = app.input.trim().to_string();
@@ -1397,8 +1525,12 @@ fn run_inner(
                     }
                     KeyCode::Backspace => {
                         app.input.pop();
+                        app.refresh_palette();
                     }
-                    KeyCode::Char(c) => app.input.push(c),
+                    KeyCode::Char(c) => {
+                        app.input.push(c);
+                        app.refresh_palette();
+                    }
                     KeyCode::Esc => return Ok(()),
                     _ => {}
                 }
@@ -1481,7 +1613,11 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) {
     } else {
         " "
     };
-    let mut lines = composer_lines(&app.input, area.width);
+    let mut lines = composer_lines(
+        composer_body(&app.input),
+        area.width,
+        app.input.starts_with('/'),
+    );
     let style = Style::default().fg(USER_TEXT.color());
     if let Some(last) = lines.last_mut() {
         last.spans.push(Span::styled(caret, style));
@@ -1497,19 +1633,35 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) {
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(block), area);
 }
 
+/// The composer's text as it is drawn.
+///
+/// In command mode the leading `/` is the prompt marker, so it is not printed
+/// twice: `/ help`, never `/ /help`. The wrapping, the box height and the caret
+/// all work from this text, so the box stays as tall as what it holds.
+fn composer_body(input: &str) -> &str {
+    input.strip_prefix('/').unwrap_or(input)
+}
+
 /// The input as drawn: the marker on the first line, four columns of hanging
 /// indent after it, and the same wrapping [`layout::input_rows`] counted, so
 /// the box is exactly as tall as the text it holds.
-fn composer_lines(input: &str, width: u16) -> Vec<Line<'static>> {
+fn composer_lines(text: &str, width: u16, command: bool) -> Vec<Line<'static>> {
     let body = width
         .saturating_sub(layout::COMPOSER_BORDER + layout::COMPOSER_MARKER)
         .max(1) as usize;
     let marker = Style::default().fg(PROMPT.color());
     let mut out = Vec::new();
-    for (index, raw) in input.split('\n').enumerate() {
+    for (index, raw) in text.split('\n').enumerate() {
         for (piece_index, piece) in transcript::wrap(raw, body).into_iter().enumerate() {
+            // The marker says which mode the composer is in: a prompt, or the
+            // slash that opened one. The caller has already dropped the input's
+            // own slash, so exactly one reaches the line.
             let head = if index == 0 && piece_index == 0 {
-                "  ❯ "
+                if command {
+                    "  / "
+                } else {
+                    "  ❯ "
+                }
             } else {
                 "    "
             };
@@ -1589,7 +1741,7 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     let input_rows = if approval.is_some() {
         layout::APPROVAL_ROWS
     } else {
-        layout::composer_height(&app.input, area.width, area.height)
+        layout::composer_height(composer_body(&app.input), area.width, area.height)
     };
     let tiers = layout::tiers(area, loading_rows, input_rows);
 
@@ -1680,6 +1832,21 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             tiers.chat,
             &mut bar,
         );
+    }
+
+    // The palette sits over the bottom of the page, so opening it never
+    // reflows the transcript the reader is looking at.
+    if let Some(open) = &app.palette {
+        let view = open.view();
+        let rows = (view.rows.len() as u16).saturating_add(2);
+        if !view.rows.is_empty() && rows >= 3 && tiers.chat.height >= rows {
+            let area = Rect {
+                y: tiers.chat.y + tiers.chat.height - rows,
+                height: rows,
+                ..tiers.chat
+            };
+            frame.render_widget(Paragraph::new(palette_view::block(&view, area)), area);
+        }
     }
 
     // The loading tier: nothing at all while idle, so the line stays quiet.
@@ -1807,6 +1974,8 @@ mod stream_blocks {
             chat_area: Rect::default(),
             chat_rows: Vec::new(),
             pressed: None,
+            commands: Vec::new(),
+            palette: None,
         }
     }
 
@@ -3560,5 +3729,53 @@ hai",
         assert_eq!(fg, CYAN.color(), "inline code keeps its colour in a cell");
 
         insta::assert_snapshot!("gfm_table", page);
+    }
+
+    /// The prompt marker carries the slash in command mode, so the drawn line
+    /// holds one slash and then the query — never the input's own slash again.
+    #[test]
+    fn the_command_prompt_does_not_repeat_its_slash() {
+        let mut a = app();
+        a.commands = vec![palette::Item::command(&commands::COMMANDS[0])];
+        a.input = "/sk".into();
+        a.refresh_palette();
+
+        let rows = drawn(&mut a, 60, 12);
+        // The composer's first text row, below its top border: the banner also
+        // mentions "/skills", so the row cannot be found by its text.
+        let top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer is on screen");
+        let line = &rows[top + 1];
+        assert!(line.contains("/ sk"), "one slash, then the query: {line:?}");
+        assert!(
+            !line.contains("/ /"),
+            "the input's slash is not drawn a second time: {line:?}"
+        );
+
+        // Back to a prompt: the marker returns with the text gone.
+        a.input.clear();
+        a.refresh_palette();
+        let page = drawn(&mut a, 60, 12).join("\n");
+        assert!(
+            page.contains('\u{276f}'),
+            "the prompt marker comes back: {page}"
+        );
+    }
+
+    /// A query nothing matches draws no popup, so Enter has to reach the
+    /// composer instead of being swallowed by a state nobody can see.
+    #[test]
+    fn enter_submits_a_command_that_matched_nothing() {
+        let mut a = app();
+        a.commands = vec![palette::Item::command(&commands::COMMANDS[0])];
+        a.input = "/zzz".into();
+        a.refresh_palette();
+        assert!(a.palette.is_some(), "the state keeps filtering");
+
+        assert!(a.palette_enter(), "Enter falls through to the composer");
+        assert!(a.palette.is_none(), "and the popup is closed");
+        assert_eq!(a.input, "/zzz", "the line goes out as it was typed");
     }
 }

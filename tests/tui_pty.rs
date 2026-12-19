@@ -188,6 +188,28 @@ fn tui_handles_slash_command_and_resize() {
     );
 }
 
+/// A slash opens the palette on a real terminal: the popup lists what this
+/// build can run, and `Esc` takes it away without touching the composer.
+#[test]
+fn tui_opens_the_palette_on_a_slash() {
+    let mut app = App::start();
+    app.skip_splash();
+
+    app.terminal.send_str("/").expect("type a slash");
+    // "this list" is the summary of `/help` in the popup: the banner names the
+    // commands too, but not what they do.
+    let screen = app.wait_for("this list", DEADLINE);
+    assert!(
+        screen.contains("/help"),
+        "the popup lists the commands: {screen}"
+    );
+
+    app.terminal.send(Key::Esc).expect("put it away");
+    app.terminal
+        .wait_until_for(|screen| !screen.contains("this list"), DEADLINE)
+        .expect("the popup closes without leaving the page");
+}
+
 /// Leaving is clean: the process ends on its own, and the terminal is closed
 /// after the child is reaped so `ClosePseudoConsole` cannot block on a full
 /// pipe.

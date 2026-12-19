@@ -51,6 +51,22 @@ has a queue for "after this turn" as well as "into this turn".
   member's tests run on both operating systems instead of only the root
   package's.
 
+## [Unreleased]
+
+### Added
+
+- A slash in an empty composer opens an autocomplete palette above the input,
+  and the prompt marker becomes `/` while it is there. It lists every command
+  from `aivora_tui::commands` — the list `/help` and the handlers are tested
+  against — then every skill discovery found, each skill labelled `project` or
+  `user` with its own description. Typing filters by name and summary, prefix
+  matches first; `Up`/`Down` (and `Ctrl+P`/`Ctrl+N`) move the highlight, `Tab`
+  types the entry, `Enter` runs a no-argument or fully typed command and types
+  anything else, `Esc` closes the popup without touching the input or a running
+  turn, and `Backspace` past the slash returns the composer to a prompt. The
+  window scrolls with a thumb on its edge, and the popup is drawn over the
+  bottom of the page so opening it never reflows the transcript.
+
 ## [0.2.4] - 2026-12-19
 
 A reading pass: a turn folds to what it did, code is boxed instead of washed,
