@@ -1625,18 +1625,33 @@ fn palette_items(skills: &[Skill], cwd: &Path) -> Vec<aivora_tui::palette::Item>
         .map(aivora_tui::palette::Item::command)
         .collect();
     for skill in skills {
-        let source = if skill.path.starts_with(cwd) {
-            aivora_tui::palette::Source::Project
-        } else {
-            aivora_tui::palette::Source::User
-        };
         items.push(aivora_tui::palette::Item::skill(
             &skill.name,
-            source,
+            skill_source(&skill.path, cwd),
             &skill.description,
         ));
     }
     items
+}
+
+/// Whether a skill file belongs to the reader or to the project.
+///
+/// Discovery tries the two personal roots first and the two project roots
+/// after, so the question is answered by the same list that found the file: a
+/// project that happens to live under the home directory must not have its
+/// skills relabelled as the reader's own.
+fn skill_source(path: &Path, cwd: &Path) -> aivora_tui::palette::Source {
+    let roots = aivora_config::skill_dirs(cwd);
+    let personal = roots.len().saturating_sub(2);
+    if roots
+        .iter()
+        .take(personal)
+        .any(|root| path.starts_with(root))
+    {
+        aivora_tui::palette::Source::User
+    } else {
+        aivora_tui::palette::Source::Project
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1896,17 +1911,21 @@ mod tests {
     #[test]
     fn the_palette_lists_every_command_and_labels_each_skill() {
         let cwd = std::path::Path::new("/tmp/aivora-project");
+        // The paths come from the same roots discovery walks, so the test
+        // exercises the label the real run would give them.
+        let roots = aivora_config::skill_dirs(cwd);
+        let personal = roots.len().saturating_sub(2);
         let skills = vec![
             Skill {
                 name: "rust-review".into(),
                 description: "review a diff".into(),
-                path: cwd.join(".aivora/skills/rust-review/SKILL.md"),
+                path: roots[personal].join("rust-review/SKILL.md"),
                 disable_model_invocation: false,
             },
             Skill {
                 name: "commit".into(),
                 description: "write a commit".into(),
-                path: std::path::PathBuf::from("/home/reader/.vibe/skills/commit/SKILL.md"),
+                path: roots[0].join("commit/SKILL.md"),
                 disable_model_invocation: false,
             },
         ];
