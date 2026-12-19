@@ -1710,7 +1710,7 @@ async fn run_tui(
                 // The footer carries state only, so the keys live here.
                 "help" => [
                     "/help · /model [id] · /sessions · /skills · /quit",
-                    "phím: Enter gửi · Ctrl+C dừng lượt (lần nữa để thoát) · q/Esc thoát",
+                    "phím: Enter gửi · Ctrl+C dừng lượt (lần nữa để thoát) · Esc thoát",
                     "cuộn: PgUp/PgDn · Ctrl+U/Ctrl+D · Shift+↑/↓ · Home đầu · End cuối",
                     "nhóm / từng mục: bấm dòng ▸/▾ để mở/gập · Ctrl+E mở/gập tất cả",
                     "chuột: con lăn 3 dòng · kéo để bôi đen rồi copy tự động · Shift+kéo: chọn của terminal",
