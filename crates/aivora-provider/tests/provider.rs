@@ -179,6 +179,7 @@ fn request_shape_stream_options_tools_and_auth() {
     let options = ChatOptions {
         max_tokens: Some(99),
         temperature: Some(0.5),
+        ..ChatOptions::default()
     };
     let mut events = Vec::new();
     block_on(async {
@@ -1001,4 +1002,49 @@ fn dropping_the_stream_closes_the_connection() {
         *closed.lock().unwrap(),
         "the socket must close when the future is dropped"
     );
+}
+
+/// A context overflow reads differently at every vendor, and each one is what
+/// triggers a compaction in the agent.
+#[test]
+fn context_overflows_are_recognised_across_vendors() {
+    let overflows = [
+        // OpenAI and Azure OpenAI
+        "This model's maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens.",
+        "Error code: 400 - {'error': {'code': 'context_length_exceeded'}}",
+        "invalid_request_error: model_context_window_exceeded",
+        // DeepSeek / vLLM
+        "This model's maximum context length is 65536 tokens",
+        "The input length exceeds the context window of this model",
+        // llama.cpp
+        "the prompt is too long for this model",
+        "input is too long (8000 tokens, max 4096)",
+        // Ollama
+        "string too long: input length exceeds the available context size",
+        // Anthropic-compatible gateways
+        "prompt is too long: 210000 tokens > 200000 maximum",
+        // vLLM / TGI style
+        "reduce the length of the messages and try again",
+    ];
+    for text in overflows {
+        assert!(is_context_overflow_text(text), "{text}");
+    }
+}
+
+/// A quota, a timeout or an auth failure says "tokens" and "long" too, and
+/// compacting the conversation would fix none of them.
+#[test]
+fn quota_timeout_and_auth_errors_are_not_context_overflows() {
+    let others = [
+        "Rate limit reached for requests: too many tokens per minute",
+        "tokens per minute limit exceeded",
+        "requests per minute exceeded; reduce the length of your requests",
+        "request timed out after 60s waiting for maximum context length",
+        "Unauthorized: invalid api key",
+        "error code: 400 - invalid temperature: only 1 is allowed for this model",
+    ];
+    for text in others {
+        assert!(!is_context_overflow_text(text), "{text}");
+    }
+    assert!(!is_context_overflow_text(""));
 }
