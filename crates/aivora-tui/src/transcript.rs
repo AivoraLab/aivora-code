@@ -14,7 +14,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::{
-    ASSIST_TEXT, CODE_BAR, CODE_BG, CODE_TEXT, ERR, GROUP, GROUP_BAR, NOTE, OK, PROMPT, RULE,
+    ASSIST_TEXT, CODE_BAR, CODE_BG, CODE_TEXT, CYAN, ERR, GROUP, GROUP_BAR, NOTE, OK, PROMPT, RULE,
     THOUGHT_TEXT, TOOL_DETAIL, TOOL_NAME, USER_TEXT,
 };
 
@@ -125,6 +125,7 @@ pub fn transcript_lines(
     folded: &std::collections::BTreeSet<usize>,
     folded_items: &std::collections::BTreeSet<usize>,
     live: Option<Live>,
+    durations: &std::collections::BTreeMap<usize, std::time::Duration>,
 ) -> Rendered {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut headers: Vec<Block> = Vec::new();
@@ -165,7 +166,7 @@ pub fn transcript_lines(
                 let open = !folded_items.contains(&index);
                 push_item(
                     &mut out,
-                    0,
+                    Frame::Bare,
                     width,
                     entry,
                     if running {
@@ -198,6 +199,7 @@ pub fn transcript_lines(
                     open,
                     folded_items,
                     live,
+                    durations,
                     &mut headers,
                 );
             }
@@ -268,13 +270,6 @@ fn is_blank(line: &Line<'static>) -> bool {
     line.spans.iter().all(|span| span.content.trim().is_empty())
 }
 
-/// How many lines of reasoning a block shows before folding the rest.
-const THOUGHT_LINES: usize = 6;
-
-/// The column an item hangs at inside its turn: two spaces, so the group's own
-/// line is the only one at the margin.
-const ITEM_INDENT: usize = 2;
-
 /// The pulse: a filled square, then a hollow one. The block being written
 /// right now wears it instead of a fold handle, which is how a running turn
 /// says so without a second kind of marker.
@@ -322,6 +317,37 @@ impl Marker {
     }
 }
 
+/// The vertical run an item hangs from inside its turn.
+///
+/// A turn with one thing to show *is* that thing, so it has no bar. Inside an
+/// open turn every row sits behind one `│ ` at column 0 — the bar lands under
+/// the summary's arrow — and only the turn's very last row closes with `└ `.
+/// This is mistral-vibe's shape (`ui/transcript/entry/bordered.rs:26-29,63-65`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Frame {
+    Bare,
+    Bar { last_child: bool },
+}
+
+impl Frame {
+    /// The outer cells of a body row, closing the turn when it is the last one.
+    fn lead(self, row_is_last: bool) -> &'static str {
+        match self {
+            Frame::Bare => "",
+            Frame::Bar { last_child: true } if row_is_last => "└ ",
+            Frame::Bar { .. } => "│ ",
+        }
+    }
+
+    /// How many columns the bar takes from the text.
+    fn width(self) -> usize {
+        match self {
+            Frame::Bare => 0,
+            Frame::Bar { .. } => 2,
+        }
+    }
+}
+
 /// What a turn is doing right now, so the page can say so.
 #[derive(Clone, Copy)]
 pub struct Live {
@@ -339,18 +365,20 @@ impl Live {
     }
 }
 
-/// One line for the turn — what it did, in one place — then one line per item.
+/// One line for the turn — what it did, in one place — then one line per item
+/// behind a bar.
 ///
 /// ```text
-/// ▾ Đã chạy 2 lệnh, đã suy nghĩ
-///   ▸ Suy nghĩ
-///   ▸ edit /tmp/aivora-face-test/hello.txt
-///   ▪ bash ls /nope
+/// ▾ Đã chạy 2 lệnh, đã suy nghĩ · 12s
+/// │ ▸ Suy nghĩ
+/// │ ▸ edit /tmp/aivora-face-test/hello.txt
+/// └ ▪ bash ls /nope
 /// ```
 ///
 /// A group and every item in it open and close on their own. The turn that is
 /// running wears the pulse instead of a handle, so "working" and "done" never
-/// share a glyph.
+/// share a glyph. The duration is the turn's wall clock, shown once the turn is
+/// over, the way Vibe appends it to the summary.
 #[allow(clippy::too_many_arguments)]
 fn push_group(
     out: &mut Vec<Line<'static>>,
@@ -360,6 +388,7 @@ fn push_group(
     expanded: bool,
     folded_items: &std::collections::BTreeSet<usize>,
     live: Option<Live>,
+    durations: &std::collections::BTreeMap<usize, std::time::Duration>,
     headers: &mut Vec<Block>,
 ) {
     let tools = items
@@ -380,16 +409,29 @@ fn push_group(
         return;
     };
     let first = out.len();
-    out.push(Line::from(vec![
+    let mut head = vec![
         Span::styled(own.glyph(), Style::default().fg(GROUP.color())),
         Span::styled(label, Style::default().fg(GROUP.color())),
-    ]));
+    ];
+    if let Some(elapsed) = durations.get(group_key) {
+        let span = format_elapsed(*elapsed);
+        if !span.is_empty() {
+            head.push(Span::styled(
+                format!(" · {span}"),
+                Style::default().fg(NOTE.color()),
+            ));
+        }
+    }
+    out.push(Line::from(head));
     if expanded {
-        for (index, entry) in items {
+        let last = items.len().saturating_sub(1);
+        for (position, (index, entry)) in items.iter().enumerate() {
             let open = !folded_items.contains(index);
             push_item(
                 out,
-                ITEM_INDENT,
+                Frame::Bar {
+                    last_child: position == last,
+                },
                 width,
                 entry,
                 item_marker(entry, open, live.is_some_and(|state| state.at(*index))),
@@ -410,6 +452,23 @@ fn push_group(
             group: true,
         },
     });
+}
+
+/// How long a turn took, in Vibe's three scales. Empty under a second, because
+/// a duration nobody can feel only makes the line longer.
+fn format_elapsed(elapsed: std::time::Duration) -> String {
+    let seconds = elapsed.as_secs();
+    match seconds {
+        0 => String::new(),
+        1..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!(
+            "{}h {}m {}s",
+            seconds / 3600,
+            (seconds % 3600) / 60,
+            seconds % 60
+        ),
+    }
 }
 
 /// The marker one item wears, from whether it is open and whether it is the one
@@ -442,7 +501,7 @@ fn has_body(entry: &Entry) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn push_item(
     out: &mut Vec<Line<'static>>,
-    indent: usize,
+    frame: Frame,
     width: usize,
     entry: &Entry,
     marker: Marker,
@@ -452,7 +511,7 @@ fn push_item(
 ) {
     match entry {
         Entry::Thought(text) => {
-            push_reasoning(out, indent, width, text, marker, open, headers, header)
+            push_reasoning(out, frame, width, text, marker, open, headers, header)
         }
         Entry::Tool {
             name,
@@ -460,7 +519,7 @@ fn push_item(
             result,
         } => push_call(
             out,
-            indent,
+            frame,
             width,
             name,
             detail,
@@ -474,11 +533,12 @@ fn push_item(
     }
 }
 
-/// A reasoning item: `▸ Suy nghĩ`, then its text in italic light blue under it.
+/// A reasoning item: `▸ Suy nghĩ`, then its whole text in italic light blue when
+/// it is opened. Nothing is cut: a reader who opened it asked for all of it.
 #[allow(clippy::too_many_arguments)]
 fn push_reasoning(
     out: &mut Vec<Line<'static>>,
-    indent: usize,
+    frame: Frame,
     width: usize,
     text: &str,
     marker: Marker,
@@ -487,19 +547,17 @@ fn push_reasoning(
     header: Header,
 ) {
     let first = out.len();
-    out.push(block_row(indent, marker, "Suy nghĩ", None));
+    let mut rows = Vec::new();
     if open {
-        // A long chain of thought would push the answer off screen; keep the
-        // tail, which is where the decision is.
-        let body = width.saturating_sub(indent + 2).max(8);
-        let mut rows = wrap(text, body);
-        let hidden = rows.len().saturating_sub(THOUGHT_LINES);
-        if hidden > 0 {
-            rows.drain(..hidden);
-            rows.push(format!("… (+{hidden} dòng)"));
-        }
-        push_rows(out, rows, None, thought_style(), indent);
+        let body = width.saturating_sub(frame.width() + 2).max(8);
+        rows = wrap(text, body);
+        trim_trailing_blanks(&mut rows);
     }
+    // The bar closes on the turn's last row: here, when the item brings none
+    // of its own, so a folded item still closes the run it belongs to.
+    let closes = rows.is_empty();
+    out.push(block_row(frame.lead(closes), marker, "Suy nghĩ", None));
+    push_rows(out, rows, None, thought_style(), frame);
     headers.push(Block {
         first,
         last: out.len().saturating_sub(1),
@@ -511,7 +569,7 @@ fn push_reasoning(
 #[allow(clippy::too_many_arguments)]
 fn push_call(
     out: &mut Vec<Line<'static>>,
-    indent: usize,
+    frame: Frame,
     width: usize,
     name: &str,
     detail: &str,
@@ -522,26 +580,31 @@ fn push_call(
     header: Header,
 ) {
     let first = out.len();
-    let used = indent + marker.glyph().chars().count() + name.chars().count() + 1;
+    let used = frame.width() + marker.glyph().chars().count() + name.chars().count() + 1;
     let room = width.saturating_sub(used).max(8);
-    out.push(block_row(indent, marker, name, Some(clip(detail, room))));
+    // Opening an output means reading all of it: no line cap, no hidden count.
+    let mut rows = Vec::new();
+    let mut failed = false;
     if open {
         if let Some(result) = result {
-            let (shown, hidden) = summarize(&result.text, width.saturating_sub(indent + 2).max(8));
-            if !shown.is_empty() {
-                let mut rows = shown;
-                if hidden > 0 {
-                    rows.push(format!("… (+{hidden} dòng)"));
-                }
-                let style = if result.ok {
-                    Style::default().fg(ASSIST_TEXT.color())
-                } else {
-                    Style::default().fg(ERR.color())
-                };
-                push_rows(out, rows, (!result.ok).then_some('✗'), style, indent);
-            }
+            failed = !result.ok;
+            rows = wrap(&result.text, width.saturating_sub(frame.width() + 2).max(8));
+            trim_trailing_blanks(&mut rows);
         }
     }
+    let closes = rows.is_empty();
+    out.push(block_row(
+        frame.lead(closes),
+        marker,
+        name,
+        Some(clip(detail, room)),
+    ));
+    let style = if failed {
+        Style::default().fg(ERR.color())
+    } else {
+        Style::default().fg(ASSIST_TEXT.color())
+    };
+    push_rows(out, rows, failed.then_some('✗'), style, frame);
     headers.push(Block {
         first,
         last: out.len().saturating_sub(1),
@@ -549,11 +612,16 @@ fn push_call(
     });
 }
 
-/// A block row: the indent, the glyph, the name, then the arguments in a
-/// quieter colour. One line, always: an item that has more says so by opening.
-fn block_row(indent: usize, marker: Marker, name: &str, detail: Option<String>) -> Line<'static> {
+/// A block row: the frame, the glyph, the name, then the arguments in a quieter
+/// colour. One line, always: an item that has more says so by opening.
+fn block_row(
+    outer: &'static str,
+    marker: Marker,
+    name: &str,
+    detail: Option<String>,
+) -> Line<'static> {
     let mut spans = vec![
-        Span::raw(" ".repeat(indent)),
+        Span::styled(outer, Style::default().fg(GROUP_BAR.color())),
         Span::styled(marker.glyph(), Style::default().fg(GROUP.color())),
         Span::styled(
             name.to_string(),
@@ -572,19 +640,28 @@ fn block_row(indent: usize, marker: Marker, name: &str, detail: Option<String>) 
     Line::from(spans)
 }
 
-/// Body rows under an item: `│ ` between them, `└ ` on the last, both at the
-/// item's own column so the block reads as one thing.
+/// Drop blank rows from the end of a body, so the closing `└ ` sits on the last
+/// row that has something on it instead of on an empty one.
+fn trim_trailing_blanks(rows: &mut Vec<String>) {
+    while rows.last().is_some_and(|row| row.trim().is_empty()) {
+        rows.pop();
+    }
+}
+
+/// Body rows under an item: `│ ` between them, `└ ` on the last, two cells in
+/// from the outer bar so the block reads as one thing.
 fn push_rows(
     out: &mut Vec<Line<'static>>,
     rows: Vec<String>,
     mark: Option<char>,
     style: Style,
-    indent: usize,
+    frame: Frame,
 ) {
     let last = rows.len().saturating_sub(1);
     for (index, row) in rows.into_iter().enumerate() {
-        let mut gutter = " ".repeat(indent);
-        gutter.push_str(if index == last { "└ " } else { "│ " });
+        let item_last = index == last;
+        let mut gutter = String::from(frame.lead(item_last));
+        gutter.push_str(if item_last { "└ " } else { "│ " });
         let mut spans = vec![Span::styled(gutter, Style::default().fg(GROUP_BAR.color()))];
         if mark.is_some() && index == 0 {
             spans.push(Span::styled(
@@ -672,6 +749,10 @@ fn push_wrapped(
 }
 
 /// The assistant block: minimal markdown, wrapped.
+/// Assistant text, one source line at a time: headings, fenced code, list
+/// items and paragraphs. Inline markup is parsed into styled spans *before*
+/// anything is wrapped, so a bold run that crosses a line break stays bold and
+/// never leaks its `**` — the way loop treats a styled cell.
 fn push_markdown(
     out: &mut Vec<Line<'static>>,
     marker: &'static str,
@@ -736,25 +817,30 @@ fn push_markdown(
             continue;
         }
 
-        if let Some((bullet, rest)) = list_item(line) {
-            let item = format!("{bullet} {rest}");
-            for piece in wrap(&item, body) {
-                emit(
-                    out,
-                    mark(&mut first),
-                    marker_style,
-                    indent,
-                    vec![Span::styled(
-                        piece,
-                        Style::default().fg(ASSIST_TEXT.color()),
-                    )],
-                );
+        if let Some((lead, bullet, rest)) = list_item(line) {
+            // The marker and its hanging indent are plain; the item's own text
+            // is markdown like any paragraph.
+            let hang = format!("{lead}{}", " ".repeat(bullet.chars().count() + 1));
+            let room = body.saturating_sub(hang.chars().count()).max(8);
+            let pieces = inline(&rest, Style::default().fg(ASSIST_TEXT.color()));
+            for (index, row) in wrap_pieces(&pieces, room).into_iter().enumerate() {
+                let mut line = vec![Span::styled(
+                    if index == 0 {
+                        format!("{lead}{bullet} ")
+                    } else {
+                        hang.clone()
+                    },
+                    Style::default().fg(ASSIST_TEXT.color()),
+                )];
+                line.extend(spans_of(row));
+                emit(out, mark(&mut first), marker_style, indent, line);
             }
             continue;
         }
 
-        for piece in wrap(line, body) {
-            emit(out, mark(&mut first), marker_style, indent, inline(&piece));
+        let pieces = inline(line, Style::default().fg(ASSIST_TEXT.color()));
+        for row in wrap_pieces(&pieces, body) {
+            emit(out, mark(&mut first), marker_style, indent, spans_of(row));
         }
     }
 }
@@ -769,70 +855,167 @@ fn heading(line: &str) -> Option<String> {
     Some(rest.trim().to_string())
 }
 
-/// `- item` / `1. item` → a bullet to draw and the text after it.
-fn list_item(line: &str) -> Option<(String, String)> {
-    if let Some(rest) = line.strip_prefix("- ") {
-        return Some(("•".to_string(), rest.to_string()));
+/// A list line → its leading indent, the marker to draw, and the item's text.
+///
+/// `- `, `* ` and `+ ` are bullets; `1. ` is an ordered item and keeps its
+/// number. A leading indent is preserved, so a nested list still reads nested.
+fn list_item(line: &str) -> Option<(String, String, String)> {
+    let lead: String = line
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let rest = &line[lead.len()..];
+    for bullet in ["- ", "* ", "+ "] {
+        if let Some(text) = rest.strip_prefix(bullet) {
+            return Some((lead, "•".to_string(), text.to_string()));
+        }
     }
-    let digits = line.chars().take_while(|c| c.is_ascii_digit()).count();
+    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
     if digits > 0 {
-        let rest = &line[digits..];
-        if let Some(rest) = rest.strip_prefix(". ") {
-            return Some((line[..digits + 1].to_string(), rest.to_string()));
+        if let Some(text) = rest[digits..].strip_prefix(". ") {
+            return Some((lead, rest[..digits + 1].to_string(), text.to_string()));
         }
     }
     None
 }
 
-/// Inline markdown: `**bold**` and `` `code` ``. Everything else is text.
-fn inline(text: &str) -> Vec<Span<'static>> {
-    let plain = Style::default().fg(ASSIST_TEXT.color());
-    let mut spans = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("**") {
-            if let Some(end) = after.find("**") {
-                spans.push(Span::styled(
-                    after[..end].to_string(),
-                    plain.add_modifier(Modifier::BOLD),
-                ));
-                rest = &after[end + 2..];
-                continue;
-            }
-        }
-        if let Some(after) = rest.strip_prefix('`') {
-            if let Some(end) = after.find('`') {
-                spans.push(Span::styled(
-                    after[..end].to_string(),
-                    Style::default().fg(CODE_TEXT.color()).bg(CODE_BG.color()),
-                ));
-                rest = &after[end + 1..];
-                continue;
-            }
-        }
-        // Plain run up to the next marker.
-        let next = rest
-            .char_indices()
-            .skip(1)
-            .find(|(_, c)| *c == '*' || *c == '`')
-            .map(|(i, _)| i)
-            .unwrap_or(rest.len());
-        let cut = if next == 0 {
-            rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1)
-        } else {
-            next
-        };
-        spans.push(Span::styled(rest[..cut].to_string(), plain));
-        rest = &rest[cut..];
-    }
-    if spans.is_empty() {
-        spans.push(Span::styled(String::new(), plain));
-    }
-    spans
+/// A run of text with the style the inline markup gave it.
+#[derive(Clone)]
+struct Piece {
+    text: String,
+    style: Style,
 }
 
-/// A tool call standing on its own, outside a group.
-#[allow(dead_code)]
+/// Inline markdown as styled runs: `**bold**` and `` `code` ``.
+///
+/// The two nest in both directions, and code inside bold keeps the weight —
+/// `**run `bash` now**` is bold, with `bash` bold *and* in the code colour.
+/// loop's own table renderer drops the stacked style when it meets code
+/// (`loop-cli/src/tui/markdown.rs:304-306`); keeping the weight is what a
+/// reader expects in a sentence.
+fn inline(text: &str, base: Style) -> Vec<Piece> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut buffer = String::new();
+    let mut bold = false;
+    let mut code = false;
+    let mut chars = text.chars().peekable();
+
+    let style_of = |bold: bool, code: bool| {
+        let mut style = base;
+        if bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        // Inline code is a colour, never a box: the page sits on a photograph
+        // often enough that a highlight block reads as a hole in it.
+        if code {
+            style = style.fg(CYAN.color());
+        }
+        style
+    };
+
+    while let Some(ch) = chars.next() {
+        if ch == '*' && !code && chars.peek() == Some(&'*') {
+            chars.next();
+            if !buffer.is_empty() {
+                pieces.push(Piece {
+                    text: std::mem::take(&mut buffer),
+                    style: style_of(bold, code),
+                });
+            }
+            bold = !bold;
+            continue;
+        }
+        if ch == '`' {
+            if !buffer.is_empty() {
+                pieces.push(Piece {
+                    text: std::mem::take(&mut buffer),
+                    style: style_of(bold, code),
+                });
+            }
+            code = !code;
+            continue;
+        }
+        buffer.push(ch);
+    }
+    if !buffer.is_empty() {
+        pieces.push(Piece {
+            text: buffer,
+            style: style_of(bold, code),
+        });
+    }
+    if pieces.is_empty() {
+        pieces.push(Piece {
+            text: String::new(),
+            style: base,
+        });
+    }
+    pieces
+}
+
+/// Wrap styled runs to `width` characters.
+///
+/// Each character carries its own style through the wrap, which is how a bold
+/// run that crosses a line break stays bold on both lines — loop does the same
+/// for its table cells (`crates/loop-cli/src/tui/markdown.rs:336-350`).
+fn wrap_pieces(pieces: &[Piece], width: usize) -> Vec<Vec<Piece>> {
+    let width = width.max(1);
+    let mut chars: Vec<(char, Style)> = pieces
+        .iter()
+        .flat_map(|piece| piece.text.chars().map(move |ch| (ch, piece.style)))
+        .collect();
+    let mut out: Vec<Vec<Piece>> = Vec::new();
+    while !chars.is_empty() {
+        let mut take = chars.len().min(width);
+        if take < chars.len() {
+            // Break after the last space that still fits, so words stay whole.
+            if let Some(space) = chars[..take].iter().rposition(|(ch, _)| *ch == ' ') {
+                if space > 0 {
+                    take = space + 1;
+                }
+            }
+        }
+        let row: Vec<(char, Style)> = chars.drain(..take).collect();
+        out.push(coalesce(row));
+    }
+    if out.is_empty() {
+        out.push(Vec::new());
+    }
+    out
+}
+
+/// Merge neighbouring characters that share a style into one run.
+fn coalesce(chars: Vec<(char, Style)>) -> Vec<Piece> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    for (ch, style) in chars {
+        match pieces.last_mut() {
+            Some(last) if last.style == style => last.text.push(ch),
+            _ => pieces.push(Piece {
+                text: ch.to_string(),
+                style,
+            }),
+        }
+    }
+    pieces
+}
+
+/// A wrapped row as spans, with trailing space dropped.
+fn spans_of(mut pieces: Vec<Piece>) -> Vec<Span<'static>> {
+    if let Some(last) = pieces.last_mut() {
+        let trimmed = last.text.trim_end().len();
+        last.text.truncate(trimmed);
+    }
+    let spans: Vec<Span<'static>> = pieces
+        .into_iter()
+        .filter(|piece| !piece.text.is_empty())
+        .map(|piece| Span::styled(piece.text, piece.style))
+        .collect();
+    if spans.is_empty() {
+        vec![Span::raw(String::new())]
+    } else {
+        spans
+    }
+}
+
 fn push_tool(out: &mut Vec<Line<'static>>, name: &str, detail: &str, width: usize) {
     let body = width.saturating_sub(6).max(8);
     let spans = vec![
@@ -861,12 +1044,13 @@ fn push_tool_result(out: &mut Vec<Line<'static>>, result: &ToolResult, width: us
         ("  ✗ ", ERR, Style::default().fg(ERR.color()))
     };
     let body = width.saturating_sub(6).max(8);
-    let (shown, hidden) = summarize(&result.text, body);
-    if shown.is_empty() {
+    let mut rows = wrap(&result.text, body);
+    trim_trailing_blanks(&mut rows);
+    if rows.is_empty() {
         emit(out, mark, Style::default().fg(color.color()), 4, Vec::new());
         return;
     }
-    for (i, piece) in shown.into_iter().enumerate() {
+    for (i, piece) in rows.into_iter().enumerate() {
         emit(
             out,
             if i == 0 { mark } else { "" },
@@ -875,21 +1059,10 @@ fn push_tool_result(out: &mut Vec<Line<'static>>, result: &ToolResult, width: us
             vec![Span::styled(piece, style)],
         );
     }
-    if hidden > 0 {
-        emit(
-            out,
-            "",
-            Style::default(),
-            4,
-            vec![Span::styled(
-                format!("… (+{hidden} dòng)"),
-                Style::default().fg(NOTE.color()),
-            )],
-        );
-    }
 }
 
-/// A one-line summary of tool arguments: the interesting field, not raw JSON.
+/// The argument a reader cares about, as one line: the command for `bash`, the
+/// pattern for a search, the path otherwise.
 pub fn compact_args(name: &str, raw: &str) -> String {
     let key = match name {
         "bash" => "command",
@@ -924,21 +1097,6 @@ fn json_string_field(raw: &str, key: &str) -> Option<String> {
         }
     }
     Some(out)
-}
-
-/// The first lines of tool output, and how many lines were left out.
-pub fn summarize(text: &str, width: usize) -> (Vec<String>, usize) {
-    let lines: Vec<&str> = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    let shown: Vec<String> = lines
-        .iter()
-        .take(2)
-        .map(|line| clip(line.trim_end(), width))
-        .collect();
-    let hidden = lines.len().saturating_sub(shown.len());
-    (shown, hidden)
 }
 
 /// Fit `text` into `width` characters, cutting at a word boundary when one is
