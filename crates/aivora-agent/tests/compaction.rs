@@ -1,0 +1,555 @@
+//! Compaction and follow-up behaviour, end to end against a scripted provider.
+//!
+//! These are the two pieces that decide whether a long session survives: a
+//! follow-up message becomes its own turn after the running one, and a context
+//! that outgrows the window is replaced by a summary instead of failing.
+
+use aivora_agent::{Agent, Approval, CompactionSettings};
+use aivora_protocol::Event;
+use aivora_provider::{Message, OpenAiCompatibleProvider};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+struct Stub {
+    base_url: String,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+/// One scripted answer per request, `(status, body)`. The last entry repeats.
+fn stub_scripted(answers: Vec<(u16, String)>) -> Stub {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    std::thread::spawn(move || {
+        for (i, stream) in listener.incoming().enumerate() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let request = read_request(&mut stream);
+            if let Some(body) = request.split("\r\n\r\n").nth(1) {
+                if let Ok(v) = serde_json::from_str::<Value>(body) {
+                    seen.lock().unwrap().push(v);
+                }
+            }
+            let (status, body) = &answers[i.min(answers.len() - 1)];
+            let head = format!(
+                "HTTP/1.1 {status} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                if *status == 200 { "OK" } else { "ERROR" },
+                if *status == 200 {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
+    Stub {
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        requests,
+    }
+}
+
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(header_end) = text.find("\r\n\r\n") {
+                    let length = text
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= header_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+fn sse(chunks: &[Value]) -> String {
+    let mut out = String::new();
+    for chunk in chunks {
+        out.push_str(&format!("data: {chunk}\n\n"));
+    }
+    out.push_str("data: [DONE]\n\n");
+    out
+}
+
+fn text_reply(text: &str) -> String {
+    sse(&[json!({
+        "choices": [{"delta": {"content": text}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    })])
+}
+
+/// A provider refusal that reads as "the prompt did not fit".
+fn overflow_reply() -> String {
+    json!({
+        "error": {
+            "message": "This model's maximum context length is 4096 tokens. However, your messages resulted in 9000 tokens.",
+            "type": "invalid_request_error",
+            "code": "context_length_exceeded"
+        }
+    })
+    .to_string()
+}
+
+struct Harness {
+    agent: Agent,
+    history: Vec<Message>,
+    events: Arc<Mutex<Vec<Event>>>,
+}
+
+impl Harness {
+    fn new(stub: &Stub) -> Self {
+        let provider = OpenAiCompatibleProvider::new(&stub.base_url, "sk-test", "test-model");
+        let mut agent = Agent::new(provider, None);
+        agent.streaming = false;
+        agent.session_id = Some("test-session".to_string());
+        Self {
+            agent,
+            history: vec![Message::system("you are a test agent")],
+            events: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn turn(&mut self, input: &str) -> anyhow::Result<aivora_agent::TurnReport> {
+        let events = self.events.clone();
+        let mut emit = move |e: Event| events.lock().unwrap().push(e);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(self.agent.run_turn_detailed(
+                &mut self.history,
+                input,
+                &mut emit,
+                &mut |_, _| Approval::Deny,
+            ))
+    }
+
+    fn turn_watching(
+        &mut self,
+        input: &str,
+        watch: &mut (dyn FnMut(&Event) + Send),
+    ) -> anyhow::Result<aivora_agent::TurnReport> {
+        let events = self.events.clone();
+        let mut emit = move |e: Event| {
+            watch(&e);
+            events.lock().unwrap().push(e);
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(self.agent.run_turn_detailed(
+                &mut self.history,
+                input,
+                &mut emit,
+                &mut |_, _| Approval::Deny,
+            ))
+    }
+
+    fn compact(&mut self) -> anyhow::Result<aivora_agent::CompactionReport> {
+        let events = self.events.clone();
+        let mut emit = move |e: Event| events.lock().unwrap().push(e);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(self.agent.compact_now(&mut self.history, &mut emit))
+    }
+
+    /// Fill the history with earlier turns, `chars` of user text each, so the
+    /// token estimate reaches a test-sized window.
+    fn prefill(&mut self, turns: usize, chars: usize) {
+        for index in 0..turns {
+            self.history.push(Message::user(&format!(
+                "earlier task {index}: {}",
+                "x".repeat(chars)
+            )));
+            self.history
+                .push(Message::assistant(&format!("done {index}")));
+        }
+    }
+
+    fn notices(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Notice { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn turn_numbers(&self) -> Vec<u64> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Event::TurnStarted { turn } => Some(*turn),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// A follow-up message is not folded into the turn in flight: it starts the
+/// next turn, after the first has ended, and carries its own `turn_started`.
+#[test]
+fn a_follow_up_starts_its_own_turn_after_the_first_ends() {
+    let stub = stub_scripted(vec![
+        (200, text_reply("first answer")),
+        (200, text_reply("second answer")),
+    ]);
+    let mut harness = Harness::new(&stub);
+    harness.agent.follow_up.push("and then the changelog");
+
+    let report = harness.turn("hello").expect("the turn succeeds");
+
+    assert_eq!(harness.turn_numbers(), vec![1, 2], "two turns, in order");
+    assert_eq!(report.text, "second answer", "the report is the last turn");
+    let contents: Vec<Option<String>> = harness
+        .history
+        .iter()
+        .map(|message| message.content.clone())
+        .collect();
+    assert!(contents.contains(&Some("and then the changelog".to_string())));
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "one request per turn");
+    assert!(
+        requests[1].to_string().contains("first answer"),
+        "the second turn sees what the first answered"
+    );
+    assert!(
+        requests[1].to_string().contains("and then the changelog"),
+        "and the follow-up itself"
+    );
+}
+
+/// The user stopping a turn is not a reason to start more work: queued
+/// follow-ups are dropped, with a notice rather than silence.
+#[test]
+fn a_cancelled_turn_drops_queued_follow_ups_and_says_so() {
+    let stub = stub_scripted(vec![(200, text_reply("never seen"))]);
+    let mut harness = Harness::new(&stub);
+    harness.agent.follow_up.push("never runs");
+    let token = harness.agent.cancel.clone();
+    let mut cancelled = false;
+    let report = harness
+        .turn_watching("hello", &mut |event: &Event| {
+            if matches!(event, Event::UserMessage { .. }) && !cancelled {
+                cancelled = true;
+                token.cancel();
+            }
+        })
+        .expect("a cancelled turn still settles");
+    assert_eq!(report.stop(), aivora_protocol::StopReason::Cancelled);
+    assert_eq!(harness.turn_numbers(), vec![1], "no follow-up turn ran");
+    assert!(
+        harness
+            .notices()
+            .iter()
+            .any(|notice| notice.contains("dropped 1 queued follow-up")),
+        "the drop is reported: {:?}",
+        harness.notices()
+    );
+    assert!(harness.agent.follow_up.is_empty());
+}
+
+/// `/compact`: the older turns become one summary directly after the system
+/// prompt, the running turn survives, and a notice says what happened.
+#[test]
+fn compact_now_replaces_older_turns_with_one_summary() {
+    let stub = stub_scripted(vec![(
+        200,
+        text_reply("we listed files and read two of them"),
+    )]);
+    let mut harness = Harness::new(&stub);
+    harness.prefill(3, 200);
+    harness.history.push(Message::user("the task I am on now"));
+
+    let report = harness.compact().expect("compaction runs");
+
+    assert_eq!(report.removed, 6, "three earlier turns went");
+    assert!(report.describe().contains("compaction (manual)"));
+    assert_eq!(harness.history[0].role, "system");
+    assert_eq!(
+        harness.history[1].content.as_deref(),
+        Some("[Summary of earlier conversation]\nwe listed files and read two of them")
+    );
+    assert_eq!(
+        harness.history.len(),
+        3,
+        "system, summary, and the running turn"
+    );
+    assert_eq!(
+        harness.history[2].content.as_deref(),
+        Some("the task I am on now")
+    );
+    assert!(
+        !harness
+            .notices()
+            .iter()
+            .any(|notice| notice.contains("context is near its limit")),
+        "a manual compaction does not claim to be a threshold one"
+    );
+}
+
+/// The summary request carries the conversation and asks for a brief; the
+/// answer is what lands in the history.
+#[test]
+fn the_summary_request_is_the_one_the_model_answers() {
+    let stub = stub_scripted(vec![(200, text_reply("a brief"))]);
+    let mut harness = Harness::new(&stub);
+    harness.prefill(2, 100);
+    harness.history.push(Message::user("now"));
+    harness.compact().expect("compaction runs");
+
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "one request, for the summary");
+    let body = requests[0].to_string();
+    assert!(body.contains("summarize"), "{body}");
+    assert!(body.contains("earlier task 0"), "the conversation went in");
+    assert!(
+        !body.contains("\"tools\""),
+        "a summariser is not offered tools"
+    );
+    assert!(body.contains("max_tokens"), "and its answer is bounded");
+}
+
+/// An empty summary is refused instead of replacing the conversation with
+/// nothing.
+#[test]
+fn an_empty_summary_leaves_the_history_alone() {
+    let stub = stub_scripted(vec![(200, text_reply("   "))]);
+    let mut harness = Harness::new(&stub);
+    harness.prefill(2, 100);
+    harness.history.push(Message::user("now"));
+    let before = harness.history.len();
+
+    let error = harness
+        .compact()
+        .expect_err("an empty summary is a failure");
+    assert!(format!("{error:#}").contains("no text"), "{error:#}");
+    assert_eq!(harness.history.len(), before, "nothing was replaced");
+}
+
+/// A history holding only the system prompt and the running turn has nothing
+/// safe to replace, and says so rather than inventing a cut.
+#[test]
+fn nothing_to_compact_is_reported_plainly() {
+    let stub = stub_scripted(vec![(200, text_reply("unused"))]);
+    let mut harness = Harness::new(&stub);
+    harness.history.push(Message::user("the only turn"));
+
+    let error = harness.compact().expect_err("there is nothing to compact");
+    assert!(
+        format!("{error:#}").contains("nothing to compact"),
+        "{error:#}"
+    );
+    assert_eq!(stub.requests.lock().unwrap().len(), 0, "no model call");
+}
+
+/// Reaching the window's reserve compacts *before* the request, so the model
+/// never sees a prompt the endpoint would refuse.
+#[test]
+fn a_threshold_compaction_runs_before_the_request() {
+    let stub = stub_scripted(vec![
+        (200, text_reply("the earlier work, summarised")),
+        (200, text_reply("the answer")),
+    ]);
+    let mut harness = Harness::new(&stub);
+    harness.agent.context_window = Some(6000);
+    harness.agent.compaction = CompactionSettings {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 100,
+    };
+    harness.prefill(20, 2000);
+
+    let report = harness.turn("now").expect("the turn succeeds");
+
+    assert_eq!(report.text, "the answer");
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "summary first, then the real request");
+    assert!(
+        requests[0].to_string().contains("summarize"),
+        "the first request is the summary one"
+    );
+    assert!(
+        requests[1]
+            .to_string()
+            .contains("Summary of earlier conversation"),
+        "the real request carries the summary, not the old turns"
+    );
+    assert!(
+        !requests[1].to_string().contains("earlier task 0"),
+        "and no longer carries what was summarised"
+    );
+    assert!(harness
+        .notices()
+        .iter()
+        .any(|notice| notice.contains("compaction (threshold)")));
+}
+
+/// A provider that refuses the request as too long is not the end: one
+/// compaction, one retry, and the answer arrives.
+#[test]
+fn a_overflow_refusal_compacts_then_retries_once() {
+    let stub = stub_scripted(vec![
+        (400, overflow_reply()),
+        (200, text_reply("summary of the older work")),
+        (200, text_reply("the answer after compacting")),
+    ]);
+    let mut harness = Harness::new(&stub);
+    harness.prefill(3, 400);
+
+    let report = harness.turn("now").expect("the retry succeeds");
+
+    assert_eq!(report.text, "the answer after compacting");
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        3,
+        "refused request, summary, one retry — no third attempt"
+    );
+    assert!(requests[1].to_string().contains("summarize"));
+    assert!(requests[2]
+        .to_string()
+        .contains("Summary of earlier conversation"));
+    assert!(harness
+        .notices()
+        .iter()
+        .any(|notice| notice.contains("compacting and retrying once")));
+}
+
+/// A refusal that is not about context size is passed straight up: compacting
+/// would not fix a rate limit, and it would cost the user their context.
+#[test]
+fn a_rate_limit_refusal_does_not_compact() {
+    let stub = stub_scripted(vec![(
+        400,
+        json!({"error": {"message": "Rate limit reached: too many tokens per minute"}}).to_string(),
+    )]);
+    let mut harness = Harness::new(&stub);
+    harness.prefill(2, 200);
+
+    let error = harness.turn("now").expect_err("the turn fails");
+    assert!(format!("{error:#}").to_lowercase().contains("rate limit"));
+    assert_eq!(
+        stub.requests.lock().unwrap().len(),
+        1,
+        "no summary request: nothing was compacted"
+    );
+}
+
+/// A turn that fails on the provider still leaves a history the next request
+/// can be built from: every assistant tool call has an answer.
+#[test]
+fn a_provider_failure_leaves_no_orphan_tool_call() {
+    let stub = stub_scripted(vec![
+        (
+            200,
+            sse(&[
+                json!({"choices": [{"delta": {"tool_calls": [
+                    {"index": 0, "id": "c1", "function": {"name": "ls", "arguments": "{\"path\":\".\"}"}}
+                ]}}]}),
+                json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+            ]),
+        ),
+        (
+            500,
+            json!({"error": {"message": "upstream exploded"}}).to_string(),
+        ),
+    ]);
+    let mut harness = Harness::new(&stub);
+    harness.agent.gate = aivora_gate::Gate::default().with_mode(aivora_gate::Mode::FullAccess);
+
+    let error = harness.turn("list the files").expect_err("the turn fails");
+    assert!(format!("{error:#}").contains("upstream"), "{error:#}");
+
+    let calls: Vec<String> = harness
+        .history
+        .iter()
+        .filter(|message| message.role == "assistant")
+        .filter_map(|message| message.tool_calls.as_ref())
+        .flat_map(|calls| {
+            calls
+                .as_array()
+                .map(|calls| {
+                    calls
+                        .iter()
+                        .filter_map(|call| call.get("id").and_then(|id| id.as_str()))
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let answered: Vec<String> = harness
+        .history
+        .iter()
+        .filter_map(|message| message.tool_call_id.clone())
+        .collect();
+    assert_eq!(calls, vec!["c1".to_string()]);
+    assert_eq!(answered, calls, "every call has its result");
+}
+
+/// After the retry the provider still refuses: the turn ends with the real
+/// reason, and the history is still a valid pairing.
+#[test]
+fn an_overflow_after_the_retry_ends_the_turn() {
+    let stub = stub_scripted(vec![
+        (400, overflow_reply()),
+        (200, text_reply("still not enough room")),
+        (400, overflow_reply()),
+    ]);
+    let mut harness = Harness::new(&stub);
+    harness.prefill(3, 400);
+
+    let error = harness.turn("now").expect_err("two overflows end the turn");
+    let text = format!("{error:#}");
+    assert!(text.contains("maximum context length"), "{text}");
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3, "no endless retry loop");
+    assert!(
+        !harness
+            .history
+            .iter()
+            .any(|message| message.role == "assistant" && message.tool_calls.is_some()),
+        "nothing was left hanging"
+    );
+}
+
+/// One turn cannot compact for ever: the collect of compactions is bounded, so
+/// a conversation that cannot be made to fit fails instead of looping.
+#[test]
+fn the_compaction_budget_is_bounded() {
+    assert_eq!(aivora_agent::compaction::MAX_COMPACTIONS_PER_RUN, 8);
+}
