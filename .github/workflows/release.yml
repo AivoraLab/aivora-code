@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.4-beta.1)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: windows-msvc
+    runs-on: windows-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $tag = $env:INPUT_TAG
+          } else {
+            $tag = $env:REF_NAME
+          }
+          if ($tag -notmatch "^v[0-9A-Za-z._-]+$") {
+            throw "Invalid release tag: $tag"
+          }
+          $prerelease = $tag.Contains("-")
+          if ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_PRERELEASE -eq "true") {
+            $prerelease = $true
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "prerelease=$($prerelease.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "asset=aivora-$tag-x86_64-pc-windows-msvc.zip" >> $env:GITHUB_OUTPUT
+
+      - name: Create tag if missing
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $head = git rev-parse HEAD
+          $remote = git ls-remote --tags origin "refs/tags/$($env:TAG)"
+          if ($remote) {
+            git fetch origin "refs/tags/$($env:TAG):refs/tags/$($env:TAG)"
+            $existing = git rev-parse "refs/tags/$($env:TAG)^{commit}"
+            if ($existing -ne $head) {
+              throw "Tag $($env:TAG) already exists on $existing, not $head"
+            }
+            Write-Host "Tag $($env:TAG) already points at $head"
+          } else {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag $env:TAG
+            git push origin "refs/tags/$($env:TAG)"
+          }
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin aivora
+
+      - name: Smoke-test aivora.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          & .\target\release\aivora.exe --version
+          & .\target\release\aivora.exe --help
+
+      - name: Package release artifacts
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          ASSET: ${{ steps.meta.outputs.asset }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $pwd "dist"
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item ".\target\release\aivora.exe" $stage
+          foreach ($doc in @("README.md", "LICENSE")) {
+            if (Test-Path $doc) {
+              Copy-Item $doc $stage
+            }
+          }
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $env:ASSET
+          $hash = (Get-FileHash -Algorithm SHA256 $env:ASSET).Hash.ToLowerInvariant()
+          "$hash  $($env:ASSET)" | Set-Content -Path SHA256SUMS.txt -Encoding ascii
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ASSET: ${{ steps.meta.outputs.asset }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ghArgs = @(
+            "release", "create", $env:TAG,
+            $env:ASSET, "SHA256SUMS.txt",
+            "--title", $env:TAG,
+            "--generate-notes"
+          )
+          if ($env:PRERELEASE -eq "true") {
+            $ghArgs += "--prerelease"
+          }
+          gh @ghArgs
