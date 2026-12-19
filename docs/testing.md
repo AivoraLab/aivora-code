@@ -157,12 +157,13 @@ needs `SystemRoot` and friends to start at all. Do not add
 - The window is 100×30 so the banner and the composer fit without
   wrapping; the resize test then drops to 80×24.
 
-### The three tests
+### The four tests
 
 | Test | Proves |
 |---|---|
 | `tui_starts_and_renders_welcome` | the binary starts on a console, draws a two-dimensional frame (banner above composer), and the wordmark keeps its `CYAN` (`RGB 56, 214, 238`) through ConPTY's re-render |
 | `tui_handles_slash_command_and_resize` | a slash command is served locally and written into the transcript; after a resize the app still answers, which is the only honest proof it survived |
+| `tui_opens_the_palette_on_a_slash` | a `/` opens the autocomplete popup and `Esc` closes it without leaving the page |
 | `tui_exits_cleanly` | `/exit` ends the process with a success status within the deadline |
 
 ### The splash is the first obstacle
