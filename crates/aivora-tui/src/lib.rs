@@ -1101,7 +1101,12 @@ impl App {
     /// the composer for the reader to finish.
     fn palette_enter(&mut self) -> bool {
         let Some(item) = self.palette.as_ref().and_then(|open| open.selected_item()) else {
-            return false;
+            // Nothing matched, so there is no popup on screen and no entry to
+            // type: Enter is the composer's again, and the line goes out as
+            // written. Swallowing it left the reader pressing a key at a popup
+            // they could not see.
+            self.palette = None;
+            return true;
         };
         let typed = palette::Palette::query_of(&self.input).unwrap_or("");
         let exact = typed.trim_end() == item.name;
@@ -1606,7 +1611,11 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) {
     } else {
         " "
     };
-    let mut lines = composer_lines(&app.input, area.width);
+    let mut lines = composer_lines(
+        composer_body(&app.input),
+        area.width,
+        app.input.starts_with('/'),
+    );
     let style = Style::default().fg(USER_TEXT.color());
     if let Some(last) = lines.last_mut() {
         last.spans.push(Span::styled(caret, style));
@@ -1622,21 +1631,31 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) {
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(block), area);
 }
 
+/// The composer's text as it is drawn.
+///
+/// In command mode the leading `/` is the prompt marker, so it is not printed
+/// twice: `/ help`, never `/ /help`. The wrapping, the box height and the caret
+/// all work from this text, so the box stays as tall as what it holds.
+fn composer_body(input: &str) -> &str {
+    input.strip_prefix('/').unwrap_or(input)
+}
+
 /// The input as drawn: the marker on the first line, four columns of hanging
 /// indent after it, and the same wrapping [`layout::input_rows`] counted, so
 /// the box is exactly as tall as the text it holds.
-fn composer_lines(input: &str, width: u16) -> Vec<Line<'static>> {
+fn composer_lines(text: &str, width: u16, command: bool) -> Vec<Line<'static>> {
     let body = width
         .saturating_sub(layout::COMPOSER_BORDER + layout::COMPOSER_MARKER)
         .max(1) as usize;
     let marker = Style::default().fg(PROMPT.color());
     let mut out = Vec::new();
-    for (index, raw) in input.split('\n').enumerate() {
+    for (index, raw) in text.split('\n').enumerate() {
         for (piece_index, piece) in transcript::wrap(raw, body).into_iter().enumerate() {
-            // The marker says which mode the composer is in: a prompt, or a
-            // command being typed after its slash.
+            // The marker says which mode the composer is in: a prompt, or the
+            // slash that opened one. The caller has already dropped the input's
+            // own slash, so exactly one reaches the line.
             let head = if index == 0 && piece_index == 0 {
-                if input.starts_with('/') {
+                if command {
                     "  / "
                 } else {
                     "  ❯ "
@@ -1720,7 +1739,7 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     let input_rows = if approval.is_some() {
         layout::APPROVAL_ROWS
     } else {
-        layout::composer_height(&app.input, area.width, area.height)
+        layout::composer_height(composer_body(&app.input), area.width, area.height)
     };
     let tiers = layout::tiers(area, loading_rows, input_rows);
 
@@ -3708,5 +3727,53 @@ hai",
         assert_eq!(fg, CYAN.color(), "inline code keeps its colour in a cell");
 
         insta::assert_snapshot!("gfm_table", page);
+    }
+
+    /// The prompt marker carries the slash in command mode, so the drawn line
+    /// holds one slash and then the query — never the input's own slash again.
+    #[test]
+    fn the_command_prompt_does_not_repeat_its_slash() {
+        let mut a = app();
+        a.commands = vec![palette::Item::command(&commands::COMMANDS[0])];
+        a.input = "/sk".into();
+        a.refresh_palette();
+
+        let rows = drawn(&mut a, 60, 12);
+        // The composer's first text row, below its top border: the banner also
+        // mentions "/skills", so the row cannot be found by its text.
+        let top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer is on screen");
+        let line = &rows[top + 1];
+        assert!(line.contains("/ sk"), "one slash, then the query: {line:?}");
+        assert!(
+            !line.contains("/ /"),
+            "the input's slash is not drawn a second time: {line:?}"
+        );
+
+        // Back to a prompt: the marker returns with the text gone.
+        a.input.clear();
+        a.refresh_palette();
+        let page = drawn(&mut a, 60, 12).join("\n");
+        assert!(
+            page.contains('\u{276f}'),
+            "the prompt marker comes back: {page}"
+        );
+    }
+
+    /// A query nothing matches draws no popup, so Enter has to reach the
+    /// composer instead of being swallowed by a state nobody can see.
+    #[test]
+    fn enter_submits_a_command_that_matched_nothing() {
+        let mut a = app();
+        a.commands = vec![palette::Item::command(&commands::COMMANDS[0])];
+        a.input = "/zzz".into();
+        a.refresh_palette();
+        assert!(a.palette.is_some(), "the state keeps filtering");
+
+        assert!(a.palette_enter(), "Enter falls through to the composer");
+        assert!(a.palette.is_none(), "and the popup is closed");
+        assert_eq!(a.input, "/zzz", "the line goes out as it was typed");
     }
 }
