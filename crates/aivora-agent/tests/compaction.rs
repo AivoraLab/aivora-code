@@ -553,3 +553,158 @@ fn an_overflow_after_the_retry_ends_the_turn() {
 fn the_compaction_budget_is_bounded() {
     assert_eq!(aivora_agent::compaction::MAX_COMPACTIONS_PER_RUN, 8);
 }
+
+/// A listener that waits before answering, so a run budget can expire while a
+/// request is in flight.
+fn stub_delayed(answers: Vec<(u16, String)>, delay: Duration) -> Stub {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    std::thread::spawn(move || {
+        for (i, stream) in listener.incoming().enumerate() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let request = read_request(&mut stream);
+            if let Some(body) = request.split("\r\n\r\n").nth(1) {
+                if let Ok(v) = serde_json::from_str::<Value>(body) {
+                    seen.lock().unwrap().push(v);
+                }
+            }
+            if i == 0 {
+                std::thread::sleep(delay);
+            }
+            let (status, body) = &answers[i.min(answers.len() - 1)];
+            let head = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
+    Stub {
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        requests,
+    }
+}
+
+/// A message steered into a turn lands in the history as a user message, but it
+/// is not where the turn started: a compaction in that round must keep both the
+/// turn's own request and the steered note.
+#[test]
+fn a_compaction_mid_turn_keeps_the_request_it_started_with() {
+    let stub = stub_scripted(vec![
+        (200, text_reply("the earlier work, summarised")),
+        (200, text_reply("the answer")),
+    ]);
+    let mut harness = Harness::new(&stub);
+    harness.agent.context_window = Some(6000);
+    harness.agent.compaction = CompactionSettings {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 100,
+    };
+    harness.prefill(20, 2000);
+    harness.agent.steering.push("a note typed while it ran");
+
+    let report = harness
+        .turn("the request that started this turn")
+        .expect("the turn succeeds");
+
+    assert_eq!(report.text, "the answer");
+    let requests = stub.requests.lock().unwrap();
+    let after_compaction = requests
+        .iter()
+        .find(|body| body.to_string().contains("Summary of earlier conversation"))
+        .expect("a request carried the summary");
+    let body = after_compaction.to_string();
+    assert!(
+        body.contains("the request that started this turn"),
+        "the turn keeps the request it started with: {body}"
+    );
+    assert!(
+        body.contains("a note typed while it ran"),
+        "and the steered note rides along: {body}"
+    );
+}
+
+/// A provider failure ends the turn, so a queued follow-up will never run: it is
+/// dropped with a notice instead of surfacing later, out of nowhere.
+#[test]
+fn a_provider_error_drops_queued_follow_ups_and_says_so() {
+    let stub = stub_scripted(vec![(
+        400,
+        json!({"error": {"message": "invalid api key"}}).to_string(),
+    )]);
+    let mut harness = Harness::new(&stub);
+    harness.agent.follow_up.push("never runs");
+
+    let error = harness.turn("hello").expect_err("the turn fails");
+
+    assert!(format!("{error:#}").contains("invalid api key"));
+    assert!(
+        harness
+            .notices()
+            .iter()
+            .any(|notice| notice.contains("dropped 1 queued follow-up")),
+        "the drop is reported: {:?}",
+        harness.notices()
+    );
+    assert!(harness.agent.follow_up.is_empty());
+}
+
+/// Running out of budget ends the turn the same way: the queue goes, with a
+/// notice, rather than waiting for a turn that already ended.
+#[test]
+fn a_budget_timeout_drops_queued_follow_ups_and_says_so() {
+    let stub = stub_delayed(
+        vec![(200, text_reply("too late"))],
+        Duration::from_millis(400),
+    );
+    let mut harness = Harness::new(&stub);
+    harness.agent.run_budget = Some(Duration::from_millis(50));
+    harness.agent.follow_up.push("never runs");
+
+    let report = harness
+        .turn("hello")
+        .expect("a timed-out turn still settles");
+
+    assert!(matches!(
+        report.outcome,
+        aivora_backend::TurnOutcome::Failed(_)
+    ));
+    assert!(
+        harness
+            .notices()
+            .iter()
+            .any(|notice| notice.contains("dropped 1 queued follow-up")),
+        "the drop is reported: {:?}",
+        harness.notices()
+    );
+    assert!(harness.agent.follow_up.is_empty());
+}
+
+/// When an overflow cannot be compacted, the error says both halves: what the
+/// provider refused and that there was nothing safe to cut. "nothing to compact"
+/// alone reads as if the request had never been sent.
+#[test]
+fn an_overflow_with_nothing_to_compact_explains_both_halves() {
+    let stub = stub_scripted(vec![(400, overflow_reply())]);
+    let mut harness = Harness::new(&stub);
+    // One request, no earlier turn: there is nothing safe to replace.
+    let error = harness
+        .turn("the only request")
+        .expect_err("the turn fails");
+
+    let text = format!("{error:#}");
+    assert!(text.contains("too long"), "it names the refusal: {text}");
+    assert!(
+        text.contains("could not be compacted"),
+        "and says the context could not be shrunk: {text}"
+    );
+}
