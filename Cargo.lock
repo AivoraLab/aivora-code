@@ -152,6 +152,7 @@ dependencies = [
  "ratatui",
  "tachyonfx",
  "tui-big-text",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
