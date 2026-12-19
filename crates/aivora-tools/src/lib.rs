@@ -23,6 +23,41 @@ pub const TOOL_NAMES: [&str; 8] = [
     "read", "write", "edit", "bash", "grep", "glob", "ls", "todo",
 ];
 
+/// Tools that only read. They may run beside each other, because none of them
+/// can see the others' effects.
+const READ_ONLY_TOOLS: [&str; 4] = ["read", "grep", "glob", "ls"];
+
+/// How a tool may run relative to the other calls of one assistant message.
+///
+/// A tool declares this, and the agent obeys it: one `Sequential` call
+/// anywhere in a batch settles the batch, whatever the config or the batch
+/// mode says. The declaration is about the tool's own effects; it never
+/// widens what the permission gate allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionMode {
+    /// One at a time, in call order. Anything with a side effect.
+    Sequential,
+    /// Safe to run beside another read-only call.
+    Parallel,
+}
+
+/// What `name` declares about running beside other calls.
+///
+/// Fail-safe by construction: a tool this build does not know — one added
+/// later, one from an extension, one a model invented — is treated as having
+/// side effects and runs alone. `None` is not returned today; it exists so a
+/// future tool can say "whatever the batch decides" without changing callers.
+pub fn execution_mode(name: &str) -> Option<ExecutionMode> {
+    if !TOOL_NAMES.contains(&name) {
+        return Some(ExecutionMode::Sequential);
+    }
+    Some(if READ_ONLY_TOOLS.contains(&name) {
+        ExecutionMode::Parallel
+    } else {
+        ExecutionMode::Sequential
+    })
+}
+
 /// Tool definitions in OpenAI function-calling shape, sent to the
 /// provider on every round.
 pub fn definitions() -> Vec<Value> {
