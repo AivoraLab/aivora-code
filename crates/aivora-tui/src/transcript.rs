@@ -109,8 +109,8 @@ impl Entry {
 /// be routed back to the block it landed on.
 pub struct Rendered {
     pub lines: Vec<Line<'static>>,
-    /// `(line index of the header, what a click on it does)`.
-    pub headers: Vec<(usize, Header)>,
+    /// Every block of the page and the rows it owns.
+    pub headers: Vec<Block>,
 }
 
 /// The whole transcript at `width`.
@@ -124,9 +124,10 @@ pub fn transcript_lines(
     width: usize,
     folded: &std::collections::BTreeSet<usize>,
     folded_items: &std::collections::BTreeSet<usize>,
+    live: Option<Live>,
 ) -> Rendered {
     let mut out: Vec<Line<'static>> = Vec::new();
-    let mut headers: Vec<(usize, Header)> = Vec::new();
+    let mut headers: Vec<Block> = Vec::new();
     let mut at = 0usize;
     while at < entries.len() {
         let entry = &entries[at];
@@ -136,11 +137,14 @@ pub fn transcript_lines(
             // single request look like several.
             let start = at;
             let mut items: Vec<(usize, &Entry)> = Vec::new();
-            let mut narration: Vec<usize> = Vec::new();
+            let mut after: Vec<usize> = Vec::new();
             while at < entries.len() && !matches!(entries[at], Entry::User(_)) {
                 match &entries[at] {
                     Entry::Thought(_) | Entry::Tool { .. } => items.push((at, &entries[at])),
-                    Entry::Assistant(_) => narration.push(at),
+                    // The answer, and any note that landed during the turn —
+                    // such as why it stopped — belongs below the tree, not
+                    // inside it, and must not vanish.
+                    Entry::Assistant(_) | Entry::Note(_) => after.push(at),
                     _ => {}
                 }
                 at += 1;
@@ -148,17 +152,58 @@ pub fn transcript_lines(
             if !out.is_empty() {
                 out.push(Line::default());
             }
-            push_group(
-                &mut out,
-                &items,
-                width,
-                !folded.contains(&start),
-                folded_items,
-                &mut headers,
-            );
+            // The turn being written wears the pulse on its own line, so a
+            // reader can tell "still working" from "done" without a clock.
+            let running = live.is_some_and(|state| start >= state.turn_from);
+            let pulse = live.map(|state| state.glyph).unwrap_or(PULSE_SOLID);
+            if let [(index, entry)] = items[..] {
+                // One thing done is not a tree: it is the block, so the page
+                // never says "Suy nghĩ" twice. It is one item, so it folds on
+                // the item set — the same key a click writes — and never on a
+                // second set the reader cannot see.
+                let _ = folded;
+                let open = !folded_items.contains(&index);
+                push_item(
+                    &mut out,
+                    0,
+                    width,
+                    entry,
+                    if running {
+                        Marker::Live(pulse)
+                    } else if open {
+                        Marker::Open
+                    } else {
+                        Marker::Closed
+                    },
+                    open,
+                    &mut headers,
+                    Header {
+                        key: index,
+                        group: false,
+                    },
+                );
+            } else {
+                let open = !folded.contains(&start);
+                push_group(
+                    &mut out,
+                    &items,
+                    width,
+                    if running {
+                        Marker::Live(pulse)
+                    } else if open {
+                        Marker::Open
+                    } else {
+                        Marker::Closed
+                    },
+                    open,
+                    folded_items,
+                    live,
+                    &mut headers,
+                );
+            }
             // What the model said in between follows, so the page reads as
             // "what it did" then "what it said".
-            for index in narration {
+            for index in after {
                 out.push(Line::default());
                 out.extend(entries[index].lines(width));
             }
@@ -171,17 +216,46 @@ pub fn transcript_lines(
         at += 1;
     }
     // Streamed replies carry their own blank lines; more than one in a row
-    // only makes the page ragged.
+    // only makes the page ragged. Rows are dropped here, so remember where each
+    // original row landed and carry the block spans through it: a click must
+    // land on the block that is on screen now, not on the row it had before.
     let mut tightened: Vec<Line<'static>> = Vec::with_capacity(out.len());
-    for line in out {
+    let mut moved: Vec<Option<usize>> = vec![None; out.len()];
+    for (index, line) in out.into_iter().enumerate() {
         if is_blank(&line) && tightened.last().is_some_and(is_blank) {
             continue;
         }
+        moved[index] = Some(tightened.len());
         tightened.push(line);
     }
+    let mut shown = tightened.len();
     while tightened.last().is_some_and(is_blank) {
         tightened.pop();
+        shown = shown.saturating_sub(1);
     }
+    let headers = headers
+        .into_iter()
+        .filter_map(|block| {
+            let first = moved.get(block.first).copied().flatten()?;
+            if first >= shown {
+                return None;
+            }
+            // A block whose tail was trimmed ends at the last row still shown.
+            let last = moved
+                .iter()
+                .take(block.last + 1)
+                .rev()
+                .find_map(|row| *row)
+                .unwrap_or(first)
+                .min(shown.saturating_sub(1))
+                .max(first);
+            Some(Block {
+                first,
+                last,
+                header: block.header,
+            })
+        })
+        .collect();
     Rendered {
         lines: tightened,
         headers,
@@ -197,6 +271,16 @@ fn is_blank(line: &Line<'static>) -> bool {
 /// How many lines of reasoning a block shows before folding the rest.
 const THOUGHT_LINES: usize = 6;
 
+/// The column an item hangs at inside its turn: two spaces, so the group's own
+/// line is the only one at the margin.
+const ITEM_INDENT: usize = 2;
+
+/// The pulse: a filled square, then a hollow one. The block being written
+/// right now wears it instead of a fold handle, which is how a running turn
+/// says so without a second kind of marker.
+pub const PULSE_SOLID: char = '■';
+pub const PULSE_HOLLOW: char = '□';
+
 /// A row that a click can act on: which fold set it belongs to, and its key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Header {
@@ -205,39 +289,78 @@ pub struct Header {
     pub group: bool,
 }
 
-/// The trunk every child hangs from. The branch only closes on the last row of
-/// the last child, so the list reads as one run rather than a stack of stubs.
-const TRUNK: &str = "│ ";
+/// A block of the page and the rows it covers. The span is what a click lands
+/// on: the summary row and every row under it belong to the same block, so a
+/// reader does not have to hit one particular line.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Block {
+    pub first: usize,
+    /// Last row of the block, inclusive.
+    pub last: usize,
+    pub header: Header,
+}
 
-/// The branch a child's own rows hang from, under its gutter.
-fn branch(is_last: bool) -> &'static str {
-    if is_last {
-        "└ "
-    } else {
-        "│ "
+/// The glyph in front of a row. A block that is happening right now wears the
+/// pulse; a settled one shows whether a click would open it, and a row with
+/// nothing behind it says so instead of pretending to open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Marker {
+    Open,
+    Closed,
+    Leaf,
+    Live(char),
+}
+
+impl Marker {
+    fn glyph(self) -> String {
+        match self {
+            Marker::Open => "▾ ".to_string(),
+            Marker::Closed => "▸ ".to_string(),
+            Marker::Leaf => "▪ ".to_string(),
+            Marker::Live(frame) => format!("{frame} "),
+        }
     }
 }
 
-/// One summary line for the turn, then its items as a tree:
+/// What a turn is doing right now, so the page can say so.
+#[derive(Clone, Copy)]
+pub struct Live {
+    /// First entry of the turn still running: everything from here on is live.
+    pub turn_from: usize,
+    /// The entry being written; between steps there is none.
+    pub entry: Option<usize>,
+    /// Pulse glyph due this frame.
+    pub glyph: char,
+}
+
+impl Live {
+    fn at(self, index: usize) -> bool {
+        self.entry == Some(index)
+    }
+}
+
+/// One line for the turn — what it did, in one place — then one line per item.
 ///
 /// ```text
 /// ▾ Đã chạy 2 lệnh, đã suy nghĩ
-/// │ ▾ Suy nghĩ
-/// │ └ File hello.txt đang chứa hello old…
-/// │ ▾ edit /tmp/aivora-face-test/hello.txt
-/// │ │ - hello old
-/// │ └ + hello new
-/// └ ▸ bash ls /nope
+///   ▸ Suy nghĩ
+///   ▸ edit /tmp/aivora-face-test/hello.txt
+///   ▪ bash ls /nope
 /// ```
 ///
-/// The group and every item inside it fold on their own.
+/// A group and every item in it open and close on their own. The turn that is
+/// running wears the pulse instead of a handle, so "working" and "done" never
+/// share a glyph.
+#[allow(clippy::too_many_arguments)]
 fn push_group(
     out: &mut Vec<Line<'static>>,
     items: &[(usize, &Entry)],
     width: usize,
-    open: bool,
-    folded: &std::collections::BTreeSet<usize>,
-    headers: &mut Vec<(usize, Header)>,
+    own: Marker,
+    expanded: bool,
+    folded_items: &std::collections::BTreeSet<usize>,
+    live: Option<Live>,
+    headers: &mut Vec<Block>,
 ) {
     let tools = items
         .iter()
@@ -256,179 +379,213 @@ fn push_group(
     let Some((group_key, _)) = items.first() else {
         return;
     };
-    headers.push((
-        out.len(),
-        Header {
+    let first = out.len();
+    out.push(Line::from(vec![
+        Span::styled(own.glyph(), Style::default().fg(GROUP.color())),
+        Span::styled(label, Style::default().fg(GROUP.color())),
+    ]));
+    if expanded {
+        for (index, entry) in items {
+            let open = !folded_items.contains(index);
+            push_item(
+                out,
+                ITEM_INDENT,
+                width,
+                entry,
+                item_marker(entry, open, live.is_some_and(|state| state.at(*index))),
+                open,
+                headers,
+                Header {
+                    key: *index,
+                    group: false,
+                },
+            );
+        }
+    }
+    headers.push(Block {
+        first,
+        last: out.len().saturating_sub(1),
+        header: Header {
             key: *group_key,
             group: true,
         },
-    ));
-    out.push(Line::from(vec![
-        Span::styled(
-            if open { "▾ " } else { "▸ " },
-            Style::default().fg(GROUP.color()),
-        ),
-        Span::styled(label, Style::default().fg(GROUP.color())),
-    ]));
-    if !open {
-        return;
+    });
+}
+
+/// The marker one item wears, from whether it is open and whether it is the one
+/// being written right now.
+fn item_marker(entry: &Entry, open: bool, live: bool) -> Marker {
+    if live {
+        return Marker::Live(PULSE_SOLID);
     }
-    let last = items.len().saturating_sub(1);
-    for (position, (index, entry)) in items.iter().enumerate() {
-        let is_last = position == last;
-        let gutter = TRUNK;
-        let child_open = !folded.contains(index);
-        match entry {
-            Entry::Thought(text) => push_child_text(
-                out,
-                gutter,
-                width,
-                text,
-                child_open,
-                is_last,
-                headers,
-                Header {
-                    key: *index,
-                    group: false,
-                },
-            ),
-            Entry::Tool {
-                name,
-                detail,
-                result,
-            } => push_child_tool(
-                out,
-                gutter,
-                width,
-                name,
-                detail,
-                result.as_ref(),
-                child_open,
-                is_last,
-                headers,
-                Header {
-                    key: *index,
-                    group: false,
-                },
-            ),
-            _ => {}
-        }
+    if open {
+        Marker::Open
+    } else if has_body(entry) {
+        Marker::Closed
+    } else {
+        Marker::Leaf
     }
 }
 
-/// A reasoning item: `▾ Suy nghĩ`, then its text in italic light blue hanging
-/// under the gutter.
+/// Whether opening this item would show anything.
+fn has_body(entry: &Entry) -> bool {
+    match entry {
+        Entry::Thought(text) => !text.trim().is_empty(),
+        Entry::Tool { result, .. } => result
+            .as_ref()
+            .is_some_and(|done| !done.text.trim().is_empty()),
+        _ => false,
+    }
+}
+
+/// One item of a turn: its header row, then its body under its own branch.
 #[allow(clippy::too_many_arguments)]
-fn push_child_text(
+fn push_item(
     out: &mut Vec<Line<'static>>,
-    gutter: &'static str,
+    indent: usize,
     width: usize,
-    text: &str,
+    entry: &Entry,
+    marker: Marker,
     open: bool,
-    is_last_child: bool,
-    headers: &mut Vec<(usize, Header)>,
+    headers: &mut Vec<Block>,
     header: Header,
 ) {
-    headers.push((out.len(), header));
-    out.push(Line::from(vec![
-        Span::styled(gutter, Style::default().fg(GROUP_BAR.color())),
-        Span::styled(
-            if open { "▾ " } else { "▸ " },
-            Style::default().fg(GROUP.color()),
+    match entry {
+        Entry::Thought(text) => {
+            push_reasoning(out, indent, width, text, marker, open, headers, header)
+        }
+        Entry::Tool {
+            name,
+            detail,
+            result,
+        } => push_call(
+            out,
+            indent,
+            width,
+            name,
+            detail,
+            result.as_ref(),
+            marker,
+            open,
+            headers,
+            header,
         ),
-        Span::styled("Suy nghĩ", Style::default().fg(GROUP.color())),
-    ]));
-    if !open {
-        return;
+        _ => {}
     }
-    // A long chain of thought would push the answer off screen; keep the tail,
-    // which is where the decision is.
-    let body = width.saturating_sub(4).max(8);
-    let mut rows = wrap(text, body);
-    let hidden = rows.len().saturating_sub(THOUGHT_LINES);
-    if hidden > 0 {
-        rows.drain(..hidden);
-        rows.push(format!("… (+{hidden} dòng)"));
-    }
-    push_rows(out, rows, None, thought_style(), is_last_child);
 }
 
-/// A tool item: `▾ bash ls /nope`, then its output hanging under it.
+/// A reasoning item: `▸ Suy nghĩ`, then its text in italic light blue under it.
 #[allow(clippy::too_many_arguments)]
-fn push_child_tool(
+fn push_reasoning(
     out: &mut Vec<Line<'static>>,
-    gutter: &'static str,
+    indent: usize,
+    width: usize,
+    text: &str,
+    marker: Marker,
+    open: bool,
+    headers: &mut Vec<Block>,
+    header: Header,
+) {
+    let first = out.len();
+    out.push(block_row(indent, marker, "Suy nghĩ", None));
+    if open {
+        // A long chain of thought would push the answer off screen; keep the
+        // tail, which is where the decision is.
+        let body = width.saturating_sub(indent + 2).max(8);
+        let mut rows = wrap(text, body);
+        let hidden = rows.len().saturating_sub(THOUGHT_LINES);
+        if hidden > 0 {
+            rows.drain(..hidden);
+            rows.push(format!("… (+{hidden} dòng)"));
+        }
+        push_rows(out, rows, None, thought_style(), indent);
+    }
+    headers.push(Block {
+        first,
+        last: out.len().saturating_sub(1),
+        header,
+    });
+}
+
+/// A tool item: `▸ bash ls /nope`, then its output under it.
+#[allow(clippy::too_many_arguments)]
+fn push_call(
+    out: &mut Vec<Line<'static>>,
+    indent: usize,
     width: usize,
     name: &str,
     detail: &str,
     result: Option<&ToolResult>,
+    marker: Marker,
     open: bool,
-    is_last_child: bool,
-    headers: &mut Vec<(usize, Header)>,
+    headers: &mut Vec<Block>,
     header: Header,
 ) {
-    headers.push((out.len(), header));
-    let head = format!("{gutter}{} {name} ", if open { "▾" } else { "▸" });
-    let body = width.saturating_sub(head.chars().count()).max(8);
-    out.push(Line::from(vec![
-        Span::styled(gutter, Style::default().fg(GROUP_BAR.color())),
+    let first = out.len();
+    let used = indent + marker.glyph().chars().count() + name.chars().count() + 1;
+    let room = width.saturating_sub(used).max(8);
+    out.push(block_row(indent, marker, name, Some(clip(detail, room))));
+    if open {
+        if let Some(result) = result {
+            let (shown, hidden) = summarize(&result.text, width.saturating_sub(indent + 2).max(8));
+            if !shown.is_empty() {
+                let mut rows = shown;
+                if hidden > 0 {
+                    rows.push(format!("… (+{hidden} dòng)"));
+                }
+                let style = if result.ok {
+                    Style::default().fg(ASSIST_TEXT.color())
+                } else {
+                    Style::default().fg(ERR.color())
+                };
+                push_rows(out, rows, (!result.ok).then_some('✗'), style, indent);
+            }
+        }
+    }
+    headers.push(Block {
+        first,
+        last: out.len().saturating_sub(1),
+        header,
+    });
+}
+
+/// A block row: the indent, the glyph, the name, then the arguments in a
+/// quieter colour. One line, always: an item that has more says so by opening.
+fn block_row(indent: usize, marker: Marker, name: &str, detail: Option<String>) -> Line<'static> {
+    let mut spans = vec![
+        Span::raw(" ".repeat(indent)),
+        Span::styled(marker.glyph(), Style::default().fg(GROUP.color())),
         Span::styled(
-            format!("{} ", if open { "▾" } else { "▸" }),
-            Style::default().fg(GROUP.color()),
-        ),
-        Span::styled(
-            format!("{name} "),
+            name.to_string(),
             Style::default()
                 .fg(TOOL_NAME.color())
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(clip(detail, body), Style::default().fg(TOOL_DETAIL.color())),
-    ]));
-    if !open {
-        return;
+    ];
+    if let Some(detail) = detail {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            detail,
+            Style::default().fg(TOOL_DETAIL.color()),
+        ));
     }
-    let Some(result) = result else { return };
-    let body = width.saturating_sub(4).max(8);
-    let (shown, hidden) = summarize(&result.text, body);
-    if shown.is_empty() {
-        return;
-    }
-    let mut rows = shown;
-    if hidden > 0 {
-        rows.push(format!("… (+{hidden} dòng)"));
-    }
-    let style = if result.ok {
-        Style::default().fg(ASSIST_TEXT.color())
-    } else {
-        Style::default().fg(ERR.color())
-    };
-    push_rows(out, rows, (!result.ok).then_some('✗'), style, is_last_child);
+    Line::from(spans)
 }
 
-/// Rows hanging under a child: `│ │ ` between them and `│ └ ` on the last,
-/// with the trunk closing to `└ └ ` on the very last row of the group.
+/// Body rows under an item: `│ ` between them, `└ ` on the last, both at the
+/// item's own column so the block reads as one thing.
 fn push_rows(
     out: &mut Vec<Line<'static>>,
     rows: Vec<String>,
     mark: Option<char>,
     style: Style,
-    is_last_child: bool,
+    indent: usize,
 ) {
     let last = rows.len().saturating_sub(1);
     for (index, row) in rows.into_iter().enumerate() {
-        // The child's own branch closes on its last row; the trunk only closes
-        // on the last row of the last child.
-        let closes = index == last && is_last_child;
-        let mut spans = vec![
-            Span::styled(
-                if closes { "└ " } else { TRUNK },
-                Style::default().fg(GROUP_BAR.color()),
-            ),
-            Span::styled(
-                branch(index == last),
-                Style::default().fg(GROUP_BAR.color()),
-            ),
-        ];
+        let mut gutter = " ".repeat(indent);
+        gutter.push_str(if index == last { "└ " } else { "│ " });
+        let mut spans = vec![Span::styled(gutter, Style::default().fg(GROUP_BAR.color()))];
         if mark.is_some() && index == 0 {
             spans.push(Span::styled(
                 format!("{} ", mark.unwrap_or(' ')),
