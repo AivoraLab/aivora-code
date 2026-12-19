@@ -36,6 +36,7 @@ use tachyonfx::{fx, EffectManager};
 use tui_big_text::{BigText, PixelSize};
 
 mod bottom_bar;
+pub mod commands;
 mod console;
 mod layout;
 // The mouse geography and the drag selection are written in parallel with this
@@ -47,6 +48,8 @@ mod layout;
     reason = "hit, WHEEL_STEP, Selection::text and copy are called from the event wiring"
 )]
 mod mouse;
+pub mod palette;
+mod palette_view;
 mod selection;
 mod transcript;
 
@@ -1406,8 +1409,9 @@ fn run_inner(
     }
 }
 
-/// The banner the transcript opens with: the shark, the version and the three
-/// commands worth knowing.
+/// The banner the transcript opens with: the shark, the version and the
+/// commands worth knowing (the list lives in [`commands`], one row per line so
+/// it wraps instead of losing its tail).
 ///
 /// It is the page's first item rather than a fixed block, so it scrolls off the
 /// top like any other line and the frame stops paying seven rows for a hello.
@@ -1423,11 +1427,22 @@ fn banner_lines(app: &App, width: usize, t: f32) -> Vec<Line<'static>> {
             "Chào cậu. Kaiyo Shark đang trông chừng phiên này.",
             Style::default().fg(ASSIST_TEXT.color()),
         )),
-        Line::from(Span::styled(
-            "/help · /model · /sessions · /skills",
-            Style::default().fg(NOTE.color()),
-        )),
     ];
+    // One command row rides beside the shark, where the greeting is short; any
+    // further row goes under the art, which has the full width to itself and so
+    // normally comes back as a single row.
+    let mut below: Vec<Line<'static>> = Vec::new();
+    for (index, row) in commands::banner_lines(width.saturating_sub(20).max(16))
+        .into_iter()
+        .enumerate()
+    {
+        let line = Line::from(Span::styled(row, Style::default().fg(NOTE.color())));
+        if index == 0 || width < 56 {
+            words.push(line);
+        } else {
+            below.push(line);
+        }
+    }
     // The shark needs eighteen columns beside the words; under that the words
     // carry the banner alone, which beats half a mascot.
     if width < 56 {
@@ -1446,7 +1461,13 @@ fn banner_lines(app: &App, width: usize, t: f32) -> Vec<Line<'static>> {
         }
         out.push(Line::from(line));
     }
-    out.push(Line::default());
+    // A wrapped command row takes the row the trailing gap would have used, so
+    // the banner keeps its six rows whatever the width.
+    if below.is_empty() {
+        out.push(Line::default());
+    } else {
+        out.extend(below);
+    }
     out
 }
 
