@@ -327,6 +327,12 @@ pub struct ProviderConfig {
     pub referer: Option<String>,
     /// Sent as `X-Title` when set, alongside `referer`.
     pub title: Option<String>,
+    /// Sent as `reasoning_effort` when set (`low`, `medium`, `high`).
+    /// Endpoints that reason on request — Agnes only reasons when asked
+    /// — stay silent without it; endpoints that always reason ignore
+    /// it. `None` sends nothing, so a profile that never sets it gets
+    /// exactly the request it got before.
+    pub reasoning_effort: Option<String>,
 }
 
 impl ProviderConfig {
@@ -340,6 +346,7 @@ impl ProviderConfig {
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
             referer: None,
             title: None,
+            reasoning_effort: None,
         }
     }
 
@@ -361,6 +368,13 @@ impl ProviderConfig {
         self.title = non_empty(title.trim().to_string());
         self
     }
+
+    /// Ask a reasoning-capable endpoint for its thinking. Empty means
+    /// "send nothing": the endpoint's own default then decides.
+    pub fn with_reasoning_effort(mut self, effort: &str) -> Self {
+        self.reasoning_effort = non_empty(effort.trim().to_ascii_lowercase());
+        self
+    }
 }
 
 impl fmt::Debug for ProviderConfig {
@@ -374,6 +388,7 @@ impl fmt::Debug for ProviderConfig {
             .field("retry_base_delay", &self.retry_base_delay)
             .field("referer", &self.referer)
             .field("title", &self.title)
+            .field("reasoning_effort", &self.reasoning_effort)
             .finish()
     }
 }
@@ -391,6 +406,7 @@ pub struct OpenAiCompatibleProvider {
     retry_base_delay: Duration,
     referer: Option<String>,
     title: Option<String>,
+    reasoning_effort: Option<String>,
     client: reqwest::Client,
 }
 
@@ -405,6 +421,7 @@ impl fmt::Debug for OpenAiCompatibleProvider {
             .field("retry_base_delay", &self.retry_base_delay)
             .field("referer", &self.referer)
             .field("title", &self.title)
+            .field("reasoning_effort", &self.reasoning_effort)
             .finish_non_exhaustive()
     }
 }
@@ -424,6 +441,7 @@ impl OpenAiCompatibleProvider {
             retry_base_delay: config.retry_base_delay,
             referer: config.referer,
             title: config.title,
+            reasoning_effort: config.reasoning_effort,
             client: reqwest::Client::new(),
         }
     }
@@ -466,6 +484,13 @@ impl OpenAiCompatibleProvider {
     pub fn with_app_headers(mut self, referer: &str, title: &str) -> Self {
         self.referer = non_empty(referer.trim().to_string());
         self.title = non_empty(title.trim().to_string());
+        self
+    }
+
+    /// Ask a reasoning-capable endpoint for its thinking. Empty means
+    /// "send nothing": the endpoint's own default then decides.
+    pub fn with_reasoning_effort(mut self, effort: &str) -> Self {
+        self.reasoning_effort = non_empty(effort.trim().to_ascii_lowercase());
         self
     }
 
@@ -648,6 +673,9 @@ impl OpenAiCompatibleProvider {
         }
         if let Some(temperature) = options.temperature {
             body["temperature"] = serde_json::json!(temperature);
+        }
+        if let Some(effort) = &self.reasoning_effort {
+            body["reasoning_effort"] = serde_json::json!(effort);
         }
         body
     }
