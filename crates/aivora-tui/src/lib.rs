@@ -36,6 +36,7 @@ use tachyonfx::{fx, EffectManager};
 use tui_big_text::{BigText, PixelSize};
 
 mod bottom_bar;
+mod console;
 mod layout;
 // The mouse geography and the drag selection are written in parallel with this
 // file. The frame fills the regions and paints the selection; the event loop
@@ -700,6 +701,9 @@ pub enum ApprovalChoice {
 }
 
 pub enum UiEvent {
+    /// A user message, as the agent received it: the prompt that opened the
+    /// turn, or one steered in while it ran.
+    User(String),
     Line(String),
     Thought(String),
     Assistant(String),
@@ -774,7 +778,8 @@ struct App {
     /// frame so it reads on top of whatever it covers.
     selection: Option<Selection>,
     /// Screen row of each header from the last frame, and what it does.
-    headers: Vec<(u16, transcript::Header)>,
+    /// Every block on screen, as `(first row, last row, what a click does)`.
+    headers: Vec<(u16, u16, transcript::Header)>,
     /// The chat area and the text on it, kept from the frame that was drawn so
     /// a released drag copies exactly what the reader saw.
     chat_area: Rect,
@@ -794,8 +799,38 @@ enum OpenBlock {
 impl App {
     /// Every line of the transcript at `width`, with a blank line before a
     /// new user turn and before a reply so the blocks stay legible.
-    fn transcript(&self, width: usize) -> transcript::Rendered {
-        transcript::transcript_lines(&self.entries, width, &self.folded, &self.folded_items)
+    fn transcript(&self, width: usize, pulse: char) -> transcript::Rendered {
+        transcript::transcript_lines(
+            &self.entries,
+            width,
+            &self.folded,
+            &self.folded_items,
+            self.live(pulse),
+        )
+    }
+
+    /// The turn still being written: which entries belong to it, which one is
+    /// arriving, and the pulse glyph due this frame. Nothing while idle.
+    fn live(&self, pulse: char) -> Option<transcript::Live> {
+        if !self.busy {
+            return None;
+        }
+        let turn_from = self
+            .entries
+            .iter()
+            .rposition(|entry| matches!(entry, Entry::User(_)))
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let entry = match self.entries.last() {
+            Some(Entry::Thought(_)) => self.entries.len().checked_sub(1),
+            Some(Entry::Tool { result: None, .. }) => self.entries.len().checked_sub(1),
+            _ => None,
+        };
+        Some(transcript::Live {
+            turn_from,
+            entry,
+            glyph: pulse,
+        })
     }
 
     fn max_top(&self) -> usize {
@@ -828,6 +863,26 @@ impl App {
     /// How long the running turn has been going, for the loading line.
     fn busy_elapsed(&self) -> Option<Duration> {
         self.busy_since.map(|started| started.elapsed())
+    }
+
+    /// Hand the composer's text over, and say whether there was any.
+    ///
+    /// Nothing is drawn here: the transcript's prompt block comes from the
+    /// `user_message` event, so a message appears once, where it reached the
+    /// agent. While a turn runs the text is steering, and the busy clock of the
+    /// turn that is already running must not be restarted.
+    fn submit(&mut self) -> Option<String> {
+        let text = self.input.trim().to_string();
+        self.input.clear();
+        if text.is_empty() {
+            return None;
+        }
+        if !self.busy {
+            self.busy = true;
+            self.busy_since = Some(Instant::now());
+            self.status = "working".into();
+        }
+        Some(text)
     }
 
     /// A press: inside the transcript it starts a selection, and the release
@@ -869,6 +924,11 @@ impl App {
         };
         let text = selection.text(&self.chat_rows, self.chat_area.y);
         if text.trim().is_empty() {
+            // Nothing was covered: this was a click with a wobble, not a drag
+            // over text. Open the block it landed on.
+            if let Some((_, py)) = pressed {
+                self.toggle_header_at(py);
+            }
             return;
         }
         let lines = text.lines().count();
@@ -882,11 +942,14 @@ impl App {
     /// Open or fold the block whose header sits on screen row `y`: the group's
     /// summary line, or one of the items inside it.
     fn toggle_header_at(&mut self, y: u16) {
+        // Items sit inside their turn, so the spans nest: the tightest one that
+        // covers the row is the thing the reader pointed at.
         let Some(header) = self
             .headers
             .iter()
-            .find(|(row, _)| *row == y)
-            .map(|(_, header)| *header)
+            .filter(|(first, last, _)| *first <= y && y <= *last)
+            .min_by_key(|(first, last, _)| last.saturating_sub(*first))
+            .map(|(_, _, header)| *header)
         else {
             return;
         };
@@ -910,6 +973,7 @@ impl App {
         for (index, entry) in self.entries.iter().enumerate() {
             if matches!(entry, Entry::Thought(_) | Entry::Tool { .. }) {
                 self.folded.insert(index);
+                self.folded_items.insert(index);
             }
         }
     }
@@ -934,7 +998,14 @@ impl App {
 
     fn push_entry(&mut self, entry: Entry) {
         self.open_block = None;
+        let index = self.entries.len();
+        let folds = matches!(entry, Entry::Thought(_) | Entry::Tool { .. });
         self.entries.push(entry);
+        // Items arrive folded: a turn is one line per thing it did, and the
+        // reader opens the one whose output they want.
+        if folds {
+            self.folded_items.insert(index);
+        }
     }
 
     /// Append streamed text to the entry of that kind when it is still open,
@@ -953,8 +1024,12 @@ impl App {
             OpenBlock::Assistant => Entry::Assistant(text.to_string()),
             OpenBlock::Thought => Entry::Thought(text.to_string()),
         };
+        let index = self.entries.len();
         self.open_block = Some(kind);
         self.entries.push(entry);
+        if kind == OpenBlock::Thought {
+            self.folded_items.insert(index);
+        }
     }
 
     /// Attach a result to the tool call it answers, if one is still open.
@@ -1001,18 +1076,26 @@ pub fn run(
     // The app takes the mouse, so a click can open a block and the wheel can
     // scroll three lines at a time. Selecting text stays possible: terminals
     // keep Shift+drag for themselves even while an app reports the mouse.
+    // Before capture, which writes the whole console input mode: a console
+    // still in VT input mode decodes mouse reports itself, so a click never
+    // reaches the app and nothing on screen opens.
+    let vt_input = console::disable_vt_input();
     let _ = ratatui::crossterm::execute!(io::stdout(), EnableMouseCapture);
-    // On Windows crossterm only sets the console mode; asking for SGR reports
-    // as well is what makes the console decode the mouse instead of passing the
-    // terminal's escape bytes along as typed keys. Same trick as mistral-vibe.
+    // On Windows crossterm's capture is a console-mode call only: it writes no
+    // terminal sequences at all, so Windows Terminal never hears that the app
+    // wants the mouse and keeps it for text selection. Ask in VT terms too:
+    // press and release, drag, and SGR coordinates.
     if cfg!(windows) {
         let _ = ratatui::crossterm::execute!(
             io::stdout(),
             ratatui::crossterm::style::Print("[?1006h")
         );
+        // What the console input mode actually is, once, for the log.
+        trace_mode();
     }
     let result = run_inner(&mut terminal, header, input_tx, event_rx, cancel_tx);
     let _ = ratatui::crossterm::execute!(io::stdout(), DisableMouseCapture);
+    console::restore_vt_input(vt_input);
     if cfg!(windows) {
         let _ = ratatui::crossterm::execute!(
             io::stdout(),
@@ -1021,6 +1104,57 @@ pub fn run(
     }
     ratatui::restore();
     result
+}
+
+/// Record the console input mode when `AIVORA_TUI_MOUSE_LOG` names a file: the
+/// mouse lives or dies on two bits (mouse input set, VT input clear).
+fn trace_mode() {
+    let Some(path) = std::env::var_os("AIVORA_TUI_MOUSE_LOG") else {
+        return;
+    };
+    let mode = match console::input_mode() {
+        Some(mode) => format!("0x{mode:04x}"),
+        None => "unknown".to_string(),
+    };
+    let line = format!("capture: console input mode {mode}\n");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| io::Write::write_all(&mut file, line.as_bytes()));
+}
+
+/// Record every mouse event when `AIVORA_TUI_MOUSE_LOG` names a file, with the
+/// region it landed in and the header rows of the frame it landed on. A click
+/// that looks dead is either an event that never arrived or a hit that missed,
+/// and this tells the two apart without guessing.
+fn trace_mouse(app: &App, mouse: &ratatui::crossterm::event::MouseEvent) {
+    let Some(path) = std::env::var_os("AIVORA_TUI_MOUSE_LOG") else {
+        return;
+    };
+    let region = match app.regions.hit(mouse.column, mouse.row) {
+        Some(Target::Chat) => "chat",
+        Some(Target::Composer) => "composer",
+        Some(Target::Approval) => "approval",
+        Some(Target::Completion) => "completion",
+        None => "none",
+    };
+    let header = app
+        .headers
+        .iter()
+        .filter(|(first, last, _)| *first <= mouse.row && mouse.row <= *last)
+        .min_by_key(|(first, last, _)| last.saturating_sub(*first))
+        .map(|(_, _, header)| format!("key={} group={}", header.key, header.group))
+        .unwrap_or_else(|| "-".to_string());
+    let line = format!(
+        "{:?} col={} row={} region={region} header={header}\n",
+        mouse.kind, mouse.column, mouse.row
+    );
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| io::Write::write_all(&mut file, line.as_bytes()));
 }
 
 fn run_inner(
@@ -1075,6 +1209,10 @@ fn run_inner(
 
         while let Ok(ev) = event_rx.try_recv() {
             match ev {
+                UiEvent::User(text) => {
+                    app.push_entry(Entry::User(text));
+                    app.scroll_to_end();
+                }
                 UiEvent::Line(text) => app.push_entry(Entry::Note(text)),
                 UiEvent::Thought(text) => app.push_streamed(OpenBlock::Thought, &text),
                 UiEvent::Assistant(text) => app.push_streamed(OpenBlock::Assistant, &text),
@@ -1110,9 +1248,13 @@ fn run_inner(
                     app.busy = false;
                     app.busy_since = None;
                     app.open_block = None;
+                    // A turn that ended while a question was open (cancel, run
+                    // budget) must not leave the box behind: nobody is waiting
+                    // for its answer any more.
+                    app.approval = None;
                     cancel_sent = false;
-                    // What it did folds to one line; the answer stands alone.
-                    app.fold_all_groups();
+                    // Nothing folds here: what it did is already one line per
+                    // item, and the reader closes it with a click if they want.
                     app.status = "ready".into();
                 }
             }
@@ -1128,9 +1270,13 @@ fn run_inner(
             }
         })?;
 
+        // The console mode is shared: re-assert it before every read, or a
+        // child process that touched it silently kills the mouse.
+        console::keep_mouse_mode();
         if event::poll(Duration::from_millis(16))? {
             let ev = event::read()?;
             if let Event::Mouse(mouse) = ev {
+                trace_mouse(&app, &mouse);
                 match mouse.kind {
                     MouseEventKind::ScrollUp => app.scroll_by(WHEEL_STEP),
                     MouseEventKind::ScrollDown => app.scroll_by(-WHEEL_STEP),
@@ -1210,18 +1356,10 @@ fn run_inner(
                 match key.code {
                     KeyCode::Enter => {
                         let text = app.input.trim().to_string();
-                        app.input.clear();
                         if text == "/quit" || text == "/exit" {
                             return Ok(());
                         }
-                        if !text.is_empty() {
-                            app.push_entry(Entry::User(text.clone()));
-                            app.busy = true;
-                            app.busy_since = Some(Instant::now());
-                            app.folded.clear();
-                            app.scroll_to_end();
-                            cancel_sent = false;
-                            app.status = "working".into();
+                        if let Some(text) = app.submit() {
                             if input_tx.send(text).is_err() {
                                 return Ok(());
                             }
@@ -1410,13 +1548,20 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     // The page: the banner, then the transcript. The last column is only given
     // up to the scrollbar once the page actually overflows, which needs a
     // second pass because dropping that column changes the wrapping.
+    // The pulse: a filled square, then a hollow one, four times a second, so a
+    // running block breathes without the page moving.
+    let pulse = if ((t * 4.0) as u64).is_multiple_of(2) {
+        transcript::PULSE_SOLID
+    } else {
+        transcript::PULSE_HOLLOW
+    };
     let mut width = tiers.chat.width as usize;
     let mut banner = banner_lines(app, width, t);
-    let mut page = app.transcript(width);
+    let mut page = app.transcript(width, pulse);
     if banner.len() + page.lines.len() > tiers.chat.height as usize && width > 8 {
         width -= 1;
         banner = banner_lines(app, width, t);
-        page = app.transcript(width);
+        page = app.transcript(width, pulse);
     }
     let transcript::Rendered {
         lines: body,
@@ -1438,13 +1583,23 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             app.follow = true;
         }
     }
-    // Where each block header landed, banner offset included, so a click can
-    // find it.
+    // Where each block landed on screen, banner offset and scroll included, so
+    // a click anywhere in it finds it.
+    let height = tiers.chat.height as usize;
     app.headers = headers
         .iter()
-        .filter_map(|(line, key)| {
-            let row = (line + banner_len).checked_sub(app.top)? as u16;
-            (row < tiers.chat.height).then_some((tiers.chat.y + row, *key))
+        .filter_map(|block| {
+            let first = (block.first + banner_len).checked_sub(app.top)?;
+            let last = (block.last + banner_len).checked_sub(app.top)?;
+            if first >= height {
+                return None;
+            }
+            let last = last.min(height.saturating_sub(1));
+            Some((
+                tiers.chat.y + first as u16,
+                tiers.chat.y + last as u16,
+                block.header,
+            ))
         })
         .collect();
     let offset = app.top.min(u16::MAX as usize) as u16;
@@ -1918,7 +2073,13 @@ mod stream_blocks {
     }
 
     fn text(app: &App, width: usize) -> Vec<String> {
-        app.transcript(width).lines.iter().map(flat).collect()
+        // The solid half of the pulse: a settled page never shows it, but a
+        // test that sets busi
+        app.transcript(width, transcript::PULSE_SOLID)
+            .lines
+            .iter()
+            .map(flat)
+            .collect()
     }
 
     /// A streamed reply arrives one fragment at a time; it is one message.
@@ -1941,12 +2102,119 @@ mod stream_blocks {
             app.push_streamed(OpenBlock::Thought, delta);
         }
         app.push_streamed(OpenBlock::Assistant, "done");
+        // A turn arrives folded; a reader opens it, and so does the test.
+        app.toggle_all_groups();
         let lines = text(&app, 80);
-        assert_eq!(lines[0], "▾ Đã suy nghĩ");
-        assert_eq!(lines[1], "│ ▾ Suy nghĩ");
-        assert_eq!(lines[2], "└ └ Let me not run tools");
-        assert_eq!(lines[3], "", "a reply gets a gap before it");
-        assert_eq!(lines[4], "done");
+        // One item is the block: no summary line repeating "Suy nghĩ".
+        assert_eq!(lines[0], "▾ Suy nghĩ");
+        assert_eq!(lines[1], "└ Let me not run tools");
+        assert_eq!(lines[2], "", "a reply gets a gap before it");
+        assert_eq!(lines[3], "done");
+    }
+
+    /// The complaint this exists for: a turn with one item must open when it is
+    /// clicked. The row is the block, so one click has to be enough.
+    #[test]
+    fn a_click_opens_a_single_item_turn() {
+        let mut app = app();
+        app.push_entry(Entry::User("hi bạn".into()));
+        app.push_entry(Entry::Thought("The user said hi.".into()));
+
+        let rows = drawn(&mut app, 80, 24);
+        let row = rows
+            .iter()
+            .position(|line| line.contains("Suy nghĩ"))
+            .expect("the row is on screen") as u16;
+        assert!(
+            rows.iter().all(|line| !line.contains("The user said hi.")),
+            "it arrives closed: {rows:?}"
+        );
+
+        app.press(4, row);
+        app.release(4, row);
+        let rows = drawn(&mut app, 80, 24);
+        assert!(
+            rows.iter().any(|line| line.contains("The user said hi.")),
+            "one click opens it: {rows:?}"
+        );
+    }
+
+    /// A block's rows are the rows it is drawn on, even after blank lines are
+    /// dropped, so a click lands on the block the reader pointed at.
+    #[test]
+    fn block_rows_point_at_the_rows_they_are_drawn_on() {
+        let mut app = app();
+        app.push_entry(Entry::User("quét".into()));
+        app.push_streamed(OpenBlock::Assistant, "để xem\n\n");
+        app.push_entry(Entry::Thought("cần ls".into()));
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls".into(),
+            result: Some(ToolResult {
+                ok: true,
+                text: "src".into(),
+            }),
+        });
+
+        let rendered = app.transcript(80, transcript::PULSE_SOLID);
+        let rows: Vec<String> = rendered.lines.iter().map(flat).collect();
+        assert!(!rendered.headers.is_empty());
+        for block in &rendered.headers {
+            assert!(block.last < rows.len(), "{block:?} past the page");
+            assert!(block.first <= block.last, "{block:?} is inverted");
+            let head = &rows[block.first];
+            assert!(
+                head.contains("Suy nghĩ") || head.contains("bash") || head.contains("Đã chạy"),
+                "block {block:?} starts on {head:?}"
+            );
+        }
+    }
+
+    /// While a turn runs the composer's text is steering: handing it over must
+    /// not open a second prompt block, and must not restart the turn's clock.
+    #[test]
+    fn submitting_during_a_turn_steers_without_restarting_it() {
+        let mut app = app();
+        app.busy = true;
+        app.busy_since = Some(Instant::now());
+        let started = app.busy_since;
+        app.input = "  thêm điều này  ".into();
+
+        assert_eq!(app.submit().as_deref(), Some("thêm điều này"));
+        assert!(app.input.is_empty(), "the composer is cleared");
+        assert_eq!(
+            app.busy_since, started,
+            "the running turn keeps its own clock"
+        );
+        assert!(app.entries.is_empty(), "no prompt block is opened here");
+
+        // Idle: the same call starts the turn.
+        app.busy = false;
+        app.busy_since = None;
+        app.input = "một lượt mới".into();
+        assert_eq!(app.submit().as_deref(), Some("một lượt mới"));
+        assert!(app.busy, "a new turn marks the app busy");
+        assert!(app.busy_since.is_some());
+    }
+
+    /// A turn that did one thing is one block, and folding it leaves one line.
+    #[test]
+    fn a_single_item_folds_to_its_own_line() {
+        let mut app = app();
+        app.push_entry(Entry::Thought("The user said hi.".into()));
+        app.push_streamed(OpenBlock::Assistant, "chào bạn");
+
+        // One item is the whole block, and it arrives folded: one line, and
+        // the answer under it.
+        let lines = text(&app, 80);
+        assert_eq!(lines[0], "▸ Suy nghĩ", "{lines:?}");
+        assert!(lines.iter().any(|line| line == "chào bạn"), "{lines:?}");
+
+        // Opening it brings the reasoning back, one column deep.
+        app.folded_items.clear();
+        let lines = text(&app, 80);
+        assert_eq!(lines[0], "▾ Suy nghĩ", "{lines:?}");
+        assert_eq!(lines[1], "└ The user said hi.", "{lines:?}");
     }
 
     /// A tool call in the middle ends the run of text.
@@ -1961,14 +2229,16 @@ mod stream_blocks {
         });
         app.push_streamed(OpenBlock::Assistant, "second");
         assert_eq!(app.entries.len(), 3);
+        // The turn arrives folded; open it the way a reader would.
+        app.toggle_all_groups();
         let lines = text(&app, 80);
         assert!(
-            lines.iter().any(|line| line == "▾ Đã chạy 1 lệnh"),
-            "{lines:?}"
+            lines.iter().any(|line| line == "▾ read a.txt"),
+            "one call is the block itself: {lines:?}"
         );
         assert!(
-            lines.iter().any(|line| line == "│ ▾ read a.txt"),
-            "{lines:?}"
+            !lines.iter().any(|line| line.contains("Đã chạy")),
+            "no summary wrapper for a single call: {lines:?}"
         );
         assert_eq!(lines.last().unwrap(), "second");
     }
@@ -2008,16 +2278,11 @@ mod stream_blocks {
                 text: "one\ntwo\nthree\nfour\nfive".into(),
             }),
         });
+        app.toggle_all_groups();
         let lines = text(&app, 60);
         assert_eq!(
             lines,
-            vec![
-                "▾ Đã chạy 1 lệnh",
-                "│ ▾ bash seq 1 5",
-                "│ │ one",
-                "│ │ two",
-                "└ └ … (+3 dòng)",
-            ],
+            vec!["▾ bash seq 1 5", "│ one", "│ two", "└ … (+3 dòng)",],
             "the output hangs off its own call"
         );
         for line in &lines {
@@ -2040,14 +2305,14 @@ second line"
                     .into(),
             }),
         });
+        app.toggle_all_groups();
         let lines = text(&app, 60);
         assert_eq!(
             lines,
             vec![
-                "▾ Đã chạy 1 lệnh",
-                "│ ▾ bash ls /nope",
-                "│ │ ✗ No such file or directory",
-                "└ └ second line",
+                "▾ bash ls /nope",
+                "│ ✗ No such file or directory",
+                "└ second line",
             ],
             "the reason sits under the call that failed"
         );
@@ -2066,31 +2331,92 @@ second line"
                 text: "contents".into(),
             }),
         });
-        let open = text(&app, 80);
-        assert_eq!(open[0], "▾ Đã chạy 1 lệnh, đã suy nghĩ", "{open:?}");
-        assert!(open.len() > 2);
-        // Folding one item hides its rows but leaves the group open.
+
+        // The page arrives as one line per item, closed.
+        assert_eq!(
+            text(&app, 80),
+            vec![
+                "▾ Đã chạy 1 lệnh, đã suy nghĩ",
+                "  ▸ Suy nghĩ",
+                "  ▸ read a.txt",
+            ]
+        );
+
+        // Folding one item hides its rows and leaves the turn open.
         app.headers = vec![(
-            0,
+            1,
+            1,
             transcript::Header {
                 key: 0,
                 group: false,
             },
         )];
-        app.toggle_header_at(0);
-        let items_folded = text(&app, 80);
-        assert!(items_folded.iter().any(|line| line == "│ ▸ Suy nghĩ"));
-        assert!(app.folded.is_empty(), "the group is still open");
-        app.folded_items.clear();
+        app.toggle_header_at(1);
+        assert!(!app.folded_items.contains(&0), "the clicked item opened");
+        assert!(app.folded_items.contains(&1), "the other stayed closed");
+        assert!(app.folded.is_empty(), "the turn is still open");
+
+        // Closing the turn leaves the one summary line.
         app.fold_all_groups();
         assert_eq!(
             text(&app, 80),
             vec!["▸ Đã chạy 1 lệnh, đã suy nghĩ"],
             "folded: one summary line"
         );
+
+        // Ctrl+E opens everything again.
         app.toggle_all_groups();
-        assert!(app.folded.is_empty(), "Ctrl+E opens them again");
-        assert!(text(&app, 80).len() > 2);
+        assert!(app.folded.is_empty());
+        assert_eq!(text(&app, 80).len(), 5, "both items opened");
+    }
+
+    /// While a turn runs, its block carries a square — Vibe's "this is
+    /// happening now" — and it stays one line. Once it settles, the square
+    /// turns into the handle a click acts on.
+    #[test]
+    fn a_running_turn_pulses_its_block() {
+        let mut app = app();
+        app.push_entry(Entry::User("quét dự án".into()));
+        app.push_entry(Entry::Thought("đang nghĩ".into()));
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls".into(),
+            result: None,
+        });
+        app.busy = true;
+
+        // While the turn runs its own line wears the pulse, and every item is
+        // one line: the reading stays quiet until asked.
+        let lines = text(&app, 80);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "■ Đã chạy 1 lệnh, đã suy nghĩ"),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line == "  ▸ Suy nghĩ"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line == "  ■ bash ls"),
+            "the call being made pulses: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("└")),
+            "nothing is dumped unasked: {lines:?}"
+        );
+
+        // The turn settles: the pulse becomes a fold handle.
+        app.busy = false;
+        let lines = text(&app, 80);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "▾ Đã chạy 1 lệnh, đã suy nghĩ"),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line == "  ▪ bash ls"),
+            "a call with nothing to open says so: {lines:?}"
+        );
     }
 
     /// The whole path the event loop takes: entries arrive, a frame is drawn,
@@ -2110,9 +2436,7 @@ second line"
             detail: ".".into(),
             result: Some(ToolResult {
                 ok: true,
-                text: "crates
-src"
-                .into(),
+                text: "crates\nsrc".into(),
             }),
         });
         app.push_entry(Entry::Tool {
@@ -2136,91 +2460,59 @@ src"
             screen(&terminal)
         };
 
-        // 1. A fresh turn: the prompt, the tree, and the answer.
+        // 1. A settled turn: one line for what it did, one per item, then the
+        //    answer. Nothing is dumped on screen unasked.
         let rows = draw(&mut app);
-        let joined = rows.join(
-            "
-",
-        );
+        let joined = rows.join("\n");
         assert!(joined.contains("> quét dự án"), "{joined}");
         assert!(joined.contains("▾ Đã chạy 2 lệnh, đã suy nghĩ"), "{joined}");
-        assert!(joined.contains("│ ▾ Suy nghĩ"), "{joined}");
-        assert!(joined.contains("│ └ Cần xem cấu trúc trước."), "{joined}");
-        assert!(joined.contains("│ ▾ ls ."), "{joined}");
-        assert!(joined.contains("│ │ crates"), "{joined}");
-        assert!(joined.contains("│ └ src"), "{joined}");
-        assert!(
-            joined.contains("└ └ ✗ No such file or directory"),
-            "{joined}"
-        );
+        assert!(joined.contains("  ▸ Suy nghĩ"), "{joined}");
+        assert!(joined.contains("  ▸ ls ."), "{joined}");
+        assert!(joined.contains("  ▸ bash ls /nope"), "{joined}");
+        assert!(!joined.contains("│ crates"), "folded: {joined}");
         assert!(joined.contains("Xong."), "{joined}");
 
-        // 2. A click on the summary line folds the whole group.
+        // 2. A click on an item opens only that item's body.
+        let row = rows
+            .iter()
+            .position(|line| line.contains("▸ ls ."))
+            .expect("the item is on screen") as u16;
+        app.press(4, row);
+        app.release(4, row);
+        let rows = draw(&mut app);
+        let joined = rows.join("\n");
+        assert!(joined.contains("  ▾ ls ."), "{joined}");
+        assert!(joined.contains("  │ crates"), "{joined}");
+        assert!(joined.contains("  └ src"), "{joined}");
+        assert!(
+            joined.contains("  ▸ bash ls /nope"),
+            "the sibling stayed closed"
+        );
+
+        // 3. A click on the turn closes it: one line, the items gone.
         let row = rows
             .iter()
             .position(|line| line.contains("▾ Đã chạy 2 lệnh"))
-            .expect("the header is on screen") as u16;
+            .expect("the turn header is on screen") as u16;
         app.press(4, row);
         app.release(4, row);
         let rows = draw(&mut app);
-        let joined = rows.join(
-            "
-",
-        );
+        let joined = rows.join("\n");
         assert!(joined.contains("▸ Đã chạy 2 lệnh"), "{joined}");
-        // The banner draws its own `│` border, so look for the child glyph,
-        // not for the trunk character.
-        assert!(!joined.contains("│ ▾ "), "the tree is gone: {joined}");
-        assert!(!joined.contains("│ │ crates"), "the output is gone too");
+        assert!(!joined.contains("  ▸ ls ."), "the items are gone: {joined}");
+        assert!(joined.contains("Xong."), "the answer stays: {joined}");
 
-        // 3. Clicking a child folds only that child; clicking the group opens
-        //    it again and the other children stay as they were.
-        let row = rows
-            .iter()
-            .position(|line| line.contains("▸ Đã chạy 2 lệnh"))
-            .expect("still on screen") as u16;
-        app.press(4, row);
-        app.release(4, row);
-        let rows = draw(&mut app);
-        let joined = rows.join(
-            "
-",
-        );
-        assert!(joined.contains("▾ Đã chạy 2 lệnh"), "{joined}");
-        assert!(joined.contains("│ ▾ Suy nghĩ"), "{joined}");
-        let row = rows
-            .iter()
-            .position(|line| line.contains("▾ Suy nghĩ"))
-            .expect("the child is on screen") as u16;
-        app.press(4, row);
-        app.release(4, row);
-        let rows = draw(&mut app);
-        let joined = rows.join(
-            "
-",
-        );
-        assert!(joined.contains("│ ▸ Suy nghĩ"), "{joined}");
-        assert!(!joined.contains("Cần xem cấu trúc"), "its text is hidden");
-        assert!(joined.contains("│ │ crates"), "the other child is open");
-
-        // 4. Ctrl+E folds everything, and the folded page is four lines.
+        // 4. Ctrl+E opens everything, and again closes it all.
         app.toggle_all_groups();
-        let rows = draw(&mut app);
-        assert!(
-            rows.iter().all(|line| !line.contains("├ ")),
-            "nothing opened: {rows:?}"
-        );
+        let joined = draw(&mut app).join("\n");
+        assert!(joined.contains("  ▾ ls ."), "{joined}");
+        app.toggle_all_groups();
+        let joined = draw(&mut app).join("\n");
+        assert!(!joined.contains("  ▾ ls ."), "closed: {joined}");
 
         // 5. The wheel scrolls: the page has to overflow first.
-        app.folded.clear();
         for line in 0..40 {
-            app.push_streamed(
-                OpenBlock::Assistant,
-                &format!(
-                    "dòng {line}
-"
-                ),
-            );
+            app.push_streamed(OpenBlock::Assistant, &format!("dòng {line}\n"));
         }
         draw(&mut app);
         let bottom = app.top;
@@ -2266,15 +2558,19 @@ src"
     fn a_click_on_a_header_folds_that_block() {
         let mut app = app();
         app.push_entry(Entry::Thought("thinking".into()));
+        // This test is about where a click lands, so start from open.
+        app.folded.clear();
         app.headers = vec![
             (
-                7,
+                6,
+                10,
                 transcript::Header {
                     key: 0,
                     group: true,
                 },
             ),
             (
+                9,
                 9,
                 transcript::Header {
                     key: 1,
@@ -2284,7 +2580,10 @@ src"
         ];
         app.press(4, 7);
         app.release(4, 7);
-        assert!(app.folded.contains(&0), "the clicked block folded");
+        assert!(
+            app.folded.contains(&0),
+            "a click inside the turn folds the turn"
+        );
         app.press(4, 9);
         app.release(4, 9);
         assert!(
@@ -2312,9 +2611,7 @@ src"
             detail: "/tmp/aivora-face-test/hello.txt".into(),
             result: Some(ToolResult {
                 ok: true,
-                text: "- hello old
-+ hello new"
-                    .into(),
+                text: "- hello old\n+ hello new".into(),
             }),
         });
         app.push_entry(Entry::Tool {
@@ -2326,35 +2623,84 @@ src"
             }),
         });
 
+        // A settled turn: one line for what it did, then one line per item.
         assert_eq!(
             text(&app, 100),
             vec![
                 "▾ Đã chạy 2 lệnh, đã suy nghĩ",
-                "│ ▾ Suy nghĩ",
-                "│ └ File hello.txt đang chứa hello old, cần sửa thành hello new rồi kiểm tra lại.",
-                "│ ▾ edit /tmp/aivora-face-test/hello.txt",
-                "│ │ - hello old",
-                "│ └ + hello new",
-                "│ ▾ bash ls /nope",
-                "└ └ ✗ No such file or directory",
+                "  ▸ Suy nghĩ",
+                "  ▸ edit /tmp/aivora-face-test/hello.txt",
+                "  ▸ bash ls /nope",
             ]
         );
 
-        // Every item folds on its own, and a folded item hides only its rows.
-        app.folded_items = [0, 1, 2].into_iter().collect();
+        // Opening an item shows its body under its own column.
+        app.folded_items.clear();
         assert_eq!(
             text(&app, 100),
             vec![
                 "▾ Đã chạy 2 lệnh, đã suy nghĩ",
-                "│ ▸ Suy nghĩ",
-                "│ ▸ edit /tmp/aivora-face-test/hello.txt",
-                "│ ▸ bash ls /nope",
+                "  ▾ Suy nghĩ",
+                "  └ File hello.txt đang chứa hello old, cần sửa thành hello new rồi kiểm tra lại.",
+                "  ▾ edit /tmp/aivora-face-test/hello.txt",
+                "  │ - hello old",
+                "  └ + hello new",
+                "  ▾ bash ls /nope",
+                "  └ ✗ No such file or directory",
             ]
         );
 
-        // Folding the group leaves one line.
+        // Closing the turn leaves its one line and nothing else.
+        app.folded_items.clear();
         app.folded.insert(0);
         assert_eq!(text(&app, 100), vec!["▸ Đã chạy 2 lệnh, đã suy nghĩ"]);
+    }
+
+    /// A note that lands after the answer — the round-cap warning — is part of
+    /// the turn but outside its tree, so folding the turn must not eat it.
+    #[test]
+    fn a_note_after_the_answer_survives_the_fold() {
+        let mut app = app();
+        app.push_entry(Entry::Thought("cần xem thư mục dự án".into()));
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls".into(),
+            result: Some(ToolResult {
+                ok: true,
+                text: "Cargo.toml".into(),
+            }),
+        });
+        app.push_streamed(OpenBlock::Assistant, "Tôi đang trong thư mục target/debug");
+        app.push_entry(Entry::Note(
+            "Lượt bị dừng vì hết số vòng tool (max_rounds). Gửi tiếp nếu cần làm nốt.".into(),
+        ));
+
+        let lines = text(&app, 100);
+        let answer = lines
+            .iter()
+            .position(|line| line.contains("target/debug"))
+            .expect("the answer is on the page");
+        let note = lines
+            .iter()
+            .position(|line| line.contains("max_rounds"))
+            .expect("the note is on the page");
+        assert!(note > answer, "the note follows the answer: {lines:?}");
+
+        // Closing the turn keeps the answer and the note.
+        app.fold_all_groups();
+        let lines = text(&app, 100);
+        assert!(
+            lines[0].starts_with("▸ Đã chạy 1 lệnh"),
+            "the turn still folds to one line: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("target/debug")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("max_rounds")),
+            "a folded turn must not swallow the note: {lines:?}"
+        );
     }
 
     /// The prompt is marked and ruled off; the reply is not.
@@ -2400,9 +2746,9 @@ src"
         assert_eq!(lines[0], "> quét dự án");
         for want in [
             "▾ Đã chạy 3 lệnh",
-            "│ ▾ ls .",
-            "│ ▾ grep fn main",
-            "│ ▾ read src/main.rs",
+            "  ▪ ls .",
+            "  ▪ grep fn main",
+            "  ▪ read src/main.rs",
             "Để tôi xem thêm.",
             "Xong.",
         ] {
