@@ -31,7 +31,7 @@ fn config_priority_project_file_wins() {
     std::fs::create_dir_all(dir.join(".aivora")).unwrap();
     std::fs::write(dir.join(".aivora/config.toml"), "max_rounds = 7\n").unwrap();
     let cfg = AivoraConfig::load_from(&dir).unwrap();
-    assert_eq!(cfg.max_rounds, 7);
+    assert_eq!(cfg.max_rounds, Some(7));
     assert_eq!(
         cfg.source_path.as_deref(),
         Some(dir.join(".aivora/config.toml").as_path())
@@ -39,7 +39,42 @@ fn config_priority_project_file_wins() {
 
     std::fs::write(dir.join("aivora.toml"), "max_rounds = 5\n").unwrap();
     let cfg = AivoraConfig::load_from(&dir).unwrap();
-    assert_eq!(cfg.max_rounds, 5, "aivora.toml beats .aivora/config.toml");
+    assert_eq!(
+        cfg.max_rounds,
+        Some(5),
+        "aivora.toml beats .aivora/config.toml"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tool_execution_and_run_budget_parse_and_are_validated() {
+    let dir = temp_dir("exec-budget");
+
+    std::fs::write(
+        dir.join("aivora.toml"),
+        "tool_execution = \"sequential\"\nrun_budget_ms = 1500\n",
+    )
+    .unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.tool_execution.as_deref(), Some("sequential"));
+    assert_eq!(cfg.run_budget_ms, Some(1500));
+
+    // Omitted keys are the defaults: parallel, and no budget at all.
+    std::fs::write(dir.join("aivora.toml"), "").unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.tool_execution, None);
+    assert_eq!(cfg.run_budget_ms, None);
+
+    // A zero budget is refused, and the message says how to spell "no budget".
+    std::fs::write(dir.join("aivora.toml"), "run_budget_ms = 0\n").unwrap();
+    let err = AivoraConfig::load_from(&dir).unwrap_err().to_string();
+    assert!(err.contains("run_budget_ms = 0"), "{err}");
+
+    // So is a mode that is not one of the two.
+    std::fs::write(dir.join("aivora.toml"), "tool_execution = \"fanned\"\n").unwrap();
+    let err = AivoraConfig::load_from(&dir).unwrap_err().to_string();
+    assert!(err.contains("tool_execution"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -61,7 +96,7 @@ mode = "accept-edits"
     )
     .unwrap();
     let cfg = AivoraConfig::load_from(&dir).unwrap();
-    assert_eq!(cfg.max_rounds, 3, "documented default");
+    assert_eq!(cfg.max_rounds, None, "no cap unless the user sets one");
     assert_eq!(cfg.permissions.mode.as_deref(), Some("accept-edits"));
     assert_eq!(
         cfg.permissions
@@ -73,6 +108,34 @@ mode = "accept-edits"
     assert_eq!(cfg.permissions.rules.len(), 2);
     assert!(cfg.provider.is_none());
     assert!(cfg.profile(None).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn profile_carries_a_reasoning_switch_only_when_asked() {
+    let dir = temp_dir("reasoning");
+    std::fs::write(
+        dir.join("aivora.toml"),
+        r#"
+[providers.agnesAI]
+base_url = "https://apihub.agnes-ai.com/v1"
+api_key_env = ""
+model = "agnes-3.0-flash"
+reasoning_effort = "high"
+
+[providers.plain]
+base_url = "https://api.example.com/v1"
+api_key_env = ""
+model = "plain-model"
+"#,
+    )
+    .unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+
+    let agnes = cfg.profile(Some("agnesAI")).unwrap().unwrap();
+    assert_eq!(agnes.reasoning_effort, "high");
+    let plain = cfg.profile(Some("plain")).unwrap().unwrap();
+    assert_eq!(plain.reasoning_effort, "", "unset means send nothing");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
