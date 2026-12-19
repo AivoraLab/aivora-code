@@ -172,6 +172,10 @@ pub enum BackendError {
     Busy(String),
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
+    /// Steering reached a session with no turn running: there is nothing to
+    /// fold the message into, and it is not queued behind the user's back.
+    #[error("no turn is running in {0}; send it as a prompt instead")]
+    Idle(String),
     #[error("backend is shutting down")]
     ShuttingDown,
     #[error("transport: {0}")]
