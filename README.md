@@ -243,6 +243,12 @@ cargo test
 Every tool call must pass the gate — there is no second path. Never
 commit API keys or `.aivora/` telemetry.
 
+`cargo test` covers two layers: rendering tests in `aivora-tui` that
+read a `TestBackend` frame back cell by cell, and surface tests in
+`tests/tui_pty.rs` that drive the real binary in a pseudo terminal.
+[docs/testing.md](docs/testing.md) explains both, the snapshot
+workflow, and the Windows ConPTY rules.
+
 ## License
 
 Licensed under the Apache License, Version 2.0
