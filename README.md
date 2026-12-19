@@ -6,9 +6,12 @@ every tool call, and durable sessions you can resume.
 
 ## Features
 
-- **Interactive REPL and scriptable print mode** — chat in the terminal,
-  or run one turn with `--print` and get plain text, a single JSON
-  result object, or a stream of JSON events (`stream-json`).
+- **Terminal UI and scriptable print mode** — a full-screen transcript
+  with streamed text and reasoning, one line per tool call, scrollback
+  and Markdown when output is a terminal; the line-based REPL takes over
+  when it is redirected. For scripts, `--print` runs one turn and
+  returns plain text, a single JSON result object, or a stream of JSON
+  events (`stream-json`).
 - **Streaming replies** — text and reasoning/thinking deltas stream as
   they arrive; reasoning is kept separate from the visible reply.
   Replies cut off by the output limit are continued automatically.
@@ -82,11 +85,13 @@ export AIVORA_API_KEY="<your-api-key>"
 aivora --model "<model-id>"
 ```
 
-This starts the REPL in the current directory. Type a task, or use a
-slash command: `/help`, `/model [id]`, `/sessions`, `/skills`,
-`/quit`. When the gate asks about a tool call, answer `y` (once),
-`a` (always, for that tool group this session), or anything else to
-refuse.
+This starts the terminal UI in the current directory. Type a task, or
+use a slash command: `/help`, `/model [id]`, `/sessions`, `/skills`,
+`/quit`. When the gate asks about a tool call, answer `1` to allow
+once, `2` to always allow that tool group for this session, or `3` /
+`Esc` to refuse; arrows move the selection and `Enter` confirms.
+Redirected output (a pipe, a file) falls back to the line-based REPL,
+where the same answers are `y`, `a`, or anything else.
 
 ### Print mode
 
@@ -167,7 +172,7 @@ endpoints, define provider profiles and select one with
 key, or carries the key itself:
 
 ```toml
-max_rounds = 3
+max_rounds = 8                   # optional cap; omit for no cap at all
 
 [providers.example]
 base_url = "https://api.example.com/v1"
@@ -205,7 +210,7 @@ Data locations:
 
 ## Architecture
 
-A Cargo workspace: eight library crates plus the `aivora` binary.
+A Cargo workspace: ten library crates plus the `aivora` binary.
 Surfaces only render protocol events; the turn engine, gate, and
 storage each live in exactly one crate, and dependencies point one way.
 
@@ -213,13 +218,15 @@ storage each live in exactly one crate, and dependencies point one way.
 |---|---|
 | `aivora-provider` | OpenAI-compatible model calls: SSE streaming, reasoning and tool-call fragment assembly, usage. Knows nothing about tools, sessions, or UI. |
 | `aivora-protocol` | Versioned event model and envelope shared by every surface, plus the print-mode result object and exit codes. |
+| `aivora-backend` | The contract a surface drives: `AgentBackend`, `Host`, turn handles and outcomes, backend errors, and the cancellation token that wakes waiters. Depends on `aivora-protocol` only. |
 | `aivora-agent` | The turn loop: context, continuation on truncation, tool dispatch through the gate, event emission. No UI. |
 | `aivora-tools` | The eight tools: definitions, argument validation, execution, shared output budget. |
 | `aivora-gate` | The single permission gate: modes, pattern/plain rules, blocklist, session grants, decision records. |
-| `aivora-runtime` | Durable SQLite sessions: event log, message history, list/resume, lease, export/import. |
+| `aivora-runtime` | The host layer: owns the agent, transcript and recorder for a turn and publishes its events, plus durable SQLite sessions — event log, message history, list/resume, lease, export/import. |
 | `aivora-telemetry` | Project-local SQLite event sink with queryable projections and usage summaries. |
 | `aivora-config` | TOML config and provider profiles, context files, skills discovery, JSON hooks. |
-| `aivora` (binary) | CLI surface: flags, subcommands, REPL, print-mode output contract, wiring. |
+| `aivora-tui` | Full-screen terminal UI: the transcript model rendered at draw time, scrollback, Markdown, approval popup, slash commands, usage footer. |
+| `aivora` (binary) | CLI surface: flags, subcommands, TUI/REPL dispatch, print-mode output contract, wiring. |
 
 ## Contributing
 
