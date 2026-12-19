@@ -58,20 +58,33 @@ together.
    backend starts the turn, and the agent assembles context and calls
    the provider, publishing text and reasoning deltas as envelopes
    (stored by the recorder, broadcast to every subscriber).
-3. When the model requests a tool, the call goes through the gate.
+3. Before that request, the agent compares its estimate of the context
+   (the latest reported `usage.input_tokens` plus what was appended
+   since, tool definitions included) with the profile's window. Near
+   the reserve it compacts first; if the endpoint refuses a request as
+   too long, it compacts and retries once. A cut never lands between an
+   assistant message carrying tool calls and the results answering it,
+   and never inside the turn that is running.
+4. When the model requests a tool, the call goes through the gate.
    The gate checks the active mode, configured rules, session grants,
    and the blocklist, and records its decision. There is no second
    path to execution.
-4. Approved tools run in `aivora-tools`; results are bounded by the
+5. Approved tools run in `aivora-tools`; results are bounded by the
    shared output budget and returned to the model. The loop repeats
    for as long as the model keeps calling tools: no round cap unless
    `max_rounds` is configured, and then that many rounds plus one final
    call with no tools offered.
-5. Every event is appended to the session event log and mirrored into
+6. A message typed while the turn runs has two destinations, and they
+   differ in timing: steering is folded into the turn at its next round,
+   while a follow-up becomes its own turn — with its own
+   `turn_started` — once this one has answered. A turn that is
+   cancelled, fails or runs out of budget runs no follow-up and says
+   what it dropped.
+7. Every event is appended to the session event log and mirrored into
    project telemetry by the recorder, so a session can be resumed,
    listed, or inspected with plain SQL. A write that fails is reported,
    never swallowed.
-6. A cancel is a token, not a dropped future: the turn ends on its own
+8. A cancel is a token, not a dropped future: the turn ends on its own
    terms, emits `turn_ended { cancelled }`, and answers any tool call it
    never ran so the transcript stays valid for the next request.
 
@@ -86,3 +99,6 @@ together.
   announced in-band, so a runaway command cannot flood the context.
 - Sessions are durable by default; interrupting a turn leaves a
   resumable history rather than a corrupt one.
+- The transcript is always a valid request: every `tool_call` has its
+  `tool_result`, whether the turn answered, was cancelled, ran out of
+  budget, failed on the provider, or was compacted mid-flight.
