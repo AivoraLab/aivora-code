@@ -168,6 +168,9 @@ struct Shared {
     pending: Mutex<HashMap<String, oneshot::Sender<ApprovalOutcome>>>,
     state: Mutex<Option<State>>,
     cancel: Mutex<Option<CancellationToken>>,
+    /// The running turn's steering queue: a message accepted here is folded
+    /// into the conversation at the turn's next round.
+    steering: aivora_agent::SteeringQueue,
     hooks: Vec<Hook>,
     pending_hook_context: Arc<Mutex<Vec<String>>>,
 }
@@ -191,6 +194,9 @@ impl InProcessBackend {
         pending_hook_context: Arc<Mutex<Vec<String>>>,
     ) -> Self {
         let (updates, _) = broadcast::channel(UPDATE_BUFFER);
+        // The turn owns the agent; the queue is the handle a surface reaches
+        // it through.
+        let steering = agent.steering.clone();
         Self {
             shared: Arc::new(Shared {
                 session,
@@ -204,6 +210,7 @@ impl InProcessBackend {
                     recorder,
                 })),
                 cancel: Mutex::new(None),
+                steering,
                 hooks,
                 pending_hook_context,
             }),
@@ -389,6 +396,23 @@ impl AgentBackend for InProcessBackend {
             });
             Ok(handle)
         })
+    }
+
+    /// Fold a message into the running turn.
+    ///
+    /// Delivery is at the turn's next round — a request already sent cannot be
+    /// changed — so this returns as soon as the message is queued. With no turn
+    /// running it is refused rather than queued for later: a message that
+    /// silently waited would look sent and then arrive out of nowhere.
+    fn steer(&self, session: &str, content: String) -> Result<(), BackendError> {
+        if session != self.shared.session {
+            return Err(BackendError::NoSession(session.to_string()));
+        }
+        if !self.is_busy(session) {
+            return Err(BackendError::Idle(self.shared.session.clone()));
+        }
+        self.shared.steering.push(content);
+        Ok(())
     }
 
     fn cancel(&self, _session: &str) {
