@@ -453,6 +453,10 @@ impl Agent {
                 // Stop anything still in flight before touching history: a
                 // tool that honours the token winds down on its own.
                 self.cancel.cancel();
+                // Out of budget ends the work, so a queued follow-up will never
+                // run: drop it and say so rather than leaving it to surface in
+                // some later turn.
+                self.discard_follow_ups(emit);
                 let message = format!("run_budget timeout after {millis}ms");
                 repair_orphan_tool_calls(history, &message);
                 let stats = self.last_stats();
@@ -485,7 +489,16 @@ impl Agent {
         emit: &mut (dyn FnMut(Event) + Send),
         host: &dyn Host,
     ) -> Result<TurnReport> {
-        let mut report = self.run_turn_inner(history, user_input, emit, host).await?;
+        let mut report = match self.run_turn_inner(history, user_input, emit, host).await {
+            Ok(report) => report,
+            Err(error) => {
+                // A provider failure ends the work as surely as a cancel does:
+                // a queue waiting for a turn that never finished is thrown
+                // away, and said so.
+                self.discard_follow_ups(emit);
+                return Err(error);
+            }
+        };
         loop {
             if !matches!(report.outcome, TurnOutcome::Completed(_)) {
                 self.discard_follow_ups(emit);
@@ -496,7 +509,13 @@ impl Agent {
                 return Ok(report);
             }
             for next in queued {
-                report = self.run_turn_inner(history, &next, emit, host).await?;
+                report = match self.run_turn_inner(history, &next, emit, host).await {
+                    Ok(report) => report,
+                    Err(error) => {
+                        self.discard_follow_ups(emit);
+                        return Err(error);
+                    }
+                };
                 if !matches!(report.outcome, TurnOutcome::Completed(_)) {
                     self.discard_follow_ups(emit);
                     return Ok(report);
@@ -542,6 +561,10 @@ impl Agent {
             text: user_input.to_string(),
         });
         history.push(Message::user(user_input));
+        // Where this turn began, exactly: a steered message arrives later as a
+        // user message too, so recomputing this from the history would drift
+        // onto the steering and let a compaction summarise the real request.
+        let turn_start = history.len() - 1;
 
         let mut tools_run = 0usize;
         let mut tools_denied = 0usize;
@@ -577,18 +600,20 @@ impl Agent {
             }
             // Compact before asking when the conversation has reached the
             // window's reserve, the way loop's threshold check runs first.
-            self.compact_before_request(history, emit, &mut compaction, tool_tokens)
+            self.compact_before_request(history, emit, &mut compaction, tool_tokens, turn_start)
                 .await;
             // A cancel during the request drops the connection, so this
             // returns immediately with nothing to record.
             let answered = match self
-                .chat_recovering(history, &tool_defs, emit, &mut compaction)
+                .chat_recovering(history, &tool_defs, emit, &mut compaction, turn_start)
                 .await
             {
                 Ok(value) => value,
                 // A provider failure ends the turn, but the history still has
-                // to be a valid pairing for whatever runs next.
+                // to be a valid pairing for whatever runs next, and a message
+                // steered into a turn that is over belongs to no one.
                 Err(error) => {
+                    self.steering.clear();
                     repair_orphan_tool_calls(history, &format!("provider error: {error:#}"));
                     return Err(error);
                 }
@@ -751,14 +776,15 @@ impl Agent {
 
         // The cap was asked for and reached: one last call without tools so
         // the model can summarize instead of being cut off mid-task.
-        self.compact_before_request(history, emit, &mut compaction, 0)
+        self.compact_before_request(history, emit, &mut compaction, 0, turn_start)
             .await;
         let answered = match self
-            .chat_recovering(history, &[], emit, &mut compaction)
+            .chat_recovering(history, &[], emit, &mut compaction, turn_start)
             .await
         {
             Ok(value) => value,
             Err(error) => {
+                self.steering.clear();
                 repair_orphan_tool_calls(history, &format!("provider error: {error:#}"));
                 return Err(error);
             }
@@ -806,6 +832,7 @@ impl Agent {
         emit: &mut (dyn FnMut(Event) + Send),
         state: &mut CompactionState,
         tool_tokens: u64,
+        turn_start: usize,
     ) {
         let Some(window) = self.context_window else {
             return;
@@ -821,7 +848,13 @@ impl Agent {
             "context is near its limit (about {estimated} of {window} tokens); compacting first"
         )));
         match self
-            .compact(history, CompactionTrigger::Threshold, state, emit)
+            .compact(
+                history,
+                CompactionTrigger::Threshold,
+                state,
+                emit,
+                turn_start,
+            )
             .await
         {
             Ok(report) => emit(Event::notice(report.describe())),
@@ -848,6 +881,7 @@ impl Agent {
         tool_defs: &[serde_json::Value],
         emit: &mut (dyn FnMut(Event) + Send),
         state: &mut CompactionState,
+        turn_start: usize,
     ) -> Result<Option<(ChatResponse, String, usize, bool)>> {
         let error = match self.chat_with_continuation(history, tool_defs, emit).await {
             Ok(value) => return Ok(value),
@@ -865,9 +899,29 @@ impl Agent {
         emit(Event::notice(format!(
             "the provider refused the request as too long ({error:#}); compacting and retrying once"
         )));
-        let report = self
-            .compact(history, CompactionTrigger::Overflow, state, emit)
-            .await?;
+        let report = match self
+            .compact(
+                history,
+                CompactionTrigger::Overflow,
+                state,
+                emit,
+                turn_start,
+            )
+            .await
+        {
+            Ok(report) => report,
+            // "Nothing to compact" on an overflow is not the useful answer: say
+            // both what the provider refused and that there was nothing safe to
+            // cut, or the reader is left guessing which half went wrong.
+            Err(error) if error.downcast_ref::<CompactionError>().is_some() => {
+                let detail = format!("{error:#}");
+                return Err(error.context(format!(
+                    "the provider refused the request as too long, and the conversation \
+                     could not be compacted ({detail})"
+                )));
+            }
+            Err(error) => return Err(error),
+        };
         emit(Event::notice(report.describe()));
         self.chat_with_continuation(history, tool_defs, emit).await
     }
@@ -886,8 +940,8 @@ impl Agent {
         trigger: CompactionTrigger,
         state: &mut CompactionState,
         emit: &mut (dyn FnMut(Event) + Send),
+        protect_from: usize,
     ) -> Result<CompactionReport> {
-        let protect_from = compaction::current_turn_start(history);
         let keep = u64::from(self.compaction.keep_recent_tokens);
         let mut shortened = 0usize;
         let cut = match compaction::cut_point(history, keep, protect_from) {
@@ -949,8 +1003,15 @@ impl Agent {
         emit: &mut (dyn FnMut(Event) + Send),
     ) -> Result<CompactionReport> {
         let mut state = CompactionState::default();
-        self.compact(history, CompactionTrigger::Manual, &mut state, emit)
-            .await
+        let protect_from = compaction::current_turn_start(history);
+        self.compact(
+            history,
+            CompactionTrigger::Manual,
+            &mut state,
+            emit,
+            protect_from,
+        )
+        .await
     }
 
     /// One provider call, auto-continuing up to `MAX_CONTINUATIONS`
