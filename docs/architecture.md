@@ -1,6 +1,6 @@
 # Architecture
 
-Aivora Code is a Cargo workspace: nine library crates plus the
+Aivora Code is a Cargo workspace: ten library crates plus the
 `aivora` binary. The design rule is simple — each concern lives in
 exactly one crate and dependencies point one way. Every surface (CLI,
 REPL, TUI, print mode) drives the same `AgentBackend` contract, renders
@@ -20,7 +20,8 @@ the protocol envelopes it subscribes to, and answers approvals through
 | `aivora-runtime` | The host layer: owns the agent, transcript, recorder and hooks for a turn and publishes its events, plus durable SQLite sessions — append-only event log, message history, list/resume, process lease, export/import. |
 | `aivora-telemetry` | Project-local SQLite event sink (`.aivora/events.sqlite`) with queryable projections and usage summaries. |
 | `aivora-config` | TOML config and provider profiles, context files, skills discovery, JSON hooks. |
-| `aivora` (binary) | CLI surface: flags, subcommands, REPL, print-mode output contract, wiring. |
+| `aivora-tui` | The interactive surface: a transcript model rendered at draw time and wrapped to the real terminal width, scrollback, Markdown, an approval popup, slash commands and a usage footer. |
+| `aivora` (binary) | CLI surface: flags, subcommands, TUI/REPL dispatch, print-mode output contract, wiring. |
 
 ## Dependency direction
 
@@ -63,7 +64,9 @@ together.
    path to execution.
 4. Approved tools run in `aivora-tools`; results are bounded by the
    shared output budget and returned to the model. The loop repeats
-   up to the configured round limit.
+   for as long as the model keeps calling tools: no round cap unless
+   `max_rounds` is configured, and then that many rounds plus one final
+   call with no tools offered.
 5. Every event is appended to the session event log and mirrored into
    project telemetry by the recorder, so a session can be resumed,
    listed, or inspected with plain SQL. A write that fails is reported,
