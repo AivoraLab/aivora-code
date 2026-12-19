@@ -1612,6 +1612,33 @@ fn report_turn(
     }
 }
 
+/// The palette's entries: every command this build answers, then every skill
+/// discovery found.
+///
+/// The commands come from `aivora_tui::commands::COMMANDS`, the same list
+/// `/help` renders and both surfaces are tested against, so the popup cannot
+/// advertise a command no arm answers. A skill under the working directory is
+/// labelled `project`; one found elsewhere is the reader's own, `user`.
+fn palette_items(skills: &[Skill], cwd: &Path) -> Vec<aivora_tui::palette::Item> {
+    let mut items: Vec<aivora_tui::palette::Item> = aivora_tui::commands::COMMANDS
+        .iter()
+        .map(aivora_tui::palette::Item::command)
+        .collect();
+    for skill in skills {
+        let source = if skill.path.starts_with(cwd) {
+            aivora_tui::palette::Source::Project
+        } else {
+            aivora_tui::palette::Source::User
+        };
+        items.push(aivora_tui::palette::Item::skill(
+            &skill.name,
+            source,
+            &skill.description,
+        ));
+    }
+    items
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_tui(
     backend: Arc<InProcessBackend>,
@@ -1626,7 +1653,10 @@ async fn run_tui(
     let (input_tx, input_rx) = std::sync::mpsc::channel::<String>();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<aivora_tui::UiEvent>();
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
-    let ui = std::thread::spawn(move || aivora_tui::run(header, input_tx, event_rx, cancel_tx));
+    let commands = palette_items(skills, cwd);
+    let ui = std::thread::spawn(move || {
+        aivora_tui::run(header, input_tx, event_rx, cancel_tx, commands)
+    });
     // Ctrl+C in the app asks the backend to stop the running turn; the
     // app only exits on Ctrl+C when no turn is running.
     let cancel_backend = backend.clone();
@@ -1860,6 +1890,49 @@ mod tests {
     use std::sync::mpsc;
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    /// Every advertised command reaches the popup, and a skill carries the
+    /// label of the directory it was found under.
+    #[test]
+    fn the_palette_lists_every_command_and_labels_each_skill() {
+        let cwd = std::path::Path::new("/tmp/aivora-project");
+        let skills = vec![
+            Skill {
+                name: "rust-review".into(),
+                description: "review a diff".into(),
+                path: cwd.join(".aivora/skills/rust-review/SKILL.md"),
+                disable_model_invocation: false,
+            },
+            Skill {
+                name: "commit".into(),
+                description: "write a commit".into(),
+                path: std::path::PathBuf::from("/home/reader/.vibe/skills/commit/SKILL.md"),
+                disable_model_invocation: false,
+            },
+        ];
+
+        let items = palette_items(&skills, cwd);
+
+        for command in aivora_tui::commands::COMMANDS {
+            assert!(
+                items.iter().any(|item| item.name == command.name
+                    && item.source == aivora_tui::palette::Source::Builtin),
+                "{} is advertised but not listed",
+                command.name
+            );
+        }
+        let project = items
+            .iter()
+            .find(|item| item.name == "rust-review")
+            .expect("the project skill is listed");
+        assert_eq!(project.source, aivora_tui::palette::Source::Project);
+        assert_eq!(project.summary, "review a diff");
+        let user = items
+            .iter()
+            .find(|item| item.name == "commit")
+            .expect("the user skill is listed");
+        assert_eq!(user.source, aivora_tui::palette::Source::User);
+    }
 
     /// A slash command typed during a turn is held with a reason, not run: the
     /// agent is busy, and the TUI's busy state belongs to the running turn.
