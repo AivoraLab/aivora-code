@@ -51,6 +51,11 @@ when the question is "did the parser do the right thing".
 | `a_long_thought_is_never_cut` | a 30-line reasoning block opens on its tail, its top stays reachable by scrolling, and no line is elided with `…` |
 | `markdown_markers_never_reach_the_page` | bold, inline code and the three list forms lose their markers on a real frame, including across a wrap; `- `, `* ` and `+ ` become `•`, `1. ` keeps its number |
 | `inline_code_is_cyan_and_never_highlighted` | inline code is `CYAN` on `Color::Reset`, read cell by cell; a code run inside bold keeps `Modifier::BOLD` |
+| `a_finished_turn_stays_closed_until_it_is_clicked` | a finished turn is one line; one click on the summary opens the turn, and its items stay folded |
+| `a_fenced_block_is_a_frame_with_nothing_painted_behind_it` | the fence draws `┌` / `│` / `└` across the width and no cell behind the code carries a background |
+| `a_heading_is_bold_and_never_underlined` | a heading takes the accent colour and `BOLD`, with no underline, and keeps a row of air either side |
+| `a_heading_parses_its_inline_markdown` | a code span inside a heading is parsed, so no backtick reaches the page |
+| `a_gfm_table_keeps_its_frame_and_its_columns` | a table draws `┌` / `┬` / `┼` / `└` with every row's rails in the same columns, wrapped cells inside their own column, no raw `|`, no background, a bold header and cyan inline code |
 
 A text snapshot cannot see colour, which is why the style assertions
 read `cell_at` rather than the string. The model-side equivalents
@@ -61,12 +66,16 @@ new tests on the frame side or they duplicate those.
 
 ## Snapshots (insta)
 
-Four baselines live in `crates/aivora-tui/src/snapshots/`, named
+Eight baselines live in `crates/aivora-tui/src/snapshots/`, named
 after the module and the test:
 
 ```
 aivora_tui__stream_blocks__activity_group_closed.snap
 aivora_tui__stream_blocks__activity_group_open.snap
+aivora_tui__stream_blocks__fence_frame.snap
+aivora_tui__stream_blocks__gfm_table.snap
+aivora_tui__stream_blocks__finished_turn_closed.snap
+aivora_tui__stream_blocks__heading_air.snap
 aivora_tui__stream_blocks__long_thought_uncut.snap
 aivora_tui__stream_blocks__markdown_paragraph_and_list.snap
 ```
@@ -277,8 +286,8 @@ that only passes sometimes.
 - `find()` must convert a byte offset to a character column: the
   transcript is full of box drawing and Vietnamese, and both are
   multi-byte.
-- The app's own `/help` says `q/Esc thoát`, but only `Esc`, `/quit`
-  and `/exit` leave the page — `q` quits during the splash only. Do not
-  write a test against the help text.
+- `Esc`, `/quit` and `/exit` leave the page; `q` quits during the splash
+  only. `/help` says exactly that now, but it did not before, so do not
+  treat help text as the specification — read `run` in `aivora-tui`.
 - `todo`-style plan output, the loading row and the prompt pulse all
   depend on time. Render them with `busy = false` or not at all.
