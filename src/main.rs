@@ -480,6 +480,11 @@ async fn run(args: Args) -> Result<u8> {
         )
         .await;
         let text = text.lock().unwrap().clone();
+        // A one-shot run is still a turn, and the store is what outlives it:
+        // the tokens this turn reported and the branch it ran on are recorded
+        // before the answer is printed and the process exits, so a session
+        // driven with `--print` is not the one session with no numbers.
+        record_unwatched_turn_end(&backend.store(), &session, &stats);
         return Ok(print_result(
             output_format,
             &session,
@@ -1329,6 +1334,10 @@ async fn run_repl(
             let final_text = text.lock().unwrap().clone();
             (outcome, final_text)
         };
+        // The turn is over, so what only it knows goes into the store now: the
+        // REPL is a surface like the TUI, only without a page, and a session
+        // driven here must record the same real numbers a TUI turn does.
+        record_unwatched_turn_end(&backend.store(), session, stats);
         match outcome {
             (Ok(TurnOutcome::Cancelled), _) => {
                 eprintln!("cancelled");
@@ -1574,8 +1583,13 @@ fn report_turn(
 /// Nothing here is estimated: a turn whose provider never reported usage leaves
 /// the session's totals as they were, because a stored `0` means "the provider
 /// said zero" and a session running for free is not what silence means.
+///
+/// `notice` is where a refusal goes, because this runs for every surface: the
+/// TUI has a page to put a line on, and the REPL and a one-shot run have only
+/// stderr. The numbers are written one way either way, so a session driven
+/// without the TUI is not the one session the store knows nothing about.
 fn record_turn_end(
-    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    notice: &dyn Fn(String),
     store: &Arc<Mutex<SessionStore>>,
     session: &str,
     stats: &Arc<Mutex<TurnStats>>,
@@ -1595,9 +1609,9 @@ fn record_turn_end(
         let store = store.lock().unwrap();
         if reported {
             if let Err(error) = store.add_tokens(session, input, output) {
-                let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
+                notice(format!(
                     "Không cộng được token của phiên {session}: {error:#}"
-                )));
+                ));
             }
         }
         store
@@ -1616,10 +1630,38 @@ fn record_turn_end(
     }
     let branch = working_branch(&cwd);
     if let Err(error) = store.lock().unwrap().set_branch(session, branch.as_deref()) {
-        let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
+        notice(format!(
             "Không ghi được nhánh của phiên {session}: {error:#}"
-        )));
+        ));
     }
+}
+
+/// Where the recording of a turn end says what the store refused, on a surface
+/// that can show it: the Sessions page draws the line and the reader sees it.
+fn tell_page(event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>) -> impl Fn(String) + '_ {
+    move |text: String| {
+        let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(text));
+    }
+}
+
+/// The same on a surface with no page: stderr, because stdout carries the answer
+/// a REPL or a one-shot run was asked for and must stay readable on its own.
+fn tell_stderr() -> impl Fn(String) {
+    |text: String| eprintln!("{text}")
+}
+
+/// A finished turn on a surface without a page.
+///
+/// The REPL and `--print` both end here, so the two of them record exactly what
+/// the TUI records and cannot drift apart: the tokens the provider reported, and
+/// the branch the session's directory is on. A detached head records no branch,
+/// and a turn that reported no usage records nothing at all.
+fn record_unwatched_turn_end(
+    store: &Arc<Mutex<SessionStore>>,
+    session: &str,
+    stats: &Arc<Mutex<TurnStats>>,
+) {
+    record_turn_end(&tell_stderr(), store, session, stats);
 }
 
 /// The palette's entries: every command this build answers, then every skill
@@ -1959,7 +2001,7 @@ async fn run_tui(
                         // turn alone knows goes into the store first, so a list
                         // the page asks for in answer to `TurnDone` already
                         // carries this turn's tokens and branch.
-                        record_turn_end(&event_tx, &backend.store(), &session, stats);
+                        record_turn_end(&tell_page(&event_tx), &backend.store(), &session, stats);
                         let _ = event_tx.send(aivora_tui::UiEvent::TurnDone);
                         continue;
                     }
@@ -2477,24 +2519,72 @@ fn session_preview(
     }
     facts.push(("Id".to_string(), info.id.clone()));
 
-    let (hidden, mut lines) = preview_lines(&store.load_messages(id)?);
-    let mut body = Vec::new();
-    if hidden > 0 {
-        // Nobody spoke this line, so it is a note: the page draws it without a
-        // speaker's marker. The text stays as it was, because what it says —
-        // that the conversation goes further back than what is shown — is the
-        // one thing the reader must not miss.
-        body.push(aivora_tui::sessions::PreviewLine {
-            kind: aivora_tui::sessions::Kind::Note,
-            text: format!("… {hidden} tin nhắn cũ hơn không hiện ở đây"),
-        });
-    }
-    body.append(&mut lines);
+    let body = conversation_lines(store, id)?;
     Ok(Some(aivora_tui::sessions::Preview {
         id: info.id,
         facts,
         lines: body,
     }))
+}
+
+/// The tail of a session's stored conversation, as the lines both the preview
+/// column and a reopened transcript are drawn from.
+///
+/// One builder for the two readers of a stored conversation, because they have
+/// to agree: the preview the reader chooses by and the transcript they land in
+/// are the same conversation, told the same way, so a switch cannot show them a
+/// page that says something the column beside it did not.
+///
+/// A conversation longer than [`PREVIEW_MESSAGES`] keeps its newest lines and
+/// starts with a note saying how many were left behind, so a reader who is
+/// looking at the end of a long session is told they are not looking at its
+/// beginning. The note is nobody's words, which is why it is a note.
+fn conversation_lines(
+    store: &SessionStore,
+    id: &str,
+) -> Result<Vec<aivora_tui::sessions::PreviewLine>> {
+    let (hidden, mut lines) = preview_lines(&store.load_messages(id)?);
+    if hidden > 0 {
+        lines.insert(
+            0,
+            aivora_tui::sessions::PreviewLine {
+                kind: aivora_tui::sessions::Kind::Note,
+                text: format!("… {hidden} tin nhắn cũ hơn không hiện ở đây"),
+            },
+        );
+    }
+    Ok(lines)
+}
+
+/// Put a session's stored conversation back on the page the reader just
+/// switched into.
+///
+/// The switch clears the transcript, and clearing it for a conversation that
+/// exists would leave the reader looking at an empty page where a session they
+/// chose used to be. This is the same tail the preview column drew, so the
+/// conversation they picked is the one on screen, in the kinds the TUI turns
+/// back into prompts, answers, steps and notes.
+///
+/// A session with nothing stored sends nothing: its page was cleared by the
+/// header already, and a replay of no lines would be a second clear of a
+/// transcript that is correctly empty because the session is new.
+fn send_replay(
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    store: &Arc<Mutex<SessionStore>>,
+    id: &str,
+) {
+    let lines = match conversation_lines(&store.lock().unwrap(), id) {
+        Ok(lines) => lines,
+        Err(error) => {
+            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
+                "Không đọc được hội thoại của phiên {id}: {error:#}"
+            )));
+            return;
+        }
+    };
+    if !lines.is_empty() {
+        let _ = event_tx.send(aivora_tui::UiEvent::SessionReplay(lines));
+    }
 }
 
 /// One line per stored message, oldest first, each carrying what wrote it, with
@@ -2854,6 +2944,10 @@ fn serve_page(
                     // been seen: the `●` comes off before the list is re-sent.
                     mark_read(event_tx, store, &target);
                     let _ = event_tx.send(aivora_tui::UiEvent::Session(header));
+                    // Right after the header, because the header is what
+                    // cleared the transcript: the stored conversation follows it
+                    // into the page the reader is now standing in.
+                    send_replay(event_tx, store, &target);
                     send_rows(event_tx, store);
                     Some((next, target))
                 }
@@ -3326,6 +3420,11 @@ mod tests {
     /// test reaches it the only way that is left: by asking for a list to be named
     /// as if the store had sent those rows untitled, which is what an older or
     /// half-written database looks like.
+    ///
+    /// A prompt typed over two lines names a session by its first line, in the
+    /// store and in this file's own fallback alike: one line keeps the list from
+    /// turning a paragraph into a run-on name, and the whole prompt is still in
+    /// the transcript either way.
     #[test]
     fn a_row_is_named_by_its_title_else_its_first_prompt_else_untitled() {
         let dir = TempDir::new("names");
@@ -3370,8 +3469,8 @@ mod tests {
         );
         assert_eq!(
             name("prompted"),
-            "viết báo cáo về sau đó",
-            "the store's title from the first message that says anything"
+            "viết báo cáo",
+            "the store's title, taken from the first line of the message that says anything"
         );
         assert_eq!(name("silent"), aivora_tui::sessions::UNTITLED);
         assert!(
@@ -3667,7 +3766,7 @@ mod tests {
         let stats = Arc::new(Mutex::new(TurnStats::default()));
 
         // A turn that reported no usage is not a turn that used nothing.
-        record_turn_end(&event_tx, &store, "turn", &stats);
+        record_turn_end(&tell_page(&event_tx), &store, "turn", &stats);
         let stored = |id: &str| {
             store
                 .lock()
@@ -3685,8 +3784,8 @@ mod tests {
             stats.output_tokens = 40;
             stats.usage_reported = true;
         }
-        record_turn_end(&event_tx, &store, "turn", &stats);
-        record_turn_end(&event_tx, &store, "turn", &stats);
+        record_turn_end(&tell_page(&event_tx), &store, "turn", &stats);
+        record_turn_end(&tell_page(&event_tx), &store, "turn", &stats);
 
         let info = stored("turn");
         assert_eq!(
@@ -3709,6 +3808,62 @@ mod tests {
             event_rx.try_recv().is_err(),
             "recording a turn end says nothing to the page"
         );
+    }
+
+    /// A turn that ends without a page behind it records the same real numbers:
+    /// the REPL and a one-shot `--print` run end here, so a session driven
+    /// without the TUI adds up its tokens and keeps its branch too, and a turn
+    /// whose provider reported nothing still stores nothing.
+    #[test]
+    fn a_turn_ended_without_a_page_stores_the_numbers_it_reported() {
+        let dir = TempDir::new("unwatched-turn-end");
+        let in_git = dir.git_init();
+        let store = Arc::new(Mutex::new(
+            SessionStore::open(&dir.0.join("sessions.db")).expect("a store"),
+        ));
+        let cwd = dir.0.to_string_lossy().to_string();
+        store
+            .lock()
+            .unwrap()
+            .create_session("repl", &cwd)
+            .expect("a session");
+        let stored = |id: &str| {
+            store
+                .lock()
+                .unwrap()
+                .session_info(id)
+                .expect("the store answers")
+                .expect("a stored session")
+        };
+        let stats = Arc::new(Mutex::new(TurnStats::default()));
+
+        // No usage on the stream is not the same answer as a reported zero.
+        record_unwatched_turn_end(&store, "repl", &stats);
+        assert_eq!(stored("repl").tokens_in, None);
+        assert_eq!(stored("repl").tokens_out, None);
+
+        {
+            let mut stats = stats.lock().unwrap();
+            stats.input_tokens = 700;
+            stats.output_tokens = 30;
+            stats.usage_reported = true;
+        }
+        record_unwatched_turn_end(&store, "repl", &stats);
+        record_unwatched_turn_end(&store, "repl", &stats);
+
+        let info = stored("repl");
+        assert_eq!(
+            (info.tokens_in, info.tokens_out),
+            (Some(1_400), Some(60)),
+            "a surface with no page adds to the same totals the page shows"
+        );
+        if in_git {
+            assert_eq!(
+                info.branch,
+                working_branch(&cwd),
+                "and records the branch its folder is on, with no page to tell"
+            );
+        }
     }
 
     /// The page's own three write the store and get the list back: archiving
@@ -3843,6 +3998,129 @@ mod tests {
             None,
             "nothing was stored under a blank name"
         );
+    }
+
+    /// Switching to a session puts its conversation back on the page: the header
+    /// arrives first because it is what clears the transcript, and the stored
+    /// lines follow it in the kinds the preview column drew — the prompt, the
+    /// step, its result, the answer — so the reader who picked a session lands in
+    /// what that session actually said.
+    #[tokio::test]
+    async fn a_switch_replays_the_conversation_the_preview_column_drew() {
+        let dir = TempDir::new("replay-switch");
+        let store = Arc::new(Mutex::new(
+            SessionStore::open(&dir.0.join("sessions.db")).expect("a store"),
+        ));
+        let cwd = dir.0.to_string_lossy().to_string();
+        {
+            let store_handle = store.lock().unwrap();
+            store_handle
+                .create_session("stored", &cwd)
+                .expect("a session");
+            store_handle
+                .replace_messages("stored", &stored_conversation())
+                .expect("a stored conversation");
+        }
+        let setup = page_setup(&dir.0);
+        let (event_tx, event_rx) = mpsc::channel();
+        let stats = Arc::new(Mutex::new(TurnStats::default()));
+
+        let switched = serve_page(
+            aivora_tui::UiRequest::Open("stored".into()),
+            &setup,
+            &store,
+            &event_tx,
+            "current",
+            false,
+            &stats,
+        );
+        assert!(
+            switched.is_some(),
+            "the page switched to the stored session"
+        );
+
+        match event_rx
+            .try_recv()
+            .expect("the surface hears about the session")
+        {
+            aivora_tui::UiEvent::Session(header) => assert_eq!(header.session, "stored"),
+            _ => panic!("a switch announces the session before anything else"),
+        }
+        let replayed = match event_rx
+            .try_recv()
+            .expect("the conversation follows the header")
+        {
+            aivora_tui::UiEvent::SessionReplay(lines) => lines,
+            _ => panic!("the stored conversation comes right after the header"),
+        };
+        let lines = session_preview(&store.lock().unwrap(), "stored")
+            .expect("a preview")
+            .expect("a stored session")
+            .lines;
+        assert_eq!(
+            replayed, lines,
+            "a reopened transcript is the preview column's lines, not a second telling"
+        );
+        assert_eq!(
+            replayed
+                .iter()
+                .map(|line| line.kind)
+                .collect::<Vec<aivora_tui::sessions::Kind>>(),
+            vec![
+                aivora_tui::sessions::Kind::User,
+                aivora_tui::sessions::Kind::Tool,
+                aivora_tui::sessions::Kind::ToolResult,
+                aivora_tui::sessions::Kind::Agent,
+            ],
+            "the TUI turns these kinds back into a prompt, a step, its result and an answer"
+        );
+        rows_sent(&event_rx);
+    }
+
+    /// A switch to a session with nothing stored sends no replay: the header has
+    /// cleared a transcript that was empty of anything to clear, and a replay of
+    /// no lines would be a second clear for no reason.
+    #[tokio::test]
+    async fn a_switch_to_an_empty_session_sends_no_replay() {
+        let dir = TempDir::new("replay-empty");
+        let store = Arc::new(Mutex::new(
+            SessionStore::open(&dir.0.join("sessions.db")).expect("a store"),
+        ));
+        let cwd = dir.0.to_string_lossy().to_string();
+        store
+            .lock()
+            .unwrap()
+            .create_session("fresh", &cwd)
+            .expect("a session with no conversation yet");
+        let setup = page_setup(&dir.0);
+        let (event_tx, event_rx) = mpsc::channel();
+        let stats = Arc::new(Mutex::new(TurnStats::default()));
+
+        let switched = serve_page(
+            aivora_tui::UiRequest::Open("fresh".into()),
+            &setup,
+            &store,
+            &event_tx,
+            "current",
+            false,
+            &stats,
+        );
+        assert!(switched.is_some(), "the page switched to the new session");
+
+        match event_rx
+            .try_recv()
+            .expect("the surface hears about the session")
+        {
+            aivora_tui::UiEvent::Session(_) => {}
+            _ => panic!("a switch announces the session before anything else"),
+        }
+        match event_rx.try_recv().expect("the list follows the header") {
+            aivora_tui::UiEvent::Sessions(_) => {}
+            aivora_tui::UiEvent::SessionReplay(lines) => {
+                panic!("nothing is stored, so nothing is replayed: {lines:?}")
+            }
+            _ => panic!("a switch with no conversation to show lists next"),
+        }
     }
 
     /// A token count is written the way Vibe writes one: three significant digits
