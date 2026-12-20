@@ -101,17 +101,31 @@ the preview's `Id` fact shows. The row of the session this process is driving
 carries `▸`.
 
 The filter line names what the keys below toggle, lit while on: `s` sorts by
-activity or by name, `.` archives, `c` keeps only this process's folder, and `g`
-shows sessions whose folder is not on this disk any more, which are hidden by
-default. Nothing is ever deleted from the store.
+activity or by name, `.` shows the drawer instead of the live sessions, `c`
+keeps only this process's folder, and `g` shows sessions whose folder is not on
+this disk any more, which are hidden by default. Nothing is ever deleted from
+the store, and archiving only moves a session between those two lists.
 
-`. archived` is painted and toggles, but hides nothing: the session store has no
-archived column, so no session is archived and the page says so when the filter
-is turned on. It will start hiding sessions the day that column exists.
+`a` puts the session under the cursor in the drawer and takes it out again when
+the drawer is what you are looking at. The session you are in, and one another
+Aivora process is driving, are refused with a notice rather than archived
+behind your back. `r` renames the session under the cursor: `Enter` keeps the
+name, `Esc` throws it away, and an empty name is not saved. A name the reader
+gave wins over the one taken from the first message, now and after a restart.
+`u` marks it read or unread; a session with an unread turn is `●`. `Space`
+folds or opens the group of sessions that session started, and a folded group
+says `+N`. `?` opens the key list and the marks; `?` or `Esc` closes it.
+
+The marks, in the order they win: `◐` open in another Aivora process, `◎` the
+session you are in is waiting for you to answer something, `◉` a turn is
+running, `⊗` a turn stopped part-way, `●` an unread turn, `○` nothing new.
 
 The preview starts with the session's name and a line saying what it is doing —
 `Đang chạy`, `Đang mở ở tiến trình Aivora khác`, `Lượt trước bị dừng`, or
-`Không có gì mới` — then the facts the store holds, then the conversation.
+`Không có gì mới` — then the facts the store holds — `First`, `Folder`, `Branch`, `Model`,
+`Tokens`, `Id` — then the conversation. A fact the store has no value for is
+left out: an old session keeps no token count until a turn of it runs after
+those numbers started being recorded.
 Prompts are drawn with `>`, the agent's words plainly, and a run of tool steps
 folds into one summary row, `▸ Đã chạy 3 bước · bấm để mở`; clicking it opens the
 steps and clicking again folds them. A drag over the conversation selects it and
@@ -124,6 +138,11 @@ copies it on release, the same way a drag over the transcript does.
 | `→`, `Enter` | Open the session under the cursor; the one already open just closes the page |
 | `/` | Search by name, id or directory; `Backspace` narrows, erasing it all leaves the field |
 | `s` `.` `c` `g` | Toggle the filter the line above names |
+| `a` | Archive the session under the cursor, or take it out of the drawer |
+| `r` | Rename it: `Enter` keeps the name, `Esc` throws it away |
+| `u` | Mark it read or unread |
+| `Space` | Fold or open the group of sessions it started |
+| `?` | The key list and the marks; `?` or `Esc` closes it |
 | `n` | Start a new session and switch to it |
 | `PgUp`, `PgDn` | Scroll the preview |
 | Click a folder | Show only that folder's sessions; `All` brings them back |
