@@ -257,8 +257,21 @@ impl ToolKind {
     /// per name token (split on non-alphanumerics), first recognized
     /// token wins, so `thread` does not read as `read`.
     pub fn from_tool_name(name: &str) -> Self {
+        let name = name.to_ascii_lowercase();
+        // The read-only file readers aivora-tools ships are reads on the wire
+        // too, not `other`: this crate cannot call the gate (the dependency
+        // points the other way), so the names live here as well as in
+        // `classify_tool`. They are matched as a WHOLE name, before the token
+        // loop, because that loop returns on the first recognised token:
+        // `sed_replace` and `outline_edit` are edits, not reads, and
+        // `tail_scale` is neither.
+        if matches!(
+            name.as_str(),
+            "slice" | "head" | "tail" | "nl" | "wc" | "sed" | "outline"
+        ) {
+            return ToolKind::Read;
+        }
         for token in name
-            .to_ascii_lowercase()
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|t| !t.is_empty())
         {
