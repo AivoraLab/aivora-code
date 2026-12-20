@@ -1,4 +1,4 @@
-//! Directory walking shared by grep and glob: hidden-file rules,
+//! Directory walking shared by search_text and find_files: hidden-file rules,
 //! `.gitignore` handling, and the glob matcher itself.
 //!
 //! The ignore support is a deliberate subset of git's rules, enough
@@ -202,8 +202,8 @@ fn match_segments(pat: &[&str], segs: &[&str]) -> bool {
     segment_match(pat[0], segs[0]) && match_segments(&pat[1..], &segs[1..])
 }
 
-/// Filter-style match used for grep's `glob` argument and bare glob
-/// patterns: a pattern with no `/` matches the file name at any
+/// Filter-style match used for `search_text`'s `glob` argument and bare
+/// glob patterns: a pattern with no `/` matches the file name at any
 /// depth (`*.rs`), a pattern with `/` matches the whole relative
 /// path (`src/**/*.rs`).
 pub fn glob_filter_match(pattern: &str, rel_path: &str) -> bool {

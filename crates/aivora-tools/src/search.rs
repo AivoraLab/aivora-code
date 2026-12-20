@@ -1,13 +1,13 @@
-//! grep, glob and ls: the read-only discovery tools. All three
-//! share the walker in `walk.rs` (hidden + gitignore rules) and the
-//! output budget in `budget.rs`.
+//! search_text, find_files and list_dir: the read-only discovery
+//! tools. All three share the walker in `walk.rs` (hidden + gitignore
+//! rules) and the output budget in `budget.rs`.
 
 use crate::budget;
 use crate::walk;
 use anyhow::{Context, Result};
 use std::path::Path;
 
-/// grep stops after this many results (match lines, files, or
+/// search_text stops after this many results (match lines, files, or
 /// per-file count lines, depending on output mode).
 const MAX_RESULTS: usize = 500;
 /// A single matched line is cut at this many characters.
@@ -24,7 +24,7 @@ pub fn grep(
     let regex = regex::RegexBuilder::new(pattern)
         .case_insensitive(ignore_case)
         .build()
-        .map_err(|e| anyhow::anyhow!("grep: invalid regex {:?}: {}", pattern, e))?;
+        .map_err(|e| anyhow::anyhow!("search_text: invalid regex {:?}: {}", pattern, e))?;
 
     let root = Path::new(path);
     // (display path, file path) pairs to search.
@@ -42,7 +42,7 @@ pub fn grep(
             files.push((display_join(path, &entry.rel), entry.path));
         }
     } else {
-        anyhow::bail!("grep: path does not exist: {path}");
+        anyhow::bail!("search_text: path does not exist: {path}");
     }
 
     let mut lines: Vec<String> = Vec::new();
@@ -124,7 +124,7 @@ pub fn grep(
 pub fn glob(pattern: &str, path: &str, hidden: bool) -> Result<String> {
     let root = Path::new(path);
     if !root.is_dir() {
-        anyhow::bail!("glob: path is not a directory: {path}");
+        anyhow::bail!("find_files: path is not a directory: {path}");
     }
     let pattern = pattern.trim_end_matches('/');
     let mut hits: Vec<String> = Vec::new();
@@ -161,9 +161,9 @@ pub fn ls(path: &str) -> Result<String> {
         return Ok(format!("{path} ({size} bytes, file)"));
     }
     if !root.is_dir() {
-        anyhow::bail!("ls: path does not exist: {path}");
+        anyhow::bail!("list_dir: path does not exist: {path}");
     }
-    let read = std::fs::read_dir(root).with_context(|| format!("ls: cannot read {path}"))?;
+    let read = std::fs::read_dir(root).with_context(|| format!("list_dir: cannot read {path}"))?;
     let mut dirs: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
     for entry in read.filter_map(Result::ok) {
@@ -188,7 +188,7 @@ pub fn ls(path: &str) -> Result<String> {
     out.push_str(&format!("\n[{total} entries in {path}]"));
     Ok(budget::truncate_head(
         &out,
-        "Point path at a subdirectory, or use glob to filter by name.",
+        "Point path at a subdirectory, or use find_files to filter by name.",
     ))
 }
 
