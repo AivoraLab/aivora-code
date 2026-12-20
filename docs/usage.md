@@ -67,8 +67,53 @@ and the approval mode sit on the top edge of the input box.
 | `Home`, `End` | Jump to the top / back to the live tail |
 | `Ctrl+E` | Toggle expanded tool groups |
 | `F2` | Hand the mouse back to the terminal so a drag selects text |
-| `←` with an empty input | List recent sessions in this directory (the same as `/sessions`); the footer's `← sessions` is the same link |
+| `←` with an empty input | Open the Sessions page; the footer's `← sessions` and the `/sessions` command open the same page |
 | Click the pinned prompt | Scroll back to the question it names, uncovered by the pin |
+
+### The Sessions page
+
+`/sessions`, a click on `← sessions` in the footer, or `←` while the input is
+empty opens a full-screen page over the conversation: the most recent stored sessions
+across every directory (200 of them), what each one is doing, and the conversation of the row under
+the cursor. `Esc` closes it and puts the reader back at the tail.
+
+```
+ Sessions
+ / Search sessions
+ s sorted by activity   ○ nothing new · ◉ working · ◐ open elsewhere · ⊗ failed
+ All            4 │ ◉ quét dự án            aivora-code · 2m ago │ quét dự án
+ aivora-code    2 │ ○ sửa footer            aivora-code · 1h ago │ First   2025-12-20 08:00 UTC
+ aivora-router  1 │ ⊗ thử router            aivora-router · 3d ago│ Folder  D:\…
+```
+
+The left column counts the sessions of each directory and filters the middle
+one; `All` brings everything back. The middle column marks the session this
+process is driving `◉`, one another Aivora process holds `◐`, one whose process
+stopped mid-turn `⊗`, and everything else `○`. `●` (new reply) and `◎` (waiting
+for you) are not shown: Aivora records neither.
+
+| Key | Effect |
+|---|---|
+| `↑` `↓` `j` `k` | Move in the column that has the keys |
+| `←` | Move to the folder column; `→` or `Enter` on a folder shows its sessions |
+| `→`, `Enter` | Open the session under the cursor; the one already open just closes the page |
+| `/` | Search by name, id or directory; `Backspace` narrows, erasing it all leaves the field |
+| `n` | Start a new session and switch to it |
+| `PgUp`, `PgDn` | Scroll the preview |
+| Wheel, click | Move the list; pick a row |
+| `Esc` | Close the page; erasing the search with `Backspace` is what leaves the field |
+
+Archive, rename, collapse, unread and the full key list are not implemented, and
+the footer only names the keys that work.
+
+**The page never touches the turn.** A reply that is streaming keeps streaming:
+opening the page, searching and reading a preview all leave the turn alone, and
+coming back shows everything it wrote while the page was up. Opening another
+session while a turn runs is refused with a notice rather than by cancelling
+anything, and a session another Aivora process holds open cannot be driven from
+here either. A session switched to starts with an empty page — its stored
+history is loaded, so the next turn continues it, but the earlier conversation
+is not replayed on screen.
 
 ## Interactive REPL
 
