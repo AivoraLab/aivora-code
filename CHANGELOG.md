@@ -52,6 +52,18 @@ how full the model's window is.
 - The preview shows `Branch` and `Tokens` when the store holds them, and leaves
   them out when it does not — an old session has no token count until one of its
   turns runs after the counters started.
+- Switching to a session now shows its stored conversation instead of an empty
+  page: the prompts, the answers, and each tool step with the answer it got.
+- A session's unread mark is the reader's: a turn that ends while the Sessions
+  page is open keeps its session `●` until that session is opened. Closing the
+  page no longer clears it.
+- A family of sessions starts folded, the way the reference page opens, except
+  the family that holds the session being read, which starts open.
+- A session's derived title is the first line of its first prompt, not the whole
+  prompt joined onto one line.
+- The REPL and `--print` now record a session's token counts and branch too, on
+  the same helper the TUI uses, so a session driven outside the TUI has real
+  numbers in the preview.
 - A sticky prompt in the TUI: scrolled up, the user message that opens the
   section at the top stays on the first row, drawn over the page so nothing
   below it moves. It appears once the prompt's own text has left the screen,
