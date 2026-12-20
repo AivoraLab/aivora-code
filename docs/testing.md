@@ -56,6 +56,22 @@ when the question is "did the parser do the right thing".
 | `a_heading_is_bold_and_never_underlined` | a heading takes the accent colour and `BOLD`, with no underline, and keeps a row of air either side |
 | `a_heading_parses_its_inline_markdown` | a code span inside a heading is parsed, so no backtick reaches the page |
 | `a_gfm_table_keeps_its_frame_and_its_columns` | a table draws `┌` / `┬` / `┼` / `└` with every row's rails in the same columns, wrapped cells inside their own column, no raw `|`, no background, a bold header and cyan inline code |
+| `the_prompt_pins_only_while_the_reader_is_scrolled_up` | scrolled up, the prompt that opens the section sits on the first row; at the tail nothing is pinned |
+| `the_pin_follows_the_section_under_the_top_edge` | the pin changes to the prompt of the section at the top edge, and never names a prompt still on screen |
+| `the_next_prompt_pushes_the_pin_out_of_the_way` | one row above the next prompt only the pin's rule is left, and on that row the prompt itself speaks |
+| `a_short_page_never_pins` | a page of 13 rows keeps every row for the transcript |
+| `a_long_prompt_is_one_row_and_says_it_was_cut` | the pin is one row ending in `…`, no character is torn in half, and the rule closes the pin off from the answer |
+| `a_click_on_the_pin_scrolls_back_to_its_prompt` | a click scrolls to the prompt's own first row, where the pin is gone and the message is whole |
+| `a_steered_message_is_marked_as_one` | a prompt steered into a running turn draws `↳` where a question draws `>` |
+| `the_footer_leads_with_sessions_and_measures_the_window` | the footer opens with `← sessions`, carries the path and the branch, and closes with `ctx 23k/131k`; the session id and the token total are gone |
+| `an_unknown_window_paints_no_gauge` | no `context_limit` in the profile means no gauge at all |
+| `the_composer_names_the_model_and_the_mode` | the model and the approval mode sit on the composer's top border without eating its corner |
+
+The pin's arithmetic is not a frame concern and does not live here: it is a
+pure module (`sticky.rs`) with its own tests, which is where the row
+arithmetic, the cell-width cut of a Vietnamese prompt and the reach of the
+configuration flag are pinned. The frame tests above only prove the pin
+reaches the screen.
 
 A text snapshot cannot see colour, which is why the style assertions
 read `cell_at` rather than the string. The model-side equivalents
