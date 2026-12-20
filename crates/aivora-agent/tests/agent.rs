@@ -348,6 +348,75 @@ fn allowed_read_tool_executes_and_result_returns() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A model that asks for the new `slice` instead of a bash one-liner gets the
+/// same treatment `read` gets: the gate allows it in read-only mode without
+/// prompting, the call runs, the marker from the middle of a 3000-line file
+/// reaches the transcript, and no tool call is left without a result.
+#[test]
+fn slice_tool_runs_in_read_only_mode_and_leaves_no_orphan_call() {
+    let dir = temp_dir("slice-tool");
+    let file = dir.join("big.txt");
+    let body: String = (1..=3000)
+        .map(|i| match i {
+            2505 => "the marker word is papaya\n".to_string(),
+            _ => format!("line {i}\n"),
+        })
+        .collect();
+    std::fs::write(&file, &body).unwrap();
+    let stub = stub(vec![
+        tool_reply(
+            "c1",
+            "slice",
+            json!({"path": file.to_string_lossy(), "ranges": [{"start": 2500, "end": 2510}]}),
+        ),
+        text_reply("it says papaya"),
+    ]);
+    let mut h = Harness::new(&stub, Some(3));
+    h.agent.gate = Gate::default().with_mode(Mode::ReadOnly);
+    let mut approve_calls = 0;
+    let outcome = h.turn("find the marker", &mut |_, _| {
+        approve_calls += 1;
+        Approval::Once
+    });
+    assert_eq!(outcome.stats.tools_run, 1, "read-only mode allows slice");
+    assert_eq!(outcome.stats.tools_denied, 0);
+    assert_eq!(approve_calls, 0, "a read-only tool never asks");
+    assert_eq!(h.agent.gate.log().last().unwrap().tool, "slice");
+    assert_eq!(h.agent.gate.log().last().unwrap().decision, Decision::Allow);
+    // The middle of the file is what the model sees on the next request.
+    let results = h.tool_results();
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0].contains("2505: the marker word is papaya"),
+        "{}",
+        results[0]
+    );
+    let second = stub.requests.lock().unwrap()[1].to_string();
+    assert!(second.contains("the marker word is papaya"), "{second}");
+    // Every tool call the turn announced was answered: a strict provider would
+    // reject the next request otherwise.
+    {
+        let events = h.events.lock().unwrap();
+        let called: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolCall { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let answered: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolResult { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(called, vec!["c1"]);
+        assert_eq!(called, answered, "no orphan tool call");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn malformed_tool_call_bounces_without_asking() {
     let stub = stub(vec![
