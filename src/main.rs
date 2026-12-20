@@ -511,7 +511,7 @@ async fn run(args: Args) -> Result<u8> {
     // Everything a turn needs is handed to the backend, which owns the
     // agent, the transcript and the recorder from here on. Surfaces only
     // see the `AgentBackend` contract.
-    let header = header_info(&agent, &cwd, mode, &session);
+    let header = header_info(&agent, &cwd, mode);
     let store = Arc::new(Mutex::new(store));
     let recorder = Recorder::new(session.clone(), seq, store.clone(), telemetry);
     let backend = Arc::new(InProcessBackend::new(
@@ -572,6 +572,15 @@ async fn run(args: Args) -> Result<u8> {
     }
 
     if interactive && std::io::stdout().is_terminal() {
+        // What the surface cannot read for itself: the pin is a config
+        // preference, and the window the footer's gauge measures against is the
+        // profile's `context_limit` — the same window compaction measures the
+        // conversation against. No profile at all means no window to show, and
+        // the gauge stays off rather than guessing one.
+        let options = aivora_tui::Options {
+            sticky_prompt: cfg.sticky_prompt(),
+            context_limit: profile.map(|p| u64::from(p.context_limit)).unwrap_or(0),
+        };
         return run_tui(
             backend.clone(),
             &stats,
@@ -581,6 +590,7 @@ async fn run(args: Args) -> Result<u8> {
             args.yes,
             &pending_hook_context,
             header,
+            options,
         )
         .await;
     }
@@ -1494,12 +1504,7 @@ fn git_out(cwd: &Path, args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-fn header_info(
-    agent: &Agent,
-    cwd: &Path,
-    mode: PermissionMode,
-    session: &str,
-) -> aivora_tui::HeaderInfo {
+fn header_info(agent: &Agent, cwd: &Path, mode: PermissionMode) -> aivora_tui::HeaderInfo {
     let branch = git_out(cwd, &["branch", "--show-current"]);
     // A linked worktree has its own git dir under the common dir;
     // the main checkout does not. Only then is it worth showing.
@@ -1542,7 +1547,6 @@ fn header_info(
         worktree,
         branch,
         issue_pr: pr.or(issue).unwrap_or_default(),
-        session: session.to_string(),
     }
 }
 
@@ -1664,13 +1668,14 @@ async fn run_tui(
     yes: bool,
     pending_hook_context: &Arc<Mutex<Vec<String>>>,
     header: aivora_tui::HeaderInfo,
+    options: aivora_tui::Options,
 ) -> Result<u8> {
     let (input_tx, input_rx) = std::sync::mpsc::channel::<String>();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<aivora_tui::UiEvent>();
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
     let commands = palette_items(skills, cwd);
     let ui = std::thread::spawn(move || {
-        aivora_tui::run(header, input_tx, event_rx, cancel_tx, commands)
+        aivora_tui::run(header, options, input_tx, event_rx, cancel_tx, commands)
     });
     // Ctrl+C in the app asks the backend to stop the running turn; the
     // app only exits on Ctrl+C when no turn is running.
@@ -1802,6 +1807,11 @@ async fn run_tui(
                         }
                     } else {
                         backend.set_model(arg);
+                        // The title over the composer reads the header, which
+                        // was filled once at start-up: without this the old
+                        // model's name stays on screen for the rest of the
+                        // session.
+                        let _ = event_tx.send(aivora_tui::UiEvent::Model(arg.to_string()));
                         format!("model: {arg}")
                     }
                 }
