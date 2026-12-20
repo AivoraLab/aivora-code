@@ -139,6 +139,36 @@ say so.
 `max_rounds = 0` is rejected when the config is loaded: `0` is not a
 cap, and omitting the key is how "no cap" is spelled.
 
+## Sticky prompt
+
+```toml
+enable_sticky_prompt = false   # optional; the pin is on when this is absent
+```
+
+While the reader is scrolled up in the TUI, the user message that opens
+the section at the top of the page is pinned on its first row, so the
+answer in front of them cannot be read as the answer to some other
+question. The pin lets go at the tail, and as soon as the opening
+prompt's own text is back on screen: a prompt that can be read needs no
+stand-in, and the pin never repeats a line the page is already showing.
+
+The line is drawn over the transcript and never reflows it. No row
+below the pin moves when it appears, so a scrollback position and the
+text the reader was tracking stay where they were. A page shorter than
+15 rows never pins at all, because there the pin would cover more of
+the transcript than it explains.
+
+Only the TUI draws the pin. `aivora run` and the other one-shot
+surfaces print the transcript and exit, so one config file can carry
+the key and still be scripted. `enable_sticky_prompt = false` turns the
+pin off entirely.
+
+This key is the one place where omitted does not mean the type's
+default: the pin is on unless a file says otherwise, which is the
+behaviour a reader expects without configuring anything. Writing
+`true` is the same as omitting it, and only a written `false` changes
+the page.
+
 ## Tool execution
 
 ```toml
