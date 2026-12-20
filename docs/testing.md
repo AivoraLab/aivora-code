@@ -78,7 +78,16 @@ when the question is "did the parser do the right thing".
 | `the_copied_text_matches_the_rows_the_frame_draws` | what a drag copies is what the frame shows, folded rows and indents included |
 | `a_run_of_tool_steps_folds_and_the_click_opens_it` | three steps are one summary row, the click opens it, and a row that is not a fold does nothing |
 | `a_call_and_its_result_count_as_one_step` | a step and its answer count once, so the summary does not double the work |
-| `every_row_is_named_even_past_the_cap_of_store_reads` | 45 titleless sessions: none is blank, none is named by its id, and exactly the forty newest were read |
+| `every_row_is_named_from_its_own_first_message` | 45 titleless sessions: none is blank, none is named by its id, and the store names them on the way in |
+| `a_row_carries_the_read_archive_branch_token_and_parent_bits` | a row shows what the store holds, and a session that never reported tokens stays `None` rather than `0` |
+| `the_page_archive_rename_and_read_reach_the_store_and_come_back_as_rows` | `a`, `r` and `u` write through and the list reflects it |
+| `a_finished_turn_stores_its_tokens_and_the_branch_it_ran_on` | a turn's usage is summed into the session, and a detached head writes no branch |
+| `a_child_is_drawn_under_its_parent_behind_a_branch_mark` | a session that names a parent is drawn `├` or `└` under it, and a name that points nowhere is not invented |
+| `a_folded_group_says_how_many_rows_it_is_holding` | `Space` folds a family and the parent row says `+N` |
+| `the_help_screen_lists_every_working_key_and_every_mark` | `?` lists the keys that work and the six marks, in their tones |
+| `the_rename_field_takes_the_search_line_while_it_is_open` | `r` opens the field where the search line sits, with a caret |
+| `an_unread_row_is_a_filled_circle_and_a_waiting_one_names_itself` | `●` for an unread session, `◎` for the one waiting on the reader |
+| `the_preview_prints_the_stored_branch_and_token_pair` | `Branch` and `Tokens` appear when the store has them, and stay away when it does not |
 | `a_renamed_tool_shows_the_same_argument_under_either_name` | `shell`/`bash` show the command and `search_text`/`grep`, `find_files`/`glob` show the pattern |
 | `the_read_tools_show_the_path_they_were_given` | every read tool, new name and old, shows the path it was given |
 
