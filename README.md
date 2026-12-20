@@ -15,8 +15,10 @@ every tool call, and durable sessions you can resume.
 - **Streaming replies** — text and reasoning/thinking deltas stream as
   they arrive; reasoning is kept separate from the visible reply.
   Replies cut off by the output limit are continued automatically.
-- **Eight tools** — `read`, `write`, `edit`, `bash`, `grep`, `glob`,
-  `ls`, and `todo`. Tool results are bounded to 50 KB / 2,000 lines
+- **Fifteen tools** — `read`, `write`, `edit`, `bash`, `grep`, `glob`,
+  `ls`, `todo`, and seven read-only readers (`slice`, `head`, `tail`,
+  `nl`, `wc`, `sed`, `outline`) that take part of a file without a
+  shell. Tool results are bounded to 50 KB / 2,000 lines
   with truncation announced in-band; search respects hidden-file and
   `.gitignore` rules.
 - **Permission gate** — every tool call passes one gate with five modes
@@ -220,7 +222,7 @@ storage each live in exactly one crate, and dependencies point one way.
 | `aivora-protocol` | Versioned event model and envelope shared by every surface, plus the print-mode result object and exit codes. |
 | `aivora-backend` | The contract a surface drives: `AgentBackend`, `Host`, turn handles and outcomes, backend errors, and the cancellation token that wakes waiters. Depends on `aivora-protocol` only. |
 | `aivora-agent` | The turn loop: context, continuation on truncation, tool dispatch through the gate, event emission. No UI. |
-| `aivora-tools` | The eight tools: definitions, argument validation, execution, shared output budget. |
+| `aivora-tools` | The fifteen tools: definitions, argument validation, execution, shared output budget. |
 | `aivora-gate` | The single permission gate: modes, pattern/plain rules, blocklist, session grants, decision records. |
 | `aivora-runtime` | The host layer: owns the agent, transcript and recorder for a turn and publishes its events, plus durable SQLite sessions — event log, message history, list/resume, lease, export/import. |
 | `aivora-telemetry` | Project-local SQLite event sink with queryable projections and usage summaries. |
