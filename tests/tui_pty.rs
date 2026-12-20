@@ -32,12 +32,13 @@ use termlens::{Key, Screen, Terminal};
 
 /// How long the child may take to paint its first frame. A full `cargo test
 /// --workspace` loads many test binaries at once, and startup (config, store,
-/// first draw) has been measured past three seconds under that load, on a grid
-/// that was still empty.
-const STARTUP: Duration = Duration::from_secs(8);
+/// first draw) has been measured past three seconds under that load — and past
+/// eight once the TUI grew a session list, so the first wait gets the room the
+/// later ones do not need.
+const STARTUP: Duration = Duration::from_secs(12);
 
 /// The ceiling for every wait after startup: the UI answers those itself.
-/// `STARTUP` plus three of these still fits the 15 seconds a test may take.
+/// `STARTUP` plus three of these bounds a test at 18 seconds.
 const DEADLINE: Duration = Duration::from_secs(2);
 
 /// What a fresh run draws first: the splash. Its footer is the stable anchor
