@@ -22,7 +22,6 @@ use aivora_runtime::{
 use aivora_telemetry::TelemetrySink;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -2220,7 +2219,7 @@ fn name_line(text: &str) -> Option<String> {
 }
 
 /// The right-hand column: what the store records about one session, and the tail
-/// of its stored conversation as plain lines.
+/// of its stored conversation as lines that carry what wrote them.
 ///
 /// The page prints the session's name and its status above these facts, so they
 /// are only what no other column says. Each row is a fact the store holds: a
@@ -2252,7 +2251,14 @@ fn session_preview(
     let (hidden, mut lines) = preview_lines(&store.load_messages(id)?);
     let mut body = Vec::new();
     if hidden > 0 {
-        body.push(format!("… {hidden} tin nhắn cũ hơn không hiện ở đây"));
+        // Nobody spoke this line, so it is a note: the page draws it without a
+        // speaker's marker. The text stays as it was, because what it says —
+        // that the conversation goes further back than what is shown — is the
+        // one thing the reader must not miss.
+        body.push(aivora_tui::sessions::PreviewLine {
+            kind: aivora_tui::sessions::Kind::Note,
+            text: format!("… {hidden} tin nhắn cũ hơn không hiện ở đây"),
+        });
     }
     body.append(&mut lines);
     Ok(Some(aivora_tui::sessions::Preview {
@@ -2262,14 +2268,17 @@ fn session_preview(
     }))
 }
 
-/// One plain line per stored message, oldest first, with how many were dropped
-/// off the front so the page can say the conversation goes further back.
-fn preview_lines(stored: &[String]) -> (usize, Vec<String>) {
-    // A stored tool result carries the id of the call it answers, not the name
-    // of the tool: the name is in the call itself, so it is collected as the
-    // messages go by.
-    let mut names: HashMap<String, String> = HashMap::new();
-    let mut lines: Vec<String> = Vec::new();
+/// One line per stored message, oldest first, each carrying what wrote it, with
+/// how many lines were dropped off the front so the page can say the
+/// conversation goes further back.
+///
+/// No line repeats its speaker in the text: the kind is what the page turns
+/// into the marker at the front of the row, so `you: ` or `tool <name>: `
+/// written into the text would say who spoke twice. A tool call is a line of
+/// its own and so is its result, which is what lets the page fold a run of
+/// steps into one row and open it again on a click.
+fn preview_lines(stored: &[String]) -> (usize, Vec<aivora_tui::sessions::PreviewLine>) {
+    let mut lines: Vec<aivora_tui::sessions::PreviewLine> = Vec::new();
     for json in stored {
         let Ok(message) = serde_json::from_str::<Message>(json) else {
             continue;
@@ -2278,12 +2287,19 @@ fn preview_lines(stored: &[String]) -> (usize, Vec<String>) {
             // The system prompt opens every session and says nothing about the
             // conversation the reader is choosing between.
             "system" => {}
-            "user" => lines.push(format!(
-                "you: {}",
-                clip(message.content.as_deref().unwrap_or(""))
-            )),
+            "user" => push_preview_line(
+                &mut lines,
+                aivora_tui::sessions::Kind::User,
+                message.content.as_deref().unwrap_or(""),
+            ),
             "assistant" => {
-                let mut called: Vec<&str> = Vec::new();
+                let text = message.content.as_deref().unwrap_or("").trim();
+                if !text.is_empty() {
+                    push_preview_line(&mut lines, aivora_tui::sessions::Kind::Agent, text);
+                }
+                // The call is a step in its own right, and its name is the one
+                // thing that reads as a name: the result that answers it says
+                // only what came back, since the call is right above it.
                 for call in message
                     .tool_calls
                     .as_ref()
@@ -2291,36 +2307,23 @@ fn preview_lines(stored: &[String]) -> (usize, Vec<String>) {
                     .map(Vec::as_slice)
                     .unwrap_or_default()
                 {
-                    let id = call.get("id").and_then(serde_json::Value::as_str);
                     let name = call
                         .get("function")
                         .and_then(|function| function.get("name"))
                         .and_then(serde_json::Value::as_str);
-                    if let (Some(id), Some(name)) = (id, name) {
-                        names.insert(id.to_string(), name.to_string());
-                        called.push(name);
+                    if let Some(name) = name {
+                        push_preview_line(&mut lines, aivora_tui::sessions::Kind::Tool, name);
                     }
                 }
-                let text = message.content.as_deref().unwrap_or("").trim();
-                if !text.is_empty() {
-                    lines.push(format!("agent: {}", clip(text)));
-                } else if !called.is_empty() {
-                    // A message that only called tools has no words of its own.
-                    lines.push(format!("agent: → {}", clip(&called.join(", "))));
-                }
             }
-            "tool" => {
-                let name = message
-                    .tool_call_id
-                    .as_deref()
-                    .and_then(|id| names.get(id))
-                    .map(String::as_str);
-                let output = clip(message.content.as_deref().unwrap_or(""));
-                lines.push(match name {
-                    Some(name) => format!("tool {name}: {output}"),
-                    None => format!("tool: {output}"),
-                });
-            }
+            // A tool result is the other half of a step, not a note from the
+            // harness: the page folds it with the call it answers, and its
+            // summary counts the calls rather than both halves.
+            "tool" => push_preview_line(
+                &mut lines,
+                aivora_tui::sessions::Kind::ToolResult,
+                message.content.as_deref().unwrap_or(""),
+            ),
             _ => {}
         }
     }
@@ -2329,6 +2332,19 @@ fn preview_lines(stored: &[String]) -> (usize, Vec<String>) {
         lines.drain(..hidden);
     }
     (hidden, lines)
+}
+
+/// Append one stored message to the preview as the single clipped row it is
+/// drawn as, with the kind the page marks it by.
+fn push_preview_line(
+    lines: &mut Vec<aivora_tui::sessions::PreviewLine>,
+    kind: aivora_tui::sessions::Kind,
+    text: &str,
+) {
+    lines.push(aivora_tui::sessions::PreviewLine {
+        kind,
+        text: clip(text),
+    });
 }
 
 /// A message flattened to one plain line of at most [`PREVIEW_WIDTH`]
@@ -2792,11 +2808,127 @@ mod tests {
         assert_eq!(clip("  ngắn   gọn "), "ngắn gọn");
     }
 
-    /// Every stored message becomes one line, and a tool result is named after
-    /// the call that produced it — the id alone names nothing.
+    /// Every stored message reaches the page with what wrote it, and no line
+    /// repeats its speaker in the text: the kind is what the page turns into the
+    /// marker, so `you: ` or `tool bash: ` there would say it twice.
     #[test]
-    fn the_preview_names_the_tool_behind_each_result() {
-        let stored: Vec<String> = [
+    fn every_preview_line_carries_what_wrote_it() {
+        let stored = stored_conversation();
+        let (hidden, lines) = preview_lines(&stored);
+
+        assert_eq!(hidden, 0);
+        let drawn: Vec<(aivora_tui::sessions::Kind, &str)> = lines
+            .iter()
+            .map(|line| (line.kind, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            drawn,
+            vec![
+                (aivora_tui::sessions::Kind::User, "quét dự án"),
+                (aivora_tui::sessions::Kind::Tool, "bash"),
+                (aivora_tui::sessions::Kind::ToolResult, "42 files"),
+                (aivora_tui::sessions::Kind::Agent, "xong"),
+            ],
+            "the prompt, the call, its result, then the answer"
+        );
+        for line in &lines {
+            for prefix in ["you: ", "agent: ", "tool "] {
+                assert!(
+                    !line.text.starts_with(prefix),
+                    "{} repeats its speaker: {:?}",
+                    line.text,
+                    line.kind
+                );
+            }
+        }
+    }
+
+    /// A message that only called tools leaves the calls themselves as its
+    /// lines, so the name of each tool is still on screen without a prefix.
+    #[test]
+    fn an_assistant_message_of_tool_calls_only_draws_its_calls() {
+        let stored: Vec<String> = [Message::assistant_tool_calls(
+            None,
+            serde_json::json!([
+                {"id": "call_1", "type": "function",
+                 "function": {"name": "read_file", "arguments": "{}"}},
+                {"id": "call_2", "type": "function",
+                 "function": {"name": "shell", "arguments": "{}"}}
+            ]),
+        )]
+        .iter()
+        .map(|message| serde_json::to_string(message).expect("a message serialises"))
+        .collect();
+
+        let (hidden, lines) = preview_lines(&stored);
+
+        assert_eq!(hidden, 0, "nothing was dropped");
+        let drawn: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(drawn, vec!["read_file", "shell"], "one line per call");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.kind == aivora_tui::sessions::Kind::Tool),
+            "a call is a step the agent took"
+        );
+    }
+
+    /// A long conversation keeps its newest lines, says how many it left behind
+    /// in a note of its own, and the note is drawn as a note rather than as
+    /// something the reader or the agent said.
+    #[test]
+    fn a_long_conversation_keeps_its_tail_and_counts_the_rest() {
+        let stored: Vec<String> = (0..PREVIEW_MESSAGES + 10)
+            .map(|i| {
+                serde_json::to_string(&Message::user(&format!("câu {i}"))).expect("serialises")
+            })
+            .collect();
+
+        let (hidden, lines) = preview_lines(&stored);
+
+        assert_eq!(hidden, 10);
+        assert_eq!(lines.len(), PREVIEW_MESSAGES);
+        assert_eq!(lines[0].text, "câu 10");
+        assert_eq!(lines[0].kind, aivora_tui::sessions::Kind::User);
+    }
+
+    /// The note that says the conversation goes further back is the first line
+    /// the page is handed, and it is nobody's words.
+    #[test]
+    fn the_preview_says_the_conversation_goes_further_back_in_a_note() {
+        let dir = TempDir::new("note");
+        let store = SessionStore::open(&dir.0.join("sessions.db")).expect("a store");
+        let cwd = dir.0.to_string_lossy().to_string();
+        store.create_session("long", &cwd).expect("a session");
+        let stored: Vec<String> = (0..PREVIEW_MESSAGES + 3)
+            .map(|i| {
+                serde_json::to_string(&Message::user(&format!("câu {i}"))).expect("serialises")
+            })
+            .collect();
+        store
+            .replace_messages("long", &stored)
+            .expect("stored messages");
+
+        let body = session_preview(&store, "long")
+            .expect("a preview")
+            .expect("a stored session")
+            .lines;
+
+        assert_eq!(body[0].kind, aivora_tui::sessions::Kind::Note);
+        assert_eq!(body[0].text, "… 3 tin nhắn cũ hơn không hiện ở đây");
+        assert_eq!(body.len(), PREVIEW_MESSAGES + 1, "the note, then the tail");
+        assert!(
+            body[1..]
+                .iter()
+                .all(|line| line.kind == aivora_tui::sessions::Kind::User),
+            "and the tail is the reader's own prompts"
+        );
+    }
+
+    /// The conversation the preview tests draw: a prompt, a tool call, its
+    /// result, and the answer.
+    fn stored_conversation() -> Vec<String> {
+        [
             Message::user("quét dự án"),
             Message {
                 role: "assistant".into(),
@@ -2825,37 +2957,7 @@ mod tests {
         ]
         .iter()
         .map(|message| serde_json::to_string(message).expect("a message serialises"))
-        .collect();
-
-        let (hidden, lines) = preview_lines(&stored);
-
-        assert_eq!(hidden, 0);
-        assert_eq!(
-            lines,
-            vec![
-                "you: quét dự án".to_string(),
-                "agent: → bash".to_string(),
-                "tool bash: 42 files".to_string(),
-                "agent: xong".to_string(),
-            ]
-        );
-    }
-
-    /// The page shows the tail of a long conversation and says how much it left
-    /// behind, so a cut never reads like the whole thing.
-    #[test]
-    fn a_long_conversation_keeps_its_tail_and_counts_the_rest() {
-        let stored: Vec<String> = (0..PREVIEW_MESSAGES + 10)
-            .map(|i| {
-                serde_json::to_string(&Message::user(&format!("câu {i}"))).expect("serialises")
-            })
-            .collect();
-
-        let (hidden, lines) = preview_lines(&stored);
-
-        assert_eq!(hidden, 10);
-        assert_eq!(lines.len(), PREVIEW_MESSAGES);
-        assert_eq!(lines[0], "you: câu 10");
+        .collect()
     }
 
     /// The list says what a session is doing and whose lease it is under: our
@@ -2996,6 +3098,97 @@ mod tests {
             "and the cap keeps the tail of the newest ones"
         );
         assert!(!lookups.contains(&newest), "a titled row is never read");
+    }
+
+    /// Every row carries a name, however many untitled sessions the list holds:
+    /// the store is read for the newest [`NAME_LOOKUPS`] of them and the rest
+    /// say `Untitled session`, so no row is ever blank and none is ever listed
+    /// under its `s…` id.
+    #[test]
+    fn every_row_is_named_even_past_the_cap_of_store_reads() {
+        let dir = TempDir::new("many-untitled");
+        let store = SessionStore::open(&dir.0.join("sessions.db")).expect("a store");
+        let cwd = dir.0.to_string_lossy().to_string();
+        let total = NAME_LOOKUPS + 5;
+        for i in 0..total {
+            let id = format!("s{i}");
+            store.create_session(&id, &cwd).expect("a session");
+            // A blank opening prompt is what the store makes no title of, so
+            // these rows reach the list untitled and only the second message
+            // can name them — which is the read the cap limits.
+            let stored: Vec<String> = [
+                Message::user("   "),
+                Message::user(&format!("phiên số {i}")),
+            ]
+            .iter()
+            .map(|message| serde_json::to_string(message).expect("a message serialises"))
+            .collect();
+            store
+                .replace_messages(&id, &stored)
+                .expect("stored messages");
+        }
+
+        let rows = session_rows(&store).expect("the rows");
+
+        assert_eq!(rows.len(), total, "every session is listed");
+        for row in &rows {
+            // The page falls back to `Untitled session` for a blank title as
+            // well, but a row is what the binary sends: the name has to be in
+            // it already, so no later surface has to know that rule.
+            assert!(
+                !row.title.trim().is_empty(),
+                "{} is sent with a blank title",
+                row.id
+            );
+            let name = row.name();
+            assert!(!name.trim().is_empty(), "{} is listed with no name", row.id);
+            assert_ne!(name, row.id, "{} is listed under its id", row.id);
+            assert!(
+                !looks_like_an_id(name),
+                "{name} ({}) reads as a session id",
+                row.id
+            );
+        }
+
+        let named: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.name() != aivora_tui::sessions::UNTITLED)
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(
+            named.len(),
+            NAME_LOOKUPS,
+            "the store is read for {NAME_LOOKUPS} rows, and no others"
+        );
+        let newest: Vec<&str> = rows
+            .iter()
+            .take(NAME_LOOKUPS)
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(
+            named, newest,
+            "and those are the newest rows, in the order the page lists them"
+        );
+        for row in rows.iter().skip(NAME_LOOKUPS) {
+            assert_eq!(
+                row.name(),
+                aivora_tui::sessions::UNTITLED,
+                "{} is past the cap and still named",
+                row.id
+            );
+        }
+    }
+
+    /// Whether a name is a session id in disguise.
+    ///
+    /// The store writes `s` and the epoch milliseconds, then optionally a `-`
+    /// and a counter, and no person names a conversation that way.
+    fn looks_like_an_id(name: &str) -> bool {
+        let Some(rest) = name.strip_prefix('s') else {
+            return false;
+        };
+        let digits = rest.split('-').next().unwrap_or_default();
+        digits.len() >= 4 && digits.chars().all(|digit| digit.is_ascii_digit())
     }
 
     /// A session whose stored folder is not on this disk any more is marked
