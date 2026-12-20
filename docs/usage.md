@@ -80,17 +80,31 @@ the cursor. `Esc` closes it and puts the reader back at the tail.
 ```
  Sessions
  / Search sessions
- s sorted by activity   ○ nothing new · ◉ working · ◐ open elsewhere · ⊗ failed
- All            4 │ ◉ quét dự án            aivora-code · 2m ago │ quét dự án
- aivora-code    2 │ ○ sửa footer            aivora-code · 1h ago │ First   2025-12-20 08:00 UTC
- aivora-router  1 │ ⊗ thử router            aivora-router · 3d ago│ Folder  D:\…
+ s sorted by activity · . archived · c this folder · g gone folders
+ › All            ◐ 4 │ aivora-code                                        │ quét dự án
+   aivora-code    ◐ 2 │ ▸ ◉ quét dự án      aivora-code · 2m ago          │ Đang chạy
+   aivora-router  ⊗ 1 │ ── aivora-router 1 ─────────────────────────────  │ First   2025-12-20 08:00 UTC
+   zalo-bot-js    ○ 1 │   ⊗ thử router      aivora-router · 3d ago        │ Folder  D:\…
 ```
 
-The left column counts the sessions of each directory and filters the middle
-one; `All` brings everything back. The middle column marks the session this
-process is driving `◉`, one another Aivora process holds `◐`, one whose process
-stopped mid-turn `⊗`, and everything else `○`. `●` (new reply) and `◎` (waiting
-for you) are not shown: Aivora records neither.
+The left column counts the sessions of each directory and carries each folder's
+own mark — the most attention anything inside it is asking for — before the
+count; `All` brings everything back. The marks are `◐` open in another Aivora
+process, `◉` working, `⊗` a turn that stopped mid-way, and `○` nothing new. `●`
+new reply and `◎` waiting for you are not shown: Aivora records neither.
+
+Under `All` the middle column is grouped by folder, one header per group, and a
+group's header stays on the top row of the list while its sessions scroll under
+it. A row is named by its stored title, else by the first line of its first
+message; a session with neither is `Untitled session` — never its id, which only
+the preview's `Id` fact shows. The row of the session this process is driving
+carries `▸`.
+
+The filter line names what the keys below toggle, lit while on: `s` sorts by
+activity or by name, `.` archives (nothing is archived yet — the store has no
+such column, so it hides nothing), `c` keeps only this process's folder, and `g`
+shows sessions whose folder is not on this disk any more, which are hidden by
+default. Nothing is ever deleted from the store.
 
 | Key | Effect |
 |---|---|
@@ -98,10 +112,13 @@ for you) are not shown: Aivora records neither.
 | `←` | Move to the folder column; `→` or `Enter` on a folder shows its sessions |
 | `→`, `Enter` | Open the session under the cursor; the one already open just closes the page |
 | `/` | Search by name, id or directory; `Backspace` narrows, erasing it all leaves the field |
+| `s` `.` `c` `g` | Toggle the filter the line above names |
 | `n` | Start a new session and switch to it |
 | `PgUp`, `PgDn` | Scroll the preview |
-| Wheel, click | Move the list; pick a row |
-| `Esc` | Close the page; erasing the search with `Backspace` is what leaves the field |
+| Click a folder | Show only that folder's sessions; `All` brings them back |
+| Click a session | Select it and load its preview; a second click on it opens it, like `Enter` |
+| Wheel | Over the preview it scrolls the conversation; anywhere else it moves the list |
+| `Esc` | Leave the search field first, then close the page; erasing the search with `Backspace` leaves it too |
 
 Archive, rename, collapse, unread and the full key list are not implemented, and
 the footer only names the keys that work.
