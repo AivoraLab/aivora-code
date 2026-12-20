@@ -336,6 +336,7 @@ pub enum ToolKind {
 pub fn classify_tool(tool: &str) -> ToolKind {
     match tool.to_lowercase().as_str() {
         "read" | "read_file" | "view" | "view_file" | "cat" => ToolKind::Read,
+        "slice" | "head" | "tail" | "nl" | "wc" | "sed" | "outline" => ToolKind::Read,
         "grep" | "glob" | "search" | "find" | "find_files" | "ripgrep" => ToolKind::Search,
         "ls" | "list" | "list_files" | "list_dir" | "dir" => ToolKind::List,
         "todo" | "todos" | "todo_write" => ToolKind::Todo,
