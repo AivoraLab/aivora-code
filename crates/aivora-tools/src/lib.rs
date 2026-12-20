@@ -8,7 +8,11 @@
 //! it saw everything.
 
 mod budget;
+mod lines;
+mod outline;
 mod search;
+mod sed;
+mod text;
 mod walk;
 
 use anyhow::{Context, Result};
@@ -19,13 +23,16 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-pub const TOOL_NAMES: [&str; 8] = [
-    "read", "write", "edit", "bash", "grep", "glob", "ls", "todo",
+pub const TOOL_NAMES: [&str; 15] = [
+    "read", "write", "edit", "bash", "grep", "glob", "ls", "todo", "slice", "head", "tail", "nl",
+    "wc", "sed", "outline",
 ];
 
 /// Tools that only read. They may run beside each other, because none of them
 /// can see the others' effects.
-const READ_ONLY_TOOLS: [&str; 4] = ["read", "grep", "glob", "ls"];
+const READ_ONLY_TOOLS: [&str; 11] = [
+    "read", "grep", "glob", "ls", "slice", "head", "tail", "nl", "wc", "sed", "outline",
+];
 
 /// How a tool may run relative to the other calls of one assistant message.
 ///
@@ -64,7 +71,7 @@ pub fn definitions() -> Vec<Value> {
     vec![
         json!({"type":"function","function":{
             "name":"read",
-            "description":"Read a text file. Output is capped at 50000 bytes / 2000 lines (head kept, truncation announced); use grep to locate the part you need in a large file.",
+            "description":"Read a text file. Output is capped at 50000 bytes / 2000 lines (head kept, truncation announced); for a specific line range of a large file use slice, with nl or grep first if you do not know the line number.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
                 "required":["path"]}}}),
@@ -131,6 +138,62 @@ pub fn definitions() -> Vec<Value> {
                         "status":{"type":"string","enum":["pending","in_progress","completed"]}},
                     "required":["content","status"]}}},
                 "required":["todos"]}}}),
+        json!({"type":"function","function":{
+            "name":"slice",
+            "description":"Read chosen line ranges of a text file, 1-based and inclusive. This is the way to read a middle section of a large file, and it replaces `sed -n \"a,bp\"` through bash and one-off python; output is capped at 50000 bytes / 2000 lines.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "ranges":{"type":"array","minItems":1,"description":"Line ranges to print, in the order given","items":{"type":"object","additionalProperties":false,
+                        "properties":{
+                            "start":{"type":"integer","minimum":1,"description":"First line to print (1-based)"},
+                            "end":{"type":"integer","minimum":1,"description":"Last line to print, at or after start (default: to the end of the file)"}},
+                        "required":["start"]}}},
+                "required":["path","ranges"]}}}),
+        json!({"type":"function","function":{
+            "name":"head",
+            "description":"Read the first lines of a text file (default 10). Use it instead of `head -n` through bash or a python one-liner when you only need the top of a file; output is capped at 50000 bytes / 2000 lines.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "lines":{"type":"integer","minimum":0,"description":"How many lines to keep (default 10)"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"tail",
+            "description":"Read the last lines of a text file (default 10). Use it instead of `tail -n` through bash or a python one-liner when the end of a file is what you need, e.g. the newest lines of a log; output is capped at 50000 bytes / 2000 lines.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "lines":{"type":"integer","minimum":0,"description":"How many lines to keep (default 10)"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"nl",
+            "description":"Print every line of a text file with its line number, so you can name exact lines in a follow-up slice. Use it instead of `cat -n`, `nl` or a python one-liner through bash; output is capped at 50000 bytes / 2000 lines.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"wc",
+            "description":"Count a text file's lines, words, bytes and characters without returning its content; an empty file is all zeroes. Use it instead of `wc -l` through bash to decide whether a file needs slice or read, or to report its size.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"sed",
+            "description":"Apply a read-only sed script to a text file and return what it prints; the file is never written back, and output is quiet like `sed -n`. Use it instead of `sed -n` through bash or a python one-liner for printing line ranges, /regex/ matches or deletions — substitution, w and in-place flags are refused; output is capped at 50000 bytes / 2000 lines.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "script":{"type":"string","description":"Read-only sed script: an optional line or /regex/ address with p or d, e.g. 10,20p, /error/p or 1,5d"}},
+                "required":["path","script"]}}}),
+        json!({"type":"function","function":{
+            "name":"outline",
+            "description":"List a source file's definitions (functions, types, impls, methods) with the line number of each, so you can slice the part you need instead of reading the file whole. Use it instead of grepping for `fn ` or a python AST one-liner; at most maxLines entries are listed (default 200, 0 means every one).",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "maxLines":{"type":"integer","minimum":0,"description":"Maximum entries to list (default 200, 0 = all)"}},
+                "required":["path"]}}}),
     ]
 }
 
@@ -161,6 +224,13 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
         "glob" => &["pattern", "path", "hidden"],
         "ls" => &["path"],
         "todo" => &["todos"],
+        "slice" => &["path", "ranges"],
+        "head" => &["path", "lines"],
+        "tail" => &["path", "lines"],
+        "nl" => &["path"],
+        "wc" => &["path"],
+        "sed" => &["path", "script"],
+        "outline" => &["path", "maxLines"],
         _ => return Err(format!("unknown tool: {name}")),
     };
     for key in obj.keys() {
@@ -188,7 +258,7 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
         "bash" => check((|| {
             req_str(args, "command", true)?;
             opt_str(args, "cwd")?;
-            if let Some(v) = args.get("timeoutMs") {
+            if let Some(v) = given(args, "timeoutMs") {
                 let ms = v
                     .as_u64()
                     .or_else(|| {
@@ -209,7 +279,7 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
             opt_str(args, "glob")?;
             opt_bool(args, "ignoreCase")?;
             opt_bool(args, "hidden")?;
-            if let Some(v) = args.get("outputMode") {
+            if let Some(v) = given(args, "outputMode") {
                 match v.as_str() {
                     Some("content") | Some("files") | Some("count") => {}
                     _ => return Err("outputMode must be one of: content, files, count".to_string()),
@@ -224,6 +294,23 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
         })()),
         "ls" => check(opt_str(args, "path")),
         "todo" => check(validate_todos(args)),
+        "slice" => check((|| {
+            req_str(args, "path", true)?;
+            validate_ranges(args)
+        })()),
+        "head" | "tail" => check((|| {
+            req_str(args, "path", true)?;
+            opt_uint(args, "lines")
+        })()),
+        "nl" | "wc" => check(req_str(args, "path", true)),
+        "sed" => check((|| {
+            req_str(args, "path", true)?;
+            req_str(args, "script", true)
+        })()),
+        "outline" => check((|| {
+            req_str(args, "path", true)?;
+            opt_uint(args, "maxLines")
+        })()),
         _ => unreachable!("known-tool match above covers this"),
     }
 }
@@ -241,8 +328,17 @@ fn req_str(args: &Value, key: &str, non_empty: bool) -> std::result::Result<(), 
     }
 }
 
+/// The argument's value unless it is absent or `null`: a model that
+/// sends `null` for an optional field means "not given", which is how
+/// the tool bodies read it (`lines_arg`, `ranges_arg`, `maxLines`).
+/// Only optional arguments go through here; a required one is checked
+/// by `req_str`, which refuses `null` like any other non-string.
+fn given<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
+    args.get(key).filter(|v| !v.is_null())
+}
+
 fn opt_str(args: &Value, key: &str) -> std::result::Result<(), String> {
-    match args.get(key) {
+    match given(args, key) {
         None => Ok(()),
         Some(v) => match v.as_str() {
             Some(s) if !s.trim().is_empty() => Ok(()),
@@ -252,7 +348,7 @@ fn opt_str(args: &Value, key: &str) -> std::result::Result<(), String> {
 }
 
 fn opt_bool(args: &Value, key: &str) -> std::result::Result<(), String> {
-    match args.get(key) {
+    match given(args, key) {
         None => Ok(()),
         Some(v) if v.is_boolean() => Ok(()),
         Some(_) => Err(format!("{:?} must be a boolean", key)),
@@ -307,6 +403,55 @@ fn validate_todos(args: &Value) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// An optional count (`lines`, `maxLines`): a non-negative integer,
+/// never a string of digits and never a fraction.
+fn opt_uint(args: &Value, key: &str) -> std::result::Result<(), String> {
+    match given(args, key) {
+        None => Ok(()),
+        Some(v) if v.as_u64().is_some() => Ok(()),
+        Some(_) => Err(format!("{:?} must be a non-negative integer", key)),
+    }
+}
+
+/// `ranges` is a non-empty array of `{start, end}`: 1-based, `end`
+/// optional and never before `start`. Out-of-order or overlapping
+/// ranges are the caller's business; nonsense is not.
+fn validate_ranges(args: &Value) -> std::result::Result<(), String> {
+    let ranges = args
+        .get("ranges")
+        .and_then(|v| v.as_array())
+        .ok_or("\"ranges\" must be an array of {start, end}")?;
+    if ranges.is_empty() {
+        return Err("\"ranges\" must not be empty".to_string());
+    }
+    for (i, item) in ranges.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("ranges[{}] must be an object {{start, end}}", i))?;
+        for key in obj.keys() {
+            if key != "start" && key != "end" {
+                return Err(format!("ranges[{}]: unknown field {:?}", i, key));
+            }
+        }
+        let start = match obj.get("start").and_then(|v| v.as_u64()) {
+            Some(n) if n >= 1 => n,
+            _ => {
+                return Err(format!(
+                    "ranges[{i}].start must be an integer of at least 1"
+                ))
+            }
+        };
+        if let Some(end) = obj.get("end").filter(|v| !v.is_null()) {
+            match end.as_u64() {
+                Some(n) if n >= start => {}
+                Some(_) => return Err(format!("ranges[{i}].end must be at or after start")),
+                None => return Err(format!("ranges[{i}].end must be an integer of at least 1")),
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------
 // Execution. Assumes nothing: validates first, never panics on bad
 // input, returns model-readable errors.
@@ -329,12 +474,19 @@ pub fn execute_in_cancel(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String> {
     validate(name, args).map_err(|e| anyhow::anyhow!(e))?;
-    let owned;
+    // A `null` for an optional argument means "not given" (see `given`), so
+    // drop those keys before anything asks whether a key is present. The cwd
+    // and default-path injection below tests presence, and a `"path": null`
+    // left in place would skip the injection and leave the tool reading the
+    // process-wide current directory — the one thing a session must not do.
+    let mut cleaned = args.clone();
+    if let Some(obj) = cleaned.as_object_mut() {
+        obj.retain(|_, value| !value.is_null());
+    }
     let args = if cwd.as_os_str().is_empty() {
-        args
+        &cleaned
     } else {
-        let mut v = args.clone();
-        if let Some(obj) = v.as_object_mut() {
+        if let Some(obj) = cleaned.as_object_mut() {
             for key in ["path", "cwd"] {
                 if let Some(p) = obj.get(key).and_then(|x| x.as_str()) {
                     let path = std::path::Path::new(p);
@@ -359,8 +511,7 @@ pub fn execute_in_cancel(
                 );
             }
         }
-        owned = v;
-        &owned
+        &cleaned
     };
     match name {
         "read" => read_file(str_arg(args, "path")),
@@ -407,6 +558,13 @@ pub fn execute_in_cancel(
         ),
         "ls" => search::ls(args.get("path").and_then(|v| v.as_str()).unwrap_or(".")),
         "todo" => todo(args),
+        "slice" => lines::slice(args),
+        "head" => lines::head(args),
+        "tail" => lines::tail(args),
+        "nl" => lines::nl(args),
+        "wc" => lines::wc(args),
+        "sed" => sed::sed(args),
+        "outline" => outline::outline(args),
         _ => anyhow::bail!("unknown tool: {name}"),
     }
 }
