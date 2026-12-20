@@ -42,16 +42,60 @@ pub struct Row {
     /// reader asks for gone folders: a session whose project was deleted is
     /// noise in a list of projects.
     pub gone: bool,
+    /// The reader has not looked at it since its last turn ended: `●`.
+    ///
+    /// The store owns this bit because it outlives the process: a turn that
+    /// finishes while the page is closed still leaves the reader something to
+    /// come back to, and only the store can remember that. Opening the session
+    /// clears it.
+    pub unread: bool,
+    /// Archived: filed away rather than deleted. Nothing about the session or
+    /// its conversation changes, so it can be got back whole.
+    pub archived: bool,
+    /// The session that started this one, when the store recorded one.
+    ///
+    /// `None` means the store never recorded a starter, which is every session
+    /// today: the page draws such a row at the top, and never guesses a parent
+    /// from a title that happens to look like another session's.
+    pub parent: Option<String>,
+    /// The git branch of its working directory, empty when the store has none.
+    /// A directory outside a repository has no branch, and a session recorded
+    /// before the store kept one has none either, so empty is the honest answer
+    /// for both and the preview leaves the line out.
+    pub branch: String,
+    /// The input and output tokens the provider reported for it, summed over
+    /// its turns: `None` when the store never recorded any.
+    ///
+    /// Never `Some((0, 0))` for a session that has not reported: a reader
+    /// reading zero would believe the session ran for free instead of not
+    /// knowing.
+    pub tokens: Option<(u64, u64)>,
 }
 
-/// How much attention a session is asking for, most first. The order is the
-/// priority a folder's own mark uses: an open session outranks a working one,
-/// which outranks a failed one, and an ordinary one asks for nothing.
+/// How much attention a session is asking for, most first.
+///
+/// The variants are declared in Vibe's order and the derived `Ord` is what
+/// ranks them, so the order of the lines below *is* the rule: the first variant
+/// is the loudest. Every place that needs the worst of several marks takes the
+/// minimum, and the derived order is what makes `.min()` mean "the loudest".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Attention {
+    /// Another live process holds the lease: `◐`. Nothing here can drive it.
     OpenElsewhere,
+    /// The current session is waiting on the reader — an approval or a
+    /// question is open — so the reader is the one being waited for: `◎`.
+    ///
+    /// This is a fact about the surface, not about the row: the store has no
+    /// column for it. [`Page::attention`] puts it on the current session while
+    /// the surface says it is waiting, and [`Row::attention`] never answers it.
+    Waiting,
+    /// A turn is running: `◉`.
     Working,
+    /// The process driving it stopped mid-turn: `⊗`.
     Failed,
+    /// The turn ended and the reader has not looked since: `●`.
+    Unread,
+    /// Nothing to report: `○`.
     NothingNew,
 }
 
@@ -59,8 +103,10 @@ impl Attention {
     pub fn glyph(self) -> char {
         match self {
             Attention::OpenElsewhere => '◐',
+            Attention::Waiting => '◎',
             Attention::Working => '◉',
             Attention::Failed => '⊗',
+            Attention::Unread => '●',
             Attention::NothingNew => '○',
         }
     }
@@ -69,20 +115,28 @@ impl Attention {
 impl Row {
     /// The glyph that says what the session is doing.
     ///
-    /// A session already open in another process wins over every other state:
-    /// it cannot be driven here whatever it is doing over there.
+    /// This answers from the row alone, so a waiting current session — which
+    /// only the page can know about — reads here as it does in the store. The
+    /// view asks [`Page::glyph`] instead, which is the same ladder with the
+    /// page's own state on top.
     pub fn glyph(&self) -> char {
         self.attention().glyph()
     }
 
-    /// What this session is asking of the reader, most attention first.
+    /// What this session is asking of the reader, from the row alone, most
+    /// attention first.
     pub fn attention(&self) -> Attention {
+        // A session another process holds cannot be driven here whatever it is
+        // doing over there, so it outranks every state of its own.
         if self.open_elsewhere.is_some() {
             return Attention::OpenElsewhere;
         }
         match self.state {
             State::Working => Attention::Working,
             State::Failed => Attention::Failed,
+            // A finished turn the reader has not seen is worth a mark; a
+            // finished turn they have seen is worth nothing.
+            State::Idle if self.unread => Attention::Unread,
             State::Idle => Attention::NothingNew,
         }
     }
@@ -209,8 +263,10 @@ pub const UNTITLED: &str = "Untitled session";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Filters {
     pub sort: Sort,
-    /// Nothing is archived yet; the flag is painted and carried, and hides
-    /// nothing until the store grows the column.
+    /// Show the archived sessions and only them, the way Vibe's `. archived`
+    /// does: the list is either the work in front of the reader or the drawer
+    /// they filed things into, never a mixture where a stale session hides
+    /// among the live ones.
     pub archived: bool,
     /// Only the sessions of the folder this process runs in.
     pub this_folder: bool,
@@ -238,6 +294,30 @@ pub enum Sort {
     Name,
 }
 
+/// Where a session row sits among its family.
+///
+/// A session that another session started is drawn one level in, under the one
+/// that started it, with the branch mark that says whether it is the last of
+/// them: the reader's eye follows a group by its marks, not by guessing which
+/// indented row belongs to which parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// A top-level row: nobody started it, or the starter is not listed.
+    Root,
+    /// Under its parent, with a sibling still to come: `├`.
+    Middle,
+    /// Under its parent, and the last of its siblings: `└`.
+    Last,
+}
+
+impl Place {
+    /// Whether the row is drawn one level in. The view asks this rather than
+    /// matching on the three cases when all it needs is the indent.
+    pub fn indented(self) -> bool {
+        !matches!(self, Place::Root)
+    }
+}
+
 /// One line of the middle column: a group's header, or a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ListLine {
@@ -245,8 +325,90 @@ pub enum ListLine {
         label: String,
         count: usize,
     },
-    /// An index into [`Page::visible`].
-    Session(usize),
+    Session {
+        /// An index into [`Page::visible`].
+        at: usize,
+        /// Where the row sits in its family, which decides its indent and its
+        /// `├` or `└`.
+        place: Place,
+        /// Children folded away under this row, for the `+N` it carries: zero
+        /// when it has none, and zero while its group is open because then they
+        /// are drawn on lines of their own.
+        hidden: usize,
+    },
+}
+
+/// Put one block of visible sessions in drawing order: every session that
+/// nobody in the block started, and then the ones it did start, or nothing of
+/// them while the reader has the group folded.
+///
+/// A block is the whole list, or the sessions of one folder. A session is a
+/// child only when the session that started it is in the same block and is not
+/// itself a child, which gives three rules worth spelling out:
+///
+/// - One level. A session started by a session that was itself started is drawn
+///   at the top: Aivora has no fork or clone action yet, so a chain that deep
+///   cannot be made here, and a guessed depth would be a fiction.
+/// - A parent that is not in the block does not exist as far as the list is
+///   concerned, so its children are drawn as ordinary rows. This covers the
+///   parent being filtered out by a search, archived, or in another folder's
+///   group: an indent under a row that is not on screen says nothing.
+/// - Where two sessions name each other, neither is a child and both are drawn
+///   at the top. The page cannot tell which is the parent, and putting one under
+///   the other would invent the answer.
+///
+/// The folded set is by id, so a group stays folded across a refresh that
+/// reorders the list under it.
+fn place_families(
+    visible: &[&Row],
+    block: &[usize],
+    folded: &std::collections::BTreeSet<String>,
+) -> Vec<(usize, Place, usize)> {
+    let parent_at: Vec<Option<usize>> = block
+        .iter()
+        .map(|at| {
+            let row = visible[*at];
+            // A session cannot have started itself; that is a store fault, and
+            // an indent under itself would draw a session twice.
+            let id = row.parent.as_deref().filter(|id| *id != row.id)?;
+            block.iter().position(|other| visible[*other].id == id)
+        })
+        .collect();
+    // One level: a parent that is itself a child is not a parent here.
+    let parent_at: Vec<Option<usize>> = (0..block.len())
+        .map(|pos| parent_at[pos].filter(|parent| parent_at[*parent].is_none()))
+        .collect();
+
+    let mut out: Vec<(usize, Place, usize)> = Vec::new();
+    for pos in 0..block.len() {
+        if parent_at[pos].is_some() {
+            continue;
+        }
+        // Children keep the order the list is sorted in, so the group reads the
+        // same way as the rows around it.
+        let children: Vec<usize> = (0..block.len())
+            .filter(|candidate| parent_at[*candidate] == Some(pos))
+            .collect();
+        let closed = folded.contains(&visible[block[pos]].id);
+        out.push((
+            block[pos],
+            Place::Root,
+            if closed { children.len() } else { 0 },
+        ));
+        if closed {
+            continue;
+        }
+        for (nth, child) in children.iter().enumerate() {
+            // The last child carries `└` and the others `├`, so the group's foot
+            // is where its last row is.
+            let place = match nth + 1 == children.len() {
+                true => Place::Last,
+                false => Place::Middle,
+            };
+            out.push((block[*child], place, 0));
+        }
+    }
+    out
 }
 
 /// The page's state: what the binary sent, what the reader typed, and where the
@@ -277,6 +439,24 @@ pub struct Page {
     /// Rows the session list can show, from the last frame.
     viewport: usize,
     notice: Option<String>,
+    /// The surface is waiting on the reader for the current session: an
+    /// approval or a question is open. Only the surface knows this, so it says
+    /// so through [`Page::set_waiting`] and the page puts `◎` on that one row.
+    waiting: bool,
+    /// Parents whose children the reader folded away, by session id. Held by id
+    /// rather than by position because a refresh reorders the list under it,
+    /// and a fold that moved to another session would be worse than no fold.
+    folded: std::collections::BTreeSet<String>,
+    /// The rename field while it is open: the session it renames, and what the
+    /// reader has typed so far.
+    rename: Option<(String, String)>,
+    /// Names the reader gave on this page, by session id. A refresh re-sends
+    /// the store's title, and a session whose first prompt could not be read
+    /// comes back as the placeholder; the reader's own name outranks both, so
+    /// it is kept here and put back over a placeholder.
+    named: std::collections::BTreeMap<String, String>,
+    /// Whether the key help is unfolded over the page.
+    help: bool,
 }
 
 impl Page {
@@ -292,6 +472,50 @@ impl Page {
         page
     }
 
+    /// Name a row whose name arrived after the list did. A session the binary
+    /// could not afford to read when the page opened is listed as
+    /// [`UNTITLED`] and named here once the read lands, so a reader is never
+    /// left looking at a placeholder for a session that has a name.
+    ///
+    /// A name the reader gave on this page outranks a placeholder that arrives
+    /// afterwards: the two can cross when a rename is persisted while the list
+    /// is still reading first prompts, and the name the reader chose is the one
+    /// they asked for. Any other name lands here, because a title the store
+    /// really holds is news whatever the page thinks it knows.
+    pub fn rename(&mut self, id: &str, name: String) {
+        if name.trim().is_empty() {
+            return;
+        }
+        let placeholder = name.trim() == UNTITLED;
+        if placeholder && self.named.contains_key(id) {
+            return;
+        }
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+            row.title = name;
+        }
+    }
+
+    /// Put a name the reader confirmed in place of the store's title.
+    ///
+    /// This is [`Page::rename`] plus the page remembering that the choice was
+    /// the reader's: the row reads as the new name from here on, and a
+    /// placeholder that lands later — because the binary re-read the list and
+    /// could not afford this session's first prompt — is not allowed to undo
+    /// it. A blank name names nothing and is refused, so a stray Enter cannot
+    /// wipe a title; [`UNTITLED`] is refused too, being the page's own word for
+    /// "no name", and the binary is still the one that persists whatever this
+    /// puts on the row.
+    pub fn apply_rename(&mut self, id: &str, name: String) {
+        let name = name.trim().to_string();
+        if name.is_empty() || name == UNTITLED {
+            return;
+        }
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+            row.title = name.clone();
+            self.named.insert(id.to_string(), name);
+        }
+    }
+
     /// Replace the list, keeping the reader where they were: a session that is
     /// still listed stays selected, and one that vanished falls back to its
     /// neighbour.
@@ -299,6 +523,17 @@ impl Page {
         let was = self.selected_row().map(|row| row.id.clone());
         self.rows = rows;
         self.current = current.to_string();
+        // A refresh re-sends the store's titles, and the rows the binary could
+        // not afford to read come back as the placeholder. A name the reader
+        // gave on this page is the one they asked for, so it goes back on top:
+        // the list must not undo a rename because it re-read itself.
+        for (id, name) in &self.named {
+            if let Some(row) = self.rows.iter_mut().find(|row| row.id == *id) {
+                if row.title.trim().is_empty() || row.title.trim() == UNTITLED {
+                    row.title = name.clone();
+                }
+            }
+        }
         match was.and_then(|id| self.visible().iter().position(|row| row.id == id)) {
             Some(at) => self.selected = at,
             None => self.select_current(current),
@@ -318,6 +553,44 @@ impl Page {
         self.clamp();
     }
 
+    /// What the session is asking of the reader, with the one thing only the
+    /// page knows on top: while the surface is waiting on the reader, the
+    /// current session is the one being waited for, and `◎` says so.
+    ///
+    /// The ladder is Vibe's, and it is applied here rather than in [`Row`]
+    /// because the store cannot record it: an approval or a question lives in
+    /// this process and dies with it. A session another process holds still
+    /// outranks it — nobody here can answer for a session this process does not
+    /// drive.
+    pub fn attention(&self, row: &Row) -> Attention {
+        if row.open_elsewhere.is_some() {
+            return Attention::OpenElsewhere;
+        }
+        if self.waiting && row.id == self.current {
+            return Attention::Waiting;
+        }
+        row.attention()
+    }
+
+    /// The mark the list draws before the session: [`Page::attention`] as one
+    /// character, so the mark and the status line under it cannot disagree.
+    pub fn glyph(&self, row: &Row) -> char {
+        self.attention(row).glyph()
+    }
+
+    /// Say whether the surface is waiting on the reader for the current
+    /// session. The surface calls this on every frame it draws the page, so a
+    /// gate that opens or closes while the page is up is painted at once.
+    pub fn set_waiting(&mut self, waiting: bool) {
+        self.waiting = waiting;
+    }
+
+    /// Whether the surface is waiting on the reader; what the view paints `◎`
+    /// from.
+    pub fn waiting(&self) -> bool {
+        self.waiting
+    }
+
     /// The list the binary sent, newest first as it arrives.
     pub fn rows(&self) -> &[Row] {
         &self.rows
@@ -334,8 +607,14 @@ impl Page {
     }
 
     /// The sessions the page shows: the chosen folder and this folder's own
-    /// filter, then whether gone folders are wanted, then the search, then the
-    /// sort.
+    /// filter, then whether gone folders are wanted, then the archived drawer,
+    /// then the search, then the sort.
+    ///
+    /// The archived flag cuts both ways, as it does in Vibe: off, the list is
+    /// the work in front of the reader and nothing filed away; on, it is the
+    /// drawer and nothing else. The current session can therefore be absent
+    /// from the list while the drawer is open, which is the honest answer —
+    /// it is not in the drawer.
     pub fn visible(&self) -> Vec<&Row> {
         let query = self.query.trim().to_lowercase();
         let mine = self
@@ -358,6 +637,7 @@ impl Page {
             // A session whose project is not on disk any more is noise in a
             // list of projects, so it waits for the reader to ask for it.
             .filter(|row| !row.gone || self.filters.gone)
+            .filter(|row| row.archived == self.filters.archived)
             .filter(|row| {
                 query.is_empty()
                     || row.name().to_lowercase().contains(&query)
@@ -375,11 +655,18 @@ impl Page {
     /// The folder column: `All` first, then every directory with its count and
     /// its mark, most sessions first and ties broken by name so the order is
     /// stable.
+    ///
+    /// The count and the mark are of everything the store holds, like the
+    /// search: the column says which project has work in it, and a folder whose
+    /// count fell to zero because a filter was on would read as a project
+    /// nobody ever worked in. The marks are taken through [`Page::attention`],
+    /// so the current session waiting on the reader marks its folder as well as
+    /// its row.
     pub fn folders(&self) -> Vec<Folder> {
         let mut folders: Vec<Folder> = Vec::new();
         let mut by_dir: Vec<(String, usize, Attention)> = Vec::new();
         for row in &self.rows {
-            let attention = row.attention();
+            let attention = self.attention(row);
             match by_dir.iter_mut().find(|(dir, _, _)| *dir == row.cwd) {
                 Some((_, count, mark)) => {
                     *count += 1;
@@ -391,7 +678,7 @@ impl Page {
         let all = self
             .rows
             .iter()
-            .map(Row::attention)
+            .map(|row| self.attention(row))
             .min()
             .unwrap_or(Attention::NothingNew);
         folders.push(Folder {
@@ -429,11 +716,13 @@ impl Page {
     }
 
     /// The middle column as it is drawn: a folder's sessions, each group under
-    /// its own header while the page is showing more than one folder.
+    /// its own header while the page is showing more than one folder, and each
+    /// session's children under it.
     pub fn lines(&self) -> Vec<ListLine> {
         let visible = self.visible();
         if self.folder.is_some() || self.filters.this_folder {
-            return (0..visible.len()).map(ListLine::Session).collect();
+            let block: Vec<usize> = (0..visible.len()).collect();
+            return self.placed(&visible, &block);
         }
         let mut out: Vec<ListLine> = Vec::new();
         // The folders in the order the left column shows them, so a reader can
@@ -453,16 +742,38 @@ impl Page {
                 label: folder.label,
                 count: members.len(),
             });
-            out.extend(members.into_iter().map(ListLine::Session));
+            out.extend(self.placed(&visible, &members));
         }
         out
+    }
+
+    /// The lines of one block of the list — the whole list, or one folder's
+    /// sessions — with each family together and the `+N` of a folded group.
+    fn placed(&self, visible: &[&Row], block: &[usize]) -> Vec<ListLine> {
+        place_families(visible, block, &self.folded)
+            .into_iter()
+            .map(|(at, place, hidden)| ListLine::Session { at, place, hidden })
+            .collect()
+    }
+
+    /// The visible sessions the list actually draws, in the order it draws
+    /// them. A child folded away under its parent is not among them, so nothing
+    /// that moves the cursor may land on one.
+    fn drawn(&self) -> Vec<usize> {
+        self.lines()
+            .into_iter()
+            .filter_map(|line| match line {
+                ListLine::Session { at, .. } => Some(at),
+                ListLine::Header { .. } => None,
+            })
+            .collect()
     }
 
     /// Which line of the list the selected session sits on.
     pub fn selected_line(&self) -> usize {
         self.lines()
             .iter()
-            .position(|line| matches!(line, ListLine::Session(at) if *at == self.selected))
+            .position(|line| matches!(line, ListLine::Session { at, .. } if *at == self.selected))
             .unwrap_or(0)
     }
 
@@ -476,10 +787,10 @@ impl Page {
                 ListLine::Header { label, count } => {
                     header = Some((at, label.clone(), *count));
                 }
-                ListLine::Session(_) if at >= line => {
+                ListLine::Session { .. } if at >= line => {
                     return header;
                 }
-                ListLine::Session(_) => {}
+                ListLine::Session { .. } => {}
             }
         }
         header
@@ -566,6 +877,11 @@ impl Page {
     /// Move the selection, clamped instead of wrapping so a held key cannot
     /// leave the list looking alive while going nowhere. Headers are not rows:
     /// the cursor steps over them.
+    ///
+    /// The step counts sessions in the order the list is sorted in, and a child
+    /// whose group is folded is skipped in the direction the reader was going:
+    /// the cursor must not land on a row that is not on screen, and the arrow
+    /// keys must move it as many rows as the reader pressed.
     pub fn step(&mut self, by: isize) {
         match self.column {
             Column::Folders => {
@@ -573,9 +889,25 @@ impl Page {
                 self.folder_at = (self.folder_at as isize + by).clamp(0, last as isize) as usize;
             }
             Column::Sessions => {
-                let last = self.visible().len().saturating_sub(1);
+                let drawn = self.drawn();
+                if drawn.is_empty() {
+                    return;
+                }
+                let last = self.visible().len().saturating_sub(1) as isize;
+                let direction = by.signum();
+                let mut next = (self.selected as isize + by).clamp(0, last) as usize;
+                while !drawn.contains(&next) {
+                    let candidate = next as isize + direction;
+                    if direction == 0 || candidate < 0 || candidate > last {
+                        // Nothing drawn left in that direction: the cursor stops
+                        // on the row it would have been settled on anyway.
+                        next = self.anchor(&drawn);
+                        break;
+                    }
+                    next = candidate as usize;
+                }
                 let before = self.selected;
-                self.selected = (self.selected as isize + by).clamp(0, last as isize) as usize;
+                self.selected = next;
                 if self.selected != before {
                     // The preview answered for the row that was under the
                     // cursor, not for this one: dropping it is what keeps the
@@ -665,9 +997,13 @@ impl Page {
         self.clamp();
     }
 
-    /// Show or hide archived sessions. Nothing is archived yet — the store has
-    /// no such column — so this filter is carried and painted, and hides
-    /// nothing until the store grows the field.
+    /// Switch the list between the work in front of the reader and the drawer
+    /// of sessions they filed away.
+    ///
+    /// This is not a flag that hides nothing: turning it on takes the archived
+    /// sessions out of the ordinary list and shows only them, and turning it off
+    /// puts them back. Nothing is stored or dropped here — the page only reads
+    /// the `archived` the binary sends.
     pub fn toggle_archived(&mut self) {
         self.filters.archived = !self.filters.archived;
         self.selected = 0;
@@ -676,6 +1012,186 @@ impl Page {
         // the row that used to be under the cursor.
         self.preview = None;
         self.clamp();
+    }
+
+    /// The rename field as it stands, while it is open: what the reader has
+    /// typed so far. `None` says the list has the keys.
+    pub fn rename_input(&self) -> Option<&str> {
+        self.rename.as_ref().map(|(_, text)| text.as_str())
+    }
+
+    /// Open the rename field on the session under the cursor.
+    ///
+    /// It starts filled with the name the session has, so a reader correcting one
+    /// word does not retype the line, and empty when the row has no name yet —
+    /// the placeholder is the page's word for "no name", not something to edit.
+    /// With nothing selected there is nothing to rename and the field stays
+    /// shut, which is why this answers whether it opened.
+    pub fn begin_rename(&mut self) -> bool {
+        let Some(row) = self.selected_row() else {
+            return false;
+        };
+        let id = row.id.clone();
+        let title = row.title.trim();
+        let text = match title.is_empty() || title == UNTITLED {
+            true => String::new(),
+            false => title.to_string(),
+        };
+        self.rename = Some((id, text));
+        true
+    }
+
+    /// Add a character to the rename field. A title is one line, and the field is
+    /// only open while [`Page::begin_rename`] said so, so a stray key with the
+    /// field shut types nothing.
+    pub fn type_rename(&mut self, character: char) {
+        if let Some((_, text)) = self.rename.as_mut() {
+            text.push(character);
+        }
+    }
+
+    /// Remove the last character of the rename field.
+    ///
+    /// An emptied field stays open, unlike the search: the reader is editing one
+    /// name and may be about to type another, and closing the field on them
+    /// would take their keys away mid-word. `Esc` is how they say "not now".
+    pub fn backspace_rename(&mut self) {
+        if let Some((_, text)) = self.rename.as_mut() {
+            text.pop();
+        }
+    }
+
+    /// Close the rename field and keep the name the session had.
+    pub fn cancel_rename(&mut self) {
+        self.rename = None;
+    }
+
+    /// The reader pressed Enter: hand the binary the `(id, name)` to persist, or
+    /// nothing when there is nothing to save.
+    ///
+    /// A blank name is not a name and is not saved; the field stays open so the
+    /// reader can fix what they typed instead of losing it. The name is trimmed,
+    /// because trailing spaces in a title are invisible and travel with it.
+    /// Applying it to the row is [`Page::apply_rename`], once the binary says the
+    /// store took it.
+    pub fn take_rename(&mut self) -> Option<(String, String)> {
+        let (id, text) = self.rename.as_ref()?;
+        let name = text.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let id = id.clone();
+        self.rename = None;
+        Some((id, name))
+    }
+
+    /// Land the unread bit the store recorded, so a turn that ended while the
+    /// page was open shows `●` without the whole list being re-sent.
+    pub fn set_unread(&mut self, id: &str, unread: bool) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+            row.unread = unread;
+        }
+    }
+
+    /// The selected session's id and the unread state it should end up in, for
+    /// the binary to persist. `None` with nothing selected.
+    ///
+    /// The page does not flip the bit itself: it is the store's, the binary is
+    /// the one that writes it, and painting the new state before it is stored
+    /// would make a failed write look like a success.
+    pub fn toggle_unread(&mut self) -> Option<(String, bool)> {
+        let row = self.selected_row()?;
+        Some((row.id.clone(), !row.unread))
+    }
+
+    /// Land the archived bit the store recorded.
+    pub fn set_archived(&mut self, id: &str, archived: bool) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+            row.archived = archived;
+        }
+    }
+
+    /// The reader pressed `a`: the selected session's id and whether it should
+    /// end up archived, for the binary to persist. `None` when the page refuses.
+    ///
+    /// Two sessions are refused, and the wording of the notice says which, in
+    /// the same breath as the key press:
+    ///
+    /// - The session this process is driving. It is the conversation the reader
+    ///   is in, and filing it away would hide the thing they are looking at; the
+    ///   page does not offer it. While the surface is waiting on them the notice
+    ///   says so, because that is the moment they are least likely to mean it.
+    /// - A session another live process holds. This page cannot act on it at all:
+    ///   it cannot drive it, and it must not move it out from under the process
+    ///   that has it open. Vibe refuses both, for the same reasons.
+    ///
+    /// Unarchiving is refused on the same two, so the rule is one rule: a session
+    /// this process cannot act on is not acted on. The page does not flip the bit
+    /// — [`Page::set_archived`] lands what the store says — so a write that fails
+    /// cannot leave the list showing something the store never agreed to.
+    pub fn toggle_archive(&mut self, waiting: bool) -> Option<(String, bool)> {
+        let row = self.selected_row()?;
+        if row.id == self.current {
+            let notice = match waiting {
+                true => "Không lưu trữ phiên đang mở: phiên này đang chờ bạn trả lời.",
+                false => "Không lưu trữ phiên đang mở.",
+            };
+            self.notice = Some(notice.to_string());
+            return None;
+        }
+        if row.open_elsewhere.is_some() {
+            self.notice =
+                Some("Phiên đang mở ở tiến trình Aivora khác, không lưu trữ được.".to_string());
+            return None;
+        }
+        Some((row.id.clone(), !row.archived))
+    }
+
+    /// Open or close the group of sessions the selected one started.
+    ///
+    /// The cursor is on the parent when this is pressed, so folding cannot hide
+    /// the row it acts on; while closed, that row carries `+N` for the rows it
+    /// holds. A session with no children has nothing to fold and the call does
+    /// nothing, so `Space` on an ordinary row is not a no-op that moved
+    /// something.
+    pub fn fold_children(&mut self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let id = row.id.clone();
+        // Whether there is anything to fold is a question about the list, not
+        // about the store: a child a search filtered out is not a row to fold
+        // now, and a session with no children is not a group.
+        let visible = self.visible();
+        let block: Vec<usize> = (0..visible.len()).collect();
+        let unfolded = place_families(&visible, &block, &std::collections::BTreeSet::new());
+        let has_children = unfolded
+            .iter()
+            .position(|(at, _, _)| visible[*at].id == id)
+            .and_then(|start| unfolded.get(start + 1))
+            .is_some_and(|(at, place, _)| {
+                place.indented() && visible[*at].parent.as_deref() == Some(id.as_str())
+            });
+        // A closed group is always allowed to open, so the fold can be undone
+        // even if its children have since been filtered away.
+        if !has_children && !self.folded.contains(&id) {
+            return;
+        }
+        if !self.folded.remove(&id) {
+            self.folded.insert(id);
+        }
+        self.clamp();
+    }
+
+    /// Open or close the key help. The text is the view's, which is why the page
+    /// keeps only the flag: what a key does belongs next to the key it draws.
+    pub fn toggle_help(&mut self) {
+        self.help = !self.help;
+    }
+
+    /// Whether the key help is open.
+    pub fn help(&self) -> bool {
+        self.help
     }
 
     /// Start typing a search: the field takes the keys from here.
@@ -797,8 +1313,15 @@ impl Page {
     }
 
     fn clamp(&mut self) {
-        let last = self.visible().len().saturating_sub(1);
-        self.selected = self.selected.min(last);
+        let drawn = self.drawn();
+        if drawn.is_empty() {
+            self.selected = 0;
+            self.top = 0;
+            return;
+        }
+        // A fold, a filter or a refresh can take the row under the cursor off
+        // the screen, so the cursor is settled before the window is worked out.
+        self.selected = self.anchor(&drawn);
         let line = self.selected_line();
         let rows = self.viewport.max(1);
         if line < self.top {
@@ -809,6 +1332,24 @@ impl Page {
         }
         let max_top = self.lines().len().saturating_sub(rows);
         self.top = self.top.min(max_top);
+    }
+
+    /// The drawn row the cursor belongs on: the selected one while it is drawn,
+    /// and otherwise the nearest drawn row above it — which, for a folded group,
+    /// is the parent that hid it. The reader is never left steering a row they
+    /// cannot see.
+    fn anchor(&self, drawn: &[usize]) -> usize {
+        if drawn.contains(&self.selected) {
+            return self.selected;
+        }
+        let mut best: Option<usize> = None;
+        for at in drawn {
+            if *at <= self.selected && best.is_none_or(|current| *at > current) {
+                best = Some(*at);
+            }
+        }
+        best.or_else(|| drawn.iter().copied().min())
+            .unwrap_or_default()
     }
 }
 
@@ -969,6 +1510,135 @@ mod tests {
         assert_eq!(row.glyph(), '⊗');
         row.open_elsewhere = Some(4242);
         assert_eq!(row.glyph(), '◐');
+        // An unread turn is quieter than a broken one and louder than nothing.
+        row.open_elsewhere = None;
+        row.state = State::Idle;
+        row.unread = true;
+        assert_eq!(row.glyph(), '●');
+    }
+
+    /// The attention ladder is Vibe's, and the derived `Ord` is what ranks it:
+    /// the declaration order is the ranking, so every `.min()` in the page takes
+    /// the loudest mark in the group it is given.
+    #[test]
+    fn the_attention_order_is_vibes_and_the_derive_is_what_ranks_it() {
+        let order = [
+            Attention::OpenElsewhere,
+            Attention::Waiting,
+            Attention::Working,
+            Attention::Failed,
+            Attention::Unread,
+            Attention::NothingNew,
+        ];
+        for pair in order.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "{:?} is meant to outrank {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let glyphs: String = order.iter().map(|mark| mark.glyph()).collect();
+        assert_eq!(glyphs, "◐◎◉⊗●○", "Vibe's marks, in Vibe's order");
+        assert_eq!(
+            order.iter().copied().min(),
+            Some(Attention::OpenElsewhere),
+            "the first variant is the worst of them"
+        );
+        assert_eq!(
+            [Attention::Unread, Attention::Failed].into_iter().min(),
+            Some(Attention::Failed),
+            "a broken turn outranks one waiting to be read"
+        );
+    }
+
+    /// A finished turn the reader has not looked at asks for them; a turn that
+    /// is still running asks louder, and one they have seen asks for nothing.
+    #[test]
+    fn a_finished_turn_the_reader_has_not_seen_is_marked_unread() {
+        let mut row = row("s1", "t", "/p", 0);
+        row.unread = true;
+        assert_eq!(row.attention(), Attention::Unread);
+        row.state = State::Working;
+        assert_eq!(row.attention(), Attention::Working, "running beats unread");
+        row.state = State::Failed;
+        assert_eq!(row.attention(), Attention::Failed, "so does broken");
+        row.state = State::Idle;
+        row.unread = false;
+        assert_eq!(row.attention(), Attention::NothingNew);
+    }
+
+    /// `◎` belongs to the page, not to the row: the surface says it is waiting
+    /// on the reader, and the current session — only the current one — is the
+    /// one being waited for. Its folder carries the mark too, and the row on its
+    /// own still knows nothing about it.
+    #[test]
+    fn the_page_puts_waiting_on_the_current_session_and_its_folder() {
+        let mut rows = registry();
+        rows[2].state = State::Working;
+        let mut page = Page::new(rows, "s1");
+        page.set_waiting(true);
+        assert!(page.waiting());
+
+        let current = page.selected_row().expect("s1 is selected");
+        assert_eq!(page.attention(current), Attention::Waiting);
+        assert_eq!(page.glyph(current), '◎');
+        assert_eq!(
+            current.glyph(),
+            '○',
+            "the row alone cannot know what only the surface knows"
+        );
+
+        // A session of another folder that is working keeps saying so, and one
+        // that is waiting on the reader outranks a running turn only where it
+        // is true: on the current row.
+        let elsewhere = page.visible()[2].clone();
+        assert_eq!(page.glyph(&elsewhere), '◉');
+
+        let folders = page.folders();
+        assert_eq!(folders[0].label, "All");
+        assert_eq!(
+            folders[0].attention,
+            Attention::Waiting,
+            "the worst anywhere"
+        );
+        assert_eq!(folders[1].label, "aivora-code");
+        assert_eq!(
+            folders[1].attention,
+            Attention::Waiting,
+            "the current session's folder carries the mark"
+        );
+        assert_eq!(folders[2].label, "aivora-router");
+        assert_eq!(folders[2].attention, Attention::Working);
+
+        page.set_waiting(false);
+        assert_eq!(
+            page.glyph(page.selected_row().expect("s1")),
+            '○',
+            "the ladder falls back once the reader has answered"
+        );
+    }
+
+    /// The archived flag cuts both ways: off, the list is the work in front of
+    /// the reader; on, it is the drawer of what was filed away, and never a
+    /// mixture of the two.
+    #[test]
+    fn the_archived_filter_shows_the_drawer_and_only_the_drawer() {
+        let mut rows = registry();
+        rows[1].archived = true;
+        let mut page = Page::new(rows, "s1");
+        let ids: Vec<&str> = page.visible().iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["s1", "s3", "s4"], "the filed one is off the desk");
+
+        page.toggle_archived();
+        assert!(page.filters().archived);
+        let ids: Vec<&str> = page.visible().iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["s2"], "the drawer holds the archived ones only");
+
+        // Filing is a move, not a deletion: the row is still there for the desk.
+        page.toggle_archived();
+        assert_eq!(page.visible().len(), 3, "the desk comes back without it");
+        assert_eq!(page.rows().len(), 4, "nothing was deleted");
     }
 
     /// A preview that arrives for a row the reader has already left is dropped,
@@ -1080,7 +1750,7 @@ mod tests {
     }
 
     /// The filter line's other three: sorting by name, this folder only, and
-    /// the archived flag, which hides nothing until the store has the column.
+    /// the archived flag, which now really cuts the list both ways.
     #[test]
     fn the_filter_keys_cut_the_list_the_way_their_labels_say() {
         let mut rows = registry();
@@ -1097,9 +1767,12 @@ mod tests {
         let ids: Vec<&str> = page.visible().iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, vec!["s1", "s2"], "the current session's folder only");
 
+        // Nothing in this registry is archived, so the drawer is empty: the
+        // filter hides the desk rather than merely painting a flag.
         page.toggle_archived();
         assert!(page.filters().archived);
-        assert_eq!(page.visible().len(), 2, "nothing archived, nothing hidden");
+        assert!(page.visible().is_empty(), "nothing is archived");
+        assert_eq!(page.rows().len(), 4, "and nothing was taken from the store");
     }
 
     /// Under `All` the list is grouped by folder with a header per group; under
@@ -1128,7 +1801,7 @@ mod tests {
         assert!(
             page.lines()
                 .iter()
-                .all(|line| matches!(line, ListLine::Session(_))),
+                .all(|line| matches!(line, ListLine::Session { .. })),
             "one folder needs no header"
         );
         assert!(page.header_for(0).is_none(), "and nothing to pin above it");
@@ -1275,6 +1948,32 @@ mod tests {
         }
     }
 
+    /// A name read after the list was sent replaces the placeholder, and a
+    /// blank one names nothing.
+    #[test]
+    fn a_name_that_arrives_late_replaces_the_placeholder() {
+        let mut rows = registry();
+        rows[0].title = UNTITLED.to_string();
+        let mut page = Page::new(rows, "s1");
+        assert_eq!(
+            page.visible()[0].name(),
+            UNTITLED,
+            "the row starts as a placeholder"
+        );
+
+        page.rename("s1", "quét dự án".to_string());
+        assert_eq!(page.visible()[0].name(), "quét dự án");
+
+        page.rename("s1", "   ".to_string());
+        assert_eq!(
+            page.visible()[0].name(),
+            "quét dự án",
+            "a blank name changes nothing"
+        );
+        page.rename("không có", "x".to_string());
+        assert_eq!(page.rows().len(), 4, "an unknown id adds no row");
+    }
+
     /// A click selects; a second click on the same session is the page's cue to
     /// open it.
     #[test]
@@ -1284,5 +1983,367 @@ mod tests {
         assert_eq!(page.selected(), 2);
         assert!(page.click_session(2), "the second click means open");
         assert!(!page.click_session(9), "a click past the list does nothing");
+    }
+
+    /// The rename field opens on the name the session has, hands the new one to
+    /// the binary when the reader confirms, and leaves the row named once the
+    /// binary's answer lands.
+    #[test]
+    fn a_confirmed_rename_reaches_the_binary_and_the_row() {
+        let mut page = Page::new(registry(), "s1");
+        assert!(page.rename_input().is_none(), "the list has the keys");
+
+        assert!(page.begin_rename());
+        assert_eq!(
+            page.rename_input(),
+            Some("quét dự án"),
+            "it opens on the name, so one word can be corrected"
+        );
+        for character in " mới".chars() {
+            page.type_rename(character);
+        }
+        page.backspace_rename();
+        assert_eq!(page.rename_input(), Some("quét dự án mớ"));
+
+        let (id, name) = page.take_rename().expect("a name to save");
+        assert_eq!((id.as_str(), name.as_str()), ("s1", "quét dự án mớ"));
+        assert!(page.rename_input().is_none(), "the field closed on Enter");
+
+        page.apply_rename("s1", name);
+        assert_eq!(page.visible()[0].name(), "quét dự án mớ");
+        assert_eq!(page.preview_top(), 0, "the page is otherwise untouched");
+    }
+
+    /// Nothing is saved for a blank name and `Esc` is how a reader changes their
+    /// mind; the placeholder is not a name to edit, and with no row selected
+    /// there is nothing to rename.
+    #[test]
+    fn an_empty_name_is_not_saved_and_esc_cancels() {
+        let mut page = Page::new(registry(), "s1");
+        assert!(page.begin_rename());
+        while page.rename_input().is_some_and(|text| !text.is_empty()) {
+            page.backspace_rename();
+        }
+        assert_eq!(page.rename_input(), Some(""), "the field is open and empty");
+        assert!(page.take_rename().is_none(), "a blank name is not saved");
+        assert_eq!(
+            page.rename_input(),
+            Some(""),
+            "and it is still open, so the typo can be fixed"
+        );
+        page.type_rename('x');
+        page.cancel_rename();
+        assert!(page.rename_input().is_none());
+        assert_eq!(
+            page.visible()[0].name(),
+            "quét dự án",
+            "Esc kept the name the session had"
+        );
+
+        // A row that has no name starts with an empty field: the placeholder is
+        // the page's word for "no name", not a line to edit.
+        let mut rows = registry();
+        rows[0].title = UNTITLED.to_string();
+        let mut untitled = Page::new(rows, "s1");
+        assert!(untitled.begin_rename());
+        assert_eq!(untitled.rename_input(), Some(""));
+
+        let mut empty = Page::new(Vec::new(), "");
+        assert!(!empty.begin_rename(), "nothing is selected");
+        assert!(empty.rename_input().is_none());
+    }
+
+    /// The unread key hands the binary the state the store should hold; the page
+    /// waits for the store to say it took it before painting the mark.
+    #[test]
+    fn the_unread_key_hands_the_binary_the_state_it_should_store() {
+        let mut page = Page::new(registry(), "s1");
+        assert_eq!(
+            page.toggle_unread(),
+            Some(("s1".to_string(), true)),
+            "an unseen turn becomes an unread one"
+        );
+        assert_eq!(
+            page.glyph(page.selected_row().expect("s1")),
+            '○',
+            "nothing is painted before the store agrees"
+        );
+
+        page.set_unread("s1", true);
+        assert_eq!(page.glyph(page.selected_row().expect("s1")), '●');
+        assert_eq!(
+            page.toggle_unread(),
+            Some(("s1".to_string(), false)),
+            "and the key says so the other way"
+        );
+        page.set_unread("s1", false);
+        assert_eq!(page.glyph(page.selected_row().expect("s1")), '○');
+
+        let mut empty = Page::new(Vec::new(), "");
+        assert_eq!(
+            empty.toggle_unread(),
+            None,
+            "nothing selected, nothing to do"
+        );
+    }
+
+    /// The session this process is driving is not filed away, and the notice
+    /// says why — more sharply while the surface is waiting on the reader for it.
+    #[test]
+    fn archiving_the_current_session_is_refused_with_a_notice() {
+        let mut page = Page::new(registry(), "s1");
+        assert_eq!(page.toggle_archive(false), None);
+        assert_eq!(page.notice(), Some("Không lưu trữ phiên đang mở."));
+
+        assert_eq!(page.toggle_archive(true), None);
+        let notice = page.notice().expect("a notice");
+        assert!(
+            notice.contains("đang chờ bạn trả lời"),
+            "the notice names the moment: {notice:?}"
+        );
+        assert_eq!(
+            page.selected_row().map(|row| row.archived),
+            Some(false),
+            "and nothing was filed"
+        );
+    }
+
+    /// A session another live process holds is not filed away either: this page
+    /// cannot drive it, so it does not move it out from under that process.
+    #[test]
+    fn archiving_a_session_open_in_another_process_is_refused() {
+        let mut rows = registry();
+        rows[1].open_elsewhere = Some(4242);
+        let mut page = Page::new(rows, "s1");
+        page.step(1);
+        assert_eq!(page.selected_row().map(|row| row.id.as_str()), Some("s2"));
+
+        assert_eq!(page.toggle_archive(false), None);
+        let notice = page.notice().expect("a notice");
+        assert!(
+            notice.contains("tiến trình Aivora khác"),
+            "the notice says where it is open: {notice:?}"
+        );
+        assert_eq!(page.selected_row().map(|row| row.archived), Some(false));
+
+        // Any other row is handed over with the state the store should hold, and
+        // the drawer follows once the binary's answer lands.
+        page.step(1);
+        assert_eq!(
+            page.toggle_archive(false),
+            Some(("s3".to_string(), true)),
+            "filing a session takes it out of the ordinary list"
+        );
+        page.set_archived("s3", true);
+        let ids: Vec<&str> = page.visible().iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["s1", "s2", "s4"]);
+
+        // Unfiling is the same key in the drawer, and answers with the state it
+        // should end up in rather than a flip.
+        page.toggle_archived();
+        assert_eq!(page.toggle_archive(false), Some(("s3".to_string(), false)));
+        page.set_archived("s3", false);
+        assert!(page.visible().is_empty(), "the drawer is empty again");
+    }
+
+    /// A session another session started is drawn under it, one level in, with
+    /// the mark that says whether a sibling follows; it is not also drawn at the
+    /// top, and a row whose starter is not in the list is drawn as an ordinary
+    /// row instead of under a parent nobody can see.
+    #[test]
+    fn a_child_is_drawn_under_the_session_that_started_it() {
+        let page = Page::new(family(), "p");
+        assert_eq!(
+            drawn(&page),
+            vec![
+                ("p".to_string(), Place::Root, 0),
+                ("c1".to_string(), Place::Middle, 0),
+                ("c2".to_string(), Place::Last, 0),
+                ("x".to_string(), Place::Root, 0),
+            ],
+            "the children follow their parent, and the orphan is a root"
+        );
+        assert!(
+            Place::Middle.indented() && Place::Last.indented() && !Place::Root.indented(),
+            "only the children are drawn one level in"
+        );
+
+        // A child is drawn once: under its parent, not under its parent and at
+        // the top as well.
+        let listed = drawn(&page);
+        assert_eq!(listed.iter().filter(|(id, ..)| id == "c1").count(), 1);
+
+        // With the parent filtered out there is no parent to draw under, so the
+        // child is an ordinary row: it is never lost, and never indented under
+        // nothing.
+        let mut page = Page::new(family(), "p");
+        page.begin_search();
+        for character in "con".chars() {
+            page.type_search(character);
+        }
+        assert_eq!(
+            drawn(&page),
+            vec![
+                ("c1".to_string(), Place::Root, 0),
+                ("c2".to_string(), Place::Root, 0),
+            ],
+            "a filtered-out parent is not a parent"
+        );
+    }
+
+    /// Two sessions that name each other are both drawn at the top: the page
+    /// cannot tell which started which, and indenting one under the other would
+    /// invent the answer.
+    #[test]
+    fn two_sessions_that_name_each_other_are_drawn_side_by_side() {
+        let mut rows = vec![row("a", "a", "/p/một", 20), row("b", "b", "/p/một", 10)];
+        rows[0].parent = Some("b".to_string());
+        rows[1].parent = Some("a".to_string());
+        let page = Page::new(rows, "a");
+        assert_eq!(
+            drawn(&page),
+            vec![
+                ("a".to_string(), Place::Root, 0),
+                ("b".to_string(), Place::Root, 0),
+            ]
+        );
+    }
+
+    /// `Space` folds the selected session's children away: they leave the list,
+    /// the parent carries `+N` for the rows it holds, and the cursor steps over
+    /// them instead of landing on a row that is not on screen.
+    #[test]
+    fn folding_a_parent_hides_its_children_and_says_how_many() {
+        let mut page = Page::new(family(), "p");
+        page.fold_children();
+        assert_eq!(
+            drawn(&page),
+            vec![
+                ("p".to_string(), Place::Root, 2),
+                ("x".to_string(), Place::Root, 0),
+            ],
+            "the two children are hidden and counted"
+        );
+        assert_eq!(
+            page.lines().len(),
+            drawn(&page).len() + 1,
+            "one header, one line per drawn session"
+        );
+
+        // The cursor walks the rows that are drawn: down from the parent is the
+        // session below the whole group, not a child that is not there.
+        page.step(1);
+        assert_eq!(page.selected_row().map(|row| row.id.as_str()), Some("x"));
+        page.step(-1);
+        assert_eq!(page.selected_row().map(|row| row.id.as_str()), Some("p"));
+
+        // A click that lands on a folded-away row puts the cursor on the parent
+        // that hid it, rather than on something the reader cannot see.
+        page.click_session(1);
+        assert_eq!(page.selected_row().map(|row| row.id.as_str()), Some("p"));
+
+        page.fold_children();
+        assert_eq!(drawn(&page).len(), 4, "the same key opens the group again");
+        assert!(
+            drawn(&page).iter().all(|(_, _, hidden)| *hidden == 0),
+            "an open group hides nothing"
+        );
+
+        // A session that started nobody has nothing to fold.
+        let mut page = Page::new(family(), "p");
+        page.step(1);
+        page.step(1);
+        page.step(1);
+        assert_eq!(page.selected_row().map(|row| row.id.as_str()), Some("x"));
+        page.fold_children();
+        assert_eq!(drawn(&page).len(), 4, "an ordinary row folds nothing");
+    }
+
+    /// The key help is the view's text and the page's flag: flipping it moves no
+    /// cursor, cuts no list and drops no preview.
+    #[test]
+    fn the_help_flag_flips_and_the_list_is_left_alone() {
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(preview_with(&[(Kind::Agent, "dòng")]));
+        let before = page.lines();
+        assert!(!page.help());
+
+        page.toggle_help();
+        assert!(page.help());
+        assert_eq!(page.selected(), 0, "the cursor has not moved");
+        assert_eq!(page.lines(), before, "the list is the same list");
+        assert!(page.preview().is_some(), "and the preview is still there");
+        assert_eq!(page.filters(), Filters::default());
+
+        page.toggle_help();
+        assert!(!page.help());
+    }
+
+    /// A name the reader gave survives a placeholder from the store: the list
+    /// must not undo a rename because it re-read itself, while a title the store
+    /// really holds is still news.
+    #[test]
+    fn a_name_the_reader_gave_outlives_a_placeholder_from_a_refresh() {
+        let mut page = Page::new(registry(), "s1");
+        page.apply_rename("s1", "  việc của tôi  ".to_string());
+        assert_eq!(page.visible()[0].name(), "việc của tôi", "trimmed");
+
+        page.rename("s1", UNTITLED.to_string());
+        assert_eq!(
+            page.visible()[0].name(),
+            "việc của tôi",
+            "a placeholder cannot undo the reader's name"
+        );
+
+        let mut fresh = registry();
+        fresh[0].title = UNTITLED.to_string();
+        page.set_rows(fresh, "s1");
+        assert_eq!(
+            page.visible()[0].name(),
+            "việc của tôi",
+            "nor can a list that could not read the session"
+        );
+
+        page.rename("s1", "tên khác".to_string());
+        assert_eq!(
+            page.visible()[0].name(),
+            "tên khác",
+            "a title the store holds is still news"
+        );
+
+        // The page's own word for "no name" is not a name to give either.
+        page.apply_rename("s1", UNTITLED.to_string());
+        assert_eq!(page.visible()[0].name(), "tên khác");
+        page.apply_rename("s1", "   ".to_string());
+        assert_eq!(page.visible()[0].name(), "tên khác");
+    }
+
+    /// One folder of sessions, one of which started two others, plus a row whose
+    /// starter is not in the list: the shape the family tests read.
+    fn family() -> Vec<Row> {
+        let mut rows = vec![
+            row("p", "chủ nhóm", "/p/aivora", 40),
+            row("c1", "con một", "/p/aivora", 30),
+            row("c2", "con hai", "/p/aivora", 20),
+            row("x", "mồ côi", "/p/aivora", 10),
+        ];
+        rows[1].parent = Some("p".to_string());
+        rows[2].parent = Some("p".to_string());
+        rows[3].parent = Some("không có trong danh sách".to_string());
+        rows
+    }
+
+    /// What the session list draws, as `(id, place, hidden)` in drawing order.
+    fn drawn(page: &Page) -> Vec<(String, Place, usize)> {
+        let visible = page.visible();
+        page.lines()
+            .into_iter()
+            .filter_map(|line| match line {
+                ListLine::Session { at, place, hidden } => {
+                    Some((visible[at].id.clone(), place, hidden))
+                }
+                ListLine::Header { .. } => None,
+            })
+            .collect()
     }
 }
