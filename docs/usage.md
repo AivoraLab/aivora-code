@@ -38,6 +38,25 @@ tool call is one line naming the argument that matters, with its result
 indented under it. The same slash commands and gate approvals work in
 both surfaces.
 
+The page reads in sections, one per prompt. Scroll up and the prompt that
+opens the section you are reading is pinned on the first row, so an answer
+is never mistaken for the answer to another question; it appears the moment
+the prompt's own text leaves the screen and is drawn over the page, so
+nothing below it moves. A prompt is one row: a long one is cut with `…`. On
+a page shorter than 15 rows nothing is pinned, and a steering message joins
+the pin on a second row once the page has 24 rows to spare. Click the pin to
+come back to the question itself. `enable_sticky_prompt = false` in the
+config file turns the pin off.
+
+The line at the bottom says where you are and how full the model's window
+is: `← sessions · <path> · nhánh <branch>` on the left, then
+`ctx <bar> <used>/<limit>` on the right, narrowing to `ctx ▁ 18%` and then
+`ctx ▁` as the terminal gets smaller. The window comes from the profile's
+`context_limit`, which is also what compaction measures the conversation
+against; a run with no provider profile at all has no window and shows no
+gauge, because a bar over a guessed limit reads like a measurement. The model
+and the approval mode sit on the top edge of the input box.
+
 | Key | Effect |
 |---|---|
 | `Enter` | Send the prompt |
@@ -48,6 +67,8 @@ both surfaces.
 | `Home`, `End` | Jump to the top / back to the live tail |
 | `Ctrl+E` | Toggle expanded tool groups |
 | `F2` | Hand the mouse back to the terminal so a drag selects text |
+| `←` with an empty input | List recent sessions in this directory (the same as `/sessions`); the footer's `← sessions` is the same link |
+| Click the pinned prompt | Scroll back to the question it names, uncovered by the pin |
 
 ## Interactive REPL
 
