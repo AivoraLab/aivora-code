@@ -22,6 +22,17 @@ how full the model's window is.
   the running turn — it keeps streaming behind the page, and closing the page
   shows everything it wrote. Opening another session while a turn runs is
   refused with a notice; so is a session another process holds a lease on.
+- The Sessions page now carries each folder's own state mark before its count
+  (`All ◐ 4`, `aivora-code ○ 2`), groups the list under a folder header under
+  `All` — the header stays on the top row while its sessions scroll under it —
+  and names a session by its title, else by the first line of its first message,
+  else `Untitled session`, never by its id. The filter line above the list names
+  four filters and the keys that toggle them: `s` activity or name, `.` archived,
+  `c` this folder, `g` gone folders. A session whose directory is no longer on
+  disk is hidden until `g` is on; nothing is deleted from the store.
+- The page answers the mouse: a click on a folder filters the list, a click on a
+  session selects it and loads its preview, a second click opens it, and the
+  wheel scrolls the preview when it is over the preview.
 - A sticky prompt in the TUI: scrolled up, the user message that opens the
   section at the top stays on the first row, drawn over the page so nothing
   below it moves. It appears once the prompt's own text has left the screen,
