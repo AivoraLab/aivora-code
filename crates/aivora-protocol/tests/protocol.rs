@@ -468,31 +468,41 @@ fn print_result_legacy_read_defaults() {
 #[test]
 fn tool_kind_from_name_is_token_based() {
     for (name, want) in [
-        ("read", ToolKind::Read),
+        // The name the model is offered, and the spelling stored sessions and
+        // old exports still carry: both are reads on the wire.
         ("read_file", ToolKind::Read),
-        // The seven read-only readers aivora-tools ships, so a session JSON
-        // or JSONL export does not file them under `other`. They match as a
-        // whole name: the token loop would read `sed` out of `sed_replace`.
-        ("slice", ToolKind::Read),
-        ("head", ToolKind::Read),
-        ("tail", ToolKind::Read),
-        ("nl", ToolKind::Read),
-        ("wc", ToolKind::Read),
-        ("sed", ToolKind::Read),
-        ("outline", ToolKind::Read),
+        ("read", ToolKind::Read),
+        // The six readers the whole-name arm carries, so a session JSON or
+        // JSONL export does not file them under `other`. They match as a whole
+        // name, because the token loop returns on the first token it knows:
+        // `count_file` has none, and `sed_replace` would read as `sed`.
+        ("read_lines", ToolKind::Read),
+        ("read_start", ToolKind::Read),
+        ("read_end", ToolKind::Read),
+        ("read_numbered", ToolKind::Read),
+        ("count_file", ToolKind::Read),
+        ("list_symbols", ToolKind::Read),
         ("sed_replace", ToolKind::Edit),
         ("outline_edit", ToolKind::Edit),
         ("tail_scale", ToolKind::Other),
         ("write_file", ToolKind::Edit),
+        ("write", ToolKind::Edit),
+        ("edit_file", ToolKind::Edit),
         ("edit", ToolKind::Edit),
         ("delete_file", ToolKind::Delete),
         ("rename_file", ToolKind::Move),
+        ("search_text", ToolKind::Search),
         ("grep", ToolKind::Search),
+        ("find_files", ToolKind::Search),
         ("glob", ToolKind::Search),
+        ("list_dir", ToolKind::Read),
+        ("ls", ToolKind::Read),
+        ("shell", ToolKind::Execute),
         ("bash", ToolKind::Execute),
         ("run_command", ToolKind::Execute),
         ("fetch_url", ToolKind::Fetch),
         ("think", ToolKind::Think),
+        ("update_todos", ToolKind::Other),
         ("todo", ToolKind::Other),
         ("thread_dump", ToolKind::Other), // no substring false positive
         ("already", ToolKind::Other),
