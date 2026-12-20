@@ -41,6 +41,17 @@ how full the model's window is.
 - Every session row shows a status glyph first, and no row is ever left without
   a name: past the forty rows the list reads for a name, the row falls back to
   `Untitled session` rather than its id.
+- The Sessions page now finishes what Vibe's has: `a` archives a session into
+  the drawer and takes it back out, `r` renames it, `u` marks it read or
+  unread, `Space` folds the group of sessions a session started (the folded row
+  says `+N`), and `?` lists the keys and the marks. The store gained the columns
+  behind them — `archived_at`, `read_at`, `branch`, `tokens_in`/`tokens_out`,
+  `parent_id` — as additive migrations, so an old database still opens.
+- The list's marks now run `◐ ◎ ◉ ⊗ ● ○`: a session with an unread turn is
+  `●`, and the session the reader is in is `◎` while it waits for an answer.
+- The preview shows `Branch` and `Tokens` when the store holds them, and leaves
+  them out when it does not — an old session has no token count until one of its
+  turns runs after the counters started.
 - A sticky prompt in the TUI: scrolled up, the user message that opens the
   section at the top stays on the first row, drawn over the page so nothing
   below it moves. It appears once the prompt's own text has left the screen,
