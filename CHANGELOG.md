@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The page names the question you are reading, and the line at the bottom says
+how full the model's window is.
+
+### Added
+
+- A sticky prompt in the TUI: scrolled up, the user message that opens the
+  section at the top stays on the first row, drawn over the page so nothing
+  below it moves. It appears once the prompt's own text has left the screen,
+  follows the section under the top edge, is cut to one row with `…`, and
+  clicks back to the message it names. A steering message joins it on a second
+  row on a page of 24 rows or more; a page under 15 rows never pins. Off with
+  `enable_sticky_prompt = false`.
+- The TUI's footer carries a `ctx` gauge: `ctx <bar> 23k/131k`, narrowing to
+  `ctx ▁ 18%` and then `ctx ▁`. It measures the last request against the
+  profile's `context_limit`; a run with no profile at all has no window to
+  measure, and gets no gauge rather than a bar over a guessed limit.
+- The footer opens with a `← sessions` link; `←` on an empty composer runs the
+  same `/sessions` command, because Aivora has no separate Sessions page.
+
+### Changed
+
+- The model name and the approval mode moved off the footer and onto the top
+  edge of the composer, where they still fit on a narrow terminal by dropping
+  the model first. A `/model` switch now updates that line: it used to keep
+  the model it started with.
+- A steering message is drawn as `↳` where a question is drawn as `>`, so the
+  page shows where the conversation turned without calling a correction a new
+  question.
+- The footer no longer carries the session id or the session's token total;
+  the gauge takes that room, and `/sessions` names a run.
+
 A long session stops dying: the conversation is compacted when it approaches
 the window or when the endpoint refuses it, and a message typed mid-turn now
 has a queue for "after this turn" as well as "into this turn".
