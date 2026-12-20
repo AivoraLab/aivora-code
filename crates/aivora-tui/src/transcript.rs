@@ -21,8 +21,14 @@ use crate::{
 /// One entry in the transcript: a user prompt, a reply, reasoning, a tool
 /// call, or a harness line.
 pub enum Entry {
-    /// A prompt the user sent, shown under `❯`.
-    User(String),
+    /// A prompt the user sent, shown under `> `.
+    User {
+        text: String,
+        /// Folded into a turn that was already running, which the page marks
+        /// with `↳`: the reader can see where the conversation turned without
+        /// mistaking it for a new question.
+        steered: bool,
+    },
     /// Assistant text; may contain minimal markdown.
     Assistant(String),
     /// Reasoning, shown dim under `┊`.
@@ -45,6 +51,31 @@ pub struct ToolResult {
 }
 
 impl Entry {
+    /// A prompt that opens a turn.
+    pub fn user(text: impl Into<String>) -> Entry {
+        Entry::User {
+            text: text.into(),
+            steered: false,
+        }
+    }
+
+    /// A prompt steered into a turn that was already running.
+    pub fn steer(text: impl Into<String>) -> Entry {
+        Entry::User {
+            text: text.into(),
+            steered: true,
+        }
+    }
+
+    /// The text of a prompt, when this entry is one: what the pin over the top
+    /// of the page writes, and what a click on it scrolls back to.
+    pub fn prompt_text(&self) -> Option<&str> {
+        match self {
+            Entry::User { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
     /// Append streamed text to this block when it can take one.
     pub fn append(&mut self, delta: &str) -> bool {
         match self {
@@ -60,9 +91,13 @@ impl Entry {
     pub fn lines(&self, width: usize) -> Vec<Line<'static>> {
         let mut out = Vec::new();
         match self {
-            Entry::User(text) => {
+            Entry::User { text, steered } => {
                 let mark = Style::default().fg(PROMPT.color());
-                push_wrapped(&mut out, "> ", mark, 2, text, user_style(), width);
+                // A steered prompt keeps the shape of a prompt — marker, text,
+                // rule — and changes only the marker, so it reads as the same
+                // kind of thing, spoken mid-turn.
+                let marker = if *steered { "↳ " } else { "> " };
+                push_wrapped(&mut out, marker, mark, 2, text, user_style(), width);
                 // A faint rule closes the prompt, so the asked question and
                 // what followed it cannot be mistaken for each other.
                 out.push(Line::from(Span::styled(
@@ -95,7 +130,7 @@ impl Entry {
 
     /// Whether a blank line should precede this block, so turns are legible.
     pub fn wants_gap_before(&self) -> bool {
-        matches!(self, Entry::User(_) | Entry::Assistant(_))
+        matches!(self, Entry::User { .. } | Entry::Assistant(_))
     }
 }
 
@@ -111,6 +146,22 @@ pub struct Rendered {
     pub lines: Vec<Line<'static>>,
     /// Every block of the page and the rows it owns.
     pub headers: Vec<Block>,
+    /// Every prompt and the rows it covers, in page order. The pin over the
+    /// top of the page is chosen from these rows.
+    pub prompts: Vec<Prompt>,
+}
+
+/// A prompt on the page: the rows it covers, and whether it opens its turn or
+/// was steered into one that was already running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prompt {
+    pub first: usize,
+    /// Last row of the block, inclusive.
+    pub last: usize,
+    /// Entry index: what a click on the pin scrolls back to.
+    pub index: usize,
+    /// A steering message inside a section, never the section's opener.
+    pub steered: bool,
 }
 
 /// The whole transcript at `width`.
@@ -129,6 +180,7 @@ pub fn transcript_lines(
 ) -> Rendered {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut headers: Vec<Block> = Vec::new();
+    let mut prompts: Vec<Prompt> = Vec::new();
     let mut at = 0usize;
     while at < entries.len() {
         let entry = &entries[at];
@@ -139,7 +191,7 @@ pub fn transcript_lines(
             let start = at;
             let mut items: Vec<(usize, &Entry)> = Vec::new();
             let mut after: Vec<usize> = Vec::new();
-            while at < entries.len() && !matches!(entries[at], Entry::User(_)) {
+            while at < entries.len() && !matches!(entries[at], Entry::User { .. }) {
                 match &entries[at] {
                     Entry::Thought(_) | Entry::Tool { .. } => items.push((at, &entries[at])),
                     // The answer, and any note that landed during the turn —
@@ -214,7 +266,21 @@ pub fn transcript_lines(
         if entry.wants_gap_before() && !out.is_empty() {
             out.push(Line::default());
         }
+        // A prompt is where a section starts, so its rows are what the pin over
+        // the top of the page is chosen from. The gap row above it is not part
+        // of the block: the pin stands for the question, not the air before it.
+        let steered = matches!(entry, Entry::User { steered: true, .. });
+        let opening = matches!(entry, Entry::User { .. });
+        let first = out.len();
         out.extend(entry.lines(width));
+        if opening {
+            prompts.push(Prompt {
+                first,
+                last: out.len().saturating_sub(1),
+                index: at,
+                steered,
+            });
+        }
         at += 1;
     }
     // Streamed replies carry their own blank lines; more than one in a row
@@ -238,19 +304,7 @@ pub fn transcript_lines(
     let headers = headers
         .into_iter()
         .filter_map(|block| {
-            let first = moved.get(block.first).copied().flatten()?;
-            if first >= shown {
-                return None;
-            }
-            // A block whose tail was trimmed ends at the last row still shown.
-            let last = moved
-                .iter()
-                .take(block.last + 1)
-                .rev()
-                .find_map(|row| *row)
-                .unwrap_or(first)
-                .min(shown.saturating_sub(1))
-                .max(first);
+            let (first, last) = landed(&moved, block.first, block.last, shown)?;
             Some(Block {
                 first,
                 last,
@@ -258,10 +312,50 @@ pub fn transcript_lines(
             })
         })
         .collect();
+    let prompts = prompts
+        .into_iter()
+        .filter_map(|prompt| {
+            let (first, last) = landed(&moved, prompt.first, prompt.last, shown)?;
+            Some(Prompt {
+                first,
+                last,
+                index: prompt.index,
+                steered: prompt.steered,
+            })
+        })
+        .collect();
     Rendered {
         lines: tightened,
         headers,
+        prompts,
     }
+}
+
+/// Where the raw row range `first..=last` landed once runs of blank rows were
+/// collapsed and the page's tail was trimmed, or `None` when nothing of it is
+/// left on screen.
+///
+/// A block whose tail was trimmed ends on the last row still shown, so a click
+/// lands on the block that is on the page now instead of the row it had before.
+fn landed(
+    moved: &[Option<usize>],
+    first: usize,
+    last: usize,
+    shown: usize,
+) -> Option<(usize, usize)> {
+    let first = moved.get(first).copied().flatten()?;
+    if first >= shown {
+        return None;
+    }
+    let last = moved
+        .iter()
+        .take(last + 1)
+        .rev()
+        .find_map(|row| *row)
+        .unwrap_or(first)
+        .min(shown.saturating_sub(1))
+        .max(first);
+    Some((first, last))
 }
 
 /// A line carrying nothing but padding. Markdown emits an empty span rather
