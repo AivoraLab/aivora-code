@@ -90,6 +90,54 @@ fn read_only_and_plan_modes_deny_writes_web_and_unknown() {
     }
 }
 
+/// Issue #13 adds seven read-only text tools. The gate must classify every one
+/// as a read, so read-only and plan modes allow it, and the fail-closed default
+/// for an unknown name must stay exactly where it was.
+#[test]
+fn new_read_only_text_tools_classify_as_read() {
+    for tool in ["slice", "head", "tail", "nl", "wc", "sed", "outline"] {
+        assert_eq!(classify_tool(tool), ToolKind::Read, "{tool}");
+    }
+    // The classifier lowercases first for every other read tool, so it does
+    // for these too: a model spelling them with a capital is still a read.
+    assert_eq!(classify_tool("Slice"), ToolKind::Read);
+    assert_eq!(classify_tool("OUTLINE"), ToolKind::Read);
+    // An unknown tool is still unknown, and still denied in read-only mode.
+    assert_eq!(classify_tool("teleport"), ToolKind::Unknown);
+}
+
+/// A read-only tool needs no grant and no prompt: read-only mode, plan mode and
+/// ask mode all allow it, and it belongs to no grant group, so nothing about it
+/// is ever remembered by the session.
+#[test]
+fn new_read_only_text_tools_are_allowed_without_a_grant() {
+    let tools = ["slice", "head", "tail", "nl", "wc", "sed", "outline"];
+    for mode in [Mode::ReadOnly, Mode::Plan] {
+        let mut g = gate_with(mode, vec![]);
+        for tool in tools {
+            let v = decide(&mut g, tool, "src/main.rs");
+            assert_eq!(v.decision, Decision::Allow, "{mode:?}/{tool}");
+            assert_eq!(v.layer, Layer::Mode, "{mode:?}/{tool}");
+        }
+    }
+    // Ask mode is the default gate: a read is allowed with no prompt.
+    let mut g = Gate::default();
+    for tool in tools {
+        assert_eq!(
+            decide(&mut g, tool, "src/main.rs").decision,
+            Decision::Allow,
+            "{tool}"
+        );
+    }
+    assert!(
+        g.grants().granted_groups().is_empty(),
+        "a read-only tool must never hand out a session grant"
+    );
+    for tool in tools {
+        assert_eq!(GrantGroup::for_tool(tool), None, "{tool} is not grantable");
+    }
+}
+
 #[test]
 fn read_only_bash_allowlist_accepts_inspectors() {
     let mut g = gate_with(Mode::ReadOnly, vec![]);
