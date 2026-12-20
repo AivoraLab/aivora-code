@@ -335,11 +335,17 @@ pub enum ToolKind {
 
 pub fn classify_tool(tool: &str) -> ToolKind {
     match tool.to_lowercase().as_str() {
+        // New spellings first, then the pre-rename aliases aivora-tools still
+        // answers to: both take the same class, so a stored session and a new
+        // call are decided the same way.
         "read" | "read_file" | "view" | "view_file" | "cat" => ToolKind::Read,
-        "slice" | "head" | "tail" | "nl" | "wc" | "sed" | "outline" => ToolKind::Read,
-        "grep" | "glob" | "search" | "find" | "find_files" | "ripgrep" => ToolKind::Search,
-        "ls" | "list" | "list_files" | "list_dir" | "dir" => ToolKind::List,
-        "todo" | "todos" | "todo_write" => ToolKind::Todo,
+        "read_lines" | "read_start" | "read_end" | "read_numbered" | "count_file"
+        | "list_symbols" => ToolKind::Read,
+        "grep" | "search_text" | "glob" | "find_files" | "search" | "find" | "ripgrep" => {
+            ToolKind::Search
+        }
+        "ls" | "list_dir" | "list" | "list_files" | "dir" => ToolKind::List,
+        "todo" | "update_todos" | "todos" | "todo_write" => ToolKind::Todo,
         "write" | "write_file" | "edit" | "edit_file" | "create" | "create_file" | "delete"
         | "delete_file" | "remove" | "move" | "rename" | "mkdir" | "patch" | "apply_patch" => {
             ToolKind::Write
@@ -483,8 +489,83 @@ pub fn rules_from_map(map: &BTreeMap<String, String>) -> Result<Vec<Rule>, RuleE
         .collect()
 }
 
+/// The advertised name for a tool, whatever spelling the caller used.
+///
+/// The tools were renamed, and an old spelling still answers to the same
+/// tool, so `bash` and `shell` are one tool with two names. This table is a
+/// mirror of `aivora_tools::canonical`, deliberately duplicated: `aivora-tools`
+/// depends on this crate, so calling into it from here would be a cycle.
+///
+/// It maps exact names only, and it is only half of rule matching. A rule key
+/// is a *glob* over tool names, so canonicalising the key would break the
+/// globs a config already contains: `ba*` must keep governing the shell, and
+/// it does not match `shell`. Rule matching therefore tests the key against
+/// every spelling of the called tool — see [`any_spelling_matches`] — and
+/// never rewrites the key.
+///
+/// Nothing user-facing goes through this: a decision record, its reason and
+/// its subject all keep the name the model actually sent.
+fn canonical_tool(name: &str) -> &str {
+    match name {
+        "read" => "read_file",
+        "write" => "write_file",
+        "edit" => "edit_file",
+        "bash" => "shell",
+        "grep" => "search_text",
+        "glob" => "find_files",
+        "ls" => "list_dir",
+        "todo" => "update_todos",
+        _ => name,
+    }
+}
+
+/// The pre-rename spelling of an advertised tool, when it has one.
+///
+/// The inverse of [`canonical_tool`] for the eight tools that were renamed.
+/// Everything else returns `None` — in particular the six readers
+/// (`read_lines`, `read_start`, `read_end`, `read_numbered`, `count_file`,
+/// `list_symbols`), which were never released under another name, so a rule
+/// keyed `sl*` or `he*` does not start governing them.
+fn legacy_tool(name: &str) -> Option<&str> {
+    match name {
+        "read_file" => Some("read"),
+        "write_file" => Some("write"),
+        "edit_file" => Some("edit"),
+        "shell" => Some("bash"),
+        "search_text" => Some("grep"),
+        "find_files" => Some("glob"),
+        "list_dir" => Some("ls"),
+        "update_todos" => Some("todo"),
+        _ => None,
+    }
+}
+
+/// Whether a rule key names this call, under any spelling of the tool.
+///
+/// A rule key is a glob over spellings, not over canonical names: the name the
+/// model sent, the advertised name, and the pre-rename name are all tested, so
+/// `ba*` governs `shell` and `bash` alike, `sh*` governs both, and `*` still
+/// governs everything. Rewriting the key instead would break every glob a
+/// config already holds (`ba*`, `gr*`, `gl*`, `to*` do not match the new
+/// names), which is how a deny would evaporate.
+fn any_spelling_matches(rule_key: &str, called: &str) -> bool {
+    let canonical = canonical_tool(called);
+    glob_match(rule_key, called)
+        || glob_match(rule_key, canonical)
+        || legacy_tool(canonical).is_some_and(|old| glob_match(rule_key, old))
+}
+
 /// Specificity of a plain tool rule for ordering matches: an exact
 /// name beats a glob, a longer glob beats a shorter one, `*` is last.
+///
+/// An exact rule scores `1000 + name length`, which settles the one case where
+/// a config names the same tool twice under its two spellings: `bash` and
+/// `shell` are one tool, the advertised spelling is the longer name, so it is
+/// the more specific rule and it wins whatever order the two are written in.
+/// A config that contradicts itself therefore resolves toward the advertised
+/// name — a deny there is never weakened by an older allow, and an allow there
+/// wins over an older deny. Deliberate, not incidental: it is deterministic,
+/// and preferable to the order-dependent tie it replaced.
 fn plain_specificity(tool_glob: &str) -> usize {
     let literal_len = tool_glob
         .chars()
@@ -1245,9 +1326,12 @@ impl Gate {
     fn plain_rule_decision(&self, req: &CallRequest) -> Option<(Decision, String)> {
         let mut plain: Option<(&Rule, usize)> = None;
         for rule in &self.rules {
-            if rule.is_pattern() || !glob_match(rule.tool_name(), &req.tool) {
+            if rule.is_pattern() || !any_spelling_matches(rule.tool_name(), &req.tool) {
                 continue;
             }
+            // Specificity is a property of the key as written: an exact name
+            // beats a glob, and a longer literal beats a shorter one, whichever
+            // spelling the key happens to use.
             let specificity = plain_specificity(rule.tool_name());
             let better = match plain {
                 None => true,
@@ -1271,7 +1355,7 @@ impl Gate {
                 Some(p) => p,
                 None => continue,
             };
-            if !glob_match(rule.tool_name(), &req.tool) {
+            if !any_spelling_matches(rule.tool_name(), &req.tool) {
                 continue;
             }
             if !self.pattern_matches(req, kind, pattern, rule.decision) {
@@ -1819,4 +1903,366 @@ pub fn append_records_jsonl(path: &Path, records: &[DecisionRecord]) -> std::io:
     }
     file.flush()?;
     file.sync_data()
+}
+
+/// The rename must not open a hole in the rule layer: a config written under
+/// the old spelling governs the new one and the other way round, while the
+/// audit trail keeps naming the tool the model actually called.
+#[cfg(test)]
+mod alias_rules {
+    use super::*;
+
+    fn rules(pairs: &[(&str, Decision)]) -> Vec<Rule> {
+        pairs
+            .iter()
+            .map(|(key, decision)| Rule::parse_key(key, *decision).unwrap())
+            .collect()
+    }
+
+    fn gate(mode: Mode, pairs: &[(&str, Decision)]) -> Gate {
+        Gate::default().with_mode(mode).with_rules(rules(pairs))
+    }
+
+    fn decide_tool(gate: &mut Gate, tool: &str, subject: &str) -> Verdict {
+        gate.decide(&CallRequest::new(tool).with_subject(subject))
+    }
+
+    /// A rule keyed with the old name still denies the new one, and only the
+    /// calls it names: `full-access` allows everything, so a deny here is the
+    /// rule talking.
+    #[test]
+    fn an_old_rule_governs_the_new_name() {
+        let mut g = gate(Mode::FullAccess, &[("bash(rm *)", Decision::Deny)]);
+        let v = decide_tool(&mut g, "shell", "rm -rf ./build");
+        assert_eq!(v.decision, Decision::Deny, "{}", v.reason);
+        assert_eq!(v.layer, Layer::Rule);
+        assert!(v.reason.contains("bash(rm *)"), "{}", v.reason);
+        // The same rule, called by its old spelling.
+        assert_eq!(
+            decide_tool(&mut g, "bash", "rm -rf ./build").decision,
+            Decision::Deny
+        );
+        // And a command the rule does not name is still allowed.
+        assert_eq!(
+            decide_tool(&mut g, "shell", "git status").decision,
+            Decision::Allow
+        );
+    }
+
+    /// A rule written under the new spelling still denies a stored session's
+    /// old call.
+    #[test]
+    fn a_new_rule_governs_the_old_name() {
+        let mut g = gate(Mode::FullAccess, &[("shell(rm *)", Decision::Deny)]);
+        assert_eq!(
+            decide_tool(&mut g, "bash", "rm -rf ./build").decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            decide_tool(&mut g, "shell", "rm -rf ./build").decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            decide_tool(&mut g, "bash", "git status").decision,
+            Decision::Allow
+        );
+    }
+
+    /// A plain rule does the same for every renamed pair, ask included.
+    #[test]
+    fn a_plain_rule_matches_its_alias_in_both_directions() {
+        let mut g = gate(Mode::FullAccess, &[("write", Decision::Deny)]);
+        for tool in ["write", "write_file"] {
+            let v = decide_tool(&mut g, tool, "src/main.rs");
+            assert_eq!(v.decision, Decision::Deny, "{tool}");
+            assert_eq!(v.layer, Layer::Rule, "{tool}");
+        }
+        let mut g = gate(Mode::FullAccess, &[("list_dir", Decision::Ask)]);
+        for tool in ["ls", "list_dir"] {
+            assert_eq!(
+                decide_tool(&mut g, tool, "src").decision,
+                Decision::Ask,
+                "{tool}"
+            );
+        }
+    }
+
+    /// Every renamed pair gets the same decision and the same layer, whatever
+    /// the mode and whether a rule decides or the mode does.
+    #[test]
+    fn an_alias_and_its_name_agree_in_every_mode() {
+        let pairs = [
+            ("read", "read_file"),
+            ("write", "write_file"),
+            ("edit", "edit_file"),
+            ("bash", "shell"),
+            ("grep", "search_text"),
+            ("glob", "find_files"),
+            ("ls", "list_dir"),
+            ("todo", "update_todos"),
+        ];
+        let rule_sets: [&[(&str, Decision)]; 3] = [
+            &[],
+            &[
+                ("bash(git *)", Decision::Allow),
+                ("write", Decision::Deny),
+                ("grep(*secret*)", Decision::Ask),
+            ],
+            &[
+                ("shell(git *)", Decision::Allow),
+                ("write_file", Decision::Deny),
+                ("search_text(*secret*)", Decision::Ask),
+            ],
+        ];
+        for mode in [
+            Mode::ReadOnly,
+            Mode::Ask,
+            Mode::AcceptEdits,
+            Mode::FullAccess,
+            Mode::Plan,
+        ] {
+            for set in rule_sets {
+                let mut g = gate(mode, set);
+                for (old, new) in pairs {
+                    let subject = "git status";
+                    let a = decide_tool(&mut g, old, subject);
+                    let b = decide_tool(&mut g, new, subject);
+                    assert_eq!(a.decision, b.decision, "{mode:?}/{old}/{new}");
+                    assert_eq!(a.layer, b.layer, "{mode:?}/{old}/{new}");
+                }
+            }
+        }
+    }
+
+    /// The record and its reason name the tool as called, so the audit trail
+    /// still shows what was asked even though the rule was matched by alias.
+    #[test]
+    fn a_record_names_the_tool_as_called() {
+        let mut g = gate(Mode::FullAccess, &[("bash(rm *)", Decision::Deny)]);
+        let v = decide_tool(&mut g, "shell", "rm -rf ./build");
+        assert_eq!(v.decision, Decision::Deny);
+        let record = g.log().last().expect("the decision was logged");
+        assert_eq!(record.tool, "shell", "record keeps the spelling sent");
+        assert_eq!(record.decision, Decision::Deny);
+        assert_eq!(record.layer, Layer::Rule);
+        assert_eq!(record.rule_key.as_deref(), Some("bash(rm *)"));
+        // The old spelling is recorded as itself too.
+        let _ = decide_tool(&mut g, "bash", "rm -rf ./build");
+        assert_eq!(g.log().last().unwrap().tool, "bash");
+    }
+
+    /// A rule key is a glob over spellings, so a glob written over the retired
+    /// name keeps governing the tool it was written for. `full-access` decides
+    /// nothing but the blocklist and the rules, so a Deny here is the rule.
+    #[test]
+    fn a_glob_over_an_old_name_still_denies_both_spellings() {
+        // (rule key, tool, its other spelling, subject the key names)
+        let cases = [
+            ("ba*(rm *)", "shell", "bash", "rm -rf ./build"),
+            ("gr*(*secret*)", "search_text", "grep", "TOKEN=secret"),
+            ("gl*(*.rs)", "find_files", "glob", "main.rs"),
+            ("l*(*)", "list_dir", "ls", "src"),
+            ("to*(*)", "update_todos", "todo", "plan"),
+            ("re*(*)", "read_file", "read", "src/main.rs"),
+            ("wr*(*)", "write_file", "write", "src/main.rs"),
+            ("ed*(*)", "edit_file", "edit", "src/main.rs"),
+        ];
+        for (key, new, old, subject) in cases {
+            let mut g = gate(Mode::FullAccess, &[(key, Decision::Deny)]);
+            for tool in [new, old] {
+                let v = decide_tool(&mut g, tool, subject);
+                assert_eq!(v.decision, Decision::Deny, "{key} / {tool}: {}", v.reason);
+                assert_eq!(v.layer, Layer::Rule, "{key} / {tool}");
+            }
+        }
+    }
+
+    /// And a glob written over the new name governs the old call just as well.
+    #[test]
+    fn a_glob_over_a_new_name_denies_both_spellings() {
+        let cases = [
+            ("sh*(rm *)", "shell", "bash", "rm -rf ./build"),
+            ("se*(*secret*)", "search_text", "grep", "TOKEN=secret"),
+            ("fi*(*.rs)", "find_files", "glob", "main.rs"),
+            ("li*(*)", "list_dir", "ls", "src"),
+            ("up*(*)", "update_todos", "todo", "plan"),
+            ("read_f*(*)", "read_file", "read", "src/main.rs"),
+            ("write_f*(*)", "write_file", "write", "src/main.rs"),
+            ("edit_f*(*)", "edit_file", "edit", "src/main.rs"),
+        ];
+        for (key, new, old, subject) in cases {
+            let mut g = gate(Mode::FullAccess, &[(key, Decision::Deny)]);
+            for tool in [new, old] {
+                let v = decide_tool(&mut g, tool, subject);
+                assert_eq!(v.decision, Decision::Deny, "{key} / {tool}: {}", v.reason);
+                assert_eq!(v.layer, Layer::Rule, "{key} / {tool}");
+            }
+        }
+    }
+
+    /// The wildcards keep meaning what they meant: everything, or every call
+    /// with a matching subject, under either spelling.
+    #[test]
+    fn the_wildcards_still_govern_everything() {
+        let mut g = gate(Mode::FullAccess, &[("*", Decision::Deny)]);
+        for tool in [
+            "read_file",
+            "write_file",
+            "edit_file",
+            "shell",
+            "search_text",
+            "find_files",
+            "list_dir",
+            "update_todos",
+            "read_lines",
+            "read_start",
+            "read_end",
+            "read_numbered",
+            "count_file",
+            "list_symbols",
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "grep",
+            "glob",
+            "ls",
+            "todo",
+        ] {
+            assert_eq!(
+                decide_tool(&mut g, tool, "x").decision,
+                Decision::Deny,
+                "{tool}"
+            );
+        }
+        let mut g = gate(Mode::Ask, &[("*", Decision::Allow)]);
+        assert_eq!(
+            decide_tool(&mut g, "shell", "rm -rf x").decision,
+            Decision::Allow
+        );
+        let mut g = gate(Mode::FullAccess, &[("*(rm *)", Decision::Deny)]);
+        for tool in ["shell", "bash"] {
+            assert_eq!(
+                decide_tool(&mut g, tool, "rm -rf ./build").decision,
+                Decision::Deny,
+                "{tool}"
+            );
+            assert_eq!(
+                decide_tool(&mut g, tool, "git status").decision,
+                Decision::Allow,
+                "{tool}"
+            );
+        }
+    }
+
+    /// The six readers were never released under another name, so a glob over a
+    /// retired reader spelling must not start governing them.
+    #[test]
+    fn retired_reader_spellings_do_not_govern_the_readers() {
+        let readers = [
+            ("read_lines", "sl"),
+            ("read_start", "he"),
+            ("read_end", "ta"),
+            ("read_numbered", "nl"),
+            ("count_file", "wc"),
+            ("list_symbols", "ou"),
+        ];
+        for (reader, retired) in readers {
+            assert_eq!(legacy_tool(reader), None, "{reader} has no old spelling");
+            let key = format!("{retired}*(*)");
+            let mut g = gate(Mode::FullAccess, &[(key.as_str(), Decision::Deny)]);
+            let v = decide_tool(&mut g, reader, "src/main.rs");
+            assert_eq!(v.decision, Decision::Allow, "{key} must not reach {reader}");
+        }
+    }
+
+    /// A glob key is reported as written, next to the spelling the model sent.
+    #[test]
+    fn a_glob_rule_keeps_the_spelling_sent_in_the_record() {
+        let mut g = gate(Mode::FullAccess, &[("ba*(rm *)", Decision::Deny)]);
+        let v = decide_tool(&mut g, "shell", "rm -rf ./build");
+        assert_eq!(v.decision, Decision::Deny);
+        let record = g.log().last().expect("logged");
+        assert_eq!(record.tool, "shell");
+        assert_eq!(record.rule_key.as_deref(), Some("ba*(rm *)"));
+        assert_eq!(record.layer, Layer::Rule);
+    }
+
+    /// The plain-rule path, not just pattern rules: a subject-less glob over a
+    /// retired name denies both spellings of its tool. Without this, reverting
+    /// `plain_rule_decision` to canonicalise the key would leave the suite
+    /// green while every plain glob rule denied nothing.
+    #[test]
+    fn a_subjectless_glob_also_denies_both_spellings() {
+        let cases = [
+            ("ba*", "shell", "bash"),
+            ("gr*", "search_text", "grep"),
+            ("gl*", "find_files", "glob"),
+            ("to*", "update_todos", "todo"),
+            ("re*", "read_file", "read"),
+            ("wr*", "write_file", "write"),
+            ("ed*", "edit_file", "edit"),
+            ("l*", "list_dir", "ls"),
+        ];
+        for (key, new, old) in cases {
+            let mut g = gate(Mode::FullAccess, &[(key, Decision::Deny)]);
+            for tool in [new, old] {
+                let v = decide_tool(&mut g, tool, "x");
+                assert_eq!(v.decision, Decision::Deny, "{key} / {tool}: {}", v.reason);
+                assert_eq!(v.layer, Layer::Rule, "{key} / {tool}");
+            }
+        }
+    }
+
+    /// Naming one tool twice under both spellings is deterministic: the
+    /// advertised (longer) name is the more specific rule, in either config
+    /// order. A deny on the advertised name therefore always wins.
+    #[test]
+    fn a_config_that_names_one_tool_twice_resolves_toward_the_advertised_name() {
+        // `shell = allow` (advertised, longer) beats `bash = deny`.
+        for rules in [
+            vec![("bash", Decision::Deny), ("shell", Decision::Allow)],
+            vec![("shell", Decision::Allow), ("bash", Decision::Deny)],
+        ] {
+            let mut g = gate(Mode::FullAccess, &rules);
+            for tool in ["shell", "bash"] {
+                let v = decide_tool(&mut g, tool, "rm -rf x");
+                assert_eq!(v.decision, Decision::Allow, "{tool}: {}", v.reason);
+            }
+        }
+        // The reverse pair puts the deny on the advertised name: it wins in
+        // either order, so a config cannot widen its own deny by adding one.
+        for rules in [
+            vec![("shell", Decision::Deny), ("bash", Decision::Allow)],
+            vec![("bash", Decision::Allow), ("shell", Decision::Deny)],
+        ] {
+            let mut g = gate(Mode::FullAccess, &rules);
+            for tool in ["shell", "bash"] {
+                let v = decide_tool(&mut g, tool, "rm -rf x");
+                assert_eq!(v.decision, Decision::Deny, "{tool}: {}", v.reason);
+            }
+        }
+    }
+
+    /// The table is a mirror of `aivora_tools::canonical`; a drift between the
+    /// two would silently split rule matching from validation again.
+    #[test]
+    fn the_alias_table_covers_every_renamed_tool() {
+        for (old, new) in [
+            ("read", "read_file"),
+            ("write", "write_file"),
+            ("edit", "edit_file"),
+            ("bash", "shell"),
+            ("grep", "search_text"),
+            ("glob", "find_files"),
+            ("ls", "list_dir"),
+            ("todo", "update_todos"),
+        ] {
+            assert_eq!(canonical_tool(old), new);
+            assert_eq!(canonical_tool(new), new, "a new name maps to itself");
+        }
+        // Not a tool, and not aliased: left alone for the caller to refuse.
+        assert_eq!(canonical_tool("mystery_tool"), "mystery_tool");
+        assert_eq!(canonical_tool("slice"), "slice");
+    }
 }
