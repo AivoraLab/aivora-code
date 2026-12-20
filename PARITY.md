@@ -12,7 +12,7 @@ code that builds and passes its tests. Rows still flip to demonstrated
 only when a milestone's pass criteria are actually run; see the status
 section of `BUILD-PLAN.md`.
 
-**Counts: 177 behaviors — 92 done, 30 partial, 55 missing.**
+**Counts: 184 behaviors — 99 done, 30 partial, 55 missing.**
 
 Status key: `done` = implemented in the user-facing surface,
 `partial` = partly implemented or library-only, `missing` = not
@@ -151,7 +151,7 @@ items it is the milestone that delivered them.
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
 | `read` text files | done | M0 | Binary and non-UTF-8 files refused with guidance. |
-| `read` line offset/limit ranges | missing | M1 | Whole file within budget; grep is the narrowing path. |
+| `read` line offset/limit ranges | missing | M1 | Whole file within budget, and `read` itself takes no range; `slice` is the narrowing path now, with grep. |
 | `write` whole file, creating parent folders | done | M0 | Reports created vs overwrote and byte count. |
 | `edit` exact unique-match replacement | done | M0 | Ambiguous matches refused; whitespace-normalized fallback. |
 | Multi-edit / patch tool | missing | M2 | One replacement per call. |
@@ -172,6 +172,13 @@ items it is the milestone that delivered them.
 | Parallel tool execution | done | M3 | Read-only calls in one message run together after a sequential preflight; a batch holding any effectful call stays sequential, and results are always reported in call order. |
 | Steering queue while a turn runs | done | M3 | A message typed mid-turn is folded into the running turn at its next round, `QueueMode::OneAtATime` (default) or `All`, through `AgentBackend::steer`; a session with no turn is refused with `Idle` rather than queued silently. Leftovers are dropped when the turn ends. |
 | Follow-up queue (the next turn, not this one) | done | M3 | `ClientCommand::FollowUp` and `AgentBackend::follow_up` push onto the agent's follow-up queue; each queued message becomes its own turn after the running one ends, with its own `turn_started`. A cancelled, failed or budget-ended turn drops the queue and says so. |
+| `slice` a file by line range, several ranges in one call | done | M1 | Prints `==> path:118-200 (of 300) <==` then `118: text`. An omitted `end` runs to the end of the file, an end past EOF is clamped, a start past EOF prints `(of 300, past EOF)` and no body, and consecutive chunks are separated by one blank line. This is the replacement for `sed -n "a,bp"` and one-off python. |
+| `head` / `tail` a file's first or last lines | done | M1 | `lines` defaults to 10 and `0` is allowed; plain text, no line numbers. |
+| `nl` numbers every line for picking a range | done | M1 | `{:>6}\t` before each line, so the numbers `slice` takes are read off the file instead of guessed. |
+| `wc` lines, words, bytes and characters | done | M1 | One line: `path: N lines, N words, N bytes, N chars`. Chars counts Unicode scalars, so Vietnamese text has fewer chars than bytes, which is what shows the model a file's size. |
+| Read-only `sed` filtering (`p`, `d`) | done | M1 | Line, `$`, `/regex/` and `A,B` addresses, quiet like `sed -n`; a leading `-n`, `--quiet` or `--silent` is accepted and ignored. Substitution, `w`, `r`, `a`, `i`, `c`, `y`, `q`, `=`, `!`, `-i` and every other flag are refused with a message naming the fragment, and nothing is ever written. |
+| `outline` a file's structure without reading all of it | done | M1 | `path:LINE: source line` with the source indentation preserved; per-extension rules for Rust, Python, JS/TS, Go, C/C++, Lua and a generic column-0 set; `maxLines` defaults to 200 (`0` = all) and a cut says `... [truncated at N outline lines — pass maxLines 0 for all]`. |
+| Seven readers read-only to the gate, run in parallel, output bounded | done | M1 | `ToolKind::Read`, so `read-only` and `plan` allow them; `ExecutionMode::Parallel`, so one runs beside another read-only call (see Parallel tool execution, M3); output still passes the shared budget of 50 KB / 2,000 lines with truncation announced in-band. A file that reads as binary, a non-UTF-8 file, a missing file and bad arguments return an error to the model instead of a panic. |
 
 ## Streaming, reasoning, provider
 
@@ -313,3 +320,10 @@ rows above that they affect are marked accordingly.
   then one final tool-less call so the model summarizes instead of
   being cut off mid-task. A written `0` is rejected at load — omit the
   key for no cap.
+- **Read-only file readers.** The line tools (`slice`, `head`, `tail`,
+  `nl`, `wc`, `sed`, `outline`) follow the `fastsh` reference in what
+  they print and diverge from it in one direction: `fastsh` passes
+  binary bytes through silently and its `sed -i` really writes files,
+  while these refuse non-UTF-8 input and a file that reads as binary,
+  have no write path at all, and never touch the filesystem except to
+  read.
