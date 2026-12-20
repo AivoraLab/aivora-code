@@ -443,6 +443,9 @@ pub struct Page {
     /// approval or a question is open. Only the surface knows this, so it says
     /// so through [`Page::set_waiting`] and the page puts `◎` on that one row.
     waiting: bool,
+    /// Whether the default folds have been applied, so a refresh does not undo
+    /// a group the reader opened by hand.
+    folded_once: bool,
     /// Parents whose children the reader folded away, by session id. Held by id
     /// rather than by position because a refresh reorders the list under it,
     /// and a fold that moved to another session would be worse than no fold.
@@ -469,6 +472,9 @@ impl Page {
             ..Page::default()
         };
         page.select_current(current);
+        if page.rows.iter().any(|row| row.parent.is_some()) {
+            page.fold_families();
+        }
         page
     }
 
@@ -539,6 +545,9 @@ impl Page {
             None => self.select_current(current),
         }
         self.clamp();
+        if !self.folded_once && self.rows.iter().any(|row| row.parent.is_some()) {
+            self.fold_families();
+        }
     }
 
     /// Point the selection at `current`, in whichever folder it lives.
@@ -1180,6 +1189,44 @@ impl Page {
         if !self.folded.remove(&id) {
             self.folded.insert(id);
         }
+        self.clamp();
+    }
+
+    /// Fold every family, the way the reference page opens: a group starts
+    /// folded, and only the one the reader is in starts open, because folding
+    /// that one would hide where they are.
+    ///
+    /// Runs once, when the first list arrives: a refresh after an archive or a
+    /// rename must not close a group the reader opened by hand.
+    fn fold_families(&mut self) {
+        self.folded.clear();
+        let visible = self.visible();
+        let block: Vec<usize> = (0..visible.len()).collect();
+        let placed = place_families(&visible, &block, &std::collections::BTreeSet::new());
+        let mut parents: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (pos, (_, place, _)) in placed.iter().enumerate() {
+            if !place.indented() {
+                continue;
+            }
+            // A child hangs from the nearest row above it that is not one.
+            if let Some((parent, _, _)) = placed[..pos]
+                .iter()
+                .rev()
+                .find(|(_, place, _)| !place.indented())
+            {
+                parents.insert(visible[*parent].id.clone());
+            }
+        }
+        // The family the reader is in stays open, whichever side of it they
+        // are on.
+        if let Some(row) = visible.iter().find(|row| row.id == self.current) {
+            parents.remove(&row.id);
+            if let Some(parent) = &row.parent {
+                parents.remove(parent);
+            }
+        }
+        self.folded = parents.into_iter().collect();
+        self.folded_once = true;
         self.clamp();
     }
 
@@ -2188,6 +2235,33 @@ mod tests {
                 ("c2".to_string(), Place::Root, 0),
             ],
             "a filtered-out parent is not a parent"
+        );
+    }
+
+    /// A family starts folded, the way the reference page opens, and the one
+    /// that holds the session the reader is in starts open: folding that would
+    /// hide where they are.
+    #[test]
+    fn a_family_starts_folded_unless_it_holds_the_current_session() {
+        let folded = Page::new(family(), "x");
+        assert!(
+            drawn(&folded)
+                .iter()
+                .any(|(id, _, hidden)| id == "p" && *hidden == 2),
+            "the group away from the reader says +2: {:?}",
+            drawn(&folded)
+        );
+
+        let open = Page::new(family(), "c1");
+        assert_eq!(
+            drawn(&open),
+            vec![
+                ("p".to_string(), Place::Root, 0),
+                ("c1".to_string(), Place::Middle, 0),
+                ("c2".to_string(), Place::Last, 0),
+                ("x".to_string(), Place::Root, 0),
+            ],
+            "the family the reader is in is open"
         );
     }
 
