@@ -34,7 +34,7 @@ member crates inherit both.
 | `aivora-provider` | Model calls over OpenAI-compatible SSE streaming: text/reasoning/tool-call deltas, assembled response, usage, finish reasons. Knows nothing about tools, sessions, or UI. |
 | `aivora-protocol` | Versioned event model (turn/message/thought/tool/usage/notice/plan) in an envelope with session, sequence, turn, and origin; print-mode result object and exit codes. Unknown events round-trip verbatim. |
 | `aivora-agent` | The turn loop: history, continuation when a reply is truncated, sequential tool dispatch through the gate, protocol event emission. No UI. |
-| `aivora-tools` | The eight tools (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls`, `todo`): definitions, argument validation, execution, 50 KB / 2,000-line output budget. |
+| `aivora-tools` | The fifteen tools (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls`, `todo`, and the read-only readers `slice`, `head`, `tail`, `nl`, `wc`, `sed`, `outline`): definitions, argument validation, execution, 50 KB / 2,000-line output budget. |
 | `aivora-gate` | The single permission gate every tool call passes: five modes, pattern and plain rules, catastrophic-command blocklist, session grants, decision records. |
 | `aivora-backend` | The in-process contract a surface drives: `AgentBackend` (`prompt`, `subscribe`, `cancel`, `resolve_interaction`), `Host`, turn handles and outcomes, and the wake-on-cancel token. Depends on the protocol only, so a daemon client links it without the agent or the store. |
 | `aivora-runtime` | The host layer: owns the agent, transcript and recorder for a turn and runs it, plus durable SQLite sessions under the agent directory — append-only event log, message history, list/prefix-resume, lease, JSONL export/import, Markdown export. |
@@ -83,8 +83,8 @@ closed apart from recorded divergences.
 
 - **M0 — first real run (0.1.0).** Scope in code: streaming provider
   with reasoning and usage, versioned protocol events and the print
-  result object, agent loop with continuation on truncation, the eight
-  tools with the shared output budget, the gate (five modes, pattern
+  result object, agent loop with continuation on truncation, the original
+  eight tools with the shared output budget, the gate (five modes, pattern
   rules, blocklist, session grants, decision records), SQLite sessions
   with list/continue/prefix-resume/lease/export-import, project-local
   telemetry, TOML config with provider profiles, context files, skills
