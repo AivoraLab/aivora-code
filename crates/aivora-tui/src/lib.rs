@@ -23,7 +23,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+        Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation,
+        ScrollbarState,
     },
     Frame,
 };
@@ -37,6 +38,7 @@ use tui_big_text::{BigText, PixelSize};
 
 mod bottom_bar;
 pub mod commands;
+mod composer_title;
 mod console;
 mod layout;
 // The mouse geography and the drag selection are written in parallel with this
@@ -51,9 +53,10 @@ mod mouse;
 pub mod palette;
 mod palette_view;
 mod selection;
+mod sticky;
 mod transcript;
 
-use bottom_bar::FooterInput;
+use bottom_bar::{FooterInput, Window};
 use mouse::{Regions, Target, WHEEL_STEP};
 use selection::Selection;
 use transcript::{Entry, ToolResult};
@@ -728,6 +731,9 @@ pub enum UiEvent {
         arguments: String,
         reply: Sender<ApprovalChoice>,
     },
+    /// The model answering changed, so the title over the composer can say
+    /// which one it is now: `/model` used to leave the old name on screen.
+    Model(String),
     TurnDone,
 }
 
@@ -740,13 +746,34 @@ pub struct HeaderInfo {
     pub worktree: String,
     pub branch: String,
     pub issue_pr: String,
-    /// Session id, shown in the bottom-right corner so a run can be named
-    /// without asking the store for it.
-    pub session: String,
+}
+
+/// What the surface needs from config, beyond the header.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// Pin the prompt that opens the section over the top of the page while the
+    /// reader is scrolled up. On unless `enable_sticky_prompt = false`.
+    pub sticky_prompt: bool,
+    /// The model's window in tokens, from the profile. Zero means nobody knows
+    /// it, which hides the context gauge instead of inventing a limit.
+    pub context_limit: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        // A surface that was handed nothing still pins and still says nothing
+        // about a window it was not told about.
+        Options {
+            sticky_prompt: true,
+            context_limit: 0,
+        }
+    }
 }
 
 struct App {
     header: HeaderInfo,
+    /// What config asked for: the pin, and the window the gauge measures.
+    options: Options,
     /// The transcript in arrival order. Wrapping happens at draw time, so
     /// the scroll arithmetic and the wrapping agree on the line count.
     entries: Vec<Entry>,
@@ -798,6 +825,24 @@ struct App {
     commands: Vec<palette::Item>,
     /// The popup, while the composer holds a command being typed.
     palette: Option<palette::Palette>,
+    /// The last request's usage, which is what the context gauge measures: the
+    /// totals beside it are the session's, and a window is not filled by them.
+    last_usage: Option<(u64, u64)>,
+    /// Whether the turn in progress has already shown the prompt that opened
+    /// it. A user message after that was steered into the turn, not asked
+    /// before it.
+    turn_opened: bool,
+    /// The pin drawn over the last frame: the entry it stands for and where it
+    /// landed, so a click can act on what the reader pointed at.
+    sticky: Option<(usize, Rect)>,
+    /// Page row of each prompt on the last frame, so a click on the pin scrolls
+    /// to the question it names.
+    prompt_rows: Vec<(usize, usize)>,
+    /// The `← sessions` hint on the last frame, when it was painted.
+    sessions_link: Option<Rect>,
+    /// A command the surface itself asked for — a click on a link — waiting for
+    /// the event loop to hand it over as if it had been typed.
+    pending_line: Option<String>,
 }
 
 /// Which stream a run of deltas belongs to.
@@ -837,7 +882,7 @@ impl App {
     fn turn_start(&self) -> Option<usize> {
         self.entries
             .iter()
-            .rposition(|entry| matches!(entry, Entry::User(_)))
+            .rposition(|entry| matches!(entry, Entry::User { .. }))
             .map(|index| index + 1)
     }
 
@@ -850,7 +895,7 @@ impl App {
         let turn_from = self
             .entries
             .iter()
-            .rposition(|entry| matches!(entry, Entry::User(_)))
+            .rposition(|entry| matches!(entry, Entry::User { .. }))
             .map(|index| index + 1)
             .unwrap_or(0);
         let entry = match self.entries.last() {
@@ -929,7 +974,13 @@ impl App {
             return;
         }
         self.pressed = Some((x, y));
-        let in_chat = matches!(self.regions.hit(x, y), Some(Target::Chat));
+        // The pin is painted over the page's first rows, so a press on it is a
+        // click on the question it names, never the start of a selection over
+        // text it covers.
+        let on_pin = self
+            .sticky
+            .is_some_and(|(_, rect)| mouse::contains(rect, x, y));
+        let in_chat = !on_pin && matches!(self.regions.hit(x, y), Some(Target::Chat));
         self.selection = in_chat.then(|| Selection::new(x, y));
     }
 
@@ -953,7 +1004,10 @@ impl App {
         let moved = pressed.is_some_and(|(px, py)| px.abs_diff(x) > 2 || py != y);
         let selection = self.selection.take();
         if !moved {
-            if let Some((_, py)) = pressed {
+            if let Some((px, py)) = pressed {
+                if self.click_link(px, py) {
+                    return;
+                }
                 self.toggle_header_at(py);
             }
             return;
@@ -1001,6 +1055,38 @@ impl App {
         };
         if !set.remove(&header.key) {
             set.insert(header.key);
+        }
+    }
+
+    /// A click on something the frame painted that is not a block of the page:
+    /// the pin, or the `← sessions` hint. Answers whether it took the click, so
+    /// a plain press does not also fold whatever sits under it.
+    fn click_link(&mut self, x: u16, y: u16) -> bool {
+        if let Some((index, rect)) = self.sticky {
+            if mouse::contains(rect, x, y) {
+                self.scroll_to_prompt(index);
+                return true;
+            }
+        }
+        if self
+            .sessions_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            self.pending_line = Some("/sessions".to_string());
+            return true;
+        }
+        false
+    }
+
+    /// Bring a prompt back under the top edge.
+    ///
+    /// The scroll lands on the prompt's own first row, where the pin has
+    /// nothing left to cover — so the message comes back whole instead of
+    /// hidden behind the line that stands for it.
+    fn scroll_to_prompt(&mut self, index: usize) {
+        if let Some((_, row)) = self.prompt_rows.iter().find(|(at, _)| *at == index) {
+            self.follow = false;
+            self.top = *row;
         }
     }
 
@@ -1179,6 +1265,7 @@ impl App {
 /// the only path a tool call can take.
 pub fn run(
     header: HeaderInfo,
+    options: Options,
     input_tx: Sender<String>,
     event_rx: Receiver<UiEvent>,
     cancel_tx: Sender<()>,
@@ -1208,6 +1295,7 @@ pub fn run(
     let result = run_inner(
         &mut terminal,
         header,
+        options,
         input_tx,
         event_rx,
         cancel_tx,
@@ -1279,6 +1367,7 @@ fn trace_mouse(app: &App, mouse: &ratatui::crossterm::event::MouseEvent) {
 fn run_inner(
     terminal: &mut ratatui::DefaultTerminal,
     header: HeaderInfo,
+    options: Options,
     input_tx: Sender<String>,
     event_rx: Receiver<UiEvent>,
     cancel_tx: Sender<()>,
@@ -1293,6 +1382,7 @@ fn run_inner(
     let mut last = Instant::now();
     let mut app = App {
         header,
+        options,
         entries: Vec::new(),
         input: String::new(),
         busy: false,
@@ -1318,9 +1408,22 @@ fn run_inner(
         pressed: None,
         commands,
         palette: None,
+        last_usage: None,
+        turn_opened: false,
+        sticky: None,
+        prompt_rows: Vec::new(),
+        sessions_link: None,
+        pending_line: None,
     };
 
     loop {
+        // A click on a link asks for a command. It leaves the surface the same
+        // way a typed line does, so there is one path out.
+        if let Some(line) = app.pending_line.take() {
+            if input_tx.send(line).is_err() {
+                return Ok(());
+            }
+        }
         let ms = start.elapsed().as_millis();
         let t = start.elapsed().as_secs_f32();
         let delta = last.elapsed();
@@ -1333,7 +1436,17 @@ fn run_inner(
         while let Ok(ev) = event_rx.try_recv() {
             match ev {
                 UiEvent::User(text) => {
-                    app.push_entry(Entry::User(text));
+                    // The first prompt of a turn asks the question; anything
+                    // after it was steered into the turn that question opened.
+                    // The agent sends both as user messages, in the order they
+                    // reached the conversation.
+                    let entry = if app.turn_opened {
+                        Entry::steer(text)
+                    } else {
+                        app.turn_opened = true;
+                        Entry::user(text)
+                    };
+                    app.push_entry(entry);
                     app.scroll_to_end();
                 }
                 UiEvent::Line(text) => app.push_entry(Entry::Note(text)),
@@ -1358,8 +1471,13 @@ fn run_inner(
                 UiEvent::Usage { input, output } => {
                     app.tokens_in += input;
                     app.tokens_out += output;
+                    // The window is filled by the last request, not by the
+                    // session: summing every turn would report a context
+                    // several times the size of the one being sent.
+                    app.last_usage = Some((input, output));
                 }
                 UiEvent::Status(s) => app.status = s,
+                UiEvent::Model(model) => app.header.model = model,
                 UiEvent::Approval {
                     tool,
                     arguments,
@@ -1379,6 +1497,8 @@ fn run_inner(
                     // for its answer any more.
                     app.approval = None;
                     cancel_sent = false;
+                    // The next prompt opens a turn of its own.
+                    app.turn_opened = false;
                     // Nothing folds here: what it did is already one line per
                     // item, and the reader closes it with a click if they want.
                     app.status = "ready".into();
@@ -1512,6 +1632,13 @@ fn run_inner(
                     }
                 }
                 match key.code {
+                    // The footer says `← sessions`, so the key does what it
+                    // says. Aivora has no Sessions page: the command that lists
+                    // them already exists, and a second way in would be a
+                    // second thing to keep working.
+                    KeyCode::Left if app.input.is_empty() => {
+                        app.pending_line = Some("/sessions".to_string());
+                    }
                     KeyCode::Enter => {
                         let text = app.input.trim().to_string();
                         if text == "/quit" || text == "/exit" {
@@ -1626,10 +1753,16 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) {
     // scrolling the box back to the line the reader has moved on from.
     let visible = area.height.saturating_sub(layout::COMPOSER_BORDER) as usize;
     let scroll = lines.len().saturating_sub(visible) as u16;
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Rgb(14, 116, 144).color()));
+    // Which model answers and how the gate is set, on the box's own edge, so
+    // the footer below it can be spent on where you are and how full the
+    // window is.
+    if let Some(title) = composer_title::title(&app.header.model, &app.header.mode, area.width) {
+        block = block.title(title).title_alignment(Alignment::Right);
+    }
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(block), area);
 }
 
@@ -1766,8 +1899,19 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     let transcript::Rendered {
         lines: body,
         headers,
+        prompts,
     } = page;
+    // The pin is chosen from page rows, and the page opens with the banner, so
+    // the transcript's own rows move down by however tall it is.
     let banner_len = banner.len();
+    let prompts: Vec<transcript::Prompt> = prompts
+        .into_iter()
+        .map(|prompt| transcript::Prompt {
+            first: prompt.first + banner_len,
+            last: prompt.last + banner_len,
+            ..prompt
+        })
+        .collect();
     let mut lines = banner;
     lines.extend(body);
     let overflow = lines.len() > tiers.chat.height as usize;
@@ -1802,6 +1946,37 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             ))
         })
         .collect();
+    // The question over the top of the page, once its own text has gone: only
+    // while the reader is scrolled up, and only on a page tall enough to spare
+    // the rows it takes.
+    let pin = sticky::measure(
+        &prompts,
+        sticky::Viewport {
+            top: app.top,
+            height: tiers.chat.height,
+            at_tail: app.follow,
+            enabled: app.options.sticky_prompt,
+        },
+    );
+    app.prompt_rows = prompts
+        .iter()
+        .map(|prompt| (prompt.index, prompt.first))
+        .collect();
+    let pin_lines = pin.map(|pin| {
+        let text = app
+            .entries
+            .get(pin.index)
+            .and_then(transcript::Entry::prompt_text)
+            .unwrap_or("");
+        let steer = pin
+            .steer
+            .and_then(|at| app.entries.get(at))
+            .and_then(transcript::Entry::prompt_text);
+        // The page gave up its last column to the scrollbar when it overflowed,
+        // which is the only state a pin exists in: the pin takes the same
+        // width, or it would paint over the bar the reader is using.
+        sticky::lines(text, steer, width as u16)
+    });
     let offset = app.top.min(u16::MAX as usize) as u16;
     app.chat_area = tiers.chat;
     app.chat_rows = lines
@@ -1832,6 +2007,36 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             tiers.chat,
             &mut bar,
         );
+    }
+
+    // The pin is painted over the page, never inserted into it: opening and
+    // closing it must not move the answer underneath. It is cleared first, so a
+    // shorter pin row cannot let the text behind it through.
+    app.sticky = None;
+    if let (Some(pin), Some(pin_lines)) = (pin, pin_lines) {
+        let shown = usize::from(pin.shown).min(pin_lines.len());
+        let hidden = pin_lines.len().saturating_sub(shown);
+        let rect = Rect {
+            width: width as u16,
+            height: shown as u16,
+            ..tiers.chat
+        };
+        if rect.height > 0 {
+            frame.render_widget(Clear, rect);
+            let visible: Vec<Line<'static>> = pin_lines.into_iter().skip(hidden).collect();
+            frame.render_widget(
+                Paragraph::new(visible.clone()).style(Style::default().bg(Color::Reset)),
+                rect,
+            );
+            // A drag copies what the frame shows, so the pin's own rows stand
+            // in for the ones it covers.
+            for (row, line) in visible.iter().enumerate() {
+                if let Some(slot) = app.chat_rows.get_mut(row) {
+                    *slot = line_text(line);
+                }
+            }
+            app.sticky = Some((pin.index, rect));
+        }
     }
 
     // The palette sits over the bottom of the page, so opening it never
@@ -1875,25 +2080,43 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
 
     // Footer: the right half first, because it is the part that must not be
     // clipped; the left takes whatever is left of the row.
+    // The gauge measures the last request against the window the profile
+    // gives — the profile's own `context_limit`, default included, because that
+    // is the window compaction measures the conversation against. A run with no
+    // profile at all has no window to measure, and a bar over a guessed limit
+    // would read like a measurement.
+    let window = match (app.options.context_limit, app.last_usage) {
+        (0, _) => Window::Unknown,
+        (limit, None) => Window::Unmeasured(limit),
+        (limit, Some((input, output))) => Window::Measured {
+            used: input + output,
+            limit,
+        },
+    };
     let footer = bottom_bar::footer(
         &FooterInput {
             cwd: &app.header.cwd,
             branch: &app.header.branch,
-            model: &app.header.model,
-            mode: &app.header.mode,
-            tokens: app.tokens_in + app.tokens_out,
-            session: &app.header.session,
+            window,
+            sessions: true,
         },
         tiers.bottom.width,
     );
-    let right_width = bottom_bar::width_of(&footer.right.spans) as u16;
+    let right_width =
+        bottom_bar::width_of(&footer.right.spans).min(tiers.bottom.width as usize) as u16;
     frame.render_widget(
-        Paragraph::new(footer.right)
+        Paragraph::new(bottom_bar::clip_line(&footer.right, right_width as usize))
             .alignment(Alignment::Right)
             .style(Style::default().bg(Color::Reset)),
         tiers.bottom,
     );
-    let left_width = tiers.bottom.width.saturating_sub(right_width + 1);
+    // The cell between the halves only exists while both carry something, so a
+    // footer with no gauge gets the whole row for its path instead of losing a
+    // column and an ellipsis to a separator nobody paints.
+    let left_width = tiers
+        .bottom
+        .width
+        .saturating_sub(right_width + u16::from(right_width > 0));
     frame.render_widget(
         Paragraph::new(bottom_bar::clip_line(&footer.left, left_width as usize))
             .style(Style::default().bg(Color::Reset)),
@@ -1902,6 +2125,13 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             ..tiers.bottom
         },
     );
+    // The hint is a link, and only the columns it was given are: a click
+    // anywhere else on the row is not a click on sessions.
+    app.sessions_link = (footer.sessions_width > 0 && footer.sessions_width <= tiers.bottom.width)
+        .then_some(Rect {
+            width: footer.sessions_width,
+            ..tiers.bottom
+        });
 
     // What a click is answered against. The regions are filled from the frame
     // that was just drawn, so they can never describe a stale layout, and the
@@ -1951,6 +2181,7 @@ mod stream_blocks {
     fn app() -> App {
         App {
             header: HeaderInfo::default(),
+            options: Options::default(),
             entries: Vec::new(),
             input: String::new(),
             busy: false,
@@ -1976,6 +2207,12 @@ mod stream_blocks {
             pressed: None,
             commands: Vec::new(),
             palette: None,
+            last_usage: None,
+            turn_opened: false,
+            sticky: None,
+            prompt_rows: Vec::new(),
+            sessions_link: None,
+            pending_line: None,
         }
     }
 
@@ -2113,40 +2350,47 @@ mod stream_blocks {
         assert!(top >= 1, "the transcript still has the rows above it");
     }
 
-    /// The footer's two halves on a real frame: the path and the branch on the
-    /// left, the model, mode and tokens on the right, the id at the far right.
+    /// The state that used to crowd the footer now sits on the top edge of the
+    /// box the reader types into, which leaves the footer for where you are and
+    /// how full the model's window is.
     #[test]
-    fn the_footer_puts_places_on_the_left_and_state_on_the_right() {
+    fn the_footer_carries_places_and_the_composer_carries_state() {
         let mut a = app();
         a.header.cwd = "/d/Kaiyo/Project/aivora-code".into();
         a.header.branch = "main".into();
         a.header.model = "agnes-3.0-flash".into();
         a.header.mode = "ask".into();
-        a.header.session = "s1797581500622-21292".into();
         a.tokens_in = 900;
         a.tokens_out = 300;
 
         let rows = drawn(&mut a, 100, 24);
         let footer = rows.last().expect("a footer").clone();
-        assert!(footer.starts_with("Project/aivora-code"), "{footer:?}");
+        assert!(footer.starts_with("← sessions"), "{footer:?}");
+        assert!(footer.contains("Project/aivora-code"), "{footer:?}");
         assert!(footer.contains("nhánh main"), "{footer:?}");
-        assert!(footer.contains("agnes-3.0-flash"), "{footer:?}");
-        assert!(footer.contains("mode ask"), "{footer:?}");
-        assert!(footer.contains("tokens 1.2k"), "{footer:?}");
-        assert!(
-            footer.trim_end().ends_with("s1797581500622-21292"),
-            "the id sits at the far right: {footer:?}"
-        );
+        for moved in [
+            "agnes-3.0-flash",
+            "mode ask",
+            "tokens",
+            "s1797581500622-21292",
+        ] {
+            assert!(
+                !footer.contains(moved),
+                "{moved} is still in the footer: {footer:?}"
+            );
+        }
         // Keys belong in /help; a footer that lists them is a manual.
         for gone in ["PgUp", "Ctrl+E", "kéo chuột", "q/Esc"] {
             assert!(!footer.contains(gone), "{gone} still in {footer:?}");
         }
 
-        // A narrow frame drops the id before it crowds out the state.
-        let rows = drawn(&mut a, 44, 24);
-        let footer = rows.last().expect("a footer").clone();
-        assert!(!footer.contains("s1797581500622-21292"), "{footer:?}");
-        assert!(footer.contains("tokens 1.2k"), "{footer:?}");
+        // The model and the mode are on the border of the composer.
+        let top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer border is on screen");
+        assert!(rows[top].contains("agnes-3.0-flash"), "{:?}", rows[top]);
+        assert!(rows[top].contains("ask"), "{:?}", rows[top]);
     }
 
     /// The frame side of the mouse work: an active drag is painted over the
@@ -2192,35 +2436,11 @@ mod stream_blocks {
     #[test]
     fn a_tiny_frame_still_draws() {
         let mut a = app();
-        a.header.session = "s-1".into();
         a.input = "một hai ba".into();
         for (width, height) in [(1u16, 1u16), (4, 3), (10, 6), (30, 8)] {
             let rows = drawn(&mut a, width, height);
             assert_eq!(rows.len(), height as usize, "{width}x{height}");
         }
-    }
-
-    /// The session id sits in the bottom-right corner, so a run can be named
-    /// without asking the store.
-    #[test]
-    fn the_drawn_frame_puts_the_session_in_the_corner() {
-        let mut a = app();
-        a.header.session = "s1797581500622-21292".into();
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24))
-            .expect("test terminal");
-        terminal
-            .draw(|frame| draw_app(frame, &mut a, 1.0))
-            .expect("draw");
-        let backend = terminal.backend();
-        let buffer = backend.buffer();
-        let last_row = buffer.area.height - 1;
-        let row: String = (0..buffer.area.width)
-            .map(|x| buffer[(x, last_row)].symbol())
-            .collect();
-        assert!(
-            row.trim_end().ends_with("s1797581500622-21292"),
-            "footer row: {row:?}"
-        );
     }
 
     /// The approval question takes the composer's slot at the composer's
@@ -2335,7 +2555,7 @@ mod stream_blocks {
     #[test]
     fn a_click_opens_a_single_item_turn() {
         let mut app = app();
-        app.push_entry(Entry::User("hi bạn".into()));
+        app.push_entry(Entry::user("hi bạn"));
         app.push_entry(Entry::Thought("The user said hi.".into()));
 
         let rows = drawn(&mut app, 80, 24);
@@ -2362,7 +2582,7 @@ mod stream_blocks {
     #[test]
     fn block_rows_point_at_the_rows_they_are_drawn_on() {
         let mut app = app();
-        app.push_entry(Entry::User("quét".into()));
+        app.push_entry(Entry::user("quét"));
         app.push_streamed(OpenBlock::Assistant, "để xem\n\n");
         app.push_entry(Entry::Thought("cần ls".into()));
         app.push_entry(Entry::Tool {
@@ -2534,7 +2754,7 @@ mod stream_blocks {
     #[test]
     fn an_open_group_draws_a_bar_and_its_duration() {
         let mut app = app();
-        app.push_entry(Entry::User("quét".into()));
+        app.push_entry(Entry::user("quét"));
         app.push_entry(Entry::Thought("nghĩ".into()));
         app.push_entry(Entry::Tool {
             name: "bash".into(),
@@ -2767,7 +2987,7 @@ second line"
     #[test]
     fn a_running_turn_pulses_its_block() {
         let mut app = app();
-        app.push_entry(Entry::User("quét dự án".into()));
+        app.push_entry(Entry::user("quét dự án"));
         app.push_entry(Entry::Thought("đang nghĩ".into()));
         app.push_entry(Entry::Tool {
             name: "bash".into(),
@@ -2827,9 +3047,8 @@ second line"
         let mut app = app();
         app.header.model = "agnes-3.0-flash".into();
         app.header.mode = "ask".into();
-        app.header.session = "s-test".into();
 
-        app.push_entry(Entry::User("quét dự án".into()));
+        app.push_entry(Entry::user("quét dự án"));
         app.push_streamed(OpenBlock::Thought, "Cần xem cấu trúc trước.");
         app.push_entry(Entry::Tool {
             name: "ls".into(),
@@ -3128,7 +3347,7 @@ second line"
     #[test]
     fn the_prompt_is_marked_and_ruled() {
         let mut app = app();
-        app.push_entry(Entry::User("sửa hello.txt".into()));
+        app.push_entry(Entry::user("sửa hello.txt"));
         let lines = text(&app, 40);
         assert_eq!(lines[0], "> sửa hello.txt");
         assert_eq!(lines[1], "─".repeat(40));
@@ -3140,7 +3359,7 @@ second line"
     #[test]
     fn one_turn_is_one_group_even_with_narration() {
         let mut app = app();
-        app.push_entry(Entry::User("quét dự án".into()));
+        app.push_entry(Entry::user("quét dự án"));
         app.push_entry(Entry::Tool {
             name: "ls".into(),
             detail: ".".into(),
@@ -3266,7 +3485,7 @@ hai",
     #[test]
     fn lines_fit_the_width() {
         let mut app = app();
-        app.push_entry(Entry::User("hãy đọc file này và tóm tắt nội dung".into()));
+        app.push_entry(Entry::user("hãy đọc file này và tóm tắt nội dung"));
         app.push_streamed(
             OpenBlock::Assistant,
             "Đây là một câu trả lời dài để kiểm tra việc xuống dòng theo chiều rộng.",
@@ -3352,7 +3571,7 @@ hai",
     /// A turn that ran one tool and thought once, with a recorded duration, so
     /// the summary line has both things it reports.
     fn turn(a: &mut App) {
-        a.push_entry(Entry::User("dọn build đi".into()));
+        a.push_entry(Entry::user("dọn build đi"));
         a.push_entry(Entry::Thought("xem thư mục trước đã".into()));
         a.push_entry(Entry::Tool {
             name: "bash".into(),
@@ -3420,7 +3639,7 @@ hai",
     #[test]
     fn a_long_thought_is_never_cut() {
         let mut a = app();
-        a.push_entry(Entry::User("nghĩ kỹ rồi làm".into()));
+        a.push_entry(Entry::user("nghĩ kỹ rồi làm"));
         let thought: Vec<String> = (1..=30).map(|n| format!("dòng suy nghĩ số {n}")).collect();
         a.push_entry(Entry::Thought(thought.join("\n")));
         a.toggle_all_groups();
@@ -3448,7 +3667,7 @@ hai",
     #[test]
     fn markdown_markers_never_reach_the_page() {
         let mut a = app();
-        a.push_entry(Entry::User("giải thích giúp".into()));
+        a.push_entry(Entry::user("giải thích giúp"));
         a.push_entry(Entry::Assistant(
             "Đây là **chữ đậm** cùng `cargo test` trong một câu đủ dài để phải xuống dòng, và **đậm có `code` bên trong** cũng vậy.\n- gạch đầu dòng có **đậm**\n* sao cũng là bullet với `code`\n1. mục số một có **đậm**\n"
                 .into(),
@@ -3475,7 +3694,7 @@ hai",
     #[test]
     fn inline_code_is_cyan_and_never_highlighted() {
         let mut a = app();
-        a.push_entry(Entry::User("chạy test đi".into()));
+        a.push_entry(Entry::user("chạy test đi"));
         a.push_entry(Entry::Assistant(
             "gõ `cargo test` rồi **đậm `--all` luôn**".into(),
         ));
@@ -3558,7 +3777,7 @@ hai",
     #[test]
     fn a_fenced_block_is_a_frame_with_nothing_painted_behind_it() {
         let mut a = app();
-        a.push_entry(Entry::User("xem đi".into()));
+        a.push_entry(Entry::user("xem đi"));
         a.push_entry(Entry::Assistant(
             "```\nfn main() {}\nlet x = 1;\n```".into(),
         ));
@@ -3592,7 +3811,7 @@ hai",
     #[test]
     fn a_heading_is_bold_and_never_underlined() {
         let mut a = app();
-        a.push_entry(Entry::User("giải thích đi".into()));
+        a.push_entry(Entry::user("giải thích đi"));
         a.push_entry(Entry::Assistant("Mở đầu.\n## Phần hai\nNội dung.".into()));
         let terminal = frame(&mut a, 60, 24);
         let rows = screen(&terminal);
@@ -3623,7 +3842,7 @@ hai",
     #[test]
     fn a_heading_parses_its_inline_markdown() {
         let mut a = app();
-        a.push_entry(Entry::User("tra cứu đi".into()));
+        a.push_entry(Entry::user("tra cứu đi"));
         a.push_entry(Entry::Assistant(
             "### Chi tiết trong `.aivora/events.sqlite`".into(),
         ));
@@ -3651,7 +3870,7 @@ hai",
     #[test]
     fn a_gfm_table_keeps_its_frame_and_its_columns() {
         let mut a = app();
-        a.push_entry(Entry::User("bảng đi".into()));
+        a.push_entry(Entry::user("bảng đi"));
         a.push_entry(Entry::Assistant(
             "| Mục | Chi tiết |\n|---|---|\n| Sự kiện | `events.sqlite` giữ mọi envelope, truy vấn được bằng SQL thường |\n| Phiên | `sessions.db` nằm trong thư mục agent, có lease chống hai tiến trình |\n| Cấu hình | `aivora.toml` hoặc `config.toml` trong thư mục agent |".into(),
         ));
@@ -3777,5 +3996,267 @@ hai",
         assert!(a.palette_enter(), "Enter falls through to the composer");
         assert!(a.palette.is_none(), "and the popup is closed");
         assert_eq!(a.input, "/zzz", "the line goes out as it was typed");
+    }
+
+    // ---------------------------------------------------------------------
+    // The pin over the top of the page, and the line at the bottom of it.
+    // ---------------------------------------------------------------------
+
+    /// Two turns with long answers: a page with something to scroll, and two
+    /// sections to name.
+    fn scrolled_app() -> App {
+        let mut a = app();
+        a.push_entry(Entry::user("câu hỏi đầu tiên"));
+        for line in 0..20 {
+            a.push_entry(Entry::Assistant(format!("dòng {line}")));
+        }
+        a.push_entry(Entry::user("câu hỏi thứ hai"));
+        for line in 0..20 {
+            a.push_entry(Entry::Assistant(format!("dòng {line}")));
+        }
+        a.follow = false;
+        a
+    }
+
+    /// Scrolled up, the prompt that opens the section stays on the first row of
+    /// the page; at the tail there is no pin, because nothing has scrolled away
+    /// and the prompt is the message being answered.
+    #[test]
+    fn the_prompt_pins_only_while_the_reader_is_scrolled_up() {
+        let mut a = scrolled_app();
+        // At the tail of a page that does overflow: the first prompt is far
+        // above the top edge and its section is still what the reader is
+        // reading, so the only thing that keeps the pin away is being at the
+        // tail.
+        a.scroll_to_end();
+        assert!(a.follow, "this is the tail");
+        let rows = drawn(&mut a, 80, 30);
+        assert!(a.sticky.is_none(), "the tail pins nothing: {rows:?}");
+
+        let (index, row) = a.prompt_rows[1];
+        a.follow = false;
+        a.top = row + 8;
+        let rows = drawn(&mut a, 80, 30);
+        assert!(
+            rows[0].starts_with("> câu hỏi thứ hai"),
+            "the pin names the section under the top edge: {rows:?}"
+        );
+        assert_eq!(a.sticky.map(|(at, _)| at), Some(index));
+    }
+
+    /// Crossing into the next section swaps the pin: the reader is reading a
+    /// different question now.
+    #[test]
+    fn the_pin_follows_the_section_under_the_top_edge() {
+        let mut a = scrolled_app();
+        drawn(&mut a, 80, 30);
+        let first = a.prompt_rows[0].1;
+        let second = a.prompt_rows[1].1;
+
+        a.follow = false;
+        a.top = first + 6;
+        let rows = drawn(&mut a, 80, 30);
+        assert!(rows[0].contains("câu hỏi đầu tiên"), "{rows:?}");
+
+        a.top = second + 6;
+        let rows = drawn(&mut a, 80, 30);
+        assert!(rows[0].contains("câu hỏi thứ hai"), "{rows:?}");
+        assert!(!rows[0].contains("câu hỏi đầu tiên"), "{rows:?}");
+    }
+
+    /// The next section's prompt pushes the pin up and out row by row, and the
+    /// last row to go is its rule.
+    #[test]
+    fn the_next_prompt_pushes_the_pin_out_of_the_way() {
+        let mut a = scrolled_app();
+        drawn(&mut a, 80, 30);
+        let first = a.prompt_rows[0].0;
+        let row = a.prompt_rows[1].1;
+
+        // One row above the next prompt, the pin of the section being read has
+        // one row left — its rule — and the next prompt is already speaking on
+        // the row below it.
+        a.follow = false;
+        a.top = row - 1;
+        let rows = drawn(&mut a, 80, 30);
+        assert_eq!(
+            a.sticky.map(|(at, rect)| (at, rect.height)),
+            Some((first, 1)),
+            "{rows:?}"
+        );
+        assert!(rows[0].starts_with('─'), "{rows:?}");
+        assert!(rows[1].starts_with("> câu hỏi thứ hai"), "{rows:?}");
+
+        // On its own row the prompt says what it says: the pin has nothing left
+        // to stand in for and is gone.
+        a.top = row;
+        let rows = drawn(&mut a, 80, 30);
+        assert!(a.sticky.is_none(), "{rows:?}");
+        assert!(rows[0].starts_with("> câu hỏi thứ hai"), "{rows:?}");
+    }
+
+    /// A page too short to spare the rows keeps all of them for the transcript:
+    /// thirteen rows of answer beat two rows of context over them.
+    #[test]
+    fn a_short_page_never_pins() {
+        let mut a = scrolled_app();
+        drawn(&mut a, 80, 24);
+        let second = a.prompt_rows[1].1;
+        a.follow = false;
+        a.top = second + 4;
+
+        let rows = drawn(&mut a, 80, 18);
+        assert!(a.viewport < usize::from(sticky::MIN_HEIGHT), "{rows:?}");
+        assert!(a.sticky.is_none(), "{rows:?}");
+    }
+
+    /// `enable_sticky_prompt = false` leaves the page alone.
+    #[test]
+    fn the_config_flag_turns_the_pin_off() {
+        let mut a = scrolled_app();
+        a.options.sticky_prompt = false;
+        drawn(&mut a, 80, 30);
+        let second = a.prompt_rows[1].1;
+        a.follow = false;
+        a.top = second + 8;
+
+        let rows = drawn(&mut a, 80, 30);
+        assert!(a.sticky.is_none(), "{rows:?}");
+        assert!(!rows[0].contains("câu hỏi thứ hai"), "{rows:?}");
+    }
+
+    /// A long prompt is one row that says it was cut, and the rule under it
+    /// closes the pin off from the answer the reader came back for.
+    #[test]
+    fn a_long_prompt_is_one_row_and_says_it_was_cut() {
+        let mut a = app();
+        a.push_entry(Entry::user(
+            "đọc dự án và đảm nhận phần TUI của bạn, giữ nguyên tông màu xanh biển của Kaiyo Shark",
+        ));
+        for line in 0..40 {
+            a.push_entry(Entry::Assistant(format!("dòng {line}")));
+        }
+        a.follow = false;
+        drawn(&mut a, 60, 30);
+        a.top = 30;
+
+        let rows = drawn(&mut a, 60, 30);
+        assert!(rows[0].starts_with("> đọc dự án"), "{rows:?}");
+        // The page gave a column to the scrollbar, so the pin stops short of it
+        // and the cut is marked inside that width.
+        assert!(rows[0].contains('…'), "the cut is announced: {rows:?}");
+        assert!(
+            !rows[0].contains("Kaiyo Shark"),
+            "the pin is one row, not the whole message: {rows:?}"
+        );
+        assert!(
+            rows[0].ends_with('│'),
+            "the scrollbar keeps its column: {rows:?}"
+        );
+        assert!(
+            !rows[0].contains('\u{fffd}'),
+            "no character was torn in half: {rows:?}"
+        );
+        assert!(
+            rows[1].starts_with('─'),
+            "the pin closes on its own rule: {:?}",
+            rows[1]
+        );
+    }
+
+    /// A click on the pin scrolls back to the question it names, and lands the
+    /// question under the pin rather than behind it.
+    #[test]
+    fn a_click_on_the_pin_scrolls_back_to_its_prompt() {
+        let mut a = scrolled_app();
+        drawn(&mut a, 80, 30);
+        let (index, row) = a.prompt_rows[1];
+        a.follow = false;
+        a.top = row + 8;
+        drawn(&mut a, 80, 30);
+        let (at, rect) = a.sticky.expect("the pin is on screen");
+        assert_eq!(at, index);
+
+        assert!(a.click_link(2, rect.y), "the pin takes the click");
+        assert_eq!(a.top, row, "the scroll lands on the prompt itself");
+        assert!(!a.follow, "the page stays where it was put");
+
+        // At its own first row the prompt is whole, so nothing is drawn over
+        // it: the pin exists to stand in, not to hide.
+        let rows = drawn(&mut a, 80, 30);
+        assert!(a.sticky.is_none(), "{rows:?}");
+        assert!(rows[0].starts_with("> câu hỏi thứ hai"), "{rows:?}");
+    }
+
+    /// A steering message keeps the shape of a prompt and changes only its
+    /// marker, so a reader can see where the conversation turned without
+    /// mistaking a correction for a new question.
+    #[test]
+    fn a_steered_message_is_marked_as_one() {
+        let mut a = app();
+        a.push_entry(Entry::user("quét dự án"));
+        a.push_entry(Entry::steer("và cả tests nữa"));
+        let page = text(&a, 40);
+        assert!(page[0].starts_with("> quét dự án"), "{page:?}");
+        assert!(
+            page.iter()
+                .any(|line| line.starts_with("↳ và cả tests nữa")),
+            "{page:?}"
+        );
+    }
+
+    /// The footer leads with the sessions link and the working directory, and
+    /// closes with the context gauge measured against the profile's window.
+    #[test]
+    fn the_footer_leads_with_sessions_and_measures_the_window() {
+        let mut a = app();
+        a.header.cwd = r"D:\Kaiyo\Project\aivora-code".into();
+        a.header.branch = "aivora-tui".into();
+        a.options.context_limit = 131_072;
+        a.last_usage = Some((23_000, 0));
+
+        let rows = drawn(&mut a, 120, 24);
+        let footer = rows.last().expect("a footer").clone();
+        assert!(footer.starts_with("← sessions"), "{footer:?}");
+        assert!(footer.contains("aivora-code"), "{footer:?}");
+        assert!(footer.contains("nhánh aivora-tui"), "{footer:?}");
+        assert!(footer.contains("ctx"), "{footer:?}");
+        assert!(footer.contains("23k/131k"), "{footer:?}");
+        // The session id and the token total are gone: the gauge is the number
+        // that says how much room is left, and it sits where they used to.
+        assert!(!footer.contains("tokens"), "{footer:?}");
+    }
+
+    /// No window named means no gauge: a bar over a guessed limit would read
+    /// like a measurement.
+    #[test]
+    fn an_unknown_window_paints_no_gauge() {
+        let mut a = app();
+        a.header.cwd = "/d/Kaiyo/Project/aivora-code".into();
+        let rows = drawn(&mut a, 100, 24);
+        let footer = rows.last().expect("a footer").clone();
+        assert!(!footer.contains("ctx"), "no window, no bar: {footer:?}");
+        assert!(footer.contains("aivora-code"), "{footer:?}");
+    }
+
+    /// The composer's top edge says which model answers and how the gate is
+    /// set, so the footer below it can be spent on where you are.
+    #[test]
+    fn the_composer_names_the_model_and_the_mode() {
+        let mut a = app();
+        a.header.model = "agnes-3.0-flash".into();
+        a.header.mode = "ask".into();
+        let rows = drawn(&mut a, 80, 24);
+        let top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer border is on screen");
+        assert!(rows[top].contains("agnes-3.0-flash"), "{:?}", rows[top]);
+        assert!(rows[top].contains("ask"), "{:?}", rows[top]);
+        assert!(
+            rows[top].contains('╮'),
+            "the title does not eat the corner: {:?}",
+            rows[top]
+        );
     }
 }
