@@ -1,8 +1,8 @@
-//! Shared text helpers for the line-addressed read-only tools
-//! (`slice`, `head`, `tail`, `nl`, `wc`, `sed`, `outline`). One place
-//! reads a file as UTF-8 with the same error shape and the same
-//! binary refusal, so the seven tools cannot disagree about what a
-//! readable file is.
+//! Shared text helpers for the read-only readers (`read_lines`,
+//! `read_start`, `read_end`, `read_numbered`, `count_file` and
+//! `list_symbols`). One place reads a file as UTF-8 with the same error
+//! shape and the same binary refusal, so the six cannot disagree about
+//! what a readable file is.
 
 use std::fs;
 
