@@ -216,12 +216,23 @@ fn info_from_row(row: &Row<'_>) -> rusqlite::Result<SessionInfo> {
     })
 }
 
-/// Collapse whitespace and truncate to `TITLE_MAX_CHARS` characters.
+/// First non-empty line of `text`, whitespace collapsed and truncated to
+/// `TITLE_MAX_CHARS` characters.
+///
+/// Only one line may name a session. A prompt typed over several lines is
+/// a paragraph, and joining it back into one line turns the sessions list
+/// into a run-on sentence that is clipped before it says anything useful;
+/// the first line is the part the user would have written as a title. The
+/// rest of the prompt is not lost, because the transcript still shows the
+/// message in full. Blank leading lines are skipped so a message that
+/// opens with a stray newline still gets a title, and a message with no
+/// text at all yields `None` so the page can keep saying `Untitled
+/// session` rather than being handed an invented one.
 fn make_title(text: &str) -> Option<String> {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return None;
-    }
+    let line = text.lines().find(|line| !line.trim().is_empty())?;
+    // `find` only accepted a line whose `trim` is non-empty, so there is at
+    // least one token here and no empty-title case left to guard.
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= TITLE_MAX_CHARS {
         return Some(collapsed);
     }
