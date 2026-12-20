@@ -1,4 +1,5 @@
-//! slice, head, tail, nl and wc: the line-addressed read-only tools.
+//! read_lines, read_start, read_end, read_numbered and count_file: the
+//! line-addressed read-only tools.
 //! Each takes the validated arguments and returns model-facing text;
 //! every result goes through the shared budget in `budget.rs`.
 //!
@@ -8,7 +9,7 @@
 //! is printed. Output is always LF, so a file read on Windows comes
 //! back the way the model expects to reason about it.
 //!
-//! `slice` budgets the *content* it prints, not its decorated output:
+//! `read_lines` budgets the *content* it prints, not its decorated output:
 //! banners and separators are paid for out of the output budget but
 //! never charged against the lines and bytes it reports, so the
 //! in-band notice is an honest account of the file text the model
@@ -18,21 +19,21 @@ use crate::budget;
 use crate::text::{line_count, read_text, strip_cr};
 use serde_json::Value;
 
-/// How many lines `head` / `tail` print when the caller gives no count.
+/// How many lines `read_start` / `read_end` print when the caller gives no count.
 const DEFAULT_LINES: usize = 10;
 
-/// Bytes of the output budget `slice` holds back so the notice that
+/// Bytes of the output budget `read_lines` holds back so the notice that
 /// explains a cut always fits, however long its numbers get.
-const SLICE_NOTICE_BYTES: usize = 400;
+const READ_LINES_NOTICE_BYTES: usize = 400;
 
 /// Bytes reserved inside a single content line for the marker that
 /// says the line itself was cut.
-const SLICE_CUT_MARKER_BYTES: usize = 80;
+const READ_LINES_CUT_MARKER_BYTES: usize = 80;
 
 /// One requested range: 1-based and inclusive, with `end` optional.
 ///
 /// `validate` already refuses `end < start` and `start < 1`; the
-/// clamping in `slice` repeats the guarantees so the tool never
+/// clamping in `read_lines` repeats the guarantees so the tool never
 /// depends on a caller having gone through that door.
 #[derive(Debug, Clone, Copy)]
 struct Range {
@@ -43,11 +44,17 @@ struct Range {
 /// Read the given 1-based, inclusive line ranges of a file.
 ///
 /// One call may carry several ranges; they print in the order given,
-/// each with a `==> path:start-end (of total) <==` header and one
-/// blank line between consecutive chunks. `total` in a header is
+/// each with a `==> path:start-end (of total) <==` banner and one
+/// blank line between consecutive chunks. `total` in a banner is
 /// always the file's line count, never the size of the selection.
 ///
-/// The header always prints the range the rules computed, never the
+/// This is the way to read a middle section of a large file, or
+/// several separate parts of it in one call, without pulling the whole
+/// file into the context; use `read_start` / `read_end` for the two
+/// ends and `read_numbered` when the exact line numbers are not known
+/// yet.
+///
+/// The banner always prints the range the rules computed, never the
 /// raw request: start is at least 1, end is clamped to the file's last
 /// line, and a reversed range has its end raised to start. Only the
 /// last of those is reachable through the public path — the repair is
@@ -57,7 +64,7 @@ struct Range {
 /// caller). Neither layer should be changed to match the other: the
 /// tool clamps so it cannot print a backwards range or panic, and
 /// validation still tells the model that its request was nonsense.
-/// When start is past the last line the header is printed alone, with
+/// When start is past the last line the banner is printed alone, with
 /// `, past EOF` inside the parenthetical — `{start: 9, end: 20}` on a
 /// 3-line file prints `==> f.txt:9-9 (of 3, past EOF) <==`, not
 /// `9-20`.
@@ -65,18 +72,18 @@ struct Range {
 /// The budget is spent on content, not on the decorated output: every
 /// printed `N: text` line is charged against `budget::MAX_BYTES` /
 /// `budget::MAX_LINES` (with room held back for the notice), while
-/// headers and separators are charged only against the output itself.
+/// banners and separators are charged only against the output itself.
 /// A line whose own bytes do not fit is cut on a char boundary and
 /// marked, so a minified one-line `.js` never comes back empty. When
 /// the budget runs out the tool appends its own notice saying how many
 /// of the selected lines were shown and how many bytes of *file text*
 /// reached the model — the text alone, with no `N: ` prefixes, no cut
-/// markers and no headers, so its figure is the same number the
+/// markers and no banners, so its figure is the same number the
 /// `[line cut: N of M bytes]` marker prints. That notice never counts
-/// a header or a separator as a line.
-pub(crate) fn slice(args: &Value) -> anyhow::Result<String> {
-    let path = path_arg(args, "slice")?;
-    let text = read_text(path, "slice")?;
+/// a banner or a separator as a line.
+pub(crate) fn read_lines(args: &Value) -> anyhow::Result<String> {
+    let path = path_arg(args, "read_lines")?;
+    let text = read_text(path, "read_lines")?;
     if text.is_empty() {
         return Ok(empty(path));
     }
@@ -85,7 +92,7 @@ pub(crate) fn slice(args: &Value) -> anyhow::Result<String> {
     let ranges = ranges_arg(args)?;
 
     // `out` is what the model reads; the counters below keep two
-    // separate ledgers: every line of output (headers, separators,
+    // separate ledgers: every line of output (banners, separators,
     // decorations) for the caps, and the file text alone — a line's
     // text without its `N: ` prefix or its cut marker — for the notice.
     let mut out = String::new();
@@ -110,12 +117,12 @@ pub(crate) fn slice(args: &Value) -> anyhow::Result<String> {
             if past_eof { ", past EOF" } else { "" }
         );
 
-        // A header costs output but no content budget, so a request for
-        // many tiny ranges cannot spend the budget on headers. It is
+        // A banner costs output but no content budget, so a request for
+        // many tiny ranges cannot spend the budget on banners. It is
         // still dropped once the output itself is nearly full, and only
         // while there is room left for the notice and one content line.
         let separator = if printed_chunks > 0 { 1 } else { 0 };
-        let banner_fits = out.len() + separator + banner.len() + SLICE_NOTICE_BYTES
+        let banner_fits = out.len() + separator + banner.len() + READ_LINES_NOTICE_BYTES
             <= budget::MAX_BYTES
             && out_lines + separator + 3 <= budget::MAX_LINES;
         if !exhausted {
@@ -128,7 +135,7 @@ pub(crate) fn slice(args: &Value) -> anyhow::Result<String> {
                 out_lines += 1;
                 printed_chunks += 1;
             } else {
-                // No room for another header: nothing more will print,
+                // No room for another banner: nothing more will print,
                 // but the rest of the selection is still counted below.
                 exhausted = true;
             }
@@ -149,7 +156,7 @@ pub(crate) fn slice(args: &Value) -> anyhow::Result<String> {
                 continue; // count the rest of the selection, print none of it
             }
             // Room for this line and for the notice that may follow it?
-            let fits = out.len() + rendered_len + SLICE_NOTICE_BYTES <= budget::MAX_BYTES
+            let fits = out.len() + rendered_len + READ_LINES_NOTICE_BYTES <= budget::MAX_BYTES
                 && out_lines + 2 <= budget::MAX_LINES;
             if fits {
                 out.push_str(&format!("{n}: {line}\n"));
@@ -164,9 +171,9 @@ pub(crate) fn slice(args: &Value) -> anyhow::Result<String> {
             if out_lines + 2 <= budget::MAX_LINES {
                 let prefix = format!("{n}: ");
                 let room = budget::MAX_BYTES
-                    .saturating_sub(SLICE_NOTICE_BYTES)
+                    .saturating_sub(READ_LINES_NOTICE_BYTES)
                     .saturating_sub(out.len())
-                    .saturating_sub(prefix.len() + 1 + SLICE_CUT_MARKER_BYTES);
+                    .saturating_sub(prefix.len() + 1 + READ_LINES_CUT_MARKER_BYTES);
                 if room > 0 {
                     let shown = budget::cut_bytes(line, room);
                     if !shown.is_empty() {
@@ -193,7 +200,7 @@ pub(crate) fn slice(args: &Value) -> anyhow::Result<String> {
             None => String::new(),
         };
         out.push_str(&format!(
-            "[slice: showed {content_lines} of {selected_lines} selected lines \
+            "[read_lines: showed {content_lines} of {selected_lines} selected lines \
              ({content_bytes} of {selected_bytes} text bytes) before the budget ran out;{cut_note} \
              Ask for a narrower range or fewer ranges to see the rest.]"
         ));
@@ -205,37 +212,41 @@ pub(crate) fn slice(args: &Value) -> anyhow::Result<String> {
 ///
 /// Plain text: no numbers, no banner. Asking for more lines than the
 /// file holds prints the whole file; asking for 0 prints nothing.
-pub(crate) fn head(args: &Value) -> anyhow::Result<String> {
-    let path = path_arg(args, "head")?;
-    let text = read_text(path, "head")?;
+/// This is the tool for the top of a file — its imports, its banner
+/// comment, its first definitions — when the rest is not needed.
+pub(crate) fn read_start(args: &Value) -> anyhow::Result<String> {
+    let path = path_arg(args, "read_start")?;
+    let text = read_text(path, "read_start")?;
     if text.is_empty() {
         return Ok(empty(path));
     }
-    let want = lines_arg(args, "head")?;
+    let want = lines_arg(args, "read_start")?;
     let lines = split_lines(&text);
     let out = print_lines(&lines[..want.min(lines.len())]);
     Ok(budget::truncate_head(
         &out,
-        "Ask for fewer lines, then use slice for a later part of the file.",
+        "Ask for fewer lines, then use read_lines for a later part of the file.",
     ))
 }
 
 /// Read the last `lines` lines of a file (default 10).
 ///
-/// Same output shape as `head`, counted from the end of the file.
-pub(crate) fn tail(args: &Value) -> anyhow::Result<String> {
-    let path = path_arg(args, "tail")?;
-    let text = read_text(path, "tail")?;
+/// Same output shape as `read_start`, counted from the end of the file.
+/// This is the tool for the newest part of a file — the last entries of
+/// a log, the most recent test failures — when only the end matters.
+pub(crate) fn read_end(args: &Value) -> anyhow::Result<String> {
+    let path = path_arg(args, "read_end")?;
+    let text = read_text(path, "read_end")?;
     if text.is_empty() {
         return Ok(empty(path));
     }
-    let want = lines_arg(args, "tail")?;
+    let want = lines_arg(args, "read_end")?;
     let lines = split_lines(&text);
     let from = lines.len().saturating_sub(want);
     let out = print_lines(&lines[from..]);
     Ok(budget::truncate_head(
         &out,
-        "Ask for fewer lines, then use slice for an earlier part of the file.",
+        "Ask for fewer lines, then use read_lines for an earlier part of the file.",
     ))
 }
 
@@ -243,10 +254,11 @@ pub(crate) fn tail(args: &Value) -> anyhow::Result<String> {
 ///
 /// Blank lines are numbered too, and the number is right aligned in
 /// six columns followed by a TAB, so line numbers stay guessable and
-/// the text keeps its own columns.
-pub(crate) fn nl(args: &Value) -> anyhow::Result<String> {
-    let path = path_arg(args, "nl")?;
-    let text = read_text(path, "nl")?;
+/// the text keeps its own columns. Use it to learn exact line numbers
+/// before a `read_lines` call, instead of guessing at a range.
+pub(crate) fn read_numbered(args: &Value) -> anyhow::Result<String> {
+    let path = path_arg(args, "read_numbered")?;
+    let text = read_text(path, "read_numbered")?;
     if text.is_empty() {
         return Ok(empty(path));
     }
@@ -256,25 +268,27 @@ pub(crate) fn nl(args: &Value) -> anyhow::Result<String> {
     }
     Ok(budget::truncate_head(
         &out,
-        "Slice the range you need instead of numbering the whole file.",
+        "Read only the range you need instead of numbering the whole file.",
     ))
 }
 
 /// Count a file's lines, words and bytes.
 ///
 /// One line, no content: the cheap way to decide whether a file needs
-/// `slice` or `read`. Bytes come from the UTF-8 length and chars from
-/// the scalar count, so a file with diacritics (or any non-ASCII) has
-/// fewer chars than bytes — that is what tells the model a file is
-/// not the size its byte count suggests.
+/// `read_lines` or `read`, and the answer to "how big is this file?"
+/// without copying any of it into the context. Bytes come from the
+/// UTF-8 length and chars from the scalar count, so a file with
+/// diacritics (or any non-ASCII) has fewer chars than bytes — that is
+/// what tells the model a file is not the size its byte count
+/// suggests.
 ///
 /// An empty file reports its zeroes rather than the `is empty`
 /// courtesy the printing tools give: from a counting tool, `0 lines,
 /// 0 words, 0 bytes, 0 chars` is the answer, and a sentence about
 /// emptiness would cost the model a second call to learn nothing.
-pub(crate) fn wc(args: &Value) -> anyhow::Result<String> {
-    let path = path_arg(args, "wc")?;
-    let text = read_text(path, "wc")?;
+pub(crate) fn count_file(args: &Value) -> anyhow::Result<String> {
+    let path = path_arg(args, "count_file")?;
+    let text = read_text(path, "count_file")?;
     Ok(format!(
         "{path}: {} lines, {} words, {} bytes, {} chars",
         line_count(&text),
@@ -326,7 +340,7 @@ fn path_arg<'a>(args: &'a Value, tool: &str) -> anyhow::Result<&'a str> {
     }
 }
 
-/// The optional `lines` count of `head` / `tail`, defaulting to 10.
+/// The optional `lines` count of `read_start` / `read_end`, defaulting to 10.
 fn lines_arg(args: &Value, tool: &str) -> anyhow::Result<usize> {
     match args.get("lines") {
         None | Some(Value::Null) => Ok(DEFAULT_LINES),
@@ -337,28 +351,28 @@ fn lines_arg(args: &Value, tool: &str) -> anyhow::Result<usize> {
     }
 }
 
-/// The `ranges` array of `slice`, in the order the caller gave it.
+/// The `ranges` array of `read_lines`, in the order the caller gave it.
 fn ranges_arg(args: &Value) -> anyhow::Result<Vec<Range>> {
     let items = args
         .get("ranges")
         .and_then(|v| v.as_array())
         .ok_or_else(|| {
-            anyhow::anyhow!("slice: ranges must be an array of {{start, end}} objects")
+            anyhow::anyhow!("read_lines: ranges must be an array of {{start, end}} objects")
         })?;
     if items.is_empty() {
-        anyhow::bail!("slice: ranges must not be empty");
+        anyhow::bail!("read_lines: ranges must not be empty");
     }
     let mut ranges = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
         let start = match item.get("start").and_then(|v| v.as_u64()) {
             Some(n) => n,
-            None => anyhow::bail!("slice: ranges[{i}].start must be a non-negative integer"),
+            None => anyhow::bail!("read_lines: ranges[{i}].start must be a non-negative integer"),
         };
         let end = match item.get("end") {
             None | Some(Value::Null) => None,
             Some(v) => match v.as_u64() {
                 Some(n) => Some(n),
-                None => anyhow::bail!("slice: ranges[{i}].end must be a non-negative integer"),
+                None => anyhow::bail!("read_lines: ranges[{i}].end must be a non-negative integer"),
             },
         };
         ranges.push(Range {
@@ -389,7 +403,7 @@ fn digits(n: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{budget, head, nl, slice, split_lines, tail, wc};
+    use super::{budget, count_file, read_end, read_lines, read_numbered, read_start, split_lines};
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -444,14 +458,14 @@ mod tests {
         dir.join("nope.txt").to_string_lossy().to_string()
     }
 
-    // -------------------------------------------------------------- slice
+    // ------------------------------------------------------------- read_lines
 
     #[test]
-    fn slice_prints_one_range_with_header_and_numbers() {
-        let dir = temp_dir("slice-one");
+    fn read_lines_prints_one_range_with_banner_and_numbers() {
+        let dir = temp_dir("read_lines-one");
         let file = write(&dir, "a.txt", "one\ntwo\nthree\nfour\nfive\n");
         let out = run(
-            slice,
+            read_lines,
             json!({"path": file, "ranges": [{"start": 2, "end": 3}]}),
         );
         assert_eq!(
@@ -462,11 +476,11 @@ mod tests {
     }
 
     #[test]
-    fn slice_prints_two_ranges_with_one_blank_line_between() {
-        let dir = temp_dir("slice-two");
+    fn read_lines_prints_two_ranges_with_one_blank_line_between() {
+        let dir = temp_dir("read_lines-two");
         let file = write(&dir, "a.txt", "one\ntwo\nthree\nfour\nfive\n");
         let out = run(
-            slice,
+            read_lines,
             json!({"path": file, "ranges": [{"start": 1, "end": 1}, {"start": 3, "end": 4}]}),
         );
         assert_eq!(
@@ -481,24 +495,24 @@ mod tests {
     }
 
     #[test]
-    fn slice_clamps_start_below_one_and_end_below_one() {
-        let dir = temp_dir("slice-clamp");
+    fn read_lines_clamps_start_below_one_and_end_below_one() {
+        let dir = temp_dir("read_lines-clamp");
         let file = write(&dir, "a.txt", "one\ntwo\nthree\nfour\nfive\n");
         // start 0 becomes 1.
         let out = run(
-            slice,
+            read_lines,
             json!({"path": file, "ranges": [{"start": 0, "end": 2}]}),
         );
         assert_eq!(out, format!("==> {file}:1-2 (of 5) <==\n1: one\n2: two\n"));
         // start 1 stays 1; no end means to EOF.
-        let out = run(slice, json!({"path": file, "ranges": [{"start": 1}]}));
+        let out = run(read_lines, json!({"path": file, "ranges": [{"start": 1}]}));
         assert_eq!(
             out,
             format!("==> {file}:1-5 (of 5) <==\n1: one\n2: two\n3: three\n4: four\n5: five\n")
         );
-        // end past the last line clamps to the last line, in the header too.
+        // end past the last line clamps to the last line, in the banner too.
         let out = run(
-            slice,
+            read_lines,
             json!({"path": file, "ranges": [{"start": 4, "end": 400}]}),
         );
         assert_eq!(
@@ -509,28 +523,28 @@ mod tests {
     }
 
     #[test]
-    fn slice_past_eof_prints_the_header_only() {
-        let dir = temp_dir("slice-eof");
+    fn read_lines_past_eof_prints_the_banner_only() {
+        let dir = temp_dir("read_lines-eof");
         let file = write(&dir, "a.txt", "one\ntwo\nthree\nfour\nfive\n");
         let out = run(
-            slice,
+            read_lines,
             json!({"path": file, "ranges": [{"start": 9, "end": 12}]}),
         );
         assert_eq!(out, format!("==> {file}:9-9 (of 5, past EOF) <==\n"));
         // An open-ended range past EOF behaves the same way.
-        let out = run(slice, json!({"path": file, "ranges": [{"start": 6}]}));
+        let out = run(read_lines, json!({"path": file, "ranges": [{"start": 6}]}));
         assert_eq!(out, format!("==> {file}:6-6 (of 5, past EOF) <==\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn slice_reversed_range_prints_the_start_line_only() {
-        let dir = temp_dir("slice-reversed");
+    fn read_lines_reversed_range_prints_the_start_line_only() {
+        let dir = temp_dir("read_lines-reversed");
         let file = write(&dir, "a.txt", "one\ntwo\nthree\nfour\nfive\n");
         // validate refuses end < start; the tool itself collapses to
         // start..start instead of erroring or printing backwards.
         let out = run(
-            slice,
+            read_lines,
             json!({"path": file, "ranges": [{"start": 3, "end": 1}]}),
         );
         assert_eq!(out, format!("==> {file}:3-3 (of 5) <==\n3: three\n"));
@@ -538,31 +552,34 @@ mod tests {
     }
 
     #[test]
-    fn slice_empty_missing_and_binary() {
-        let dir = temp_dir("slice-errors");
+    fn read_lines_empty_missing_and_binary() {
+        let dir = temp_dir("read_lines-errors");
         let empty_file = write(&dir, "empty.txt", "");
         assert_eq!(
-            run(slice, json!({"path": empty_file, "ranges": [{"start": 1}]})),
+            run(
+                read_lines,
+                json!({"path": empty_file, "ranges": [{"start": 1}]})
+            ),
             format!("{empty_file} is empty")
         );
         let bin = binary(&dir);
-        let e = err(slice, json!({"path": bin, "ranges": [{"start": 1}]}));
-        assert!(e.contains("slice"), "names the tool: {e}");
+        let e = err(read_lines, json!({"path": bin, "ranges": [{"start": 1}]}));
+        assert!(e.contains("read_lines"), "names the tool: {e}");
         assert!(e.contains("binary"), "says binary: {e}");
         assert!(e.contains(&bin), "names the path: {e}");
         let gone = missing(&dir);
-        let e = err(slice, json!({"path": gone, "ranges": [{"start": 1}]}));
-        assert!(e.contains("slice"), "names the tool: {e}");
+        let e = err(read_lines, json!({"path": gone, "ranges": [{"start": 1}]}));
+        assert!(e.contains("read_lines"), "names the tool: {e}");
         assert!(e.contains(&gone), "names the path: {e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn slice_keeps_vietnamese_text_intact() {
-        let dir = temp_dir("slice-utf8");
+    fn read_lines_keeps_vietnamese_text_intact() {
+        let dir = temp_dir("read_lines-utf8");
         let body = "Tôi đang làm việc ở đây\n";
         let file = write(&dir, "vi.txt", body);
-        let out = run(slice, json!({"path": file, "ranges": [{"start": 1}]}));
+        let out = run(read_lines, json!({"path": file, "ranges": [{"start": 1}]}));
         assert_eq!(
             out,
             format!("==> {file}:1-1 (of 1) <==\n1: Tôi đang làm việc ở đây\n")
@@ -574,12 +591,12 @@ mod tests {
     /// One line bigger than the whole output budget: the answer must
     /// still carry the start of that line, cut on a char boundary.
     #[test]
-    fn slice_keeps_the_start_of_a_line_longer_than_the_budget() {
-        let dir = temp_dir("slice-long-line");
+    fn read_lines_keeps_the_start_of_a_line_longer_than_the_budget() {
+        let dir = temp_dir("read_lines-long-line");
         let line = "x".repeat(60_000);
         let file = write(&dir, "min.js", &format!("{line}\n"));
         let out = run(
-            slice,
+            read_lines,
             json!({"path": file, "ranges": [{"start": 1, "end": 1}]}),
         );
         assert!(
@@ -627,7 +644,7 @@ mod tests {
         let wide = "ệ".repeat(30_000); // 3 bytes each, 90_000 bytes
         let file = write(&dir, "vi.txt", &format!("{wide}\n"));
         let out = run(
-            slice,
+            read_lines,
             json!({"path": file, "ranges": [{"start": 1, "end": 1}]}),
         );
         assert!(out.contains("ệ"), "the start of the line survives");
@@ -647,20 +664,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The notice counts content lines only — never headers, never
+    /// The notice counts content lines only — never banners, never
     /// separators — and every banner keeps meaning the file's total.
     #[test]
-    fn slice_notice_counts_selected_lines_not_banners() {
-        let dir = temp_dir("slice-whole-3000");
+    fn read_lines_notice_counts_selected_lines_not_banners() {
+        let dir = temp_dir("read_lines-whole-3000");
         let body = numbered_body(3000);
         let file = write(&dir, "big.txt", &body);
-        let out = run(slice, json!({"path": file, "ranges": [{"start": 1}]}));
+        let out = run(read_lines, json!({"path": file, "ranges": [{"start": 1}]}));
         assert!(
             out.starts_with(&format!("==> {file}:1-3000 (of 3000) <==\n1: line 1\n")),
             "{:?}",
             &out[..120]
         );
-        // 1998 content lines fit (2000 budget lines less the header and
+        // 1998 content lines fit (2000 budget lines less the banner and
         // the notice); the two numbers are file text only — no `N: `
         // prefixes, no markers — so the second is the 3000 selected
         // lines of text and not 3001 or 3013.
@@ -675,14 +692,14 @@ mod tests {
     }
 
     /// Several ranges totalling more than the budget: the notice spans
-    /// all of them, and the chunk headers that did print stay honest.
+    /// all of them, and the chunk banners that did print stay honest.
     #[test]
-    fn slice_notice_spans_several_ranges() {
-        let dir = temp_dir("slice-multi-range");
+    fn read_lines_notice_spans_several_ranges() {
+        let dir = temp_dir("read_lines-multi-range");
         let body: String = (1..=2500).map(|_| "x\n".to_string()).collect();
         let file = write(&dir, "a.txt", &body);
         let out = run(
-            slice,
+            read_lines,
             json!({"path": file, "ranges": [{"start": 1, "end": 1500}, {"start": 1600, "end": 2500}]}),
         );
         assert!(
@@ -719,62 +736,62 @@ mod tests {
         assert_eq!(split_lines("a\r\nb"), vec!["a", "b"], "CRLF, no final LF");
     }
 
-    // ------------------------------------------------------- head / tail
+    // -------------------------------------------------- read_start / read_end
 
     #[test]
-    fn head_prints_the_first_lines_plain() {
-        let dir = temp_dir("head-default");
+    fn read_start_prints_the_first_lines_plain() {
+        let dir = temp_dir("read_start-default");
         let file = write(&dir, "a.txt", &numbered_body(20));
-        let out = run(head, json!({"path": file}));
+        let out = run(read_start, json!({"path": file}));
         let expected: String = (1..=10).map(|i| format!("line {i}\n")).collect();
         assert_eq!(out, expected, "default is 10 lines, plain, no banner");
-        let out = run(head, json!({"path": file, "lines": 3}));
+        let out = run(read_start, json!({"path": file, "lines": 3}));
         assert_eq!(out, "line 1\nline 2\nline 3\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn tail_prints_the_last_lines_plain() {
-        let dir = temp_dir("tail-default");
+    fn read_end_prints_the_last_lines_plain() {
+        let dir = temp_dir("read_end-default");
         let file = write(&dir, "a.txt", &numbered_body(20));
-        let out = run(tail, json!({"path": file}));
+        let out = run(read_end, json!({"path": file}));
         let expected: String = (11..=20).map(|i| format!("line {i}\n")).collect();
         assert_eq!(out, expected);
-        let out = run(tail, json!({"path": file, "lines": 3}));
+        let out = run(read_end, json!({"path": file, "lines": 3}));
         assert_eq!(out, "line 18\nline 19\nline 20\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn head_tail_counts_beyond_the_file_and_zero() {
-        let dir = temp_dir("head-tail-counts");
+    fn read_start_read_end_counts_beyond_the_file_and_zero() {
+        let dir = temp_dir("read_start-read_end-counts");
         let body = numbered_body(20);
         let file = write(&dir, "a.txt", &body);
-        assert_eq!(run(head, json!({"path": file, "lines": 100})), body);
-        assert_eq!(run(tail, json!({"path": file, "lines": 100})), body);
-        assert_eq!(run(head, json!({"path": file, "lines": 0})), "");
-        assert_eq!(run(tail, json!({"path": file, "lines": 0})), "");
+        assert_eq!(run(read_start, json!({"path": file, "lines": 100})), body);
+        assert_eq!(run(read_end, json!({"path": file, "lines": 100})), body);
+        assert_eq!(run(read_start, json!({"path": file, "lines": 0})), "");
+        assert_eq!(run(read_end, json!({"path": file, "lines": 0})), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn tail_of_a_file_without_a_trailing_newline() {
-        let dir = temp_dir("tail-no-final-lf");
+    fn read_end_of_a_file_without_a_trailing_newline() {
+        let dir = temp_dir("read_end-no-final-lf");
         let file = write(&dir, "a.txt", "a\nb\nc");
-        assert_eq!(run(tail, json!({"path": file, "lines": 2})), "b\nc\n");
-        assert_eq!(run(tail, json!({"path": file, "lines": 1})), "c\n");
-        assert_eq!(run(head, json!({"path": file, "lines": 1})), "a\n");
+        assert_eq!(run(read_end, json!({"path": file, "lines": 2})), "b\nc\n");
+        assert_eq!(run(read_end, json!({"path": file, "lines": 1})), "c\n");
+        assert_eq!(run(read_start, json!({"path": file, "lines": 1})), "a\n");
         // And a CRLF file comes back with LF endings.
         let crlf = write(&dir, "crlf.txt", "x\r\ny\r\n");
-        assert_eq!(run(tail, json!({"path": crlf, "lines": 1})), "y\n");
+        assert_eq!(run(read_end, json!({"path": crlf, "lines": 1})), "y\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn head_and_tail_empty_missing_binary_and_vietnamese() {
-        let dir = temp_dir("head-tail-errors");
+    fn read_start_and_read_end_empty_missing_binary_and_vietnamese() {
+        let dir = temp_dir("read_start-read_end-errors");
         let empty_file = write(&dir, "empty.txt", "");
-        let tools: [(ToolFn, &str); 2] = [(head, "head"), (tail, "tail")];
+        let tools: [(ToolFn, &str); 2] = [(read_start, "read_start"), (read_end, "read_end")];
         for (tool, name) in tools {
             assert_eq!(
                 run(tool, json!({"path": empty_file})),
@@ -793,33 +810,33 @@ mod tests {
         }
         let file = write(&dir, "vi.txt", "Tôi đang làm việc ở đây\n");
         assert_eq!(
-            run(head, json!({"path": file})),
+            run(read_start, json!({"path": file})),
             "Tôi đang làm việc ở đây\n"
         );
         assert_eq!(
-            run(tail, json!({"path": file})),
+            run(read_end, json!({"path": file})),
             "Tôi đang làm việc ở đây\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ---------------------------------------------------------------- nl
+    // ---------------------------------------------------------- read_numbered
 
     #[test]
-    fn nl_numbers_every_line_including_blank_ones() {
-        let dir = temp_dir("nl-blank");
+    fn read_numbered_numbers_every_line_including_blank_ones() {
+        let dir = temp_dir("read_numbered-blank");
         let file = write(&dir, "a.txt", "a\n\nb\n");
-        let out = run(nl, json!({"path": file}));
+        let out = run(read_numbered, json!({"path": file}));
         assert_eq!(out, "     1\ta\n     2\t\n     3\tb\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn nl_number_width_grows_with_the_line_number() {
-        let dir = temp_dir("nl-width");
+    fn read_numbered_number_width_grows_with_the_line_number() {
+        let dir = temp_dir("read_numbered-width");
         let body: String = (1..=1000).map(|i| format!("x{i}\n")).collect();
         let file = write(&dir, "a.txt", &body);
-        let out = run(nl, json!({"path": file}));
+        let out = run(read_numbered, json!({"path": file}));
         assert!(out.starts_with("     1\tx1\n"), "{:?}", &out[..20]);
         assert!(out.contains("\n     9\tx9\n"), "one-digit: width 6");
         assert!(out.contains("\n    10\tx10\n"), "two digits: width 6");
@@ -830,87 +847,87 @@ mod tests {
     }
 
     #[test]
-    fn nl_truncates_a_3000_line_file() {
-        let dir = temp_dir("nl-trunc");
+    fn read_numbered_truncates_a_3000_line_file() {
+        let dir = temp_dir("read_numbered-trunc");
         let file = write(&dir, "a.txt", &"y\n".repeat(3000));
-        let out = run(nl, json!({"path": file}));
-        assert!(out.starts_with("     1\ty\n"), "head kept");
+        let out = run(read_numbered, json!({"path": file}));
+        assert!(out.starts_with("     1\ty\n"), "the start is kept");
         assert!(out.contains("[truncated:"), "the cut is announced");
         assert!(out.contains("of 3000 lines"), "{:.300}", out);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn nl_empty_missing_binary_and_vietnamese() {
-        let dir = temp_dir("nl-errors");
+    fn read_numbered_empty_missing_binary_and_vietnamese() {
+        let dir = temp_dir("read_numbered-errors");
         let empty_file = write(&dir, "empty.txt", "");
         assert_eq!(
-            run(nl, json!({"path": empty_file})),
+            run(read_numbered, json!({"path": empty_file})),
             format!("{empty_file} is empty")
         );
         let bin = binary(&dir);
-        let e = err(nl, json!({"path": bin}));
-        assert!(e.contains("nl:"), "names the tool: {e}");
+        let e = err(read_numbered, json!({"path": bin}));
+        assert!(e.contains("read_numbered:"), "names the tool: {e}");
         assert!(e.contains("binary"), "says binary: {e}");
         let gone = missing(&dir);
-        let e = err(nl, json!({"path": gone}));
-        assert!(e.contains("nl:"), "names the tool: {e}");
+        let e = err(read_numbered, json!({"path": gone}));
+        assert!(e.contains("read_numbered:"), "names the tool: {e}");
         assert!(e.contains(&gone), "names the path: {e}");
         let file = write(&dir, "vi.txt", "Tôi đang làm việc ở đây\n");
         assert_eq!(
-            run(nl, json!({"path": file})),
+            run(read_numbered, json!({"path": file})),
             "     1\tTôi đang làm việc ở đây\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ---------------------------------------------------------------- wc
+    // ------------------------------------------------------------- count_file
 
     #[test]
-    fn wc_reports_lines_words_bytes_and_chars() {
-        let dir = temp_dir("wc-basic");
+    fn count_file_reports_lines_words_bytes_and_chars() {
+        let dir = temp_dir("count_file-basic");
         let body = "hello world\nsecond line here\n";
         let file = write(&dir, "a.txt", body);
         assert_eq!(
-            run(wc, json!({"path": file})),
+            run(count_file, json!({"path": file})),
             format!("{file}: 2 lines, 5 words, 29 bytes, 29 chars")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn wc_counts_an_unterminated_last_line() {
-        let dir = temp_dir("wc-no-final-lf");
+    fn count_file_counts_an_unterminated_last_line() {
+        let dir = temp_dir("count_file-no-final-lf");
         let file = write(&dir, "a.txt", "a\nb");
         assert_eq!(
-            run(wc, json!({"path": file})),
+            run(count_file, json!({"path": file})),
             format!("{file}: 2 lines, 2 words, 3 bytes, 3 chars")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn wc_empty_missing_binary_and_vietnamese() {
-        let dir = temp_dir("wc-errors");
+    fn count_file_empty_missing_binary_and_vietnamese() {
+        let dir = temp_dir("count_file-errors");
         // A counting tool counts: an empty file is zeroes, not a sentence
         // about emptiness (the printing tools keep that courtesy).
         let empty_file = write(&dir, "empty.txt", "");
         assert_eq!(
-            run(wc, json!({"path": empty_file})),
+            run(count_file, json!({"path": empty_file})),
             format!("{empty_file}: 0 lines, 0 words, 0 bytes, 0 chars")
         );
         let bin = binary(&dir);
-        let e = err(wc, json!({"path": bin}));
-        assert!(e.contains("wc:"), "names the tool: {e}");
+        let e = err(count_file, json!({"path": bin}));
+        assert!(e.contains("count_file:"), "names the tool: {e}");
         assert!(e.contains("binary"), "says binary: {e}");
         let gone = missing(&dir);
-        let e = err(wc, json!({"path": gone}));
-        assert!(e.contains("wc:"), "names the tool: {e}");
+        let e = err(count_file, json!({"path": gone}));
+        assert!(e.contains("count_file:"), "names the tool: {e}");
         assert!(e.contains(&gone), "names the path: {e}");
 
         let body = "Tôi đang làm việc ở đây\n";
         let file = write(&dir, "vi.txt", body);
-        let out = run(wc, json!({"path": file}));
+        let out = run(count_file, json!({"path": file}));
         // Diacritics are one char each but two or three bytes each, so
         // chars must come back below bytes.
         assert_eq!(
