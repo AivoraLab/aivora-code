@@ -22,6 +22,7 @@ use aivora_runtime::{
 use aivora_telemetry::TelemetrySink;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -357,37 +358,6 @@ async fn run(args: Args) -> Result<u8> {
                 )
             })?,
     };
-    store.create_session_with(&session, &cwd.to_string_lossy(), Some(&model), None)?;
-    let seq = store.next_seq(&session)?;
-    let telemetry = match TelemetrySink::open(&cwd) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            if args.debug {
-                eprintln!("debug: telemetry disabled: {:#}", e);
-            }
-            None
-        }
-    };
-
-    let mut history: Vec<Message> = Vec::new();
-    if resuming {
-        for line in store.load_messages(&session)? {
-            if let Ok(m) = serde_json::from_str::<Message>(&line) {
-                history.push(m);
-            }
-        }
-        if history.is_empty() {
-            eprintln!("warning: session {session} has no stored history");
-        }
-    }
-    // Always refresh the system message so context files, skills and
-    // prompt flags reflect this run, even on a resumed session.
-    if history.first().map(|m| m.role.as_str()) == Some("system") {
-        history[0] = Message::system(&system_prompt);
-    } else {
-        history.insert(0, Message::system(&system_prompt));
-    }
-
     if args.debug {
         eprintln!("debug: version {}", VERSION);
         eprintln!("debug: cwd {}", cwd.display());
@@ -422,108 +392,56 @@ async fn run(args: Args) -> Result<u8> {
         );
     }
 
-    // Attribution headers ride along only when the profile sets them;
-    // OpenRouter uses them, every other endpoint ignores them.
-    let provider = OpenAiCompatibleProvider::new(&base_url, &api_key, &model)
-        .with_app_headers(
-            profile.map(|p| p.referer.as_str()).unwrap_or(""),
-            profile.map(|p| p.title.as_str()).unwrap_or(""),
-        )
-        .with_reasoning_effort(
-            profile
-                .map(|p| p.reasoning_effort.as_str())
-                .unwrap_or_default(),
-        );
-    // `None` is a turn with no round cap, the way loop runs a turn.
-    let mut agent = Agent::new(provider, cfg.max_rounds);
-    // Tool calls of one message may run side by side, but only when the batch
-    // is read-only; the config can insist on sequential for everything.
-    agent.tool_execution = match cfg.tool_execution.as_deref() {
-        Some("sequential") => ToolExecutionMode::Sequential,
-        _ => ToolExecutionMode::Parallel,
-    };
-    // Wall clock for the whole turn, tools and approvals included.
-    agent.run_budget = cfg.run_budget_ms.map(std::time::Duration::from_millis);
-    // The profile's window is what compaction measures the conversation
-    // against. No profile (flags or environment only) means no window, and an
-    // unknown window means no automatic compaction: guessing one is how a
-    // conversation gets summarised for no reason.
-    agent.context_window = profile.map(|p| p.context_limit).filter(|limit| *limit > 0);
-    agent.cwd = cwd.clone();
-    agent.session_id = Some(session.clone());
-    // Every gate decision is appended to the audit log; a write
-    // failure refuses effectful calls fail-closed (see aivora-agent).
-    agent.set_audit_log_path(Some(audit_log_path()));
-    // Live chunks where a surface renders them (REPL, stream-json);
-    // print text/json keep the assembled-final-text contract.
-    agent.streaming = interactive || args.output_format == Some(OutputFormat::StreamJson);
-    agent.gate = build_gate(mode, args.yes, interactive, &cwd, &cfg)?;
-    // Restore session grants ("always" answers) from a resumed
-    // session; they are persisted back after every turn.
-    if let Some(grants_json) = session_info
-        .as_ref()
-        .and_then(|info| info.permission_grants.as_deref())
-    {
-        match serde_json::from_str::<GrantSet>(grants_json) {
-            Ok(grants) => agent.gate.set_grants(grants),
-            Err(e) => eprintln!("warning: ignoring stored permission grants: {e}"),
-        }
-    }
-
-    // One driver per session: take the lease before the recorder
-    // exists (its Drop releases it on every exit path) and keep the
-    // heartbeat fresh from a side task while turns run.
-    match store.acquire_lease_current(&session)? {
-        LeaseOutcome::Acquired => spawn_lease_heartbeat(session.clone()),
-        LeaseOutcome::HeldBy(holder) => {
-            return Err(anyhow::anyhow!(
-                "session {} is already being driven by pid {} (heartbeat {}s ago); \
-                 wait for it to finish or pick another session",
-                session,
-                holder.pid,
-                (std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0)
-                    - holder.heartbeat)
-                    .max(0)
-            ));
-        }
-    }
-
     let output_format = args.output_format.unwrap_or(OutputFormat::Text);
     let stats = Arc::new(Mutex::new(TurnStats::default()));
-    let pending_hook_context: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    // tool_call hooks run through the agent's pre-tool hook point,
-    // so they fire for every validated call — reads, granted
-    // groups, --yes and full-access included — not only asks.
-    // Order (in aivora-agent): blocklist + deny rules, then hooks,
-    // then grants/mode/approver.
-    if !hooks.is_empty() {
-        agent.set_pre_tool_hook(make_pre_tool_hook(
-            hooks.clone(),
-            session.clone(),
-            cwd.clone(),
-            pending_hook_context.clone(),
-        ));
-    }
-
-    // Everything a turn needs is handed to the backend, which owns the
-    // agent, the transcript and the recorder from here on. Surfaces only
-    // see the `AgentBackend` contract.
-    let header = header_info(&agent, &cwd, mode);
+    // Everything one session's runtime is built from, gathered once per
+    // process. The Sessions page rebuilds a session from these same values when
+    // it switches, which is why they live here: two builders would drift apart
+    // the moment one of them learned a new knob.
+    let setup = SessionSetup {
+        // Attribution headers ride along only when the profile sets them;
+        // OpenRouter uses them, every other endpoint ignores them.
+        referer: profile.map(|p| p.referer.clone()).unwrap_or_default(),
+        title: profile.map(|p| p.title.clone()).unwrap_or_default(),
+        reasoning_effort: profile
+            .map(|p| p.reasoning_effort.clone())
+            .unwrap_or_default(),
+        // The profile's window is what compaction measures the conversation
+        // against. No profile (flags or environment only) means no window, and
+        // an unknown window means no automatic compaction: guessing one is how
+        // a conversation gets summarised for no reason.
+        context_window: profile.map(|p| p.context_limit).filter(|limit| *limit > 0),
+        // `None` is a turn with no round cap, the way loop runs a turn.
+        max_rounds: cfg.max_rounds,
+        // Tool calls of one message may run side by side, but only when the
+        // batch is read-only; the config can insist on sequential.
+        tool_execution: match cfg.tool_execution.as_deref() {
+            Some("sequential") => ToolExecutionMode::Sequential,
+            _ => ToolExecutionMode::Parallel,
+        },
+        // Wall clock for the whole turn, tools and approvals included.
+        run_budget: cfg.run_budget_ms.map(std::time::Duration::from_millis),
+        // Live chunks where a surface renders them (REPL, stream-json); print
+        // text/json keep the assembled-final-text contract.
+        streaming: interactive || args.output_format == Some(OutputFormat::StreamJson),
+        base_url,
+        api_key,
+        model: model.clone(),
+        system_prompt,
+        mode,
+        yes: args.yes,
+        interactive,
+        hooks,
+        cwd: cwd.clone(),
+        pending_hook_context: Arc::new(Mutex::new(Vec::new())),
+        debug: args.debug,
+        cfg,
+    };
     let store = Arc::new(Mutex::new(store));
-    let recorder = Recorder::new(session.clone(), seq, store.clone(), telemetry);
-    let backend = Arc::new(InProcessBackend::new(
-        session.clone(),
-        cwd.clone(),
-        store,
-        agent,
-        history,
-        recorder,
-        hooks.clone(),
-        pending_hook_context.clone(),
-    ));
+    // Everything a turn needs is handed to the backend, which owns the agent,
+    // the transcript and the recorder from here on. Surfaces only see the
+    // `AgentBackend` contract.
+    let (backend, header) = setup.open(&session, &model, &cwd, store, resuming)?;
 
     if let Some(prompt) = args.print.clone() {
         let text = Arc::new(Mutex::new(String::new()));
@@ -578,21 +496,10 @@ async fn run(args: Args) -> Result<u8> {
         // conversation against. No profile at all means no window to show, and
         // the gauge stays off rather than guessing one.
         let options = aivora_tui::Options {
-            sticky_prompt: cfg.sticky_prompt(),
-            context_limit: profile.map(|p| u64::from(p.context_limit)).unwrap_or(0),
+            sticky_prompt: setup.cfg.sticky_prompt(),
+            context_limit: setup.context_window.map(u64::from).unwrap_or(0),
         };
-        return run_tui(
-            backend.clone(),
-            &stats,
-            &skills,
-            &session,
-            &cwd,
-            args.yes,
-            &pending_hook_context,
-            header,
-            options,
-        )
-        .await;
+        return run_tui(backend, &setup, &stats, &skills, session, header, options).await;
     }
     run_repl(
         backend,
@@ -602,7 +509,7 @@ async fn run(args: Args) -> Result<u8> {
         &cwd,
         mode,
         args.yes,
-        &pending_hook_context,
+        &setup.pending_hook_context,
     )
     .await
 }
@@ -1547,6 +1454,9 @@ fn header_info(agent: &Agent, cwd: &Path, mode: PermissionMode) -> aivora_tui::H
         worktree,
         branch,
         issue_pr: pr.or(issue).unwrap_or_default(),
+        // The page marks the row it is driving with this id, and an open of
+        // that row is a no-op rather than a switch to where we already are.
+        session: agent.session_id.clone().unwrap_or_default(),
     }
 }
 
@@ -1658,32 +1568,228 @@ fn skill_source(path: &Path, cwd: &Path) -> aivora_tui::palette::Source {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What every session this process drives is built from, resolved once.
+///
+/// `run` fills this from the flags and the config for the session it starts in,
+/// and the Sessions page rebuilds a session from the same values when it
+/// switches: the agent, the gate, the recorder and the lease are therefore set
+/// up by one piece of code, not two that could drift apart.
+struct SessionSetup {
+    /// Provider endpoint, credentials and the model to run with when the store
+    /// records none for the session.
+    base_url: String,
+    api_key: String,
+    model: String,
+    /// Attribution headers, which only some profiles set.
+    referer: String,
+    title: String,
+    reasoning_effort: String,
+    /// The profile's window, which compaction measures against.
+    context_window: Option<u32>,
+    max_rounds: Option<usize>,
+    tool_execution: ToolExecutionMode,
+    run_budget: Option<std::time::Duration>,
+    /// The system prompt that replaces the stored one at the head of history.
+    system_prompt: String,
+    mode: PermissionMode,
+    yes: bool,
+    interactive: bool,
+    /// Whether streamed chunks reach the surface as they arrive.
+    streaming: bool,
+    hooks: Vec<Hook>,
+    cwd: PathBuf,
+    /// Context a hook appended, drained by the turn that starts next.
+    pending_hook_context: Arc<Mutex<Vec<String>>>,
+    /// Whether a missing extra is worth a line on stderr.
+    debug: bool,
+    cfg: AivoraConfig,
+}
+
+impl SessionSetup {
+    /// Build one session's runtime: its stored history under a fresh system
+    /// prompt, an agent and a gate of its own with the grants it remembers, the
+    /// lease, the recorder, and the backend a surface drives.
+    ///
+    /// `model` is what this session actually runs with — the caller resolves it,
+    /// because only it knows whether a flag overrode the stored one. `resuming`
+    /// says whether the store is expected to hold a conversation for `session`,
+    /// which is what keeps a new session from being warned about, or loaded
+    /// with, a history it never had.
+    ///
+    /// `store` is the one store this process opened: the lease and the recorder
+    /// must come from it, or two handles could each believe they drive it.
+    /// Build the runtime for one session.
+    ///
+    /// `cwd` is the directory *that session* belongs to: a session stored under
+    /// another project must run its turns there, not in the directory this
+    /// process happened to start in, or a file write would land in the wrong
+    /// tree while the page's `Folder` fact says otherwise.
+    fn open(
+        &self,
+        session: &str,
+        model: &str,
+        cwd: &Path,
+        store: Arc<Mutex<SessionStore>>,
+        resuming: bool,
+    ) -> Result<(Arc<InProcessBackend>, aivora_tui::HeaderInfo)> {
+        let mut history: Vec<Message> = Vec::new();
+        let grants_json;
+        let seq;
+        {
+            let store = store.lock().unwrap();
+            store.create_session_with(session, &cwd.to_string_lossy(), Some(model), None)?;
+            seq = store.next_seq(session)?;
+            if resuming {
+                for line in store.load_messages(session)? {
+                    if let Ok(message) = serde_json::from_str::<Message>(&line) {
+                        history.push(message);
+                    }
+                }
+                if history.is_empty() {
+                    eprintln!("warning: session {session} has no stored history");
+                }
+            }
+            // "always" answers live in the store only, so they have to be read
+            // back before the gate judges a single call.
+            grants_json = store
+                .session_info(session)?
+                .and_then(|info| info.permission_grants);
+        }
+        // Always refresh the system message so context files, skills and prompt
+        // flags reflect this run, even on a resumed session.
+        if history.first().map(|m| m.role.as_str()) == Some("system") {
+            history[0] = Message::system(&self.system_prompt);
+        } else {
+            history.insert(0, Message::system(&self.system_prompt));
+        }
+
+        let telemetry = match TelemetrySink::open(cwd) {
+            Ok(sink) => Some(sink),
+            Err(error) => {
+                if self.debug {
+                    eprintln!("debug: telemetry disabled: {error:#}");
+                }
+                None
+            }
+        };
+
+        let provider = OpenAiCompatibleProvider::new(&self.base_url, &self.api_key, model)
+            .with_app_headers(&self.referer, &self.title)
+            .with_reasoning_effort(&self.reasoning_effort);
+        let mut agent = Agent::new(provider, self.max_rounds);
+        agent.tool_execution = self.tool_execution;
+        agent.run_budget = self.run_budget;
+        agent.context_window = self.context_window;
+        agent.cwd = cwd.to_path_buf();
+        agent.session_id = Some(session.to_string());
+        // Every gate decision is appended to the audit log; a write failure
+        // refuses effectful calls fail-closed (see aivora-agent).
+        agent.set_audit_log_path(Some(audit_log_path()));
+        agent.streaming = self.streaming;
+        agent.gate = build_gate(self.mode, self.yes, self.interactive, cwd, &self.cfg)?;
+        if let Some(grants_json) = grants_json.as_deref() {
+            match serde_json::from_str::<GrantSet>(grants_json) {
+                Ok(grants) => agent.gate.set_grants(grants),
+                Err(error) => eprintln!("warning: ignoring stored permission grants: {error}"),
+            }
+        }
+
+        // One driver per session: take the lease before the recorder exists (its
+        // Drop releases it on every exit path) and keep the heartbeat fresh from
+        // a side task while turns run.
+        match store.lock().unwrap().acquire_lease_current(session)? {
+            LeaseOutcome::Acquired => spawn_lease_heartbeat(session.to_string()),
+            LeaseOutcome::HeldBy(holder) => {
+                return Err(anyhow::anyhow!(
+                    "session {} is already being driven by pid {} (heartbeat {}s ago); \
+                     wait for it to finish or pick another session",
+                    session,
+                    holder.pid,
+                    (std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0)
+                        - holder.heartbeat)
+                        .max(0)
+                ));
+            }
+        }
+
+        // tool_call hooks run through the agent's pre-tool hook point, so they
+        // fire for every validated call — reads, granted groups, --yes and
+        // full-access included — not only asks. Order (in aivora-agent):
+        // blocklist + deny rules, then hooks, then grants/mode/approver.
+        if !self.hooks.is_empty() {
+            agent.set_pre_tool_hook(make_pre_tool_hook(
+                self.hooks.clone(),
+                session.to_string(),
+                cwd.to_path_buf(),
+                self.pending_hook_context.clone(),
+            ));
+        }
+
+        let header = header_info(&agent, cwd, self.mode);
+        let recorder = Recorder::new(session.to_string(), seq, store.clone(), telemetry);
+        let backend = Arc::new(InProcessBackend::new(
+            session.to_string(),
+            cwd.to_path_buf(),
+            store,
+            agent,
+            history,
+            recorder,
+            self.hooks.clone(),
+            self.pending_hook_context.clone(),
+        ));
+        Ok((backend, header))
+    }
+}
+
+/// The session the surface is driving right now, as the canceller sees it.
+///
+/// A switch moves the surface to another session, and Ctrl+C has to stop the
+/// turn of whichever one that is — the one it started in is not the answer any
+/// more.
+struct CancelTarget {
+    backend: Arc<InProcessBackend>,
+    session: String,
+}
+
 async fn run_tui(
     backend: Arc<InProcessBackend>,
+    setup: &SessionSetup,
     stats: &Arc<Mutex<TurnStats>>,
     skills: &[Skill],
-    session: &str,
-    cwd: &Path,
-    yes: bool,
-    pending_hook_context: &Arc<Mutex<Vec<String>>>,
+    session: String,
     header: aivora_tui::HeaderInfo,
     options: aivora_tui::Options,
 ) -> Result<u8> {
+    let mut backend = backend;
+    let mut session = session;
     let (input_tx, input_rx) = std::sync::mpsc::channel::<String>();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<aivora_tui::UiEvent>();
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
-    let commands = palette_items(skills, cwd);
+    // The page reads no store, so its questions — the list, a preview, an open
+    // — come out on their own channel and are answered here.
+    let (request_tx, request_rx) = std::sync::mpsc::channel::<aivora_tui::UiRequest>();
+    let commands = palette_items(skills, &setup.cwd);
     let ui = std::thread::spawn(move || {
-        aivora_tui::run(header, options, input_tx, event_rx, cancel_tx, commands)
+        aivora_tui::run(
+            header, options, request_tx, input_tx, event_rx, cancel_tx, commands,
+        )
     });
-    // Ctrl+C in the app asks the backend to stop the running turn; the
-    // app only exits on Ctrl+C when no turn is running.
-    let cancel_backend = backend.clone();
-    let cancel_session = session.to_string();
+    // Ctrl+C in the app asks the backend to stop the running turn; the app only
+    // exits on Ctrl+C when no turn is running. A switch moves the turn's session
+    // and its backend, so the canceller reads where to aim instead of holding
+    // where it was.
+    let target = Arc::new(Mutex::new(CancelTarget {
+        backend: backend.clone(),
+        session: session.clone(),
+    }));
+    let cancel_target = target.clone();
     let canceller = tokio::task::spawn_blocking(move || {
         while cancel_rx.recv().is_ok() {
-            cancel_backend.cancel(&cancel_session);
+            let target = cancel_target.lock().unwrap();
+            target.backend.cancel(&target.session);
         }
     });
 
@@ -1719,20 +1825,37 @@ async fn run_tui(
             }
         }
     });
+    // The page's questions come over a blocking channel of their own, for the
+    // same reason: answering one must not wait for a turn, and a running turn
+    // must not wait for the answer.
+    let (page_tx, mut page_rx) = tokio::sync::mpsc::unbounded_channel::<aivora_tui::UiRequest>();
+    let page_pump = tokio::task::spawn_blocking(move || {
+        while let Ok(request) = request_rx.recv() {
+            if page_tx.send(request).is_err() {
+                break;
+            }
+        }
+    });
     let mut running: Option<
         tokio::task::JoinHandle<(Result<TurnOutcome, aivora_backend::BackendError>, String)>,
     > = None;
 
     loop {
         // Wait for the next line, or for the running turn to finish, whichever
-        // comes first: that is what lets a message reach a turn in progress.
+        // comes first: that is what lets a message reach a turn in progress. A
+        // question from the Sessions page is a third thing to wait on, and it is
+        // never a reason to touch the turn.
         let mut still_running = None;
-        let line = match running.take() {
+        let wake = match running.take() {
             Some(mut handle) => {
                 tokio::select! {
                     line = line_rx.recv() => {
                         still_running = Some(handle);
-                        line
+                        Wake::Line(line)
+                    }
+                    request = page_rx.recv() => {
+                        still_running = Some(handle);
+                        Wake::Page(request)
                     }
                     finished = &mut handle => {
                         report_turn(&event_tx, stats, finished);
@@ -1741,9 +1864,42 @@ async fn run_tui(
                     }
                 }
             }
-            None => line_rx.recv().await,
+            None => {
+                tokio::select! {
+                    line = line_rx.recv() => Wake::Line(line),
+                    request = page_rx.recv() => Wake::Page(request),
+                }
+            }
         };
         running = still_running;
+        let line = match wake {
+            Wake::Line(line) => line,
+            // A closed request channel means the surface is gone, which is the
+            // same news as a closed input channel.
+            Wake::Page(None) => break,
+            Wake::Page(Some(request)) => {
+                // The store the page reads is this process's one store, so the
+                // lease it shows is the lease a switch has to respect.
+                if let Some((next_backend, next_session)) = serve_page(
+                    request,
+                    setup,
+                    &backend.store(),
+                    &event_tx,
+                    &session,
+                    running.is_some(),
+                    stats,
+                ) {
+                    backend = next_backend;
+                    session = next_session;
+                    {
+                        let mut current = target.lock().unwrap();
+                        current.backend = backend.clone();
+                        current.session = session.clone();
+                    }
+                }
+                continue;
+            }
+        };
         let Some(input) = line else { break };
         let input = input.trim().to_string();
         if input.is_empty() {
@@ -1757,7 +1913,7 @@ async fn run_tui(
             if let Some(command) = input.strip_prefix('/') {
                 let _ = event_tx.send(aivora_tui::UiEvent::Line(slash_while_busy(command)));
             } else {
-                match backend.steer(session, input.clone()) {
+                match backend.steer(&session, input.clone()) {
                     Ok(()) => {
                         let _ = event_tx.send(aivora_tui::UiEvent::Line(format!(
                             "↳ đã chèn vào lượt đang chạy: {input}"
@@ -1821,16 +1977,11 @@ async fn run_tui(
                     .collect::<Vec<_>>()
                     .join("\n"),
                 "sessions" => {
-                    let store = backend.store();
-                    let store = store.lock().unwrap();
-                    match list_sessions(&store, Some(cwd), 20) {
-                        Ok(rows) => rows
-                            .iter()
-                            .map(|r| format!("{} {}", r.id, r.display_title()))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        Err(e) => format!("error: {e:#}"),
-                    }
+                    // The page lists the sessions itself now, so no line list
+                    // goes into the conversation: the rows are the answer, and
+                    // they land in the page when it is the one asking.
+                    send_rows(&event_tx, &backend.store());
+                    String::new()
                 }
                 "compact" => match backend.compact_now().await {
                     Ok(report) => report,
@@ -1846,7 +1997,12 @@ async fn run_tui(
         }
         // Idle: start the turn in its own task, so input keeps arriving while
         // it runs. `running` is what the top of the loop selects on.
-        let queued: Vec<String> = pending_hook_context.lock().unwrap().drain(..).collect();
+        let queued: Vec<String> = setup
+            .pending_hook_context
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
         let prompt = if queued.is_empty() {
             input.clone()
         } else {
@@ -1861,6 +2017,9 @@ async fn run_tui(
         let backend_turn = backend.clone();
         let ask_turn = ask.clone();
         let session_turn = session.to_string();
+        // The turn outlives this scope, so what it needs from the setup is
+        // copied out of it first.
+        let yes = setup.yes;
         running = Some(tokio::spawn(async move {
             let outcome = drive_turn(
                 backend_turn,
@@ -1896,15 +2055,375 @@ async fn run_tui(
     }
 
     drop(event_tx);
-    // The pump ends when the UI drops its sender; letting it finish keeps the
-    // blocking channel from outliving the thread that reads it.
+    // The pumps end when the UI drops its senders; letting them finish keeps
+    // the blocking channels from outliving the thread that reads them.
     let _ = pump.await;
+    let _ = page_pump.await;
     let joined = ui.join();
     let _ = canceller.await;
     match joined {
         Ok(Ok(())) => Ok(0),
         Ok(Err(e)) => Err(e.into()),
         Err(_) => Err(anyhow::anyhow!("tui thread panicked")),
+    }
+}
+
+// ---------------------------------------------------------------------
+// The Sessions page: the data it shows, and the open it asks for.
+// ---------------------------------------------------------------------
+
+/// What the page says when an open has to wait for the turn in flight.
+const WAIT_FOR_TURN: &str = "Chờ lượt đang chạy xong rồi mới chuyển phiên được.";
+
+/// What it says when another Aivora process holds the session's lease.
+const HELD_ELSEWHERE: &str = "Phiên này đang mở ở tiến trình Aivora khác.";
+
+/// How many stored messages a preview carries, and how wide one may be.
+const PREVIEW_MESSAGES: usize = 120;
+const PREVIEW_WIDTH: usize = 200;
+
+/// What the event loop woke up for: something to send as a turn, or a question
+/// from the page.
+enum Wake {
+    Line(Option<String>),
+    Page(Option<aivora_tui::UiRequest>),
+}
+
+/// The rows the page lists: every directory this machine has a session in, so
+/// the folder column can count them, newest first.
+fn session_rows(store: &SessionStore) -> Result<Vec<aivora_tui::sessions::Row>> {
+    let me = i64::from(std::process::id());
+    let rows = store
+        .list_sessions(None, 200)?
+        .into_iter()
+        .map(|info| aivora_tui::sessions::Row {
+            state: match info.last_turn_state {
+                TurnState::Running => aivora_tui::sessions::State::Working,
+                TurnState::Interrupted => aivora_tui::sessions::State::Failed,
+                TurnState::Completed => aivora_tui::sessions::State::Idle,
+            },
+            // A fresh lease held by another pid is the one thing that stops a
+            // session being driven here; our own lease is the session the
+            // surface is already in, which the page marks as the current row.
+            open_elsewhere: info
+                .lease_is_fresh()
+                .then_some(info.lease_pid)
+                .flatten()
+                .filter(|pid| *pid != me)
+                .and_then(|pid| u32::try_from(pid).ok()),
+            title: info.display_title().to_string(),
+            id: info.id,
+            cwd: info.cwd,
+            model: info.model.unwrap_or_default(),
+            messages: info.message_count,
+            updated: info.updated_at,
+        })
+        .collect();
+    Ok(rows)
+}
+
+/// The right-hand column: what the store records about one session, and the tail
+/// of its stored conversation as plain lines.
+fn session_preview(
+    store: &SessionStore,
+    id: &str,
+) -> Result<Option<aivora_tui::sessions::Preview>> {
+    let Some(info) = store.session_info(id)? else {
+        return Ok(None);
+    };
+    let mut facts = vec![
+        ("First".to_string(), stamp(info.created_at)),
+        ("Folder".to_string(), info.cwd.clone()),
+    ];
+    // The store keeps no token count, so there is no `Tokens` row: a number
+    // nothing measured reads as a fact and is not one.
+    if let Some(model) = info
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        facts.push(("Model".to_string(), model.to_string()));
+    }
+    facts.push(("Id".to_string(), info.id.clone()));
+
+    let (hidden, mut lines) = preview_lines(&store.load_messages(id)?);
+    let mut body = Vec::new();
+    if hidden > 0 {
+        body.push(format!("… {hidden} tin nhắn cũ hơn không hiện ở đây"));
+    }
+    body.append(&mut lines);
+    Ok(Some(aivora_tui::sessions::Preview {
+        id: info.id,
+        facts,
+        lines: body,
+    }))
+}
+
+/// One plain line per stored message, oldest first, with how many were dropped
+/// off the front so the page can say the conversation goes further back.
+fn preview_lines(stored: &[String]) -> (usize, Vec<String>) {
+    // A stored tool result carries the id of the call it answers, not the name
+    // of the tool: the name is in the call itself, so it is collected as the
+    // messages go by.
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut lines: Vec<String> = Vec::new();
+    for json in stored {
+        let Ok(message) = serde_json::from_str::<Message>(json) else {
+            continue;
+        };
+        match message.role.as_str() {
+            // The system prompt opens every session and says nothing about the
+            // conversation the reader is choosing between.
+            "system" => {}
+            "user" => lines.push(format!(
+                "you: {}",
+                clip(message.content.as_deref().unwrap_or(""))
+            )),
+            "assistant" => {
+                let mut called: Vec<&str> = Vec::new();
+                for call in message
+                    .tool_calls
+                    .as_ref()
+                    .and_then(serde_json::Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                {
+                    let id = call.get("id").and_then(serde_json::Value::as_str);
+                    let name = call
+                        .get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(serde_json::Value::as_str);
+                    if let (Some(id), Some(name)) = (id, name) {
+                        names.insert(id.to_string(), name.to_string());
+                        called.push(name);
+                    }
+                }
+                let text = message.content.as_deref().unwrap_or("").trim();
+                if !text.is_empty() {
+                    lines.push(format!("agent: {}", clip(text)));
+                } else if !called.is_empty() {
+                    // A message that only called tools has no words of its own.
+                    lines.push(format!("agent: → {}", clip(&called.join(", "))));
+                }
+            }
+            "tool" => {
+                let name = message
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| names.get(id))
+                    .map(String::as_str);
+                let output = clip(message.content.as_deref().unwrap_or(""));
+                lines.push(match name {
+                    Some(name) => format!("tool {name}: {output}"),
+                    None => format!("tool: {output}"),
+                });
+            }
+            _ => {}
+        }
+    }
+    let hidden = lines.len().saturating_sub(PREVIEW_MESSAGES);
+    if hidden > 0 {
+        lines.drain(..hidden);
+    }
+    (hidden, lines)
+}
+
+/// A message flattened to one plain line of at most [`PREVIEW_WIDTH`]
+/// characters, cut between characters so Vietnamese survives the cut.
+fn clip(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= PREVIEW_WIDTH {
+        return flat;
+    }
+    let mut out: String = flat.chars().take(PREVIEW_WIDTH - 1).collect();
+    out.push('…');
+    out
+}
+
+/// A stored timestamp as a date, for the `First` fact.
+///
+/// `std` exposes no UTC offset, and this file may not grow a date crate, so the
+/// value is the UTC date with `UTC` written beside it rather than a local time
+/// guessed from nothing.
+fn stamp(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rest = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        rest / 3600,
+        (rest % 3600) / 60
+    )
+}
+
+/// Days since the Unix epoch to a calendar date: Howard Hinnant's civil
+/// algorithm, which shifts to a March-based year so the leap day lands last.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// Send the page its rows, or say why the store could not be read.
+fn send_rows(
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    store: &Arc<Mutex<SessionStore>>,
+) {
+    match session_rows(&store.lock().unwrap()) {
+        Ok(rows) => {
+            let _ = event_tx.send(aivora_tui::UiEvent::Sessions(rows));
+        }
+        Err(error) => {
+            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
+                "Không đọc được danh sách phiên: {error:#}"
+            )));
+        }
+    }
+}
+
+/// Send the page the preview it asked for, or say why there is none.
+fn send_preview(
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    store: &Arc<Mutex<SessionStore>>,
+    id: &str,
+) {
+    match session_preview(&store.lock().unwrap(), id) {
+        Ok(Some(preview)) => {
+            let _ = event_tx.send(aivora_tui::UiEvent::SessionPreview(preview));
+        }
+        Ok(None) => {
+            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
+                "Không tìm thấy phiên {id}."
+            )));
+        }
+        Err(error) => {
+            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
+                "Không đọc được phiên {id}: {error:#}"
+            )));
+        }
+    }
+}
+
+/// Answer one question from the Sessions page.
+///
+/// Returns the backend and the id of the session to drive from now on when the
+/// page asked for a different one and the switch went through. Nothing else the
+/// surface talks over changes: a switch moves the agent, never the channel, so
+/// the page and the transcript both survive it.
+fn serve_page(
+    request: aivora_tui::UiRequest,
+    setup: &SessionSetup,
+    store: &Arc<Mutex<SessionStore>>,
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    session: &str,
+    busy: bool,
+    stats: &Arc<Mutex<TurnStats>>,
+) -> Option<(Arc<InProcessBackend>, String)> {
+    match request {
+        aivora_tui::UiRequest::List => {
+            send_rows(event_tx, store);
+            None
+        }
+        aivora_tui::UiRequest::Preview(id) => {
+            send_preview(event_tx, store, &id);
+            None
+        }
+        // The row the reader came from is not a switch: the conversation on
+        // screen is this session's already, and rebuilding it would clear it.
+        aivora_tui::UiRequest::Open(id) if id.trim() == session => {
+            send_rows(event_tx, store);
+            None
+        }
+        aivora_tui::UiRequest::Open(id) => {
+            // A switch would take the agent out from under the running turn, so
+            // the page waits for it instead: the turn is never cancelled or
+            // paused to look at another session.
+            if busy {
+                let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(WAIT_FOR_TURN.to_string()));
+                return None;
+            }
+            let wanted = id.trim().to_string();
+            // An empty id is the page's `n`: a session created here and switched
+            // to, which is why it has no lease of its own to check.
+            let fresh = wanted.is_empty();
+            let target = if fresh { new_session_id() } else { wanted };
+            let info = match store.lock().unwrap().session_info(&target) {
+                Ok(info) => info,
+                Err(error) => {
+                    let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
+                        "Không đọc được phiên {target}: {error:#}"
+                    )));
+                    return None;
+                }
+            };
+            if !fresh {
+                let Some(info) = info.as_ref() else {
+                    let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
+                        "Không tìm thấy phiên {target}."
+                    )));
+                    return None;
+                };
+                // Another process holds it: two drivers of one session is what
+                // the lease exists to prevent.
+                let me = i64::from(std::process::id());
+                if info.lease_is_fresh() && info.lease_pid.is_some_and(|pid| pid != me) {
+                    let _ =
+                        event_tx.send(aivora_tui::UiEvent::PageNotice(HELD_ELSEWHERE.to_string()));
+                    return None;
+                }
+            }
+            // The directory the session was created in, not the one this
+            // process runs in: a session of another project keeps its tree.
+            let session_cwd = info
+                .as_ref()
+                .map(|info| info.cwd.clone())
+                .filter(|cwd| !cwd.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| setup.cwd.clone());
+            // The model the target last ran with, when the store kept one: a
+            // switch must not quietly rewrite it to this process's default.
+            let model = info
+                .and_then(|info| info.model)
+                .filter(|model| !model.trim().is_empty())
+                .unwrap_or_else(|| setup.model.clone());
+            match setup.open(&target, &model, &session_cwd, store.clone(), !fresh) {
+                Ok((next, header)) => {
+                    // The session being left keeps its lease through the old
+                    // runtime, which lives until this loop lets it go: release it
+                    // by hand so the next process to want that session does not
+                    // wait for this one to exit.
+                    if let Err(error) = store
+                        .lock()
+                        .unwrap()
+                        .release_lease(session, std::process::id())
+                    {
+                        eprintln!(
+                            "warning: session {session}: could not release the lease: {error:#}"
+                        );
+                    }
+                    // A new conversation, and every gauge that measured the old
+                    // one: the surface starts over from this header.
+                    *stats.lock().unwrap() = TurnStats::default();
+                    let _ = event_tx.send(aivora_tui::UiEvent::Session(header));
+                    send_rows(event_tx, store);
+                    Some((next, target))
+                }
+                Err(error) => {
+                    let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
+                        "Chưa nắm được phiên {target}: {error:#}"
+                    )));
+                    None
+                }
+            }
+        }
     }
 }
 
@@ -2145,5 +2664,130 @@ mod tests {
             rx.try_recv().is_err(),
             "only max_rounds earns a note, and {rx:?} says otherwise"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // The Sessions page: the rows and the preview the binary hands it.
+    // -----------------------------------------------------------------
+
+    /// The store keeps an epoch second, and the page shows a date; the leap day
+    /// is where a hand-rolled calendar goes wrong.
+    #[test]
+    fn a_stored_timestamp_reads_as_a_date() {
+        assert_eq!(stamp(0), "1970-01-01 00:00 UTC");
+        assert_eq!(stamp(1_709_210_096), "2024-02-29 12:34 UTC");
+        assert_eq!(stamp(1_766_217_600), "2025-12-20 08:00 UTC");
+    }
+
+    /// A long message loses its tail, not a Vietnamese character: the cut is by
+    /// character count and the line ends with the ellipsis the page expects.
+    #[test]
+    fn a_long_message_is_clipped_between_characters() {
+        let text = "đang quét dự án ".repeat(40);
+        let line = clip(&text);
+        assert_eq!(line.chars().count(), PREVIEW_WIDTH);
+        assert!(line.ends_with('…'));
+        assert_eq!(clip("  ngắn   gọn "), "ngắn gọn");
+    }
+
+    /// Every stored message becomes one line, and a tool result is named after
+    /// the call that produced it — the id alone names nothing.
+    #[test]
+    fn the_preview_names_the_tool_behind_each_result() {
+        let stored: Vec<String> = [
+            Message::user("quét dự án"),
+            Message {
+                role: "assistant".into(),
+                content: None,
+                tool_calls: Some(serde_json::json!([
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "bash", "arguments": "{}"}}
+                ])),
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            Message {
+                role: "tool".into(),
+                content: Some("42 files".into()),
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+                reasoning_content: None,
+            },
+            Message {
+                role: "assistant".into(),
+                content: Some("xong".into()),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+        ]
+        .iter()
+        .map(|message| serde_json::to_string(message).expect("a message serialises"))
+        .collect();
+
+        let (hidden, lines) = preview_lines(&stored);
+
+        assert_eq!(hidden, 0);
+        assert_eq!(
+            lines,
+            vec![
+                "you: quét dự án".to_string(),
+                "agent: → bash".to_string(),
+                "tool bash: 42 files".to_string(),
+                "agent: xong".to_string(),
+            ]
+        );
+    }
+
+    /// The page shows the tail of a long conversation and says how much it left
+    /// behind, so a cut never reads like the whole thing.
+    #[test]
+    fn a_long_conversation_keeps_its_tail_and_counts_the_rest() {
+        let stored: Vec<String> = (0..PREVIEW_MESSAGES + 10)
+            .map(|i| {
+                serde_json::to_string(&Message::user(&format!("câu {i}"))).expect("serialises")
+            })
+            .collect();
+
+        let (hidden, lines) = preview_lines(&stored);
+
+        assert_eq!(hidden, 10);
+        assert_eq!(lines.len(), PREVIEW_MESSAGES);
+        assert_eq!(lines[0], "you: câu 10");
+    }
+
+    /// The list says what a session is doing and whose lease it is under: our
+    /// own lease is the session being driven here, another pid's is not.
+    #[test]
+    fn the_list_marks_work_and_another_process_s_lease() {
+        let dir = TempDir::new("sessions");
+        let store = SessionStore::open(&dir.0.join("sessions.db")).expect("a store");
+        store
+            .create_session_with("mine", &dir.0.to_string_lossy(), Some("m1"), None)
+            .expect("the current session");
+        store
+            .create_session_with("theirs", &dir.0.to_string_lossy(), None, None)
+            .expect("a second session");
+        store.begin_turn("mine").expect("a turn starts");
+        store
+            .end_turn("mine", TurnState::Interrupted)
+            .expect("and is interrupted");
+        store.begin_turn("theirs").expect("a turn starts");
+        let other = std::process::id() + 1;
+        store.acquire_lease("theirs", other).expect("their lease");
+
+        let rows = session_rows(&store).expect("the rows");
+
+        let mine = rows.iter().find(|row| row.id == "mine").expect("listed");
+        assert_eq!(mine.state, aivora_tui::sessions::State::Failed);
+        assert_eq!(mine.model, "m1");
+        assert_eq!(mine.messages, 0);
+        assert_eq!(mine.open_elsewhere, None, "our own lease is not elsewhere");
+
+        let theirs = rows.iter().find(|row| row.id == "theirs").expect("listed");
+        assert_eq!(theirs.state, aivora_tui::sessions::State::Working);
+        assert_eq!(theirs.model, "");
+        assert_eq!(theirs.open_elsewhere, Some(other));
+        assert_eq!(theirs.glyph(), '◐', "another process wins over the work");
     }
 }
