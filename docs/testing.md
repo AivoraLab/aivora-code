@@ -66,6 +66,20 @@ when the question is "did the parser do the right thing".
 | `the_footer_leads_with_sessions_and_measures_the_window` | the footer opens with `← sessions`, carries the path and the branch, and closes with `ctx 23k/131k`; the session id and the token total are gone |
 | `an_unknown_window_paints_no_gauge` | no `context_limit` in the profile means no gauge at all |
 | `the_composer_names_the_model_and_the_mode` | the model and the approval mode sit on the composer's top border without eating its corner |
+| `the_sessions_page_opens_and_closes_over_the_conversation` | `/sessions` puts the page up and `Esc` takes it down with the conversation untouched |
+| `a_turn_keeps_arriving_while_the_page_is_open` | a reply and a note written while the page is up are in the transcript once it closes |
+| `the_page_takes_the_keys_it_is_open_for` | a `/` and a letter on the page are a search, and the composer never sees them |
+| `opening_the_current_session_closes_the_page` | `Enter` on the row the reader came from closes the page instead of asking for a switch |
+
+The Sessions page has two more layers of its own. Its model
+(`crates/aivora-tui/src/sessions.rs`) owns the folders, the search, the
+selection and the preview contract with eleven tests that need no terminal; its
+frame (`sessions_view.rs`) is read back from a `TestBackend` at 120, 80, 79, 60,
+100, 99, 80, 79, 40 and 1 columns, with the degenerate frames that used to
+panic. The binary's half — the store query, the preview flattening, the row
+states, the date stamp and the clipping — is tested in `src/main.rs`'s
+`mod tests`; the switch guards (the waiting notice, the lease refusal, the
+lease release) are not, and are the first thing to cover next.
 
 The pin's arithmetic is not a frame concern and does not live here: it is a
 pure module (`sticky.rs`) with its own tests, which is where the row
