@@ -101,10 +101,21 @@ the preview's `Id` fact shows. The row of the session this process is driving
 carries `▸`.
 
 The filter line names what the keys below toggle, lit while on: `s` sorts by
-activity or by name, `.` archives (nothing is archived yet — the store has no
-such column, so it hides nothing), `c` keeps only this process's folder, and `g`
+activity or by name, `.` archives, `c` keeps only this process's folder, and `g`
 shows sessions whose folder is not on this disk any more, which are hidden by
 default. Nothing is ever deleted from the store.
+
+`. archived` is painted and toggles, but hides nothing: the session store has no
+archived column, so no session is archived and the page says so when the filter
+is turned on. It will start hiding sessions the day that column exists.
+
+The preview starts with the session's name and a line saying what it is doing —
+`Đang chạy`, `Đang mở ở tiến trình Aivora khác`, `Lượt trước bị dừng`, or
+`Không có gì mới` — then the facts the store holds, then the conversation.
+Prompts are drawn with `>`, the agent's words plainly, and a run of tool steps
+folds into one summary row, `▸ Đã chạy 3 bước · bấm để mở`; clicking it opens the
+steps and clicking again folds them. A drag over the conversation selects it and
+copies it on release, the same way a drag over the transcript does.
 
 | Key | Effect |
 |---|---|
@@ -118,6 +129,8 @@ default. Nothing is ever deleted from the store.
 | Click a folder | Show only that folder's sessions; `All` brings them back |
 | Click a session | Select it and load its preview; a second click on it opens it, like `Enter` |
 | Wheel | Over the preview it scrolls the conversation; anywhere else it moves the list |
+| Click a folded step row | Open or close that run of tool steps in the preview |
+| Drag in the preview | Select and copy the conversation |
 | `Esc` | Leave the search field first, then close the page; erasing the search with `Backspace` leaves it too |
 
 Archive, rename, collapse, unread and the full key list are not implemented, and
