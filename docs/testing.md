@@ -73,6 +73,12 @@ when the question is "did the parser do the right thing".
 | `a_click_on_a_folder_filters_the_list` | a click on a folder row cuts the middle column to it, and `All` brings the list back |
 | `a_second_click_on_the_selected_session_opens_it` | the first click selects, the second opens, and the current session's own row closes the page |
 | `the_wheel_scrolls_what_is_under_it` | over the preview the wheel scrolls the conversation; over the list it moves the selection |
+| `a_click_on_the_folded_steps_opens_and_folds_them` | clicking the summary row of a run of tool steps in the preview opens it, and clicking again folds it |
+| `a_drag_over_the_conversation_copies_it` | a drag over the preview ends in a copy or says why not, and a drag over a column that is not the conversation selects nothing |
+| `the_copied_text_matches_the_rows_the_frame_draws` | what a drag copies is what the frame shows, folded rows and indents included |
+| `a_run_of_tool_steps_folds_and_the_click_opens_it` | three steps are one summary row, the click opens it, and a row that is not a fold does nothing |
+| `a_call_and_its_result_count_as_one_step` | a step and its answer count once, so the summary does not double the work |
+| `every_row_is_named_even_past_the_cap_of_store_reads` | 45 titleless sessions: none is blank, none is named by its id, and exactly the forty newest were read |
 | `a_renamed_tool_shows_the_same_argument_under_either_name` | `shell`/`bash` show the command and `search_text`/`grep`, `find_files`/`glob` show the pattern |
 | `the_read_tools_show_the_path_they_were_given` | every read tool, new name and old, shows the path it was given |
 
