@@ -11,6 +11,7 @@ crossterm.workspace = true
 tachyonfx.workspace = true
 tui-big-text.workspace = true
 font8x8.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
 insta = "1"
