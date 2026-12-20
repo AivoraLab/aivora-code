@@ -1863,7 +1863,9 @@ mod tests {
     /// unknown is treated as effectful.
     #[test]
     fn only_read_only_tools_may_run_in_parallel() {
-        for name in ["read", "grep", "glob", "ls"] {
+        for name in [
+            "read", "grep", "glob", "ls", "slice", "head", "tail", "nl", "wc", "sed", "outline",
+        ] {
             assert!(is_read_only(name), "{name} reads");
         }
         for name in ["write", "edit", "bash", "todo", "mcp_thing"] {
