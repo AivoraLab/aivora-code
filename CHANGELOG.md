@@ -33,6 +33,14 @@ how full the model's window is.
 - The page answers the mouse: a click on a folder filters the list, a click on a
   session selects it and loads its preview, a second click opens it, and the
   wheel scrolls the preview when it is over the preview.
+- The preview opens with the session's name and a status line — `Đang chạy`,
+  `Đang mở ở tiến trình Aivora khác`, `Lượt trước bị dừng`, `Không có gì mới` —
+  and its conversation draws prompts with `>`, the answer plainly, and a run of
+  tool steps as one summary row that a click opens and folds. A drag over the
+  conversation selects and copies it.
+- Every session row shows a status glyph first, and no row is ever left without
+  a name: past the forty rows the list reads for a name, the row falls back to
+  `Untitled session` rather than its id.
 - A sticky prompt in the TUI: scrolled up, the user message that opens the
   section at the top stays on the first row, drawn over the page so nothing
   below it moves. It appears once the prompt's own text has left the screen,
