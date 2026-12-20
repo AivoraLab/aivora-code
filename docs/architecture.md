@@ -15,7 +15,7 @@ the protocol envelopes it subscribes to, and answers approvals through
 | `aivora-protocol` | Versioned event model and envelope shared by every surface, plus the print-mode result object and exit codes. |
 | `aivora-backend` | The contract surfaces drive: `AgentBackend`, `Host`, turn handles and outcomes, backend errors, and the cancellation token that wakes waiters. Depends on `aivora-protocol` only. |
 | `aivora-agent` | The turn loop: context assembly, continuation on truncation, tool dispatch through the gate, event emission. No UI. |
-| `aivora-tools` | The fifteen tools (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls`, `todo`, and the read-only readers `slice`, `head`, `tail`, `nl`, `wc`, `sed`, `outline`): definitions, argument validation, execution, shared output budget. |
+| `aivora-tools` | The fourteen tools (`read_file`, `write_file`, `edit_file`, `shell`, `search_text`, `find_files`, `list_dir`, `update_todos`, and the read-only readers `read_lines`, `read_start`, `read_end`, `read_numbered`, `count_file`, `list_symbols`): definitions, argument validation, execution, shared output budget. |
 | `aivora-gate` | The single permission gate: modes, pattern/plain rules, catastrophic-command blocklist, session grants, decision records. |
 | `aivora-runtime` | The host layer: owns the agent, transcript, recorder and hooks for a turn and publishes its events, plus durable SQLite sessions — append-only event log, message history, list/resume, process lease, export/import. |
 | `aivora-telemetry` | Project-local SQLite event sink (`.aivora/events.sqlite`) with queryable projections and usage summaries. |
