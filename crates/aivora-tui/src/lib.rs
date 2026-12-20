@@ -774,6 +774,10 @@ pub enum UiEvent {
     /// with this header, because the conversation it was showing is not this
     /// session's any more.
     Session(HeaderInfo),
+    /// The stored conversation of the session that just opened, so the reader
+    /// sees where they are instead of an empty page. Sent right after
+    /// [`UiEvent::Session`], in the same kinds the preview uses.
+    SessionReplay(Vec<sessions::PreviewLine>),
     TurnDone,
 }
 
@@ -1158,6 +1162,63 @@ impl App {
         }
     }
 
+    /// Put a stored conversation back on the page.
+    ///
+    /// A session that is switched to is one the reader asked to be in, and an
+    /// empty page would be a lie about a conversation that exists: the prompt,
+    /// the answer and the steps are drawn the way they were drawn when they
+    /// were live. A step and the answer to it arrive as two lines and become
+    /// one tool block, because that is what they were.
+    fn replay(&mut self, lines: Vec<sessions::PreviewLine>) {
+        use sessions::Kind;
+        self.entries.clear();
+        self.durations.clear();
+        self.folded.clear();
+        self.folded_items.clear();
+        self.open_block = None;
+        let mut at = 0;
+        while at < lines.len() {
+            let line = &lines[at];
+            at += 1;
+            match line.kind {
+                Kind::User => self.entries.push(Entry::user(line.text.clone())),
+                Kind::Agent => self.entries.push(Entry::Assistant(line.text.clone())),
+                Kind::Note => self.entries.push(Entry::Note(line.text.clone())),
+                Kind::Tool => {
+                    // The line after a step is its answer, when it has one.
+                    let answer = lines
+                        .get(at)
+                        .filter(|next| next.kind == Kind::ToolResult)
+                        .map(|next| {
+                            at += 1;
+                            next.text.clone()
+                        });
+                    self.entries.push(Entry::Tool {
+                        name: line.text.clone(),
+                        detail: String::new(),
+                        result: Some(transcript::ToolResult {
+                            // The store keeps what a tool answered, not whether
+                            // it failed: a replay shows the output plainly
+                            // rather than inventing a verdict.
+                            ok: true,
+                            text: answer.unwrap_or_default(),
+                        }),
+                    });
+                }
+                Kind::ToolResult => self.entries.push(Entry::Tool {
+                    name: String::new(),
+                    detail: String::new(),
+                    result: Some(transcript::ToolResult {
+                        ok: true,
+                        text: line.text.clone(),
+                    }),
+                }),
+            }
+        }
+        self.top = 0;
+        self.scroll_to_end();
+    }
+
     /// Open the Sessions page over the conversation.
     ///
     /// Nothing about the turn in progress is touched: the page is another view
@@ -1174,14 +1235,6 @@ impl App {
         self.page = None;
         self.page_rows.clear();
         self.preview_asked = None;
-        // Coming back is reading: a turn that ended while the page was up left
-        // this session marked unread, and the reader has now seen it.
-        if !self.header.session.is_empty() {
-            self.ask(UiRequest::Read {
-                id: self.header.session.clone(),
-                read: true,
-            });
-        }
         self.scroll_to_end();
     }
 
@@ -1986,6 +2039,9 @@ fn run_inner(
                     // let the next frame ask again instead of leaving the right
                     // column empty for good.
                     app.preview_asked = None;
+                }
+                UiEvent::SessionReplay(lines) => {
+                    app.replay(lines);
                 }
                 UiEvent::Session(header) => {
                     // A different conversation: the page closes, because the
@@ -5295,5 +5351,68 @@ hai",
         assert_eq!(rows[0], "> quét dự án");
         assert_eq!(rows[1], "▸ Đã chạy 3 bước");
         assert_eq!(rows[2], "xong", "the answer is not indented");
+    }
+
+    // ---------------------------------------------------------------------
+    // §4.4: the conversation comes back, and an unread mark is the reader's.
+    // ---------------------------------------------------------------------
+
+    /// A session switched to shows its stored conversation, in the shapes it
+    /// was written in: a prompt, a step with the answer it got, the reply.
+    #[test]
+    fn a_switch_replays_the_stored_conversation() {
+        let mut a = app();
+        a.entries.push(Entry::Assistant("của phiên cũ".into()));
+        a.replay(vec![
+            sessions::PreviewLine {
+                kind: sessions::Kind::User,
+                text: "quét dự án".into(),
+            },
+            sessions::PreviewLine {
+                kind: sessions::Kind::Tool,
+                text: "read_file".into(),
+            },
+            sessions::PreviewLine {
+                kind: sessions::Kind::ToolResult,
+                text: "42 dòng".into(),
+            },
+            sessions::PreviewLine {
+                kind: sessions::Kind::Agent,
+                text: "xong".into(),
+            },
+        ]);
+
+        let lines = text(&a, 60);
+        assert!(
+            lines.iter().any(|line| line.contains("quét dự án")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line.contains("xong")), "{lines:?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("của phiên cũ")),
+            "the old conversation is gone: {lines:?}"
+        );
+        // The step and its answer came back as one tool block, which is what
+        // they were.
+        assert!(
+            matches!(&a.entries[1], Entry::Tool { name, result: Some(result), .. }
+            if name == "read_file" && result.text == "42 dòng")
+        );
+    }
+
+    /// Closing the page is not opening a session: the unread mark the store
+    /// keeps is the reader's, and only opening a session clears it.
+    #[test]
+    fn closing_the_page_does_not_mark_the_session_read() {
+        let mut a = page_of_two_folders();
+        let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+        a.requests = Some(tx);
+
+        a.close_page();
+
+        assert!(
+            rx.try_recv().is_err(),
+            "closing asked the store for nothing: the mark is the reader's"
+        );
     }
 }
