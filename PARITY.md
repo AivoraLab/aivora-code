@@ -12,7 +12,7 @@ code that builds and passes its tests. Rows still flip to demonstrated
 only when a milestone's pass criteria are actually run; see the status
 section of `BUILD-PLAN.md`.
 
-**Counts: 177 behaviors — 92 done, 30 partial, 55 missing.**
+**Counts: 184 behaviors — 99 done, 30 partial, 55 missing.**
 
 Status key: `done` = implemented in the user-facing surface,
 `partial` = partly implemented or library-only, `missing` = not
@@ -81,7 +81,7 @@ items it is the milestone that delivered them.
 | `tool_result` with ok/is_error, output, truncated preview | done | M0 | Preview capped at 512 chars with ellipsis. |
 | `usage` event with input/output/cached tokens | partial | M1 | Reasoning tokens and non-sum totals are dropped on the wire. |
 | `notice` events | partial | M1 | Continuation notices emit; hook and gate warnings go to stderr instead. |
-| `plan` event with entries and statuses | partial | M1 | Event type exists; the `todo` tool does not emit it. |
+| `plan` event with entries and statuses | partial | M1 | Event type exists; the `update_todos` tool does not emit it. |
 | Unknown event types preserved verbatim (forward compatibility) | done | M0 | Unknown fields on known events ignored. |
 | Replay origin and re-emitting a stored log | partial | M2 | Envelope supports `origin: replay`; no replay surface. |
 
@@ -150,19 +150,19 @@ items it is the milestone that delivered them.
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| `read` text files | done | M0 | Binary and non-UTF-8 files refused with guidance. |
-| `read` line offset/limit ranges | missing | M1 | Whole file within budget; grep is the narrowing path. |
-| `write` whole file, creating parent folders | done | M0 | Reports created vs overwrote and byte count. |
-| `edit` exact unique-match replacement | done | M0 | Ambiguous matches refused; whitespace-normalized fallback. |
+| `read_file` text files | done | M0 | Binary and non-UTF-8 files refused with guidance. |
+| `read_file` line offset/limit ranges | missing | M1 | Whole file within budget, and `read_file` itself takes no range; `read_lines` is the narrowing path now, with `search_text`. |
+| `write_file` whole file, creating parent folders | done | M0 | Reports created vs overwrote and byte count. |
+| `edit_file` exact unique-match replacement | done | M0 | Ambiguous matches refused; whitespace-normalized fallback. |
 | Multi-edit / patch tool | missing | M2 | One replacement per call. |
-| `bash` shell execution (cmd on Windows, sh elsewhere) | done | M0 | Merged stdout+stderr, exit code, cwd, timeout default 120s max 600s. |
+| `shell` execution (cmd on Windows, sh elsewhere) | done | M0 | Merged stdout+stderr, exit code, cwd, timeout default 120s max 600s. |
 | Shell output spill to a temp file when truncated | done | M0 | Tail kept in context; retained output path named. |
 | API-key environment variables scrubbed from shell commands | done | M0 | `*_API_KEY` removed from the child environment. |
 | Background/long-running shell tasks with poll and kill | missing | M3 | Commands run to completion or timeout. |
-| `grep` regex search with output modes | done | M0 | Content/files/count, glob filter, ignore-case, hidden opt-in; 500-result and 2,000-char line caps. |
-| `glob` path matching | done | M0 | Bare pattern matches basename at any depth. |
-| `ls` directory listing | done | M0 | Directories first, file sizes shown. |
-| `todo` plan tool | partial | M1 | Echoes the plan as text; not persisted, no plan event, no UI. |
+| `search_text` regex search with output modes | done | M0 | Content/files/count, glob filter, ignore-case, hidden opt-in; 500-result and 2,000-char line caps. |
+| `find_files` path matching | done | M0 | Bare pattern matches basename at any depth. |
+| `list_dir` directory listing | done | M0 | Directories first, file sizes shown. |
+| `update_todos` plan tool | partial | M1 | Echoes the plan as text; not persisted, no plan event, no UI. |
 | Shared output budget 50 KB / 2,000 lines | done | M0 | Head kept for reads/search, tail for shell; truncation announced with a narrowing hint. |
 | Hidden-file and `.gitignore` aware walking | partial | M2 | Deliberate subset of gitignore rules; a negation cannot resurrect a file under an excluded directory. |
 | Argument validation before the gate | done | M0 | Malformed calls bounce to the model; user is never asked. |
@@ -172,6 +172,13 @@ items it is the milestone that delivered them.
 | Parallel tool execution | done | M3 | Read-only calls in one message run together after a sequential preflight; a batch holding any effectful call stays sequential, and results are always reported in call order. |
 | Steering queue while a turn runs | done | M3 | A message typed mid-turn is folded into the running turn at its next round, `QueueMode::OneAtATime` (default) or `All`, through `AgentBackend::steer`; a session with no turn is refused with `Idle` rather than queued silently. Leftovers are dropped when the turn ends. |
 | Follow-up queue (the next turn, not this one) | done | M3 | `ClientCommand::FollowUp` and `AgentBackend::follow_up` push onto the agent's follow-up queue; each queued message becomes its own turn after the running one ends, with its own `turn_started`. A cancelled, failed or budget-ended turn drops the queue and says so. |
+| Pre-rename tool names still resolve as aliases | done | M1 | `read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls` and `todo` are accepted for `read_file`, `write_file`, `edit_file`, `shell`, `search_text`, `find_files`, `list_dir` and `update_todos`. An alias reaches the same tool, and the gate decides it as the advertised name, so a stored session or an old transcript replays unchanged. An alias is never advertised, and the six readers were never released under another name, so they have none. |
+| `read_lines` a file by line range, several ranges in one call | done | M1 | Prints `==> path:118-200 (of 300) <==` then `118: text`. An omitted `end` runs to the end of the file, an end past EOF is clamped, a start past EOF prints `(of 300, past EOF)` and no body, and one blank line separates consecutive chunks. The middle of a large file is read without a shell command or a throwaway script. |
+| `read_start` / `read_end` a file's first or last lines | done | M1 | `lines` defaults to 10 and `0` is allowed; plain text, no line numbers. |
+| `read_numbered` numbers every line for picking a range | done | M1 | `{:>6}	` before each line, so the numbers `read_lines` takes are read off the file instead of guessed. |
+| `count_file` lines, words, bytes and characters | done | M1 | One line: `path: N lines, N words, N bytes, N chars`. Characters are Unicode scalars, so Vietnamese text has fewer chars than bytes, which is what shows the model a file's size. |
+| `list_symbols` a file's definitions without reading all of it | done | M1 | `path:LINE: source line` with the source indentation kept; per-extension rules for Rust, Python, JS/TS, Go, C/C++, Lua and a column-0 fallback; `maxLines` defaults to 200 (`0` = all), a cut keeps the head and says `... [truncated at N lines — pass maxLines 0 for all]`, and a file with nothing to list answers `no declarations found in <path>`. |
+| Ten read-only tools: gate kind, parallel mode, bounded output | done | M1 | `read_file`, `search_text`, `find_files`, `list_dir` and the six readers are `ToolKind::Read`, so `read-only` and `plan` allow them, and `ExecutionMode::Parallel`, so one runs beside another read-only call (see Parallel tool execution, M3); output still passes the shared budget of 50 KB / 2,000 lines with truncation announced in-band. A file that reads as binary, a non-UTF-8 file, a missing file and bad arguments return an error to the model instead of a panic. |
 
 ## Streaming, reasoning, provider
 
@@ -306,10 +313,17 @@ rows above that they affect are marked accordingly.
   remote collection, no account, and the directory guards itself
   against being committed.
 - **`max_rounds` cap.** A user turn has no round cap by default: it
-  runs as long as the model keeps calling tools, which is the shape
-  soketlabs/loop uses (its turn loop is `while has_more_tool_calls ||
+  runs as long as the model keeps calling tools, which is the shape the
+  reference turn loop uses (`while has_more_tool_calls ||
   !pending_messages.is_empty()`, with no per-turn counter). Setting
   `max_rounds` in config opts into a bound: that many tool rounds,
   then one final tool-less call so the model summarizes instead of
   being cut off mid-task. A written `0` is rejected at load — omit the
   key for no cap.
+- **Read-only file readers.** The line tools (`read_lines`,
+  `read_start`, `read_end`, `read_numbered`, `count_file`,
+  `list_symbols`) never write: each opens a file, reads it and returns
+  text, and no code path in them writes one. Non-UTF-8 input is refused
+  outright, and a file is treated as binary when a NUL byte appears in
+  its first 8 KiB — a heuristic, on purpose: a NUL past that window
+  passes through.

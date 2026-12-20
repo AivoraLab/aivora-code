@@ -270,7 +270,11 @@ fn gate_deny_reaches_model_as_error_text() {
     let dir = temp_dir("deny");
     let target = dir.join("x.txt").to_string_lossy().to_string();
     let stub = stub(vec![
-        tool_reply("c1", "write", json!({"path": target, "content": "data"})),
+        tool_reply(
+            "c1",
+            "write_file",
+            json!({"path": target, "content": "data"}),
+        ),
         text_reply("understood, not writing"),
     ]);
     let mut h = Harness::new(&stub, Some(3));
@@ -310,7 +314,7 @@ fn gate_deny_reaches_model_as_error_text() {
 #[test]
 fn no_approver_deny_reason_reaches_model() {
     let stub = stub(vec![
-        tool_reply("c1", "bash", json!({"command": "cargo test"})),
+        tool_reply("c1", "shell", json!({"command": "cargo test"})),
         text_reply("ok"),
     ]);
     let mut h = Harness::new(&stub, Some(3));
@@ -333,11 +337,11 @@ fn no_approver_deny_reason_reaches_model() {
 
 #[test]
 fn allowed_read_tool_executes_and_result_returns() {
-    let dir = temp_dir("read");
+    let dir = temp_dir("read_file");
     let file = dir.join("note.txt");
     std::fs::write(&file, "the secret word is banana").unwrap();
     let stub = stub(vec![
-        tool_reply("c1", "read", json!({"path": file.to_string_lossy()})),
+        tool_reply("c1", "read_file", json!({"path": file.to_string_lossy()})),
         text_reply("it says banana"),
     ]);
     let mut h = Harness::new(&stub, Some(3));
@@ -348,10 +352,156 @@ fn allowed_read_tool_executes_and_result_returns() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A model that asks for `read_lines` instead of a shell one-liner gets the same
+/// treatment `read_file` gets: the gate allows it in read-only mode without
+/// prompting, the call runs, the marker from the middle of a 3000-line file
+/// reaches the transcript, and no tool call is left without a result.
+#[test]
+fn read_lines_tool_runs_in_read_only_mode_and_leaves_no_orphan_call() {
+    let dir = temp_dir("read_lines-tool");
+    let file = dir.join("big.txt");
+    let body: String = (1..=3000)
+        .map(|i| match i {
+            2505 => "the marker word is papaya\n".to_string(),
+            _ => format!("line {i}\n"),
+        })
+        .collect();
+    std::fs::write(&file, &body).unwrap();
+    let stub = stub(vec![
+        tool_reply(
+            "c1",
+            "read_lines",
+            json!({"path": file.to_string_lossy(), "ranges": [{"start": 2500, "end": 2510}]}),
+        ),
+        text_reply("it says papaya"),
+    ]);
+    let mut h = Harness::new(&stub, Some(3));
+    h.agent.gate = Gate::default().with_mode(Mode::ReadOnly);
+    let mut approve_calls = 0;
+    let outcome = h.turn("find the marker", &mut |_, _| {
+        approve_calls += 1;
+        Approval::Once
+    });
+    assert_eq!(
+        outcome.stats.tools_run, 1,
+        "read-only mode allows read_lines"
+    );
+    assert_eq!(outcome.stats.tools_denied, 0);
+    assert_eq!(approve_calls, 0, "a read-only tool never asks");
+    assert_eq!(h.agent.gate.log().last().unwrap().tool, "read_lines");
+    assert_eq!(h.agent.gate.log().last().unwrap().decision, Decision::Allow);
+    // The middle of the file is what the model sees on the next request.
+    let results = h.tool_results();
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0].contains("2505: the marker word is papaya"),
+        "{}",
+        results[0]
+    );
+    let second = stub.requests.lock().unwrap()[1].to_string();
+    assert!(second.contains("the marker word is papaya"), "{second}");
+    // Every tool call the turn announced was answered: a strict provider would
+    // reject the next request otherwise.
+    {
+        let events = h.events.lock().unwrap();
+        let called: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolCall { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let answered: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolResult { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(called, vec!["c1"]);
+        assert_eq!(called, answered, "no orphan tool call");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stored session history calls the tools by their old names, so a model that
+/// replays such a turn must still get a verdict, a run and a result paired to
+/// its tool_call: an alias is not a broken call.
+#[test]
+fn a_tool_call_by_its_old_name_still_runs_and_is_answered() {
+    let dir = temp_dir("alias-turn");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "the old name still works").unwrap();
+    let stub = stub(vec![
+        tool_reply_many(&[
+            ("c1", "read", json!({"path": file.to_string_lossy()})),
+            ("c2", "ls", json!({"path": dir.to_string_lossy()})),
+        ]),
+        text_reply("read through the alias"),
+    ]);
+    let mut h = Harness::new(&stub, Some(3));
+    let mut approve_calls = 0;
+
+    let outcome = h.turn("read the old way", &mut |_, _| {
+        approve_calls += 1;
+        Approval::Once
+    });
+
+    assert_eq!(outcome.stats.tools_run, 2, "both aliases ran");
+    assert_eq!(outcome.stats.tools_denied, 0);
+    assert_eq!(outcome.stats.tool_errors, 0, "an alias is not a bad call");
+    assert_eq!(approve_calls, 0, "a read never asks");
+    // The gate decided them under the spelling the model used, and allowed both:
+    // an alias is classified, not filed as an unknown tool.
+    let log = h.agent.gate.log();
+    let decided: Vec<(&str, Decision)> = log
+        .iter()
+        .map(|record| (record.tool.as_str(), record.decision))
+        .collect();
+    assert_eq!(
+        decided,
+        vec![("read", Decision::Allow), ("ls", Decision::Allow)],
+        "the audit keeps the name the call was made with"
+    );
+    // Each call got its own result, and the old name's arguments reached the tool.
+    let results = h.tool_results();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results[0].contains("the old name still works"),
+        "{:?}",
+        results[0]
+    );
+    assert!(results[1].contains("note.txt"), "{:?}", results[1]);
+    let ids: Vec<&str> = h
+        .history
+        .iter()
+        .filter_map(|message| message.tool_call_id.as_deref())
+        .collect();
+    assert_eq!(ids, vec!["c1", "c2"], "every call is answered, in order");
+    let events = h.events.lock().unwrap();
+    let called: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolCall { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let answered: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolResult { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(called, vec!["c1", "c2"]);
+    assert_eq!(called, answered, "no orphan tool call");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn malformed_tool_call_bounces_without_asking() {
     let stub = stub(vec![
-        tool_reply("c1", "read", json!({})), // missing path
+        tool_reply("c1", "read_file", json!({})), // missing path
         text_reply("sorry"),
     ]);
     let mut h = Harness::new(&stub, Some(3));
@@ -379,8 +529,8 @@ fn always_approval_grants_the_group_for_the_session() {
     let a = dir.join("a.txt").to_string_lossy().to_string();
     let b = dir.join("b.txt").to_string_lossy().to_string();
     let stub = stub(vec![
-        tool_reply("c1", "write", json!({"path": a, "content": "1"})),
-        tool_reply("c2", "write", json!({"path": b, "content": "2"})),
+        tool_reply("c1", "write_file", json!({"path": a, "content": "1"})),
+        tool_reply("c2", "write_file", json!({"path": b, "content": "2"})),
         text_reply("both written"),
     ]);
     let mut h = Harness::new(&stub, Some(5));
@@ -403,7 +553,7 @@ fn max_rounds_cap_then_final_tool_less_call() {
     let dir = temp_dir("rounds");
     let file = dir.join("note.txt");
     std::fs::write(&file, "x").unwrap();
-    let read = tool_reply("c1", "read", json!({"path": file.to_string_lossy()}));
+    let read = tool_reply("c1", "read_file", json!({"path": file.to_string_lossy()}));
     let stub = stub(vec![read.clone(), read, text_reply("summary of findings")]);
     let mut h = Harness::new(&stub, Some(2));
     let outcome = h.turn("keep reading", &mut |_, _| Approval::Once);
@@ -427,7 +577,7 @@ fn no_cap_runs_every_round_the_model_asks_for() {
     let dir = temp_dir("uncapped");
     let file = dir.join("note.txt");
     std::fs::write(&file, "x").unwrap();
-    let read = tool_reply("c1", "read", json!({"path": file.to_string_lossy()}));
+    let read = tool_reply("c1", "read_file", json!({"path": file.to_string_lossy()}));
     let mut bodies = vec![read; 5];
     bodies.push(text_reply("done reading"));
     let stub = stub(bodies);
@@ -460,7 +610,7 @@ fn a_cap_of_one_round_stops_after_one_tool_round() {
     let dir = temp_dir("one-round");
     let file = dir.join("note.txt");
     std::fs::write(&file, "x").unwrap();
-    let read = tool_reply("c1", "read", json!({"path": file.to_string_lossy()}));
+    let read = tool_reply("c1", "read_file", json!({"path": file.to_string_lossy()}));
     let stub = stub(vec![read, text_reply("wrapped up")]);
     let mut h = Harness::new(&stub, Some(1));
 
@@ -487,8 +637,8 @@ fn a_read_only_batch_runs_together_and_keeps_its_order() {
     std::fs::write(&b, "beta").unwrap();
     let stub = stub(vec![
         tool_reply_many(&[
-            ("c1", "read", json!({"path": a.to_string_lossy()})),
-            ("c2", "read", json!({"path": b.to_string_lossy()})),
+            ("c1", "read_file", json!({"path": a.to_string_lossy()})),
+            ("c2", "read_file", json!({"path": b.to_string_lossy()})),
         ]),
         text_reply("both read"),
     ]);
@@ -536,10 +686,10 @@ fn a_batch_with_an_effectful_call_runs_sequentially() {
         tool_reply_many(&[
             (
                 "c1",
-                "write",
+                "write_file",
                 json!({"path": a.to_string_lossy(), "content": "new"}),
             ),
-            ("c2", "read", json!({"path": a.to_string_lossy()})),
+            ("c2", "read_file", json!({"path": a.to_string_lossy()})),
         ]),
         text_reply("done"),
     ]);
@@ -578,17 +728,17 @@ fn a_cancel_mid_batch_answers_every_call() {
     let stub = stub(vec![tool_reply_many(&[
         (
             "c1",
-            "write",
+            "write_file",
             json!({"path": dir.join("a.txt").to_string_lossy(), "content": "1"}),
         ),
         (
             "c2",
-            "write",
+            "write_file",
             json!({"path": dir.join("b.txt").to_string_lossy(), "content": "2"}),
         ),
         (
             "c3",
-            "write",
+            "write_file",
             json!({"path": dir.join("c.txt").to_string_lossy(), "content": "3"}),
         ),
     ])]);
@@ -668,8 +818,8 @@ fn a_batch_that_all_agrees_to_stop_ends_the_turn() {
     std::fs::write(&b, "beta").unwrap();
     let stub = stub(vec![
         tool_reply_many(&[
-            ("c1", "read", json!({"path": a.to_string_lossy()})),
-            ("c2", "read", json!({"path": b.to_string_lossy()})),
+            ("c1", "read_file", json!({"path": a.to_string_lossy()})),
+            ("c2", "read_file", json!({"path": b.to_string_lossy()})),
         ]),
         text_reply("the model should never be asked this"),
     ]);
@@ -700,8 +850,8 @@ fn a_single_vote_to_stop_keeps_the_turn_going() {
     std::fs::write(&b, "beta").unwrap();
     let stub = stub(vec![
         tool_reply_many(&[
-            ("c1", "read", json!({"path": a.to_string_lossy()})),
-            ("c2", "read", json!({"path": b.to_string_lossy()})),
+            ("c1", "read_file", json!({"path": a.to_string_lossy()})),
+            ("c2", "read_file", json!({"path": b.to_string_lossy()})),
         ]),
         text_reply("carried on"),
     ]);
@@ -731,7 +881,7 @@ fn steering_lands_before_the_next_model_request() {
     let a = dir.join("a.txt");
     std::fs::write(&a, "alpha").unwrap();
     let stub = stub(vec![
-        tool_reply("c1", "read", json!({"path": a.to_string_lossy()})),
+        tool_reply("c1", "read_file", json!({"path": a.to_string_lossy()})),
         text_reply("took it into account"),
     ]);
     let mut h = Harness::new(&stub, None);
@@ -814,7 +964,7 @@ fn queue_mode_one_at_a_time_hands_over_one_message_per_round() {
     let a = dir.join("a.txt");
     std::fs::write(&a, "alpha").unwrap();
     let stub = stub(vec![
-        tool_reply("c1", "read", json!({"path": a.to_string_lossy()})),
+        tool_reply("c1", "read_file", json!({"path": a.to_string_lossy()})),
         text_reply("second"),
         text_reply("third"),
     ]);
@@ -855,7 +1005,7 @@ fn queue_mode_all_hands_over_every_message_at_once() {
     let a = dir.join("a.txt");
     std::fs::write(&a, "alpha").unwrap();
     let stub = stub(vec![
-        tool_reply("c1", "read", json!({"path": a.to_string_lossy()})),
+        tool_reply("c1", "read_file", json!({"path": a.to_string_lossy()})),
         text_reply("answered both"),
     ]);
     let mut h = Harness::new(&stub, None);
@@ -961,7 +1111,11 @@ fn read_only_gate_blocks_write_without_approver_prompt() {
     let dir = temp_dir("readonly");
     let target = dir.join("x.txt").to_string_lossy().to_string();
     let stub = stub(vec![
-        tool_reply("c1", "write", json!({"path": target, "content": "data"})),
+        tool_reply(
+            "c1",
+            "write_file",
+            json!({"path": target, "content": "data"}),
+        ),
         text_reply("cannot write in this mode"),
     ]);
     let mut h = Harness::new(&stub, Some(3));
@@ -994,10 +1148,10 @@ fn cancelled_turn_closes_the_transcript_and_reports_cancelled() {
     std::fs::write(&second, "b").unwrap();
     let body = sse(&[
         json!({"choices": [{"delta": {"tool_calls": [
-            {"index": 0, "id": "call_a", "function": {"name": "read", "arguments": json!({"path": first.to_string_lossy()}).to_string()}}
+            {"index": 0, "id": "call_a", "function": {"name": "read_file", "arguments": json!({"path": first.to_string_lossy()}).to_string()}}
         ]}}]}),
         json!({"choices": [{"delta": {"tool_calls": [
-            {"index": 1, "id": "call_b", "function": {"name": "read", "arguments": json!({"path": second.to_string_lossy()}).to_string()}}
+            {"index": 1, "id": "call_b", "function": {"name": "read_file", "arguments": json!({"path": second.to_string_lossy()}).to_string()}}
         ]}}]}),
         json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
     ]);
@@ -1122,8 +1276,8 @@ fn a_sequential_mode_reports_each_read_before_the_next() {
     std::fs::write(&b, "beta").unwrap();
     let stub = stub(vec![
         tool_reply_many(&[
-            ("c1", "read", json!({"path": a.to_string_lossy()})),
-            ("c2", "read", json!({"path": b.to_string_lossy()})),
+            ("c1", "read_file", json!({"path": a.to_string_lossy()})),
+            ("c2", "read_file", json!({"path": b.to_string_lossy()})),
         ]),
         text_reply("both read"),
     ]);

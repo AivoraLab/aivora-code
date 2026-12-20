@@ -37,14 +37,28 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn ask_mode_defaults() {
     let mut g = Gate::default();
     assert_eq!(g.mode(), Mode::Ask);
-    for tool in ["read", "grep", "glob", "ls", "todo"] {
+    for tool in [
+        "read_file",
+        "search_text",
+        "find_files",
+        "list_dir",
+        "update_todos",
+        "read_lines",
+        "list_symbols",
+    ] {
         assert_eq!(
             decide(&mut g, tool, "x").decision,
             Decision::Allow,
             "{tool}"
         );
     }
-    for tool in ["write", "edit", "bash", "web_fetch", "mystery_tool"] {
+    for tool in [
+        "write_file",
+        "edit_file",
+        "shell",
+        "web_fetch",
+        "mystery_tool",
+    ] {
         let v = decide(&mut g, tool, "x");
         assert_eq!(v.decision, Decision::Ask, "{tool}");
         assert_eq!(v.layer, Layer::Mode);
@@ -55,18 +69,18 @@ fn ask_mode_defaults() {
 fn full_access_allows_everything_but_blocklist() {
     let mut g = gate_with(Mode::FullAccess, vec![]);
     assert_eq!(
-        decide(&mut g, "write", "/etc/passwd").decision,
+        decide(&mut g, "write_file", "/etc/passwd").decision,
         Decision::Allow
     );
     assert_eq!(
-        decide(&mut g, "bash", "rm -rf ./build").decision,
+        decide(&mut g, "shell", "rm -rf ./build").decision,
         Decision::Allow
     );
     assert_eq!(
         decide(&mut g, "mystery_tool", "x").decision,
         Decision::Allow
     );
-    let v = decide(&mut g, "bash", "rm -rf /");
+    let v = decide(&mut g, "shell", "rm -rf /");
     assert_eq!(v.decision, Decision::Deny);
     assert_eq!(v.layer, Layer::Blocklist);
 }
@@ -76,17 +90,185 @@ fn read_only_and_plan_modes_deny_writes_web_and_unknown() {
     for mode in [Mode::ReadOnly, Mode::Plan] {
         let mut g = gate_with(mode, vec![]);
         assert!(mode.is_read_only());
-        assert_eq!(decide(&mut g, "read", "a.rs").decision, Decision::Allow);
-        assert_eq!(decide(&mut g, "todo", "").decision, Decision::Allow);
-        assert_eq!(decide(&mut g, "write", "a.rs").decision, Decision::Deny);
-        assert_eq!(decide(&mut g, "edit", "a.rs").decision, Decision::Deny);
+        assert_eq!(
+            decide(&mut g, "read_file", "a.rs").decision,
+            Decision::Allow
+        );
+        assert_eq!(decide(&mut g, "update_todos", "").decision, Decision::Allow);
+        assert_eq!(
+            decide(&mut g, "write_file", "a.rs").decision,
+            Decision::Deny
+        );
+        assert_eq!(decide(&mut g, "edit_file", "a.rs").decision, Decision::Deny);
         assert_eq!(
             decide(&mut g, "web_fetch", "https://example.com").decision,
             Decision::Deny
         );
         assert_eq!(decide(&mut g, "mystery_tool", "x").decision, Decision::Deny);
-        // Bash with no command to inspect cannot be waved through.
-        assert_eq!(g.decide(&CallRequest::new("bash")).decision, Decision::Deny);
+        // A shell call with no command to inspect cannot be waved through.
+        assert_eq!(
+            g.decide(&CallRequest::new("shell")).decision,
+            Decision::Deny
+        );
+    }
+}
+
+/// Every name the model is offered classifies to a kind, so no mode default
+/// falls through to the fail-closed branch by accident.
+#[test]
+fn every_advertised_tool_name_classifies() {
+    for tool in [
+        "read_file",
+        "read_lines",
+        "read_start",
+        "read_end",
+        "read_numbered",
+        "count_file",
+        "list_symbols",
+    ] {
+        assert_eq!(classify_tool(tool), ToolKind::Read, "{tool}");
+    }
+    assert_eq!(classify_tool("search_text"), ToolKind::Search);
+    assert_eq!(classify_tool("find_files"), ToolKind::Search);
+    assert_eq!(classify_tool("list_dir"), ToolKind::List);
+    assert_eq!(classify_tool("update_todos"), ToolKind::Todo);
+    assert_eq!(classify_tool("write_file"), ToolKind::Write);
+    assert_eq!(classify_tool("edit_file"), ToolKind::Write);
+    assert_eq!(classify_tool("shell"), ToolKind::Bash);
+    // All fourteen, none of them left in the fail-closed bucket.
+    for tool in [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "shell",
+        "search_text",
+        "find_files",
+        "list_dir",
+        "update_todos",
+        "read_lines",
+        "read_start",
+        "read_end",
+        "read_numbered",
+        "count_file",
+        "list_symbols",
+    ] {
+        assert_ne!(classify_tool(tool), ToolKind::Unknown, "{tool}");
+    }
+    // The classifier lowercases first for every other tool, so it does for these
+    // too: a model spelling them with a capital still lands on the same kind.
+    assert_eq!(classify_tool("Read_Lines"), ToolKind::Read);
+    assert_eq!(classify_tool("SEARCH_TEXT"), ToolKind::Search);
+    assert_eq!(classify_tool("Shell"), ToolKind::Bash);
+}
+
+/// The six new readers are reads: read-only mode, plan mode and ask mode all
+/// allow them with no grant and no prompt, and nothing about them is ever
+/// remembered by the session.
+#[test]
+fn the_six_new_readers_are_allowed_without_a_grant() {
+    let tools = [
+        "read_lines",
+        "read_start",
+        "read_end",
+        "read_numbered",
+        "count_file",
+        "list_symbols",
+    ];
+    for mode in [Mode::ReadOnly, Mode::Plan] {
+        let mut g = gate_with(mode, vec![]);
+        for tool in tools {
+            let v = decide(&mut g, tool, "src/main.rs");
+            assert_eq!(v.decision, Decision::Allow, "{mode:?}/{tool}");
+            assert_eq!(v.layer, Layer::Mode, "{mode:?}/{tool}");
+        }
+    }
+    // Ask mode is the default gate: a read is allowed with no prompt.
+    let mut g = Gate::default();
+    for tool in tools {
+        assert_eq!(
+            decide(&mut g, tool, "src/main.rs").decision,
+            Decision::Allow,
+            "{tool}"
+        );
+    }
+    assert!(
+        g.grants().granted_groups().is_empty(),
+        "a read-only tool must never hand out a session grant"
+    );
+    for tool in tools {
+        assert_eq!(GrantGroup::for_tool(tool), None, "{tool} is not grantable");
+    }
+}
+
+/// A stored session calls the tools by their old names, so every mode must
+/// decide an old name exactly as it decides the new one: replaying a transcript
+/// must not replay it under different permissions.
+#[test]
+fn the_eight_old_names_get_the_decision_of_their_new_name() {
+    let pairs = [
+        ("read", "read_file"),
+        ("write", "write_file"),
+        ("edit", "edit_file"),
+        ("bash", "shell"),
+        ("grep", "search_text"),
+        ("glob", "find_files"),
+        ("ls", "list_dir"),
+        ("todo", "update_todos"),
+    ];
+    for mode in [
+        Mode::ReadOnly,
+        Mode::Plan,
+        Mode::Ask,
+        Mode::AcceptEdits,
+        Mode::FullAccess,
+    ] {
+        let mut g = gate_with(mode, vec![]);
+        for (old, new) in pairs {
+            let by_old = decide(&mut g, old, "src/main.rs");
+            let by_new = decide(&mut g, new, "src/main.rs");
+            assert_eq!(by_old.decision, by_new.decision, "{mode:?}: {old}/{new}");
+            assert_eq!(by_old.layer, by_new.layer, "{mode:?}: {old}/{new}");
+            assert_eq!(
+                GrantGroup::for_tool(old),
+                GrantGroup::for_tool(new),
+                "{old}/{new} must belong to the same grant group"
+            );
+        }
+    }
+    // Including the grant layer: a session that accepted file edits covers the
+    // new spelling as well.
+    let mut g = Gate::default();
+    g.grant(GrantGroup::FileEdits);
+    let by_old = decide(&mut g, "write", "x.rs");
+    let by_new = decide(&mut g, "write_file", "x.rs");
+    assert_eq!(by_old.decision, Decision::Allow);
+    assert_eq!(by_old.layer, Layer::Grant);
+    assert_eq!(
+        (by_old.decision, by_old.layer),
+        (by_new.decision, by_new.layer)
+    );
+}
+
+/// The names this build retired are not reads: the classifier stays fail-closed,
+/// read-only and plan modes deny them, and ask mode asks rather than passing
+/// them through.
+#[test]
+fn retired_and_invented_names_are_unknown_and_denied() {
+    for tool in ["slice", "sed", "teleport"] {
+        assert_eq!(classify_tool(tool), ToolKind::Unknown, "{tool}");
+        assert_eq!(GrantGroup::for_tool(tool), None, "{tool} is not grantable");
+        for mode in [Mode::ReadOnly, Mode::Plan] {
+            let mut g = gate_with(mode, vec![]);
+            let v = decide(&mut g, tool, "src/main.rs");
+            assert_eq!(v.decision, Decision::Deny, "{mode:?}/{tool}");
+            assert_eq!(v.layer, Layer::Mode, "{mode:?}/{tool}");
+        }
+        let mut g = Gate::default();
+        assert_eq!(
+            decide(&mut g, tool, "src/main.rs").decision,
+            Decision::Ask,
+            "{tool} must be a prompt in ask mode, not a silent pass"
+        );
     }
 }
 
@@ -118,7 +300,7 @@ fn read_only_bash_allowlist_accepts_inspectors() {
         "C:\\Windows\\System32\\findstr.exe TODO a.txt",
     ] {
         assert_eq!(
-            decide(&mut g, "bash", cmd).decision,
+            decide(&mut g, "shell", cmd).decision,
             Decision::Allow,
             "{cmd}"
         );
@@ -161,7 +343,7 @@ fn read_only_bash_refusals() {
         "   ",
     ] {
         assert_eq!(
-            decide(&mut g, "bash", cmd).decision,
+            decide(&mut g, "shell", cmd).decision,
             Decision::Deny,
             "{cmd:?}"
         );
@@ -177,7 +359,7 @@ fn read_only_bash_cmd_separator_cannot_hide_behind_sh_syntax() {
     let mut g = gate_with(Mode::ReadOnly, vec![]);
     for cmd in ["echo a \\& del file.txt", "echo ' & del file.txt"] {
         assert_eq!(
-            decide(&mut g, "bash", cmd).decision,
+            decide(&mut g, "shell", cmd).decision,
             Decision::Deny,
             "cmd would run the second command in {cmd:?}"
         );
@@ -190,29 +372,35 @@ fn accept_edits_workspace_boundary() {
     let inside = root.join("src").join("main.rs");
     let mut g = gate_with(Mode::AcceptEdits, vec![]).with_workspace_root(root.clone());
     assert_eq!(
-        decide(&mut g, "write", &inside.to_string_lossy()).decision,
+        decide(&mut g, "write_file", &inside.to_string_lossy()).decision,
         Decision::Allow
     );
     assert_eq!(
-        decide(&mut g, "edit", &root.to_string_lossy()).decision,
+        decide(&mut g, "edit_file", &root.to_string_lossy()).decision,
         Decision::Allow
     );
     // Outside the root asks; a sibling sharing a name prefix is outside.
     let sibling = format!("{}-evil/x.rs", root.to_string_lossy());
-    assert_eq!(decide(&mut g, "write", &sibling).decision, Decision::Ask);
     assert_eq!(
-        decide(&mut g, "write", "/definitely/elsewhere/x.rs").decision,
+        decide(&mut g, "write_file", &sibling).decision,
+        Decision::Ask
+    );
+    assert_eq!(
+        decide(&mut g, "write_file", "/definitely/elsewhere/x.rs").decision,
         Decision::Ask
     );
     // No path at all asks.
-    assert_eq!(g.decide(&CallRequest::new("write")).decision, Decision::Ask);
-    // Bash and web still ask; reads are free.
-    assert_eq!(decide(&mut g, "bash", "ls").decision, Decision::Ask);
+    assert_eq!(
+        g.decide(&CallRequest::new("write_file")).decision,
+        Decision::Ask
+    );
+    // A shell command and the web still ask; reads are free.
+    assert_eq!(decide(&mut g, "shell", "ls").decision, Decision::Ask);
     assert_eq!(
         decide(&mut g, "web_fetch", "https://example.com").decision,
         Decision::Ask
     );
-    assert_eq!(decide(&mut g, "read", "x").decision, Decision::Allow);
+    assert_eq!(decide(&mut g, "read_file", "x").decision, Decision::Allow);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -229,7 +417,7 @@ fn accept_edits_sensitive_paths_always_ask() {
     ] {
         let p = root.join(rel);
         assert_eq!(
-            decide(&mut g, "write", &p.to_string_lossy()).decision,
+            decide(&mut g, "write_file", &p.to_string_lossy()).decision,
             Decision::Ask,
             "{rel}"
         );
@@ -333,7 +521,11 @@ fn plain_rule_specificity_exact_over_glob_over_star() {
         ],
     );
     assert_eq!(decide(&mut g, "write", "x").decision, Decision::Deny);
-    assert_eq!(decide(&mut g, "write_file", "x").decision, Decision::Ask);
+    // `write` is the pre-rename spelling of `write_file`, so its exact rule
+    // governs the new name too — and, being exact, it still outranks the
+    // `write*` glob. Rule matching canonicalises both sides (see
+    // aivora-gate/src/lib.rs `canonical_tool`).
+    assert_eq!(decide(&mut g, "write_file", "x").decision, Decision::Deny);
     assert_eq!(decide(&mut g, "bash", "ls").decision, Decision::Allow);
     // Equal specificity: first in config order wins.
     let mut g2 = gate_with(
@@ -427,10 +619,28 @@ fn mode_decision_grant_parsing() {
         GrantGroup::FileEdits
     );
     assert!("everything".parse::<GrantGroup>().is_err());
-    assert_eq!(GrantGroup::for_tool("edit"), Some(GrantGroup::FileEdits));
-    assert_eq!(GrantGroup::for_tool("bash"), Some(GrantGroup::Bash));
+    assert_eq!(
+        GrantGroup::for_tool("edit_file"),
+        Some(GrantGroup::FileEdits)
+    );
+    assert_eq!(
+        GrantGroup::for_tool("write_file"),
+        Some(GrantGroup::FileEdits)
+    );
+    assert_eq!(GrantGroup::for_tool("shell"), Some(GrantGroup::Bash));
     assert_eq!(GrantGroup::for_tool("web_fetch"), Some(GrantGroup::Web));
-    assert_eq!(GrantGroup::for_tool("read"), None);
+    assert_eq!(GrantGroup::for_tool("read_file"), None);
+    assert_eq!(GrantGroup::for_tool("read_lines"), None);
+    // The old spelling belongs to the same group as its new name.
+    assert_eq!(
+        GrantGroup::for_tool("edit"),
+        GrantGroup::for_tool("edit_file")
+    );
+    assert_eq!(GrantGroup::for_tool("bash"), GrantGroup::for_tool("shell"));
+    assert_eq!(
+        GrantGroup::for_tool("read"),
+        GrantGroup::for_tool("read_file")
+    );
 }
 
 // -------------------------------------------------------------- blocklist
@@ -462,8 +672,8 @@ fn blocklist_catastrophic_commands() {
         "ls && rm -rf /",
     ] {
         assert!(blocklist_hit(cmd).is_some(), "{cmd}");
-        let mut g = gate_with(Mode::FullAccess, vec![rule("bash(*)", Decision::Allow)]);
-        let v = decide(&mut g, "bash", cmd);
+        let mut g = gate_with(Mode::FullAccess, vec![rule("shell(*)", Decision::Allow)]);
+        let v = decide(&mut g, "shell", cmd);
         assert_eq!(
             v.decision,
             Decision::Deny,
@@ -496,28 +706,34 @@ fn blocklist_leaves_ordinary_commands_alone() {
 #[test]
 fn session_grants_satisfy_mode_ask_only() {
     let mut g = Gate::default();
-    assert_eq!(decide(&mut g, "bash", "ls").decision, Decision::Ask);
+    assert_eq!(decide(&mut g, "shell", "ls").decision, Decision::Ask);
     g.grant(GrantGroup::Bash);
-    let v = decide(&mut g, "bash", "ls");
+    let v = decide(&mut g, "shell", "ls");
     assert_eq!(v.decision, Decision::Allow);
     assert_eq!(v.layer, Layer::Grant);
     // Other groups unaffected.
-    assert_eq!(decide(&mut g, "write", "x.rs").decision, Decision::Ask);
+    assert_eq!(decide(&mut g, "write_file", "x.rs").decision, Decision::Ask);
     g.revoke_grant(GrantGroup::Bash);
-    assert_eq!(decide(&mut g, "bash", "ls").decision, Decision::Ask);
+    assert_eq!(decide(&mut g, "shell", "ls").decision, Decision::Ask);
 
     // A grant never overrides an explicit rule...
-    let mut g2 = gate_with(Mode::Ask, vec![rule("bash", Decision::Deny)]);
+    let mut g2 = gate_with(Mode::Ask, vec![rule("shell", Decision::Deny)]);
     g2.grant(GrantGroup::Bash);
-    assert_eq!(decide(&mut g2, "bash", "ls").decision, Decision::Deny);
+    assert_eq!(decide(&mut g2, "shell", "ls").decision, Decision::Deny);
     // ...nor read-only mode...
     let mut g3 = gate_with(Mode::ReadOnly, vec![]);
     g3.grant(GrantGroup::FileEdits);
-    assert_eq!(decide(&mut g3, "write", "x.rs").decision, Decision::Deny);
+    assert_eq!(
+        decide(&mut g3, "write_file", "x.rs").decision,
+        Decision::Deny
+    );
     // ...nor the blocklist.
     let mut g4 = Gate::default();
     g4.grant(GrantGroup::Bash);
-    assert_eq!(decide(&mut g4, "bash", "rm -rf /").decision, Decision::Deny);
+    assert_eq!(
+        decide(&mut g4, "shell", "rm -rf /").decision,
+        Decision::Deny
+    );
 }
 
 #[test]
@@ -546,13 +762,13 @@ fn grant_set_serializes_for_session_storage() {
 fn approver_answer_decides_and_is_recorded() {
     let mut g = Gate::default();
     let mut yes = |_: &CallRequest, _: &Verdict| true;
-    let v = g.decide_with_approver(&req("write", "x.rs"), Some(&mut yes));
+    let v = g.decide_with_approver(&req("write_file", "x.rs"), Some(&mut yes));
     assert_eq!(v.decision, Decision::Allow);
     assert_eq!(v.layer, Layer::Approver);
     assert_eq!(g.log().last().unwrap().approved, Some(true));
 
     let mut no = |_: &CallRequest, _: &Verdict| false;
-    let v = g.decide_with_approver(&req("write", "x.rs"), Some(&mut no));
+    let v = g.decide_with_approver(&req("write_file", "x.rs"), Some(&mut no));
     assert_eq!(v.decision, Decision::Deny);
     assert_eq!(g.log().last().unwrap().approved, Some(false));
 
@@ -562,7 +778,7 @@ fn approver_answer_decides_and_is_recorded() {
         calls += 1;
         true
     };
-    let v = g.decide_with_approver(&req("read", "x.rs"), Some(&mut counting));
+    let v = g.decide_with_approver(&req("read_file", "x.rs"), Some(&mut counting));
     assert_eq!(v.decision, Decision::Allow);
     assert_eq!(calls, 0);
 }
@@ -571,25 +787,28 @@ fn approver_answer_decides_and_is_recorded() {
 fn no_approver_turns_ask_into_explained_deny() {
     let mut g = Gate::default();
     g.set_approver_available(false);
-    let v = decide(&mut g, "bash", "cargo test");
+    let v = decide(&mut g, "shell", "cargo test");
     assert_eq!(v.decision, Decision::Deny);
     assert_eq!(v.layer, Layer::NoApprover);
     assert!(v.reason.contains("no approver"), "{}", v.reason);
     assert!(
-        v.reason.contains("bash(cargo*)"),
+        v.reason.contains("shell(cargo*)"),
         "hint names a rule: {}",
         v.reason
     );
     assert!(v.reason.contains("--yes"), "{}", v.reason);
     assert_eq!(g.log().last().unwrap().approved, Some(false));
     // Reads still pass without an approver.
-    assert_eq!(decide(&mut g, "read", "x.rs").decision, Decision::Allow);
+    assert_eq!(
+        decide(&mut g, "read_file", "x.rs").decision,
+        Decision::Allow
+    );
 }
 
 #[test]
 fn unresolved_ask_is_returned_when_approver_may_exist() {
     let mut g = Gate::default();
-    let v = decide(&mut g, "write", "x.rs");
+    let v = decide(&mut g, "write_file", "x.rs");
     assert_eq!(v.decision, Decision::Ask);
     assert_eq!(g.log().last().unwrap().approved, None);
 }
@@ -599,7 +818,7 @@ fn unresolved_ask_is_returned_when_approver_may_exist() {
 #[test]
 fn decision_record_shape_and_no_secrets() {
     let mut g = Gate::default();
-    let request = CallRequest::new("bash")
+    let request = CallRequest::new("shell")
         .with_args(serde_json::json!({
             "command": "TOKEN=sekrit-value-123 deploy --key hunter2"
         }))
@@ -614,7 +833,7 @@ fn decision_record_shape_and_no_secrets() {
     assert_eq!(record.session_id.as_deref(), Some("s1"));
     assert_eq!(record.turn_id.as_deref(), Some("2"));
     assert_eq!(record.call_id.as_deref(), Some("c9"));
-    assert_eq!(record.tool, "bash");
+    assert_eq!(record.tool, "shell");
     let hash = record.args_sha256.clone().expect("args fingerprint");
     assert_eq!(hash.len(), 64);
     assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
@@ -639,22 +858,23 @@ fn subject_summaries_are_log_safe() {
     assert_eq!(v.subject_summary, "example.com");
     // Search: pattern itself is not logged.
     let v = g.decide(
-        &CallRequest::new("grep").with_args(serde_json::json!({"pattern": "sekrit-pattern"})),
+        &CallRequest::new("search_text")
+            .with_args(serde_json::json!({"pattern": "sekrit-pattern"})),
     );
     assert!(
         !v.subject_summary.contains("sekrit-pattern"),
         "{}",
         v.subject_summary
     );
-    // Bash: program names only.
+    // A shell command: program names only.
     let v = decide(
         &mut g,
-        "bash",
+        "shell",
         "curl -H 'Authorization: Bearer abc123' https://x.test",
     );
     assert_eq!(v.subject_summary, "curl");
     // File tools: the path is the subject.
-    let v = decide(&mut g, "write", "src/main.rs");
+    let v = decide(&mut g, "write_file", "src/main.rs");
     assert_eq!(v.subject_summary, "src/main.rs");
 }
 
@@ -664,12 +884,12 @@ fn decide_logged_writes_jsonl_and_fails_closed() {
     let path = dir.join("nested").join("decisions.jsonl");
     let mut g = Gate::default();
     let v = g
-        .decide_logged(&req("read", "a.rs"), None, Some(&path))
+        .decide_logged(&req("read_file", "a.rs"), None, Some(&path))
         .unwrap();
     assert_eq!(v.decision, Decision::Allow);
     let text = std::fs::read_to_string(&path).unwrap();
     let line: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
-    assert_eq!(line["tool"], serde_json::json!("read"));
+    assert_eq!(line["tool"], serde_json::json!("read_file"));
     assert_eq!(line["decision"], serde_json::json!("allow"));
 
     // Unwritable log path (parent is a file): Err, no verdict, and the
@@ -677,7 +897,11 @@ fn decide_logged_writes_jsonl_and_fails_closed() {
     let blocker = dir.join("blocker");
     std::fs::write(&blocker, "x").unwrap();
     let before = g.log().len();
-    let result = g.decide_logged(&req("read", "a.rs"), None, Some(&blocker.join("x.jsonl")));
+    let result = g.decide_logged(
+        &req("read_file", "a.rs"),
+        None,
+        Some(&blocker.join("x.jsonl")),
+    );
     assert!(result.is_err());
     assert_eq!(g.log().len(), before);
     let _ = std::fs::remove_dir_all(&dir);
@@ -685,11 +909,11 @@ fn decide_logged_writes_jsonl_and_fails_closed() {
 #[test]
 fn legacy_check_and_record_still_work() {
     let mut g = Gate::default();
-    assert_eq!(g.check("read"), Decision::Allow);
-    assert_eq!(g.check("bash"), Decision::Ask);
+    assert_eq!(g.check("read_file"), Decision::Allow);
+    assert_eq!(g.check("shell"), Decision::Ask);
     g.set_approver_available(false);
-    assert_eq!(g.check("bash"), Decision::Deny);
-    g.record("bash", Decision::Ask, Some(true));
+    assert_eq!(g.check("shell"), Decision::Deny);
+    g.record("shell", Decision::Ask, Some(true));
     assert_eq!(g.log().len(), 1);
     assert_eq!(g.take_log().len(), 1);
     assert!(g.log().is_empty());
@@ -744,25 +968,35 @@ fn sha256_known_vectors() {
 
 #[test]
 fn classify_tool_groups() {
-    assert_eq!(classify_tool("read"), ToolKind::Read);
+    assert_eq!(classify_tool("read_file"), ToolKind::Read);
     assert_eq!(classify_tool("GREP"), ToolKind::Search);
-    assert_eq!(classify_tool("ls"), ToolKind::List);
-    assert_eq!(classify_tool("todo"), ToolKind::Todo);
-    assert_eq!(classify_tool("edit"), ToolKind::Write);
-    assert_eq!(classify_tool("bash"), ToolKind::Bash);
+    assert_eq!(classify_tool("search_text"), ToolKind::Search);
+    assert_eq!(classify_tool("list_dir"), ToolKind::List);
+    assert_eq!(classify_tool("update_todos"), ToolKind::Todo);
+    assert_eq!(classify_tool("edit_file"), ToolKind::Write);
+    assert_eq!(classify_tool("shell"), ToolKind::Bash);
     assert_eq!(classify_tool("fetch_url"), ToolKind::Web);
     assert_eq!(classify_tool("teleport"), ToolKind::Unknown);
+    // The pre-rename spellings classify like the names they stood for, so a
+    // stored session is decided the way a new one is.
+    assert_eq!(classify_tool("read"), ToolKind::Read);
+    assert_eq!(classify_tool("write"), ToolKind::Write);
+    assert_eq!(classify_tool("edit"), ToolKind::Write);
+    assert_eq!(classify_tool("bash"), ToolKind::Bash);
+    assert_eq!(classify_tool("glob"), ToolKind::Search);
+    assert_eq!(classify_tool("ls"), ToolKind::List);
+    assert_eq!(classify_tool("todo"), ToolKind::Todo);
 }
 
 #[test]
 fn subject_extraction_from_args_by_tool() {
-    let r = CallRequest::new("bash").with_args(serde_json::json!({"command": "ls -la"}));
+    let r = CallRequest::new("shell").with_args(serde_json::json!({"command": "ls -la"}));
     assert_eq!(r.subject.as_deref(), Some("ls -la"));
-    let r =
-        CallRequest::new("write").with_args(serde_json::json!({"path": "a.rs", "content": "x"}));
+    let r = CallRequest::new("write_file")
+        .with_args(serde_json::json!({"path": "a.rs", "content": "x"}));
     assert_eq!(r.subject.as_deref(), Some("a.rs"));
     // An explicitly set subject is not overwritten by args.
-    let r = CallRequest::new("bash")
+    let r = CallRequest::new("shell")
         .with_subject("ls")
         .with_args(serde_json::json!({"command": "rm x"}));
     assert_eq!(r.subject.as_deref(), Some("ls"));

@@ -26,6 +26,36 @@ has a queue for "after this turn" as well as "into this turn".
   says so.
 - Every tool declares an `ExecutionMode`: one `Sequential` call anywhere in a
   batch settles it, and an unknown tool counts as effectful.
+- The tools now carry the names the model is offered: `read` is `read_file`,
+  `write` is `write_file`, `edit` is `edit_file`, `bash` is `shell`, `grep`
+  is `search_text`, `glob` is `find_files`, `ls` is `list_dir` and `todo` is
+  `update_todos`. The eight old spellings still resolve as aliases, so a
+  stored session or an old transcript replays unchanged: an alias reaches the
+  same tool, and the gate classifies it the same way as the name it stands
+  for. An alias is never advertised to the model.
+- Six read-only readers, so part of a file no longer needs a shell command or
+  a one-off script. `read_lines` takes one or more `{start, end}` ranges and
+  prints `==> path:118-200 (of 300) <==` then `118: text`; an omitted `end`
+  runs to the end of the file, an end past EOF is clamped, a start past EOF
+  says `past EOF` and prints no body, and one blank line separates
+  consecutive chunks. `read_start` and `read_end` take an optional `lines`
+  (default 10, `0` allowed) and print plain text without numbers.
+  `read_numbered` prefixes every line with `{:>6}	`, so the ranges
+  `read_lines` wants can be read off the file. `count_file` prints one line,
+  `path: N lines, N words, N bytes, N chars`, characters counted as Unicode
+  scalars. `list_symbols` prints a source file's definitions as
+  `path:LINE: source line` with the source's own indentation, from a
+  per-extension table for Rust, Python, JS/TS, Go, C/C++, Lua and a column-0
+  fallback, cutting at `maxLines` (default 200, `0` for all).
+- All six are `ExecutionMode::Parallel` and read-only to the gate
+  (`ToolKind::Read`), so `read-only` and `plan` modes allow them and one runs
+  beside another read-only call; their output still passes the shared budget
+  of 50,000 bytes or 2,000 lines with truncation announced in-band, and a
+  missing file, a non-UTF-8 file, bad arguments or a file that reads as
+  binary — a NUL byte in the first 8 KiB, the same heuristic `read_file` uses
+  — come back as an error instead of a panic.
+- None of the six has a write path: each opens a file, reads it and returns
+  text, and the filesystem is otherwise never touched.
 
 ### Changed
 

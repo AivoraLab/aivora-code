@@ -257,8 +257,27 @@ impl ToolKind {
     /// per name token (split on non-alphanumerics), first recognized
     /// token wins, so `thread` does not read as `read`.
     pub fn from_tool_name(name: &str) -> Self {
+        let name = name.to_ascii_lowercase();
+        // The read-only readers aivora-tools ships are reads on the wire too,
+        // not `other`: this crate cannot call the gate (the dependency points
+        // the other way), so the names live here as well as in
+        // `classify_tool`. They are matched as a WHOLE name, before the token
+        // loop, because that loop returns on the first recognised token, which
+        // would file a name like `read_lines_write` as a read. The names this
+        // build renamed keep their token mapping (`read`, `write`, `bash`,
+        // `grep`, `glob`, `ls`), because stored sessions still carry them.
+        if matches!(
+            name.as_str(),
+            "read_lines"
+                | "read_start"
+                | "read_end"
+                | "read_numbered"
+                | "count_file"
+                | "list_symbols"
+        ) {
+            return ToolKind::Read;
+        }
         for token in name
-            .to_ascii_lowercase()
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|t| !t.is_empty())
         {

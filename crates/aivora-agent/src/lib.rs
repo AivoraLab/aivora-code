@@ -1863,11 +1863,42 @@ mod tests {
     /// unknown is treated as effectful.
     #[test]
     fn only_read_only_tools_may_run_in_parallel() {
-        for name in ["read", "grep", "glob", "ls"] {
+        for name in [
+            "read_file",
+            "search_text",
+            "find_files",
+            "list_dir",
+            "read_lines",
+            "read_start",
+            "read_end",
+            "read_numbered",
+            "count_file",
+            "list_symbols",
+        ] {
             assert!(is_read_only(name), "{name} reads");
         }
-        for name in ["write", "edit", "bash", "todo", "mcp_thing"] {
+        for name in [
+            "write_file",
+            "edit_file",
+            "shell",
+            "update_todos",
+            "mcp_thing",
+        ] {
             assert!(!is_read_only(name), "{name} does not read");
+        }
+        // An alias is classified exactly like the name it stands for, so an
+        // old transcript and a new call are batched the same way.
+        for (old, current) in [
+            ("read", "read_file"),
+            ("write", "write_file"),
+            ("edit", "edit_file"),
+            ("bash", "shell"),
+            ("grep", "search_text"),
+            ("glob", "find_files"),
+            ("ls", "list_dir"),
+            ("todo", "update_todos"),
+        ] {
+            assert_eq!(is_read_only(old), is_read_only(current), "{old}/{current}");
         }
     }
 

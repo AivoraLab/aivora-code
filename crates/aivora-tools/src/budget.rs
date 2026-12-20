@@ -7,7 +7,9 @@
 pub const MAX_BYTES: usize = 50_000;
 pub const MAX_LINES: usize = 2_000;
 
-/// Keep the head of `text` within budget (used by read/grep/glob/ls).
+/// Keep the head of `text` within budget (used by `read_file`, the line
+/// readers, `list_symbols`, the discovery tools and `update_todos`:
+/// everything whose useful part is the start).
 /// `hint` tells the model how to ask for less next time.
 pub fn truncate_head(text: &str, hint: &str) -> String {
     if fits(text) {
@@ -42,7 +44,7 @@ pub fn truncate_head(text: &str, hint: &str) -> String {
     kept
 }
 
-/// Keep the tail of `text` within budget (used by bash, where the
+/// Keep the tail of `text` within budget (used by `shell`, where the
 /// interesting part is usually at the end). Returns the kept text
 /// plus whether anything was dropped, so the caller can spill the
 /// full output to a file and name it in the notice.
@@ -86,7 +88,11 @@ fn count_lines(text: &str) -> usize {
 }
 
 /// Longest prefix of `text` within `max` bytes, on a char boundary.
-fn cut_bytes(text: &str, max: usize) -> &str {
+///
+/// Shared with `lines::read_lines`, which cuts a single over-long line
+/// that no line budget can hold, so the cut there cannot split a
+/// character either.
+pub(crate) fn cut_bytes(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
     }

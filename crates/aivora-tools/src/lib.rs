@@ -6,9 +6,17 @@
 //! (50,000 bytes / 2,000 lines) and truncation is announced in-band
 //! so the model knows to narrow its next call instead of assuming
 //! it saw everything.
+//!
+//! The names in [`TOOL_NAMES`] are the ones the model is offered. The
+//! eight tools that predate this naming still answer to their old
+//! spelling, for saved session history; `canonical` maps those, and it is
+//! the only place in the crate that knows an alias exists.
 
 mod budget;
+mod lines;
 mod search;
+mod symbols;
+mod text;
 mod walk;
 
 use anyhow::{Context, Result};
@@ -19,13 +27,64 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-pub const TOOL_NAMES: [&str; 8] = [
-    "read", "write", "edit", "bash", "grep", "glob", "ls", "todo",
+/// The names the model is offered, in the order they are sent.
+pub const TOOL_NAMES: [&str; 14] = [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "shell",
+    "search_text",
+    "find_files",
+    "list_dir",
+    "update_todos",
+    "read_lines",
+    "read_start",
+    "read_end",
+    "read_numbered",
+    "count_file",
+    "list_symbols",
 ];
 
 /// Tools that only read. They may run beside each other, because none of them
 /// can see the others' effects.
-const READ_ONLY_TOOLS: [&str; 4] = ["read", "grep", "glob", "ls"];
+const READ_ONLY_TOOLS: [&str; 10] = [
+    "read_file",
+    "search_text",
+    "find_files",
+    "list_dir",
+    "read_lines",
+    "read_start",
+    "read_end",
+    "read_numbered",
+    "count_file",
+    "list_symbols",
+];
+
+/// The name this build answers to for `name`.
+///
+/// The eight tools that shipped before the rename keep answering to their
+/// old spelling, because saved session history and old transcripts still
+/// call them that way; the model is never offered an alias. The six readers
+/// were never released, so their pre-rename spellings are deliberately not
+/// here: `slice`, `head`, `tail`, `nl`, `wc` and `outline` are unknown names,
+/// and so is `sed`, whose job belongs to `read_lines` and `edit_file`.
+///
+/// Everything that decides by name — validation, dispatch, execution mode —
+/// goes through here, so no other part of this crate has to know an alias
+/// exists. An unknown name comes back unchanged, for the caller to refuse.
+fn canonical(name: &str) -> &str {
+    match name {
+        "read" => "read_file",
+        "write" => "write_file",
+        "edit" => "edit_file",
+        "bash" => "shell",
+        "grep" => "search_text",
+        "glob" => "find_files",
+        "ls" => "list_dir",
+        "todo" => "update_todos",
+        _ => name,
+    }
+}
 
 /// How a tool may run relative to the other calls of one assistant message.
 ///
@@ -48,6 +107,7 @@ pub enum ExecutionMode {
 /// side effects and runs alone. `None` is not returned today; it exists so a
 /// future tool can say "whatever the batch decides" without changing callers.
 pub fn execution_mode(name: &str) -> Option<ExecutionMode> {
+    let name = canonical(name);
     if !TOOL_NAMES.contains(&name) {
         return Some(ExecutionMode::Sequential);
     }
@@ -63,22 +123,22 @@ pub fn execution_mode(name: &str) -> Option<ExecutionMode> {
 pub fn definitions() -> Vec<Value> {
     vec![
         json!({"type":"function","function":{
-            "name":"read",
-            "description":"Read a text file. Output is capped at 50000 bytes / 2000 lines (head kept, truncation announced); use grep to locate the part you need in a large file.",
+            "name":"read_file",
+            "description":"Read a whole text file. Output is capped at 50000 bytes / 2000 lines (head kept, truncation announced); for a specific line range of a large file use read_lines, with read_numbered or search_text first if you do not know the line number.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
                 "required":["path"]}}}),
         json!({"type":"function","function":{
-            "name":"write",
-            "description":"Write text to a file, creating parent folders. Overwrites the whole file; prefer edit for small changes.",
+            "name":"write_file",
+            "description":"Write text to a file, creating parent folders. Overwrites the whole file; prefer edit_file for small changes.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "path":{"type":"string"},
                     "content":{"type":"string","description":"Full new file content"}},
                 "required":["path","content"]}}}),
         json!({"type":"function","function":{
-            "name":"edit",
-            "description":"Replace one occurrence of oldText with newText in a file. oldText must match exactly once (include surrounding lines to disambiguate); if there is no exact match, a whitespace-normalized match is tried. Ambiguous matches are refused.",
+            "name":"edit_file",
+            "description":"Replace one occurrence of oldText with newText in a file. oldText must match exactly once (include surrounding lines to disambiguate); if there is no exact match, a whitespace-normalized match is tried. Ambiguous matches are refused. Use it instead of a shell one-liner or a python script that rewrites a file.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "path":{"type":"string"},
@@ -86,8 +146,8 @@ pub fn definitions() -> Vec<Value> {
                     "newText":{"type":"string","description":"Replacement text (may be empty to delete)"}},
                 "required":["path","oldText","newText"]}}}),
         json!({"type":"function","function":{
-            "name":"bash",
-            "description":"Run a shell command (cmd on Windows, sh elsewhere) and return merged stdout+stderr plus the exit code. Output is capped (tail kept, full output spilled to a temp file named in the result). Default timeout 120s, max 600s via timeoutMs. API-key, token and secret environment variables (*_API_KEY, *_TOKEN, *_SECRET) are not passed to the command.",
+            "name":"shell",
+            "description":"Run a shell command (cmd on Windows, sh elsewhere) and return merged stdout+stderr plus the exit code. Use it only for what no dedicated tool does: reading a file, a line range, a file's start or end, its numbered lines, its size, a regex search or a directory listing all have their own tools. Output is capped (tail kept, full output spilled to a temp file named in the result). Default timeout 120s, max 600s via timeoutMs. API-key, token and secret environment variables (*_API_KEY, *_TOKEN, *_SECRET) are not passed to the command.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "command":{"type":"string"},
@@ -95,8 +155,8 @@ pub fn definitions() -> Vec<Value> {
                     "timeoutMs":{"type":"integer","minimum":1,"maximum":600000,"description":"Timeout in milliseconds (default 120000, max 600000)"}},
                 "required":["command"]}}}),
         json!({"type":"function","function":{
-            "name":"grep",
-            "description":"Search file contents with a regular expression, one line at a time. Skips binary files, hidden files and gitignored files unless hidden=true. Caps: 500 results, 2000 chars per line. Content mode prints path:line:text.",
+            "name":"search_text",
+            "description":"Search file contents with a regular expression, one line at a time. Use it instead of a shell grep or a python regex script. Skips binary files, hidden files and gitignored files unless hidden=true. Caps: 500 results, 2000 chars per line. Content mode prints path:line:text.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "pattern":{"type":"string","description":"Regular expression to search for"},
@@ -107,8 +167,8 @@ pub fn definitions() -> Vec<Value> {
                     "hidden":{"type":"boolean","description":"Include hidden and gitignored files, never .git/ (default false)"}},
                 "required":["pattern"]}}}),
         json!({"type":"function","function":{
-            "name":"glob",
-            "description":"List paths matching a glob pattern, e.g. **/*.rs or src/*.ts. A pattern without / matches the file name at any depth; otherwise it matches the path relative to path. Skips hidden and gitignored paths unless hidden=true. Directories end with /.",
+            "name":"find_files",
+            "description":"List paths matching a glob pattern, e.g. **/*.rs or src/*.ts. Use it instead of a shell find or a python walk. A pattern without / matches the file name at any depth; otherwise it matches the path relative to path. Skips hidden and gitignored paths unless hidden=true. Directories end with /.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "pattern":{"type":"string"},
@@ -116,13 +176,13 @@ pub fn definitions() -> Vec<Value> {
                     "hidden":{"type":"boolean","description":"Include hidden and gitignored paths, never .git/ (default false)"}},
                 "required":["pattern"]}}}),
         json!({"type":"function","function":{
-            "name":"ls",
-            "description":"List one directory (not recursive): subdirectories first with a trailing /, then files with sizes.",
+            "name":"list_dir",
+            "description":"List one directory (not recursive): subdirectories first with a trailing /, then files with sizes. Use it instead of a shell dir or ls.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{"path":{"type":"string","description":"Directory to list (default: .)"}},
                 "required":[]}}}),
         json!({"type":"function","function":{
-            "name":"todo",
+            "name":"update_todos",
             "description":"Replace the whole task plan with the given list and echo it back. Send the full list every time, marking exactly the item you are working on as in_progress.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{"todos":{"type":"array","items":{"type":"object","additionalProperties":false,
@@ -131,6 +191,54 @@ pub fn definitions() -> Vec<Value> {
                         "status":{"type":"string","enum":["pending","in_progress","completed"]}},
                     "required":["content","status"]}}},
                 "required":["todos"]}}}),
+        json!({"type":"function","function":{
+            "name":"read_lines",
+            "description":"Read chosen line ranges of a text file, 1-based and inclusive, several ranges in one call. This is the way to read a middle section of a large file, and it replaces a shell `sed -n \"a,bp\"` or a python one-liner that prints a range; output is capped at 50000 bytes / 2000 lines.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "ranges":{"type":"array","minItems":1,"description":"Line ranges to print, in the order given","items":{"type":"object","additionalProperties":false,
+                        "properties":{
+                            "start":{"type":"integer","minimum":1,"description":"First line to print (1-based)"},
+                            "end":{"type":"integer","minimum":1,"description":"Last line to print, at or after start (default: to the end of the file)"}},
+                        "required":["start"]}}},
+                "required":["path","ranges"]}}}),
+        json!({"type":"function","function":{
+            "name":"read_start",
+            "description":"Read the first lines of a text file (default 10). Use it instead of a shell `head -n` or a python one-liner when you only need the top of a file; for a range further in, use read_lines. Output is capped at 50000 bytes / 2000 lines.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "lines":{"type":"integer","minimum":0,"description":"How many lines to keep (default 10)"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"read_end",
+            "description":"Read the last lines of a text file (default 10). Use it instead of a shell `tail -n` or a python one-liner when the end of a file is what you need, e.g. the newest lines of a log; output is capped at 50000 bytes / 2000 lines.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "lines":{"type":"integer","minimum":0,"description":"How many lines to keep (default 10)"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"read_numbered",
+            "description":"Print every line of a text file with its line number, so you can name exact lines in a follow-up read_lines. Use it instead of a shell `cat -n` or a python one-liner; output is capped at 50000 bytes / 2000 lines.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"count_file",
+            "description":"Count a text file's lines, words, bytes and characters without returning its content; an empty file is all zeroes. Use it instead of a shell `wc -l` to decide whether a file needs read_lines or read_file, or to report its size.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"list_symbols",
+            "description":"List a source file's definitions (functions, types, impls, methods) with the line number of each, so you can read just that range with read_lines instead of reading the file whole. Use it instead of a shell grep for `fn ` or a python AST one-liner; at most maxLines entries are listed (default 200, 0 means every one).",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "maxLines":{"type":"integer","minimum":0,"description":"Maximum entries to list (default 200, 0 = all)"}},
+                "required":["path"]}}}),
     ]
 }
 
@@ -141,16 +249,19 @@ pub fn definitions() -> Vec<Value> {
 // plain error strings meant to be handed back to the model.
 
 pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
+    // Every check below is keyed on the advertised name, so an old spelling
+    // and the new one get the same verdict and the same error text.
+    let name = canonical(name);
     let obj = args
         .as_object()
         .ok_or_else(|| format!("invalid arguments for {name}: expected a JSON object"))?;
     let known: &[&str] = match name {
-        "read" => &["path"],
-        "write" => &["path", "content"],
+        "read_file" => &["path"],
+        "write_file" => &["path", "content"],
         // old_text/new_text accepted as aliases for older histories.
-        "edit" => &["path", "oldText", "newText", "old_text", "new_text"],
-        "bash" => &["command", "cwd", "timeoutMs"],
-        "grep" => &[
+        "edit_file" => &["path", "oldText", "newText", "old_text", "new_text"],
+        "shell" => &["command", "cwd", "timeoutMs"],
+        "search_text" => &[
             "pattern",
             "path",
             "glob",
@@ -158,9 +269,15 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
             "outputMode",
             "hidden",
         ],
-        "glob" => &["pattern", "path", "hidden"],
-        "ls" => &["path"],
-        "todo" => &["todos"],
+        "find_files" => &["pattern", "path", "hidden"],
+        "list_dir" => &["path"],
+        "update_todos" => &["todos"],
+        "read_lines" => &["path", "ranges"],
+        "read_start" => &["path", "lines"],
+        "read_end" => &["path", "lines"],
+        "read_numbered" => &["path"],
+        "count_file" => &["path"],
+        "list_symbols" => &["path", "maxLines"],
         _ => return Err(format!("unknown tool: {name}")),
     };
     for key in obj.keys() {
@@ -177,18 +294,20 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
         r.map_err(|e| format!("invalid arguments for {name}: {e}"))
     };
     match name {
-        "read" => check(req_str(args, "path", true)),
-        "write" => check(req_str(args, "path", true).and_then(|_| req_str(args, "content", false))),
-        "edit" => check((|| {
+        "read_file" => check(req_str(args, "path", true)),
+        "write_file" => {
+            check(req_str(args, "path", true).and_then(|_| req_str(args, "content", false)))
+        }
+        "edit_file" => check((|| {
             req_str(args, "path", true)?;
             aliased_str(args, "oldText", "old_text", true)?;
             aliased_str(args, "newText", "new_text", false)?;
             Ok(())
         })()),
-        "bash" => check((|| {
+        "shell" => check((|| {
             req_str(args, "command", true)?;
             opt_str(args, "cwd")?;
-            if let Some(v) = args.get("timeoutMs") {
+            if let Some(v) = given(args, "timeoutMs") {
                 let ms = v
                     .as_u64()
                     .or_else(|| {
@@ -203,13 +322,13 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
             }
             Ok(())
         })()),
-        "grep" => check((|| {
+        "search_text" => check((|| {
             req_str(args, "pattern", true)?;
             opt_str(args, "path")?;
             opt_str(args, "glob")?;
             opt_bool(args, "ignoreCase")?;
             opt_bool(args, "hidden")?;
-            if let Some(v) = args.get("outputMode") {
+            if let Some(v) = given(args, "outputMode") {
                 match v.as_str() {
                     Some("content") | Some("files") | Some("count") => {}
                     _ => return Err("outputMode must be one of: content, files, count".to_string()),
@@ -217,13 +336,26 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
             }
             Ok(())
         })()),
-        "glob" => check((|| {
+        "find_files" => check((|| {
             req_str(args, "pattern", true)?;
             opt_str(args, "path")?;
             opt_bool(args, "hidden")
         })()),
-        "ls" => check(opt_str(args, "path")),
-        "todo" => check(validate_todos(args)),
+        "list_dir" => check(opt_str(args, "path")),
+        "update_todos" => check(validate_todos(args)),
+        "read_lines" => check((|| {
+            req_str(args, "path", true)?;
+            validate_ranges(args)
+        })()),
+        "read_start" | "read_end" => check((|| {
+            req_str(args, "path", true)?;
+            opt_uint(args, "lines")
+        })()),
+        "read_numbered" | "count_file" => check(req_str(args, "path", true)),
+        "list_symbols" => check((|| {
+            req_str(args, "path", true)?;
+            opt_uint(args, "maxLines")
+        })()),
         _ => unreachable!("known-tool match above covers this"),
     }
 }
@@ -241,8 +373,17 @@ fn req_str(args: &Value, key: &str, non_empty: bool) -> std::result::Result<(), 
     }
 }
 
+/// The argument's value unless it is absent or `null`: a model that
+/// sends `null` for an optional field means "not given", which is how
+/// the tool bodies read it (`lines_arg`, `ranges_arg`, `maxLines`).
+/// Only optional arguments go through here; a required one is checked
+/// by `req_str`, which refuses `null` like any other non-string.
+fn given<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
+    args.get(key).filter(|v| !v.is_null())
+}
+
 fn opt_str(args: &Value, key: &str) -> std::result::Result<(), String> {
-    match args.get(key) {
+    match given(args, key) {
         None => Ok(()),
         Some(v) => match v.as_str() {
             Some(s) if !s.trim().is_empty() => Ok(()),
@@ -252,7 +393,7 @@ fn opt_str(args: &Value, key: &str) -> std::result::Result<(), String> {
 }
 
 fn opt_bool(args: &Value, key: &str) -> std::result::Result<(), String> {
-    match args.get(key) {
+    match given(args, key) {
         None => Ok(()),
         Some(v) if v.is_boolean() => Ok(()),
         Some(_) => Err(format!("{:?} must be a boolean", key)),
@@ -307,6 +448,55 @@ fn validate_todos(args: &Value) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// An optional count (`lines`, `maxLines`): a non-negative integer,
+/// never a string of digits and never a fraction.
+fn opt_uint(args: &Value, key: &str) -> std::result::Result<(), String> {
+    match given(args, key) {
+        None => Ok(()),
+        Some(v) if v.as_u64().is_some() => Ok(()),
+        Some(_) => Err(format!("{:?} must be a non-negative integer", key)),
+    }
+}
+
+/// `ranges` is a non-empty array of `{start, end}`: 1-based, `end`
+/// optional and never before `start`. Out-of-order or overlapping
+/// ranges are the caller's business; nonsense is not.
+fn validate_ranges(args: &Value) -> std::result::Result<(), String> {
+    let ranges = args
+        .get("ranges")
+        .and_then(|v| v.as_array())
+        .ok_or("\"ranges\" must be an array of {start, end}")?;
+    if ranges.is_empty() {
+        return Err("\"ranges\" must not be empty".to_string());
+    }
+    for (i, item) in ranges.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("ranges[{}] must be an object {{start, end}}", i))?;
+        for key in obj.keys() {
+            if key != "start" && key != "end" {
+                return Err(format!("ranges[{}]: unknown field {:?}", i, key));
+            }
+        }
+        let start = match obj.get("start").and_then(|v| v.as_u64()) {
+            Some(n) if n >= 1 => n,
+            _ => {
+                return Err(format!(
+                    "ranges[{i}].start must be an integer of at least 1"
+                ))
+            }
+        };
+        if let Some(end) = obj.get("end").filter(|v| !v.is_null()) {
+            match end.as_u64() {
+                Some(n) if n >= start => {}
+                Some(_) => return Err(format!("ranges[{i}].end must be at or after start")),
+                None => return Err(format!("ranges[{i}].end must be an integer of at least 1")),
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------
 // Execution. Assumes nothing: validates first, never panics on bad
 // input, returns model-readable errors.
@@ -329,12 +519,23 @@ pub fn execute_in_cancel(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String> {
     validate(name, args).map_err(|e| anyhow::anyhow!(e))?;
-    let owned;
+    // From here on the advertised name is what matters: an old spelling has
+    // already been validated, and it dispatches and defaults exactly like the
+    // name it stands for.
+    let name = canonical(name);
+    // A `null` for an optional argument means "not given" (see `given`), so
+    // drop those keys before anything asks whether a key is present. The cwd
+    // and default-path injection below tests presence, and a `"path": null`
+    // left in place would skip the injection and leave the tool reading the
+    // process-wide current directory — the one thing a session must not do.
+    let mut cleaned = args.clone();
+    if let Some(obj) = cleaned.as_object_mut() {
+        obj.retain(|_, value| !value.is_null());
+    }
     let args = if cwd.as_os_str().is_empty() {
-        args
+        &cleaned
     } else {
-        let mut v = args.clone();
-        if let Some(obj) = v.as_object_mut() {
+        if let Some(obj) = cleaned.as_object_mut() {
             for key in ["path", "cwd"] {
                 if let Some(p) = obj.get(key).and_then(|x| x.as_str()) {
                     let path = std::path::Path::new(p);
@@ -346,31 +547,32 @@ pub fn execute_in_cancel(
                     }
                 }
             }
-            if name == "bash" && !obj.contains_key("cwd") {
+            if name == "shell" && !obj.contains_key("cwd") {
                 obj.insert(
                     "cwd".to_string(),
                     Value::String(cwd.to_string_lossy().into_owned()),
                 );
             }
-            if matches!(name, "grep" | "glob" | "ls") && !obj.contains_key("path") {
+            if matches!(name, "search_text" | "find_files" | "list_dir")
+                && !obj.contains_key("path")
+            {
                 obj.insert(
                     "path".to_string(),
                     Value::String(cwd.to_string_lossy().into_owned()),
                 );
             }
         }
-        owned = v;
-        &owned
+        &cleaned
     };
     match name {
-        "read" => read_file(str_arg(args, "path")),
-        "write" => write_file(str_arg(args, "path"), str_arg(args, "content")),
-        "edit" => edit_file(
+        "read_file" => read_file(str_arg(args, "path")),
+        "write_file" => write_file(str_arg(args, "path"), str_arg(args, "content")),
+        "edit_file" => edit_file(
             str_arg(args, "path"),
             aliased_arg(args, "oldText", "old_text"),
             aliased_arg(args, "newText", "new_text"),
         ),
-        "bash" => bash_cancel(
+        "shell" => bash_cancel(
             str_arg(args, "command"),
             args.get("cwd").and_then(|v| v.as_str()),
             args.get("timeoutMs")
@@ -384,7 +586,7 @@ pub fn execute_in_cancel(
                 .unwrap_or(120_000),
             cancel,
         ),
-        "grep" => search::grep(
+        "search_text" => search::grep(
             str_arg(args, "pattern"),
             args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
             args.get("glob").and_then(|v| v.as_str()),
@@ -398,15 +600,21 @@ pub fn execute_in_cancel(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
         ),
-        "glob" => search::glob(
+        "find_files" => search::glob(
             str_arg(args, "pattern"),
             args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
             args.get("hidden")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
         ),
-        "ls" => search::ls(args.get("path").and_then(|v| v.as_str()).unwrap_or(".")),
-        "todo" => todo(args),
+        "list_dir" => search::ls(args.get("path").and_then(|v| v.as_str()).unwrap_or(".")),
+        "update_todos" => todo(args),
+        "read_lines" => lines::read_lines(args),
+        "read_start" => lines::read_start(args),
+        "read_end" => lines::read_end(args),
+        "read_numbered" => lines::read_numbered(args),
+        "count_file" => lines::count_file(args),
+        "list_symbols" => symbols::list_symbols(args),
         _ => anyhow::bail!("unknown tool: {name}"),
     }
 }
@@ -424,36 +632,36 @@ fn aliased_arg<'a>(args: &'a Value, key: &str, alias: &str) -> &'a str {
 }
 
 fn read_file(path: &str) -> Result<String> {
-    let bytes = std::fs::read(path).with_context(|| format!("read failed: {path}"))?;
+    let bytes = std::fs::read(path).with_context(|| format!("read_file: cannot read {path}"))?;
     if bytes.iter().take(8_192).any(|b| *b == 0) {
         anyhow::bail!(
-            "read: {} looks like a binary file ({} bytes); use bash or grep instead",
+            "read_file: {} looks like a binary file ({} bytes); use shell or search_text instead",
             path,
             bytes.len()
         );
     }
     let text = String::from_utf8(bytes)
-        .map_err(|e| anyhow::anyhow!("read: {path} is not valid UTF-8 text ({e})"))?;
+        .map_err(|e| anyhow::anyhow!("read_file: {path} is not valid UTF-8 text ({e})"))?;
     if text.is_empty() {
         return Ok(format!("{path} is empty"));
     }
     Ok(budget::truncate_head(
         &text,
-        "Use grep to find the relevant lines, or read a smaller file; the rest was not shown.",
+        "Use read_lines for the range you need, or search_text to find it; the rest was not shown.",
     ))
 }
 
 fn write_file(path: &str, content: &str) -> Result<String> {
     let target = Path::new(path);
     if target.is_dir() {
-        anyhow::bail!("write: {path} is a directory");
+        anyhow::bail!("write_file: {path} is a directory");
     }
     let existed = target.exists();
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
-            .with_context(|| format!("write: cannot create parent folders for {path}"))?;
+            .with_context(|| format!("write_file: cannot create parent folders for {path}"))?;
     }
-    std::fs::write(target, content).with_context(|| format!("write failed: {path}"))?;
+    std::fs::write(target, content).with_context(|| format!("write_file: cannot write {path}"))?;
     Ok(format!(
         "{} {} ({} bytes)",
         if existed { "overwrote" } else { "created" },
@@ -464,15 +672,15 @@ fn write_file(path: &str, content: &str) -> Result<String> {
 
 fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
     if old == new {
-        anyhow::bail!("edit: oldText and newText are identical, nothing to change in {path}");
+        anyhow::bail!("edit_file: oldText and newText are identical, nothing to change in {path}");
     }
     let text = std::fs::read_to_string(path)
-        .with_context(|| format!("edit: cannot read {path} as text"))?;
+        .with_context(|| format!("edit_file: cannot read {path} as text"))?;
 
     let exact = text.matches(old).count();
     if exact > 1 {
         anyhow::bail!(
-            "edit: oldText matches {exact} times in {path}; include more surrounding lines so it matches exactly once");
+            "edit_file: oldText matches {exact} times in {path}; include more surrounding lines so it matches exactly once");
     }
     // An exact match aligned to whole lines wins outright. An exact
     // match strictly inside a line (the model dropped the line's
@@ -491,7 +699,7 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
     if let Some(pos) = exact_pos.filter(|_| line_aligned) {
         let line = text[..pos].matches('\n').count() + 1;
         std::fs::write(path, text.replacen(old, new, 1))
-            .with_context(|| format!("edit: write failed: {path}"))?;
+            .with_context(|| format!("edit_file: cannot write {path}"))?;
         return Ok(edit_report(path, "exact", line, old, new));
     }
 
@@ -501,7 +709,7 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
     let old_lines: Vec<String> = old.lines().map(normalize).collect();
     if old_lines.iter().all(|l| l.is_empty()) {
         anyhow::bail!(
-            "edit: oldText is only whitespace; give the actual text to replace in {path}"
+            "edit_file: oldText is only whitespace; give the actual text to replace in {path}"
         );
     }
     let file_lines: Vec<&str> = text.lines().collect();
@@ -519,18 +727,18 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
         if let Some(pos) = exact_pos {
             let line = text[..pos].matches('\n').count() + 1;
             std::fs::write(path, text.replacen(old, new, 1))
-                .with_context(|| format!("edit: write failed: {path}"))?;
+                .with_context(|| format!("edit_file: cannot write {path}"))?;
             return Ok(edit_report(path, "exact", line, old, new));
         }
         anyhow::bail!(
-            "edit: oldText not found in {path} (tried exact and whitespace-normalized matching); \
+            "edit_file: oldText not found in {path} (tried exact and whitespace-normalized matching); \
              re-read the file and copy the text exactly, including indentation"
         );
     }
     if starts.len() > 1 {
         let where_: Vec<String> = starts.iter().map(|s| (s + 1).to_string()).collect();
         anyhow::bail!(
-            "edit: oldText matches {} places in {} after whitespace normalization (lines {}); \
+            "edit_file: oldText matches {} places in {} after whitespace normalization (lines {}); \
              include more surrounding lines so it matches exactly once",
             starts.len(),
             path,
@@ -547,7 +755,7 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
     if text.ends_with('\n') && !joined.is_empty() {
         joined.push_str(ending);
     }
-    std::fs::write(path, joined).with_context(|| format!("edit: write failed: {path}"))?;
+    std::fs::write(path, joined).with_context(|| format!("edit_file: cannot write {path}"))?;
     Ok(edit_report(
         path,
         "whitespace-normalized",
@@ -611,7 +819,8 @@ fn todo(args: &Value) -> Result<String> {
 }
 
 // ---------------------------------------------------------------------
-// bash
+// shell: the command runner, the timeout, and the spill file
+// for output too long to send back whole.
 
 const BASH_DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const BASH_MAX_TIMEOUT_MS: u64 = 600_000;
@@ -624,7 +833,7 @@ fn bash_cancel(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String> {
     if let Some(dir) = cwd.filter(|dir| !Path::new(dir).is_dir()) {
-        anyhow::bail!("bash: cwd is not a directory: {dir}");
+        anyhow::bail!("shell: cwd is not a directory: {dir}");
     }
     let requested = if timeout_ms == 0 {
         BASH_DEFAULT_TIMEOUT_MS
@@ -683,7 +892,7 @@ fn bash_cancel(
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
         cmd.creation_flags(CREATE_SUSPENDED);
     }
-    let mut child = cmd.spawn().context("bash: failed to start shell")?;
+    let mut child = cmd.spawn().context("shell: failed to start shell")?;
     #[cfg(windows)]
     let _job = match confine_to_job(&child) {
         Ok(job) => job,
@@ -734,7 +943,7 @@ fn bash_cancel(
             match child.try_wait() {
                 Ok(Some(s)) => status = Some(s),
                 Ok(None) => {}
-                Err(e) => anyhow::bail!("bash: waiting for command failed: {e}"),
+                Err(e) => anyhow::bail!("shell: waiting for command failed: {e}"),
             }
         }
         if status.is_some() {
@@ -745,7 +954,7 @@ fn bash_cancel(
         }
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
             kill_tree(&mut child);
-            anyhow::bail!("bash cancelled");
+            anyhow::bail!("shell cancelled");
         }
         if started.elapsed() >= timeout {
             timed_out = true;
@@ -798,7 +1007,7 @@ fn bash_cancel(
 
     if timed_out {
         anyhow::bail!(
-            "bash timed out after {} ms and the command was killed. \
+            "shell timed out after {} ms and the command was killed. \
              Retry with a larger timeoutMs (max {}), split the command into smaller steps, \
              or make it print progress. Partial output:\n{}\n[exit {}]",
             timeout.as_millis(),
@@ -843,7 +1052,7 @@ fn drain_briefly(rx: &std::sync::mpsc::Receiver<Vec<u8>>, output: &mut Vec<u8>) 
 
 fn spill_output(text: &str) -> Option<String> {
     let n = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("aivora-bash-{}-{}.log", std::process::id(), n));
+    let path = std::env::temp_dir().join(format!("aivora-output-{}-{}.log", std::process::id(), n));
     std::fs::write(&path, text).ok()?;
     Some(path.to_string_lossy().to_string())
 }
@@ -886,7 +1095,7 @@ fn confine_to_job(child: &std::process::Child) -> anyhow::Result<Option<JobHandl
     let job = unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if job.is_null() {
-            eprintln!("warning: bash: could not create a job object; descendants may outlive it");
+            eprintln!("warning: shell: could not create a job object; descendants may outlive it");
             resume_suspended(child)?;
             return Ok(None);
         }
@@ -900,13 +1109,13 @@ fn confine_to_job(child: &std::process::Child) -> anyhow::Result<Option<JobHandl
         );
         if set == 0 {
             eprintln!(
-                "warning: bash: could not set kill-on-close on the job object ({});                  descendants may outlive a cancel",
+                "warning: shell: could not set kill-on-close on the job object ({});                  descendants may outlive a cancel",
                 std::io::Error::last_os_error()
             );
         }
         if AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
             eprintln!(
-                "warning: bash: could not put the shell in a job object ({});                  descendants may outlive a cancel",
+                "warning: shell: could not put the shell in a job object ({});                  descendants may outlive a cancel",
                 std::io::Error::last_os_error()
             );
             windows_sys::Win32::Foundation::CloseHandle(job);
@@ -933,7 +1142,7 @@ fn resume_suspended(child: &std::process::Child) -> anyhow::Result<()> {
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snapshot == INVALID_HANDLE_VALUE {
-            anyhow::bail!("bash: could not enumerate threads to resume the shell");
+            anyhow::bail!("shell: could not enumerate threads to resume the shell");
         }
         let mut entry: THREADENTRY32 = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
@@ -955,7 +1164,7 @@ fn resume_suspended(child: &std::process::Child) -> anyhow::Result<()> {
         }
         CloseHandle(snapshot);
         if !resumed {
-            anyhow::bail!("bash: could not resume the suspended shell");
+            anyhow::bail!("shell: could not resume the suspended shell");
         }
     }
     Ok(())
@@ -990,5 +1199,99 @@ mod cancel_gate {
             assert!(result.is_err());
         });
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+/// The naming contract: the model is offered the new names only, the eight
+/// pre-rename spellings still answer to the same tool, and the names that were
+/// never released are refused instead of quietly running something else.
+#[cfg(test)]
+mod naming {
+    use super::{definitions, execute, execution_mode, validate, ExecutionMode, TOOL_NAMES};
+    use serde_json::json;
+
+    /// Exactly the fourteen new names, each once, in `TOOL_NAMES` order.
+    #[test]
+    fn definitions_offer_the_new_names_only() {
+        let defs = definitions();
+        assert_eq!(defs.len(), TOOL_NAMES.len());
+        for (def, name) in defs.iter().zip(TOOL_NAMES.iter()) {
+            assert_eq!(def["function"]["name"].as_str(), Some(*name), "{name}");
+        }
+        let advertised: Vec<&str> = defs
+            .iter()
+            .filter_map(|d| d["function"]["name"].as_str())
+            .collect();
+        // An alias is never advertised, and neither is a name this build has
+        // no tool for.
+        for name in [
+            "read", "write", "edit", "bash", "grep", "glob", "ls", "todo", "sed", "slice", "head",
+            "tail", "nl", "wc", "outline",
+        ] {
+            assert!(!advertised.contains(&name), "{name} must not be sent");
+        }
+    }
+
+    /// An old spelling validates, runs and is batched exactly like its name.
+    #[test]
+    fn an_alias_behaves_like_the_name_it_stands_for() {
+        let same_err = |a: (&str, serde_json::Value), b: (&str, serde_json::Value)| {
+            assert_eq!(
+                validate(a.0, &a.1).unwrap_err(),
+                validate(b.0, &b.1).unwrap_err()
+            );
+        };
+        same_err(
+            ("read", json!({"path": 7})),
+            ("read_file", json!({"path": 7})),
+        );
+        same_err(("grep", json!({})), ("search_text", json!({})));
+        same_err(
+            ("todo", json!({"todos": "later"})),
+            ("update_todos", json!({"todos": "later"})),
+        );
+        assert_eq!(
+            execution_mode("read"),
+            execution_mode("read_file"),
+            "read_file reads"
+        );
+        assert_eq!(execution_mode("read_file"), Some(ExecutionMode::Parallel));
+        assert_eq!(execution_mode("bash"), execution_mode("shell"));
+        assert_eq!(execution_mode("shell"), Some(ExecutionMode::Sequential));
+
+        // And the old call actually runs the tool.
+        let path = std::env::temp_dir().join(format!("aivora-alias-{}.txt", std::process::id()));
+        std::fs::write(&path, "alias body\n").unwrap();
+        let path = path.to_string_lossy().to_string();
+        let by_new = execute("read_file", &json!({"path": path})).unwrap();
+        let by_old = execute("read", &json!({"path": path})).unwrap();
+        assert_eq!(by_old, by_new);
+        assert!(by_old.contains("alias body"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A name this build never shipped is refused, with its own spelling in the
+    /// message, and it is not given a read-only execution mode by accident.
+    #[test]
+    fn names_that_were_never_shipped_are_unknown() {
+        for name in [
+            "slice",
+            "head",
+            "tail",
+            "nl",
+            "wc",
+            "outline",
+            "sed",
+            "mystery_tool",
+        ] {
+            let err = validate(name, &json!({"path": "a.txt"})).unwrap_err();
+            assert_eq!(err, format!("unknown tool: {name}"));
+            assert!(execute(name, &json!({"path": "a.txt"})).is_err(), "{name}");
+            assert_eq!(
+                execution_mode(name),
+                Some(ExecutionMode::Sequential),
+                "{name} is unknown, so it runs alone"
+            );
+        }
     }
 }
