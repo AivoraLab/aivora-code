@@ -53,6 +53,8 @@ mod mouse;
 pub mod palette;
 mod palette_view;
 mod selection;
+pub mod sessions;
+mod sessions_view;
 mod sticky;
 mod transcript;
 
@@ -707,6 +709,19 @@ pub enum ApprovalChoice {
     Deny,
 }
 
+/// What the surface asks the binary for while the Sessions page is open.
+///
+/// The TUI is the last crate in the chain and reads no store, so everything the
+/// page shows travels one way and every question travels the other.
+pub enum UiRequest {
+    /// Send the stored sessions: the page was opened, or refreshed.
+    List,
+    /// Send the stored conversation of `id` for the page's right column.
+    Preview(String),
+    /// Open `id` here, or start a fresh session when the id is empty.
+    Open(String),
+}
+
 pub enum UiEvent {
     /// A user message, as the agent received it: the prompt that opened the
     /// turn, or one steered in while it ran.
@@ -734,6 +749,17 @@ pub enum UiEvent {
     /// The model answering changed, so the title over the composer can say
     /// which one it is now: `/model` used to leave the old name on screen.
     Model(String),
+    /// The stored sessions, newest first, for the page's folder and list
+    /// columns.
+    Sessions(Vec<sessions::Row>),
+    /// The stored conversation of one session, for the page's right column.
+    SessionPreview(sessions::Preview),
+    /// A line the page says back, such as why an open was refused.
+    PageNotice(String),
+    /// The agent moved to another session: the surface starts its page over
+    /// with this header, because the conversation it was showing is not this
+    /// session's any more.
+    Session(HeaderInfo),
     TurnDone,
 }
 
@@ -746,6 +772,9 @@ pub struct HeaderInfo {
     pub worktree: String,
     pub branch: String,
     pub issue_pr: String,
+    /// The session this surface is driving: the row the page marks `◉`, and the
+    /// one an open is a no-op for.
+    pub session: String,
 }
 
 /// What the surface needs from config, beyond the header.
@@ -843,6 +872,16 @@ struct App {
     /// A command the surface itself asked for — a click on a link — waiting for
     /// the event loop to hand it over as if it had been typed.
     pending_line: Option<String>,
+    /// The Sessions page, while it is open over the conversation.
+    page: Option<sessions::Page>,
+    /// What the page painted last frame: the session rows a click can land on.
+    page_rows: Vec<(u16, usize)>,
+    /// The way back to the binary: the page's questions travel this channel,
+    /// because the surface reads no store.
+    requests: Option<Sender<UiRequest>>,
+    /// The preview the surface last asked for, so a held key on one row cannot
+    /// queue the same question twice.
+    preview_asked: Option<String>,
 }
 
 /// Which stream a run of deltas belongs to.
@@ -1058,6 +1097,185 @@ impl App {
         }
     }
 
+    /// Open the Sessions page over the conversation.
+    ///
+    /// Nothing about the turn in progress is touched: the page is another view
+    /// of the same app, so every event that arrives while it is up still lands
+    /// in the transcript underneath, and coming back shows all of it.
+    fn open_page(&mut self) {
+        self.page = Some(sessions::Page::new(Vec::new(), &self.header.session));
+        self.preview_asked = None;
+        self.ask(UiRequest::List);
+    }
+
+    /// Close the page and put the reader back at the tail of the conversation.
+    fn close_page(&mut self) {
+        self.page = None;
+        self.page_rows.clear();
+        self.preview_asked = None;
+        self.scroll_to_end();
+    }
+
+    /// A question for the binary: the surface reads no store, so the list, the
+    /// previews and a switch all leave this way.
+    fn ask(&mut self, request: UiRequest) {
+        if let Some(requests) = &self.requests {
+            let _ = requests.send(request);
+        }
+    }
+
+    /// Ask for the preview of the row under the cursor, once per row: a held
+    /// key must not queue the same question on every repeat.
+    fn ask_preview(&mut self) {
+        let wanted = self
+            .page
+            .as_ref()
+            .and_then(sessions::Page::wants_preview)
+            .map(str::to_string);
+        if wanted.is_none() || wanted == self.preview_asked {
+            return;
+        }
+        self.preview_asked = wanted.clone();
+        if let Some(id) = wanted {
+            self.ask(UiRequest::Preview(id));
+        }
+    }
+
+    /// One key for the page, which has all of them while it is open.
+    fn page_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
+        // Whatever the page last said back was about the action before this
+        // one: a refusal the reader has moved on from must not stay on screen.
+        if let Some(page) = self.page.as_mut() {
+            page.set_notice(None);
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let searching = self.page.as_ref().is_some_and(sessions::Page::searching);
+        if searching {
+            match key.code {
+                KeyCode::Esc => self.close_page(),
+                KeyCode::Backspace => {
+                    if let Some(page) = self.page.as_mut() {
+                        page.backspace_search();
+                    }
+                    self.ask_preview();
+                }
+                KeyCode::Enter => {
+                    if let Some(page) = self.page.as_mut() {
+                        page.end_search();
+                    }
+                    self.ask_preview();
+                }
+                KeyCode::Char(character) if !ctrl => {
+                    if let Some(page) = self.page.as_mut() {
+                        page.type_search(character);
+                    }
+                    self.ask_preview();
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.close_page(),
+            KeyCode::Up | KeyCode::Char('k') => self.page_step(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.page_step(1),
+            KeyCode::PageUp => self.page_scroll_preview(-5),
+            KeyCode::PageDown => self.page_scroll_preview(5),
+            KeyCode::Left => {
+                if let Some(page) = self.page.as_mut() {
+                    page.to_folders();
+                }
+            }
+            KeyCode::Right => {
+                let folders = self
+                    .page
+                    .as_ref()
+                    .is_some_and(|page| page.column() == sessions::Column::Folders);
+                if folders {
+                    if let Some(page) = self.page.as_mut() {
+                        page.enter_folder();
+                    }
+                    self.ask_preview();
+                } else {
+                    self.open_selected();
+                }
+            }
+            KeyCode::Enter => {
+                let folders = self
+                    .page
+                    .as_ref()
+                    .is_some_and(|page| page.column() == sessions::Column::Folders);
+                if folders {
+                    if let Some(page) = self.page.as_mut() {
+                        page.enter_folder();
+                    }
+                    self.ask_preview();
+                } else {
+                    self.open_selected();
+                }
+            }
+            KeyCode::Char('/') => {
+                if let Some(page) = self.page.as_mut() {
+                    page.begin_search();
+                }
+            }
+            KeyCode::Char('n') => self.ask(UiRequest::Open(String::new())),
+            _ => {}
+        }
+    }
+
+    /// Move the selection in whichever column has the keys.
+    fn page_step(&mut self, by: isize) {
+        if let Some(page) = self.page.as_mut() {
+            page.step(by);
+        }
+        self.ask_preview();
+    }
+
+    /// Scroll the preview, which is the one part of the page the selection does
+    /// not move.
+    fn page_scroll_preview(&mut self, by: isize) {
+        if let Some(page) = self.page.as_mut() {
+            page.scroll_preview(by);
+        }
+    }
+
+    /// Open the row under the cursor. The session already being driven here
+    /// just closes the page; anything else is a question for the binary, which
+    /// knows whether a turn is running and whether another process holds the
+    /// lease.
+    fn open_selected(&mut self) {
+        let Some(page) = self.page.as_ref() else {
+            return;
+        };
+        let Some(row) = page.selected_row() else {
+            return;
+        };
+        if row.id == self.header.session {
+            self.close_page();
+            return;
+        }
+        let id = row.id.clone();
+        self.ask(UiRequest::Open(id));
+    }
+
+    /// A click on a session row of the page.
+    fn page_click(&mut self, y: u16) -> bool {
+        let Some(index) = self
+            .page_rows
+            .iter()
+            .find(|(row, _)| *row == y)
+            .map(|(_, at)| *at)
+        else {
+            return false;
+        };
+        if let Some(page) = self.page.as_mut() {
+            page.click_row(index);
+        }
+        self.ask_preview();
+        true
+    }
+
     /// A click on something the frame painted that is not a block of the page:
     /// the pin, or the `← sessions` hint. Answers whether it took the click, so
     /// a plain press does not also fold whatever sits under it.
@@ -1072,7 +1290,7 @@ impl App {
             .sessions_link
             .is_some_and(|rect| mouse::contains(rect, x, y))
         {
-            self.pending_line = Some("/sessions".to_string());
+            self.open_page();
             return true;
         }
         false
@@ -1266,6 +1484,7 @@ impl App {
 pub fn run(
     header: HeaderInfo,
     options: Options,
+    request_tx: Sender<UiRequest>,
     input_tx: Sender<String>,
     event_rx: Receiver<UiEvent>,
     cancel_tx: Sender<()>,
@@ -1296,6 +1515,7 @@ pub fn run(
         &mut terminal,
         header,
         options,
+        request_tx,
         input_tx,
         event_rx,
         cancel_tx,
@@ -1364,10 +1584,15 @@ fn trace_mouse(app: &App, mouse: &ratatui::crossterm::event::MouseEvent) {
         .and_then(|mut file| io::Write::write_all(&mut file, line.as_bytes()));
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the surface is handed its channels once, at start-up"
+)]
 fn run_inner(
     terminal: &mut ratatui::DefaultTerminal,
     header: HeaderInfo,
     options: Options,
+    request_tx: Sender<UiRequest>,
     input_tx: Sender<String>,
     event_rx: Receiver<UiEvent>,
     cancel_tx: Sender<()>,
@@ -1414,6 +1639,10 @@ fn run_inner(
         prompt_rows: Vec::new(),
         sessions_link: None,
         pending_line: None,
+        page: None,
+        page_rows: Vec::new(),
+        requests: Some(request_tx),
+        preview_asked: None,
     };
 
     loop {
@@ -1478,6 +1707,55 @@ fn run_inner(
                 }
                 UiEvent::Status(s) => app.status = s,
                 UiEvent::Model(model) => app.header.model = model,
+                UiEvent::Sessions(rows) => {
+                    if let Some(page) = app.page.as_mut() {
+                        page.set_rows(rows, &app.header.session);
+                    }
+                    // The list arrived: the row under the cursor still needs
+                    // its conversation.
+                    app.ask_preview();
+                }
+                UiEvent::SessionPreview(preview) => {
+                    if let Some(page) = app.page.as_mut() {
+                        page.set_preview(preview);
+                    }
+                }
+                UiEvent::PageNotice(text) => {
+                    if let Some(page) = app.page.as_mut() {
+                        page.set_notice(Some(text));
+                    }
+                    // The answer that never came was a preview as often as not:
+                    // let the next frame ask again instead of leaving the right
+                    // column empty for good.
+                    app.preview_asked = None;
+                }
+                UiEvent::Session(header) => {
+                    // A different conversation: the page closes, because the
+                    // reader asked to be in that session and the point of being
+                    // there is its conversation, and everything that described
+                    // the old one goes with it.
+                    app.page = None;
+                    app.page_rows.clear();
+                    app.preview_asked = None;
+                    app.header = header;
+                    app.entries.clear();
+                    app.durations.clear();
+                    app.folded.clear();
+                    app.folded_items.clear();
+                    app.open_block = None;
+                    app.approval = None;
+                    app.selection = None;
+                    app.sticky = None;
+                    app.prompt_rows.clear();
+                    app.busy = false;
+                    app.busy_since = None;
+                    app.tokens_in = 0;
+                    app.tokens_out = 0;
+                    app.last_usage = None;
+                    app.turn_opened = false;
+                    app.top = 0;
+                    app.scroll_to_end();
+                }
                 UiEvent::Approval {
                     tool,
                     arguments,
@@ -1522,6 +1800,19 @@ fn run_inner(
         if event::poll(Duration::from_millis(16))? {
             let ev = event::read()?;
             if let Event::Mouse(mouse) = ev {
+                if app.page.is_some() {
+                    // On the page the wheel moves the list and a click picks a
+                    // row; the conversation underneath takes no mouse at all.
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => app.page_step(-1),
+                        MouseEventKind::ScrollDown => app.page_step(1),
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            app.page_click(mouse.row);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 trace_mouse(&app, &mouse);
                 match mouse.kind {
                     MouseEventKind::ScrollUp => app.scroll_by(WHEEL_STEP),
@@ -1547,6 +1838,8 @@ fn run_inner(
                     }
                     continue;
                 }
+                // The page has every key while it is open: nothing meant for
+                // it may reach the composer underneath, and Esc is the way out.
                 // Scrollback: positive is older. End returns to the tail.
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -1599,6 +1892,13 @@ fn run_inner(
                     }
                     continue;
                 }
+                // The page has the keys while it is open — after the gate's
+                // question, never before it: a tool waiting on an approval must
+                // not be buried under a page the reader is browsing.
+                if app.page.is_some() {
+                    app.page_key(key);
+                    continue;
+                }
                 // The palette owns the keys that steer it, before the page
                 // sees them: Up/Down (and Ctrl+P/Ctrl+N) move the highlight,
                 // Tab types the entry, Esc closes the popup without touching
@@ -1633,16 +1933,21 @@ fn run_inner(
                 }
                 match key.code {
                     // The footer says `← sessions`, so the key does what it
-                    // says. Aivora has no Sessions page: the command that lists
-                    // them already exists, and a second way in would be a
-                    // second thing to keep working.
-                    KeyCode::Left if app.input.is_empty() => {
-                        app.pending_line = Some("/sessions".to_string());
-                    }
+                    // says — the same page the link opens, and only while the
+                    // composer is empty: with text in it, `←` belongs to the
+                    // cursor.
+                    KeyCode::Left if app.input.is_empty() => app.open_page(),
                     KeyCode::Enter => {
                         let text = app.input.trim().to_string();
                         if text == "/quit" || text == "/exit" {
                             return Ok(());
+                        }
+                        // `/sessions` is a page now, not a printed list: the
+                        // command and the footer's link open the same thing.
+                        if text == "/sessions" {
+                            app.input.clear();
+                            app.open_page();
+                            continue;
                         }
                         if let Some(text) = app.submit() {
                             if input_tx.send(text).is_err() {
@@ -1853,6 +2158,54 @@ fn approval_lines(
 
 fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     let area = frame.area();
+
+    // The page covers the whole screen. The conversation underneath is still
+    // arriving — events land in `entries` whatever is on top — so closing the
+    // page shows everything that happened while it was open.
+    if app.page.is_some() {
+        let current = app.header.session.clone();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_secs() as i64)
+            .unwrap_or(0);
+        let busy = app.busy;
+        if let Some(page) = app.page.as_mut() {
+            let here = sessions_view::Here { id: &current, busy };
+            let layout = sessions_view::draw(frame, area, page, here, now);
+            app.page_rows = layout.rows;
+        }
+        // The gate's question is drawn over the page, because a tool blocked on
+        // an approval is the one thing on screen that cannot wait: answering it
+        // is how the turn the page is browsing around keeps going.
+        if let Some((tool, arguments, _, selected)) = app.approval.as_ref() {
+            let rows = layout::APPROVAL_ROWS.min(area.height);
+            let rect = Rect {
+                y: area.bottom().saturating_sub(rows),
+                height: rows,
+                ..area
+            };
+            frame.render_widget(Clear, rect);
+            frame.render_widget(
+                Paragraph::new(approval_lines(
+                    tool,
+                    arguments,
+                    *selected,
+                    rect.width as usize,
+                ))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(Rgb(251, 191, 36).color()))
+                        .title(" ? Agent hỏi cậu "),
+                ),
+                rect,
+            );
+        }
+        app.sessions_link = None;
+        app.sticky = None;
+        return;
+    }
 
     // Four tiers, top to bottom: the transcript, what is running, the composer
     // it feeds, and one line of where you are. The approval panel borrows the
@@ -2213,6 +2566,10 @@ mod stream_blocks {
             prompt_rows: Vec::new(),
             sessions_link: None,
             pending_line: None,
+            page: None,
+            page_rows: Vec::new(),
+            requests: None,
+            preview_asked: None,
         }
     }
 
@@ -4258,5 +4615,90 @@ hai",
             "the title does not eat the corner: {:?}",
             rows[top]
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // The Sessions page: an overlay, so the turn underneath keeps running.
+    // ---------------------------------------------------------------------
+
+    /// `/sessions` opens the page, `Esc` closes it, and the conversation is
+    /// exactly where it was: the page is a view, not another session.
+    #[test]
+    fn the_sessions_page_opens_and_closes_over_the_conversation() {
+        let mut a = app();
+        a.push_entry(Entry::user("quét dự án"));
+        a.push_entry(Entry::Assistant("xong".into()));
+        a.input = "/sessions".into();
+        a.open_page();
+        assert!(a.page.is_some(), "the page is up");
+        assert_eq!(a.entries.len(), 2, "and the conversation is untouched");
+
+        a.page_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Esc,
+        ));
+        assert!(a.page.is_none(), "Esc closes it");
+        assert_eq!(a.entries.len(), 2);
+    }
+
+    /// A turn that runs while the page is open keeps writing into the
+    /// transcript, so closing the page shows everything it did.
+    #[test]
+    fn a_turn_keeps_arriving_while_the_page_is_open() {
+        let mut a = app();
+        a.push_entry(Entry::user("quét dự án"));
+        a.open_page();
+        a.push_streamed(OpenBlock::Assistant, "đang quét");
+        a.push_entry(Entry::Note("dòng sinh ra trong lúc trang mở".into()));
+        a.close_page();
+
+        let page = text(&a, 60);
+        assert!(
+            page.iter().any(|line| line.contains("đang quét")),
+            "{page:?}"
+        );
+        assert!(
+            page.iter()
+                .any(|line| line.contains("dòng sinh ra trong lúc trang mở")),
+            "{page:?}"
+        );
+    }
+
+    /// The page takes the keys while it is open: a typed letter is a search,
+    /// not a prompt, and the composer does not see it.
+    #[test]
+    fn the_page_takes_the_keys_it_is_open_for() {
+        let mut a = app();
+        a.open_page();
+        a.page_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Char('/'),
+        ));
+        a.page_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Char('a'),
+        ));
+        let page = a.page.as_ref().expect("the page is open");
+        assert!(page.searching(), "the slash started a search");
+        assert_eq!(page.query(), "a");
+        assert!(a.input.is_empty(), "the composer never saw the letters");
+    }
+
+    /// Opening the row the reader came from closes the page instead of asking
+    /// the binary for a session it is already in.
+    #[test]
+    fn opening_the_current_session_closes_the_page() {
+        let mut a = app();
+        a.header.session = "s1".into();
+        let mut page = sessions::Page::new(
+            vec![sessions::Row {
+                id: "s1".into(),
+                title: "quét dự án".into(),
+                cwd: "/d/Kaiyo/Project/aivora-code".into(),
+                ..sessions::Row::default()
+            }],
+            "s1",
+        );
+        sessions::Page::clamp_to(&mut page, 10);
+        a.page = Some(page);
+        a.open_selected();
+        assert!(a.page.is_none(), "the page got out of the way");
     }
 }
