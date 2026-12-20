@@ -34,7 +34,7 @@ member crates inherit both.
 | `aivora-provider` | Model calls over OpenAI-compatible SSE streaming: text/reasoning/tool-call deltas, assembled response, usage, finish reasons. Knows nothing about tools, sessions, or UI. |
 | `aivora-protocol` | Versioned event model (turn/message/thought/tool/usage/notice/plan) in an envelope with session, sequence, turn, and origin; print-mode result object and exit codes. Unknown events round-trip verbatim. |
 | `aivora-agent` | The turn loop: history, continuation when a reply is truncated, sequential tool dispatch through the gate, protocol event emission. No UI. |
-| `aivora-tools` | The fifteen tools (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls`, `todo`, and the read-only readers `slice`, `head`, `tail`, `nl`, `wc`, `sed`, `outline`): definitions, argument validation, execution, 50 KB / 2,000-line output budget. |
+| `aivora-tools` | The fourteen tools (`read_file`, `write_file`, `edit_file`, `shell`, `search_text`, `find_files`, `list_dir`, `update_todos`, and the read-only readers `read_lines`, `read_start`, `read_end`, `read_numbered`, `count_file`, `list_symbols`): definitions, argument validation, execution, 50 KB / 2,000-line output budget. |
 | `aivora-gate` | The single permission gate every tool call passes: five modes, pattern and plain rules, catastrophic-command blocklist, session grants, decision records. |
 | `aivora-backend` | The in-process contract a surface drives: `AgentBackend` (`prompt`, `subscribe`, `cancel`, `resolve_interaction`), `Host`, turn handles and outcomes, and the wake-on-cancel token. Depends on the protocol only, so a daemon client links it without the agent or the store. |
 | `aivora-runtime` | The host layer: owns the agent, transcript and recorder for a turn and runs it, plus durable SQLite sessions under the agent directory — append-only event log, message history, list/prefix-resume, lease, JSONL export/import, Markdown export. |
@@ -100,11 +100,11 @@ closed apart from recorded divergences.
   partial rows M0 leaves behind: session export/import/rename/delete
   as CLI subcommands, decision records persisted and auditable from
   the CLI, `tool_gate` events carrying layer/rule/reason, plan events
-  emitted by the `todo` tool, tool-call status transitions, hooks
+  emitted by the `update_todos` tool, tool-call status transitions, hooks
   observing every tool call (not only ask-tier), hook context injected
   mid-turn, usage/cost reporting in the result object and a usage
   command, provider retries with backoff and a stream idle timeout,
-  `read` line ranges. Pass: each item demonstrated end to end, not
+  `read_file` line ranges. Pass: each item demonstrated end to end, not
   just present as a library API.
 - **M2 — context and extensibility (0.3.0).** Compaction (manual
   `/compact` and automatic near the configured context limit, with a
