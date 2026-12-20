@@ -86,7 +86,11 @@ fn count_lines(text: &str) -> usize {
 }
 
 /// Longest prefix of `text` within `max` bytes, on a char boundary.
-fn cut_bytes(text: &str, max: usize) -> &str {
+///
+/// Shared with `lines::slice`, which cuts a single over-long line that
+/// no line budget can hold, so the cut there cannot split a character
+/// either.
+pub(crate) fn cut_bytes(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
     }
