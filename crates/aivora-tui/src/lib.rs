@@ -881,6 +881,9 @@ struct App {
     page_folders_area: Rect,
     page_list: Rect,
     page_preview: Rect,
+    /// The preview's conversation rows: the only part of the page a drag can
+    /// select, and the only part whose rows are a click target.
+    page_preview_text: Rect,
     /// The way back to the binary: the page's questions travel this channel,
     /// because the surface reads no store.
     requests: Option<Sender<UiRequest>>,
@@ -1010,6 +1013,15 @@ impl App {
     /// turns that into a copy or, if the hand never moved, a click on a block
     /// header.
     fn press(&mut self, x: u16, y: u16) {
+        if self.page.is_some() {
+            // On the page, only the conversation in the preview is text to
+            // select; the columns are places to click, and a press there is a
+            // click waiting for its release.
+            self.pressed = Some((x, y));
+            self.selection =
+                mouse::contains(self.page_preview_text, x, y).then(|| Selection::new(x, y));
+            return;
+        }
         // The popup is painted over the page, so a press there must not start a
         // selection or reach the block underneath it.
         if self.palette.is_some() {
@@ -1031,7 +1043,11 @@ impl App {
     /// A drag, clamped to the transcript so the highlight cannot spill over
     /// the composer or the footer.
     fn drag_to(&mut self, x: u16, y: u16) {
-        let area = self.chat_area;
+        let area = if self.page.is_some() {
+            self.page_preview_text
+        } else {
+            self.chat_area
+        };
         let Some(selection) = &mut self.selection else {
             return;
         };
@@ -1047,6 +1063,32 @@ impl App {
         let pressed = self.pressed.take();
         let moved = pressed.is_some_and(|(px, py)| px.abs_diff(x) > 2 || py != y);
         let selection = self.selection.take();
+        if self.page.is_some() {
+            if !moved {
+                if let Some((px, py)) = pressed {
+                    self.page_click(px, py);
+                }
+                return;
+            }
+            let Some(selection) = selection else {
+                return;
+            };
+            let rows = self.page_preview_lines();
+            let text = selection.text(&rows, self.page_preview_text.y);
+            if text.trim().is_empty() {
+                return;
+            }
+            let lines = text.lines().count();
+            let notice = if selection::copy(&text) {
+                format!("đã copy {lines} dòng")
+            } else {
+                "chưa copy được: không có clipboard".to_string()
+            };
+            if let Some(page) = self.page.as_mut() {
+                page.set_notice(Some(notice));
+            }
+            return;
+        }
         if !moved {
             if let Some((px, py)) = pressed {
                 if self.click_link(px, py) {
@@ -1294,6 +1336,32 @@ impl App {
         self.page_step(by.signum());
     }
 
+    /// The preview's conversation as plain text, from the row it is scrolled to:
+    /// what a drag over it copies. A folded run of steps copies as its summary,
+    /// which is what the frame shows.
+    fn page_preview_lines(&self) -> Vec<String> {
+        let Some(page) = self.page.as_ref() else {
+            return Vec::new();
+        };
+        page.preview_rows()
+            .into_iter()
+            .skip(page.preview_top())
+            .map(|row| match row {
+                sessions::PreviewRow::Line { kind, text } => match kind {
+                    sessions::Kind::User => format!("> {text}"),
+                    // The frame indents the two tones that are not somebody
+                    // speaking; a copy must carry the same text it shows.
+                    sessions::Kind::Tool | sessions::Kind::Note => format!("  {text}"),
+                    _ => text,
+                },
+                sessions::PreviewRow::Steps { count, open, .. } => {
+                    let mark = if open { '▾' } else { '▸' };
+                    format!("{mark} Đã chạy {count} bước")
+                }
+            })
+            .collect()
+    }
+
     /// A click on the page: a folder row filters the list, a session row
     /// selects it, and a second click on the selected row opens it.
     fn page_click(&mut self, x: u16, y: u16) -> bool {
@@ -1315,6 +1383,19 @@ impl App {
             self.preview_asked = None;
             self.ask_preview();
             return true;
+        }
+        if mouse::contains(self.page_preview_text, x, y) {
+            // The conversation's rows are where a click folds a run of steps.
+            let row = usize::from(y.saturating_sub(self.page_preview_text.y))
+                + self
+                    .page
+                    .as_ref()
+                    .map(sessions::Page::preview_top)
+                    .unwrap_or(0);
+            return self
+                .page
+                .as_mut()
+                .is_some_and(|page| page.click_preview(row));
         }
         if !mouse::contains(self.page_list, x, y) {
             return false;
@@ -1710,6 +1791,7 @@ fn run_inner(
         page_folders_area: Rect::default(),
         page_list: Rect::default(),
         page_preview: Rect::default(),
+        page_preview_text: Rect::default(),
         requests: Some(request_tx),
         preview_asked: None,
     };
@@ -1876,7 +1958,13 @@ fn run_inner(
                         MouseEventKind::ScrollUp => app.page_wheel(mouse.column, mouse.row, -3),
                         MouseEventKind::ScrollDown => app.page_wheel(mouse.column, mouse.row, 3),
                         MouseEventKind::Down(MouseButton::Left) => {
-                            app.page_click(mouse.column, mouse.row);
+                            app.press(mouse.column, mouse.row)
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) => {
+                            app.drag_to(mouse.column, mouse.row);
+                        }
+                        MouseEventKind::Up(MouseButton::Left) => {
+                            app.release(mouse.column, mouse.row);
                         }
                         _ => {}
                     }
@@ -2246,6 +2334,7 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             app.page_folders_area = layout.folders_area;
             app.page_list = layout.list;
             app.page_preview = layout.preview;
+            app.page_preview_text = layout.preview_text;
         }
         // The gate's question is drawn over the page, because a tool blocked on
         // an approval is the one thing on screen that cannot wait: answering it
@@ -2645,6 +2734,7 @@ mod stream_blocks {
             page_folders_area: Rect::default(),
             page_list: Rect::default(),
             page_preview: Rect::default(),
+            page_preview_text: Rect::default(),
             requests: None,
             preview_asked: None,
         }
@@ -4949,7 +5039,12 @@ hai",
             .set_preview(sessions::Preview {
                 id: "s1".into(),
                 facts: Vec::new(),
-                lines: (0..40).map(|line| format!("dòng {line}")).collect(),
+                lines: (0..40)
+                    .map(|line| sessions::PreviewLine {
+                        kind: sessions::Kind::Agent,
+                        text: format!("dòng {line}"),
+                    })
+                    .collect(),
             });
         let x = preview.x + 2;
         let y = preview.y + 1;
@@ -4971,5 +5066,115 @@ hai",
             1,
             "over the list the wheel moves the selection"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // §4.3: the preview answers the mouse, and folds its steps.
+    // ---------------------------------------------------------------------
+
+    /// A page with a conversation whose three tool steps fold into one row.
+    fn page_with_steps() -> App {
+        let mut a = page_of_two_folders();
+        a.page
+            .as_mut()
+            .expect("the page is open")
+            .set_preview(sessions::Preview {
+                id: "s1".into(),
+                facts: vec![("Id".into(), "s1".into())],
+                lines: vec![
+                    sessions::PreviewLine {
+                        kind: sessions::Kind::User,
+                        text: "quét dự án".into(),
+                    },
+                    sessions::PreviewLine {
+                        kind: sessions::Kind::Tool,
+                        text: "read_file src/main.rs".into(),
+                    },
+                    sessions::PreviewLine {
+                        kind: sessions::Kind::Tool,
+                        text: "shell cargo test".into(),
+                    },
+                    sessions::PreviewLine {
+                        kind: sessions::Kind::Tool,
+                        text: "shell cargo clippy".into(),
+                    },
+                    sessions::PreviewLine {
+                        kind: sessions::Kind::Agent,
+                        text: "xong".into(),
+                    },
+                ],
+            });
+        a
+    }
+
+    /// A click on a folded run of steps in the preview opens it, and a second
+    /// click folds it again.
+    #[test]
+    fn a_click_on_the_folded_steps_opens_and_folds_them() {
+        let mut a = page_with_steps();
+        drawn(&mut a, 120, 30);
+        let text = a.page_preview_text;
+        assert!(text.width > 0, "the conversation is on screen");
+
+        // The summary row is the second drawn row of the conversation.
+        let row = text.y + 1;
+        let x = text.x + 1;
+        assert!(a.page_click(x, row), "the summary row takes the click");
+        assert_eq!(
+            a.page.as_ref().expect("open").preview_rows().len(),
+            6,
+            "the three steps are drawn now"
+        );
+        assert!(a.page_click(x, row), "and the click folds them again");
+        assert_eq!(a.page.as_ref().expect("open").preview_rows().len(), 3);
+    }
+
+    /// A drag over the conversation copies what it covered, and says so; a drag
+    /// over a column that is not the conversation selects nothing.
+    #[test]
+    fn a_drag_over_the_conversation_copies_it() {
+        let mut a = page_with_steps();
+        drawn(&mut a, 120, 30);
+        let text = a.page_preview_text;
+        let x = text.x + 2;
+        let y = text.y;
+
+        a.press(x, y);
+        a.drag_to(x + 10, y + 1);
+        a.release(x + 10, y + 1);
+        let notice = a
+            .page
+            .as_ref()
+            .expect("open")
+            .notice()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            notice.starts_with("đã copy") || notice.contains("clipboard"),
+            "a drag ends in a copy or says why not: {notice:?}"
+        );
+
+        // The list column is not text: a drag there selects nothing.
+        let mut a = page_with_steps();
+        drawn(&mut a, 120, 30);
+        let list = a.page_list;
+        a.press(list.x + 1, list.y);
+        a.drag_to(list.x + 20, list.y + 1);
+        a.release(list.x + 20, list.y + 1);
+        assert!(
+            a.page.as_ref().expect("open").notice().is_none(),
+            "nothing was selected outside the conversation"
+        );
+    }
+
+    /// What a drag copies is what the frame draws, folded rows included.
+    #[test]
+    fn the_copied_text_matches_the_rows_the_frame_draws() {
+        let mut a = page_with_steps();
+        drawn(&mut a, 120, 30);
+        let rows = a.page_preview_lines();
+        assert_eq!(rows[0], "> quét dự án");
+        assert_eq!(rows[1], "▸ Đã chạy 3 bước");
+        assert_eq!(rows[2], "xong", "the answer is not indented");
     }
 }
