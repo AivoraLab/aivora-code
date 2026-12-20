@@ -1402,12 +1402,22 @@ fn push_tool_result(out: &mut Vec<Line<'static>>, result: &ToolResult, width: us
     }
 }
 
-/// The argument a reader cares about, as one line: the command for `bash`, the
-/// pattern for a search, the path otherwise.
+/// The argument a reader cares about, as one line: the command for a shell
+/// call, the pattern for a search, the path otherwise.
+///
+/// The tools were renamed — `bash` to `shell`, `grep` to `search_text`, `glob`
+/// to `find_files`, and the reads to `read_file` and friends — and a session
+/// stored before the rename still holds the old names, so both are understood
+/// here. One spelling showing the command and the other the raw JSON would be
+/// the same call drawn two ways, and the page would look broken for half the
+/// history.
 pub fn compact_args(name: &str, raw: &str) -> String {
     let key = match name {
-        "bash" => "command",
-        "glob" | "grep" => "pattern",
+        "shell" | "bash" => "command",
+        "search_text" | "find_files" | "grep" | "glob" => "pattern",
+        // `read_file`, `write_file`, `edit_file`, `list_dir`, `read_lines`,
+        // `read_start`, `read_end`, `read_numbered`, `count_file`,
+        // `list_symbols`, and their old names: all of them name a path first.
         _ => "path",
     };
     let text = json_string_field(raw, key).unwrap_or_else(|| {
