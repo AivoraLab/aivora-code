@@ -874,8 +874,13 @@ struct App {
     pending_line: Option<String>,
     /// The Sessions page, while it is open over the conversation.
     page: Option<sessions::Page>,
-    /// What the page painted last frame: the session rows a click can land on.
+    /// What the page painted last frame: the session rows and the folder rows
+    /// a click can land on, and where the preview stood.
     page_rows: Vec<(u16, usize)>,
+    page_folders: Vec<(u16, usize)>,
+    page_folders_area: Rect,
+    page_list: Rect,
+    page_preview: Rect,
     /// The way back to the binary: the page's questions travel this channel,
     /// because the surface reads no store.
     requests: Option<Sender<UiRequest>>,
@@ -1152,7 +1157,12 @@ impl App {
         let searching = self.page.as_ref().is_some_and(sessions::Page::searching);
         if searching {
             match key.code {
-                KeyCode::Esc => self.close_page(),
+                KeyCode::Esc => {
+                    if let Some(page) = self.page.as_mut() {
+                        page.end_search();
+                    }
+                    self.ask_preview();
+                }
                 KeyCode::Backspace => {
                     if let Some(page) = self.page.as_mut() {
                         page.backspace_search();
@@ -1219,9 +1229,24 @@ impl App {
                     page.begin_search();
                 }
             }
+            KeyCode::Char('s') => self.filter_page(|page| page.toggle_sort()),
+            KeyCode::Char('.') => self.filter_page(|page| page.toggle_archived()),
+            KeyCode::Char('c') => self.filter_page(|page| page.toggle_this_folder()),
+            KeyCode::Char('g') => self.filter_page(|page| page.toggle_gone()),
             KeyCode::Char('n') => self.ask(UiRequest::Open(String::new())),
             _ => {}
         }
+    }
+
+    /// Change a filter and follow it with the consequences: the list is cut
+    /// differently, so the row under the cursor is a different session and its
+    /// conversation has to be asked for again.
+    fn filter_page(&mut self, change: impl FnOnce(&mut sessions::Page)) {
+        if let Some(page) = self.page.as_mut() {
+            change(page);
+        }
+        self.preview_asked = None;
+        self.ask_preview();
     }
 
     /// Move the selection in whichever column has the keys.
@@ -1259,8 +1284,41 @@ impl App {
         self.ask(UiRequest::Open(id));
     }
 
-    /// A click on a session row of the page.
-    fn page_click(&mut self, y: u16) -> bool {
+    /// A wheel over the page: over the preview it scrolls the conversation, over
+    /// the list it moves the selection, and neither touches the turn behind it.
+    fn page_wheel(&mut self, x: u16, y: u16, by: isize) {
+        if mouse::contains(self.page_preview, x, y) {
+            self.page_scroll_preview(by);
+            return;
+        }
+        self.page_step(by.signum());
+    }
+
+    /// A click on the page: a folder row filters the list, a session row
+    /// selects it, and a second click on the selected row opens it.
+    fn page_click(&mut self, x: u16, y: u16) -> bool {
+        // The columns share screen rows, so the click is placed by its column
+        // before its row is looked up: row 4 is a folder on the left and a
+        // session in the middle at the same time.
+        if mouse::contains(self.page_folders_area, x, y) {
+            let Some(at) = self
+                .page_folders
+                .iter()
+                .find(|(row, _)| *row == y)
+                .map(|(_, at)| *at)
+            else {
+                return false;
+            };
+            if let Some(page) = self.page.as_mut() {
+                page.click_folder(at);
+            }
+            self.preview_asked = None;
+            self.ask_preview();
+            return true;
+        }
+        if !mouse::contains(self.page_list, x, y) {
+            return false;
+        }
         let Some(index) = self
             .page_rows
             .iter()
@@ -1269,8 +1327,15 @@ impl App {
         else {
             return false;
         };
-        if let Some(page) = self.page.as_mut() {
-            page.click_row(index);
+        // A click selects the row; a second click on the row that is already
+        // selected goes in, the way it does in Vibe.
+        let again = self
+            .page
+            .as_mut()
+            .is_some_and(|page| page.click_session(index));
+        if again {
+            self.open_selected();
+            return true;
         }
         self.ask_preview();
         true
@@ -1641,6 +1706,10 @@ fn run_inner(
         pending_line: None,
         page: None,
         page_rows: Vec::new(),
+        page_folders: Vec::new(),
+        page_folders_area: Rect::default(),
+        page_list: Rect::default(),
+        page_preview: Rect::default(),
         requests: Some(request_tx),
         preview_asked: None,
     };
@@ -1804,10 +1873,10 @@ fn run_inner(
                     // On the page the wheel moves the list and a click picks a
                     // row; the conversation underneath takes no mouse at all.
                     match mouse.kind {
-                        MouseEventKind::ScrollUp => app.page_step(-1),
-                        MouseEventKind::ScrollDown => app.page_step(1),
+                        MouseEventKind::ScrollUp => app.page_wheel(mouse.column, mouse.row, -3),
+                        MouseEventKind::ScrollDown => app.page_wheel(mouse.column, mouse.row, 3),
                         MouseEventKind::Down(MouseButton::Left) => {
-                            app.page_click(mouse.row);
+                            app.page_click(mouse.column, mouse.row);
                         }
                         _ => {}
                     }
@@ -2173,6 +2242,10 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             let here = sessions_view::Here { id: &current, busy };
             let layout = sessions_view::draw(frame, area, page, here, now);
             app.page_rows = layout.rows;
+            app.page_folders = layout.folders;
+            app.page_folders_area = layout.folders_area;
+            app.page_list = layout.list;
+            app.page_preview = layout.preview;
         }
         // The gate's question is drawn over the page, because a tool blocked on
         // an approval is the one thing on screen that cannot wait: answering it
@@ -2568,6 +2641,10 @@ mod stream_blocks {
             pending_line: None,
             page: None,
             page_rows: Vec::new(),
+            page_folders: Vec::new(),
+            page_folders_area: Rect::default(),
+            page_list: Rect::default(),
+            page_preview: Rect::default(),
             requests: None,
             preview_asked: None,
         }
@@ -3211,6 +3288,67 @@ mod stream_blocks {
             transcript::compact_args("bash", r#"{"command":"echo a\n echo b"}"#),
             "echo a echo b"
         );
+    }
+
+    /// The tools were renamed, and a session stored before the rename still
+    /// holds the old names: both spellings have to show the argument a reader
+    /// cares about, not the raw JSON for one and the command for the other.
+    #[test]
+    fn a_renamed_tool_shows_the_same_argument_under_either_name() {
+        // shell / bash: the command.
+        assert_eq!(
+            transcript::compact_args("shell", r#"{"command":"git status"}"#),
+            "git status"
+        );
+        assert_eq!(
+            transcript::compact_args("bash", r#"{"command":"git status"}"#),
+            "git status"
+        );
+        // search_text / grep and find_files / glob: the pattern.
+        assert_eq!(
+            transcript::compact_args("search_text", r#"{"pattern":"fn main","path":"src"}"#),
+            "fn main"
+        );
+        assert_eq!(
+            transcript::compact_args("grep", r#"{"pattern":"fn main","path":"src"}"#),
+            "fn main"
+        );
+        assert_eq!(
+            transcript::compact_args("find_files", r#"{"pattern":"**/Cargo.toml"}"#),
+            "**/Cargo.toml"
+        );
+        assert_eq!(
+            transcript::compact_args("glob", r#"{"pattern":"**/Cargo.toml"}"#),
+            "**/Cargo.toml"
+        );
+    }
+
+    /// Every tool that names a file first — the new reads and the old names —
+    /// shows its path.
+    #[test]
+    fn the_read_tools_show_the_path_they_were_given() {
+        for name in [
+            "read_file",
+            "write_file",
+            "edit_file",
+            "list_dir",
+            "read_lines",
+            "read_start",
+            "read_end",
+            "read_numbered",
+            "count_file",
+            "list_symbols",
+            "read",
+            "write",
+            "edit",
+            "ls",
+        ] {
+            assert_eq!(
+                transcript::compact_args(name, r#"{"path":"src/main.rs"}"#),
+                "src/main.rs",
+                "{name} must show its path"
+            );
+        }
     }
 
     /// Opening an output shows all of it: no line cap, no hidden count, and the
@@ -4700,5 +4838,138 @@ hai",
         a.page = Some(page);
         a.open_selected();
         assert!(a.page.is_none(), "the page got out of the way");
+    }
+
+    // ---------------------------------------------------------------------
+    // §4.1: the page answers the mouse, and never the turn behind it.
+    // ---------------------------------------------------------------------
+
+    /// Two folders, one session each, with the first session selected.
+    fn page_of_two_folders() -> App {
+        let mut a = app();
+        a.header.session = "s1".into();
+        a.page = Some(sessions::Page::new(
+            vec![
+                sessions::Row {
+                    id: "s1".into(),
+                    title: "quét dự án".into(),
+                    cwd: "/d/Kaiyo/Project/aivora-code".into(),
+                    updated: 20,
+                    ..sessions::Row::default()
+                },
+                sessions::Row {
+                    id: "s2".into(),
+                    title: "thử router".into(),
+                    cwd: "/d/Kaiyo/Project/aivora-router".into(),
+                    updated: 10,
+                    ..sessions::Row::default()
+                },
+            ],
+            "s1",
+        ));
+        a
+    }
+
+    /// A click on a folder row filters the middle column to it, and `All`
+    /// brings the list back.
+    #[test]
+    fn a_click_on_a_folder_filters_the_list() {
+        let mut a = page_of_two_folders();
+        drawn(&mut a, 120, 30);
+        assert_eq!(a.page_folders.len(), 3, "All and two folders are clickable");
+
+        let (row, at) = a.page_folders[1];
+        let folder_x = a.page_folders_area.x + 1;
+        assert!(
+            a.page_click(folder_x, row),
+            "the folder row takes the click"
+        );
+        let page = a.page.as_ref().expect("the page is open");
+        assert_eq!(at, 1, "the second row is the first folder");
+        assert_eq!(page.visible().len(), 1, "only its sessions are listed");
+        assert_eq!(page.selected_row().map(|row| row.id.as_str()), Some("s1"));
+
+        let (row, _) = a.page_folders[0];
+        assert!(a.page_click(folder_x, row), "All takes it back");
+        assert_eq!(
+            a.page.as_ref().expect("open").visible().len(),
+            2,
+            "everything is listed again"
+        );
+    }
+
+    /// A click picks a session; a second click on the one already selected goes
+    /// in. The current session's own row just closes the page.
+    #[test]
+    fn a_second_click_on_the_selected_session_opens_it() {
+        let mut a = page_of_two_folders();
+        drawn(&mut a, 120, 30);
+        let (row, at) = a.page_rows[1];
+        let list_x = a.page_list.x + 1;
+        assert_eq!(at, 1);
+
+        assert!(a.page_click(list_x, row), "the first click only selects");
+        assert_eq!(
+            a.page
+                .as_ref()
+                .expect("open")
+                .selected_row()
+                .map(|row| row.id.as_str()),
+            Some("s2")
+        );
+        assert!(a.page_click(list_x, row), "the second click opens s2");
+
+        // s2 is not the session this process drives, so the page stays up and
+        // the open is a question for the binary. The current session's own row
+        // is the one that closes it.
+        let mut a = page_of_two_folders();
+        drawn(&mut a, 120, 30);
+        let (row, _) = a.page_rows[0];
+        let list_x = a.page_list.x + 1;
+        a.page_click(list_x, row);
+        a.page_click(list_x, row);
+        assert!(
+            a.page.is_none(),
+            "clicking the current session closes the page"
+        );
+    }
+
+    /// The wheel scrolls the preview when it is over the preview, and moves the
+    /// list when it is over the list.
+    #[test]
+    fn the_wheel_scrolls_what_is_under_it() {
+        let mut a = page_of_two_folders();
+        drawn(&mut a, 120, 30);
+        let preview = a.page_preview;
+        assert!(preview.width > 0, "the preview column is on screen");
+
+        a.page
+            .as_mut()
+            .expect("open")
+            .set_preview(sessions::Preview {
+                id: "s1".into(),
+                facts: Vec::new(),
+                lines: (0..40).map(|line| format!("dòng {line}")).collect(),
+            });
+        let x = preview.x + 2;
+        let y = preview.y + 1;
+        a.page_wheel(x, y, 3);
+        assert_eq!(
+            a.page.as_ref().expect("open").preview_top(),
+            3,
+            "the preview scrolled"
+        );
+        assert_eq!(
+            a.page.as_ref().expect("open").selected(),
+            0,
+            "and the list did not move"
+        );
+
+        a.page_wheel(0, 3, 1);
+        assert_eq!(
+            a.page.as_ref().expect("open").selected(),
+            1,
+            "over the list the wheel moves the selection"
+        );
     }
 }
