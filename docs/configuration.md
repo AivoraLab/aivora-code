@@ -168,10 +168,11 @@ keeps its `tool_call`/`tool_result` pairing and the next request is
 valid.
 
 A tool also declares its own mode, and that declaration settles the
-batch: `read`, `grep`, `glob` and `ls` say they may run beside another
-call, `write`, `edit`, `bash` and `todo` say they may not, and a tool
-this build does not know is treated as effectful. The declaration can
-never widen what the permission gate allows.
+batch: `read`, `grep`, `glob`, `ls` and the seven file readers (`slice`,
+`head`, `tail`, `nl`, `wc`, `sed`, `outline`) say they may run beside
+another call, `write`, `edit`, `bash` and `todo` say they may not, and a
+tool this build does not know is treated as effectful. The declaration
+can never widen what the permission gate allows.
 
 ## Run budget
 
