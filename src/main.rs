@@ -459,6 +459,7 @@ async fn run(args: Args) -> Result<u8> {
                         let mut s = stats_emit.lock().unwrap();
                         s.input_tokens += usage.input_tokens;
                         s.output_tokens += usage.output_tokens;
+                        s.usage_reported = true;
                     }
                     Event::MessageChunk { text, .. } if !text.is_empty() => {
                         stats_emit.lock().unwrap().streamed_text = true;
@@ -1009,6 +1010,14 @@ type Approver = Arc<dyn Fn(&str, &str) -> ApprovalOutcome + Send + Sync>;
 struct TurnStats {
     input_tokens: u64,
     output_tokens: u64,
+    /// Whether the provider reported any usage this turn.
+    ///
+    /// The two counts above start at zero, and a turn that reported nothing
+    /// leaves them at zero — which looks the same as a provider that really
+    /// said zero. The store keeps `NULL` for "never told" and `0` for a real
+    /// zero report, so the difference has to survive this far: only a turn with
+    /// this set is added to the session's totals.
+    usage_reported: bool,
     /// Assistant text already rendered live from message chunks, so
     /// the surface must not print the final text again.
     streamed_text: bool,
@@ -1298,6 +1307,7 @@ async fn run_repl(
                         let mut s = stats_emit.lock().unwrap();
                         s.input_tokens += usage.input_tokens;
                         s.output_tokens += usage.output_tokens;
+                        s.usage_reported = true;
                     }
                     Event::MessageChunk { text, .. } => {
                         if !text.is_empty() {
@@ -1408,6 +1418,33 @@ fn git_out(cwd: &Path, args: &[&str]) -> String {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
+}
+
+/// Whether `cwd` is inside a git work tree at all.
+///
+/// Asked separately from the branch because the two answers mean different
+/// things to the store: a repository with no branch checked out (a detached
+/// HEAD) has nothing to show, while a directory that is no repository never had
+/// a branch, so neither is allowed to clear what a session really recorded.
+fn in_git_work_tree(cwd: &str) -> bool {
+    if cwd.trim().is_empty() {
+        return false;
+    }
+    let path = Path::new(cwd);
+    if !path.is_dir() {
+        return false;
+    }
+    git_out(path, &["rev-parse", "--is-inside-work-tree"]) == "true"
+}
+
+/// The branch `cwd` has checked out, or `None` when git names none.
+///
+/// `--show-current` rather than `rev-parse --abbrev-ref HEAD`, because it
+/// answers an empty string for a detached HEAD instead of the word `HEAD`, which
+/// is not a branch and must not be printed as one.
+fn working_branch(cwd: &str) -> Option<String> {
+    let branch = git_out(Path::new(cwd), &["branch", "--show-current"]);
+    (!branch.is_empty()).then_some(branch)
 }
 
 fn header_info(agent: &Agent, cwd: &Path, mode: PermissionMode) -> aivora_tui::HeaderInfo {
@@ -1522,6 +1559,66 @@ fn report_turn(
         Err(e) => {
             let _ = event_tx.send(aivora_tui::UiEvent::Line(format!("error: {e}")));
         }
+    }
+}
+
+/// Put what only a finished turn knows into the store: the tokens the provider
+/// reported for it, and the branch the session's directory is on now.
+///
+/// The store cannot work either out by itself. Usage arrives on the turn's
+/// event stream and nowhere else, and a branch is read from the directory, which
+/// the store never touches. Both are written before the surface hears that the
+/// turn ended, so a Sessions page that lists in answer to that news shows the
+/// turn it just watched.
+///
+/// Nothing here is estimated: a turn whose provider never reported usage leaves
+/// the session's totals as they were, because a stored `0` means "the provider
+/// said zero" and a session running for free is not what silence means.
+fn record_turn_end(
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    store: &Arc<Mutex<SessionStore>>,
+    session: &str,
+    stats: &Arc<Mutex<TurnStats>>,
+) {
+    let (input, output, reported) = {
+        let stats = stats.lock().unwrap();
+        (
+            stats.input_tokens,
+            stats.output_tokens,
+            stats.usage_reported,
+        )
+    };
+    // The store is locked for the writes and for reading `cwd`, then let go
+    // before git runs: a session's totals must not wait on another process, and
+    // the turn that just ended is already joined, so nothing else wants it.
+    let cwd = {
+        let store = store.lock().unwrap();
+        if reported {
+            if let Err(error) = store.add_tokens(session, input, output) {
+                let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
+                    "Không cộng được token của phiên {session}: {error:#}"
+                )));
+            }
+        }
+        store
+            .session_info(session)
+            .ok()
+            .flatten()
+            .map(|info| info.cwd)
+    };
+    let Some(cwd) = cwd else { return };
+    // A directory outside a repository has no branch, and recording nothing
+    // would wipe the branch the session ran on when it was one, so only a
+    // repository is written from; a detached HEAD writes `None`, which is the
+    // honest answer for a checkout that is on no branch.
+    if !in_git_work_tree(&cwd) {
+        return;
+    }
+    let branch = working_branch(&cwd);
+    if let Err(error) = store.lock().unwrap().set_branch(session, branch.as_deref()) {
+        let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
+            "Không ghi được nhánh của phiên {session}: {error:#}"
+        )));
     }
 }
 
@@ -1858,6 +1955,11 @@ async fn run_tui(
                     }
                     finished = &mut handle => {
                         report_turn(&event_tx, stats, finished);
+                        // Before the surface is told the turn is over: what the
+                        // turn alone knows goes into the store first, so a list
+                        // the page asks for in answer to `TurnDone` already
+                        // carries this turn's tokens and branch.
+                        record_turn_end(&event_tx, &backend.store(), &session, stats);
                         let _ = event_tx.send(aivora_tui::UiEvent::TurnDone);
                         continue;
                     }
@@ -2032,6 +2134,7 @@ async fn run_tui(
                             let mut s = stats_emit.lock().unwrap();
                             s.input_tokens += usage.input_tokens;
                             s.output_tokens += usage.output_tokens;
+                            s.usage_reported = true;
                         }
                         Event::MessageChunk { text, .. } if !text.is_empty() => {
                             stats_emit.lock().unwrap().streamed_text = true;
@@ -2134,6 +2237,21 @@ fn session_rows(store: &SessionStore) -> Result<Vec<aivora_tui::sessions::Row>> 
             model: info.model.unwrap_or_default(),
             messages: info.message_count,
             updated: info.updated_at,
+            // The store's own bits, carried over unchanged: whether the reader
+            // has seen the session since its last turn ended, whether it is
+            // filed away, and the session that started it. None of them is the
+            // page's to decide, or it could not outlive the process.
+            unread: info.read_at.is_none(),
+            archived: info.archived_at.is_some(),
+            parent: info.parent_id,
+            // Empty is what the page hides `Branch` for, so a session that
+            // never recorded one and one recorded outside a repository look
+            // the same, which they should.
+            branch: info.branch.unwrap_or_default(),
+            // Both columns are written together and begin as `NULL`, so one
+            // without the other is not a state the store produces; `zip` keeps
+            // an unrecorded pair unrecorded rather than showing `0 in · 0 out`.
+            tokens: info.tokens_in.zip(info.tokens_out),
         })
         .collect();
     name_titleless(store, &mut rows);
@@ -2157,18 +2275,54 @@ fn stored_title(info: &SessionInfo) -> Option<&str> {
 /// later list reads them. A session whose store cannot be read — or that has no
 /// user message yet — keeps that name too: one unreadable conversation must not
 /// blank the page.
-fn name_titleless(store: &SessionStore, rows: &mut [aivora_tui::sessions::Row]) {
+/// Returns the ids the list could not afford to read, newest first: the page
+/// names them as those reads land, so a session that really has a name does not
+/// keep a placeholder for the rest of the page's life.
+fn name_titleless(store: &SessionStore, rows: &mut [aivora_tui::sessions::Row]) -> Vec<String> {
     // Which rows to open is decided while their titles are still empty, so the
     // choice is made before `UNTITLED` is written over them.
     let lookups = name_lookups(rows);
     for row in rows.iter_mut().filter(|row| row.title.trim().is_empty()) {
         row.title = aivora_tui::sessions::UNTITLED.to_string();
     }
-    for i in lookups {
+    for &i in &lookups {
         let name = prompt_name(store, &rows[i].id)
             .unwrap_or_else(|| aivora_tui::sessions::UNTITLED.to_string());
         rows[i].title = name;
     }
+    rows.iter()
+        .filter(|row| row.title == aivora_tui::sessions::UNTITLED)
+        .map(|row| row.id.clone())
+        .collect()
+}
+
+/// Read the names the first pass skipped, one session at a time, and send each
+/// as it lands.
+///
+/// The page is already on screen and usable while this runs: nothing here
+/// touches a turn, and a page that closes drops the receiver, which stops the
+/// walk at the next send.
+fn name_the_rest(
+    event_tx: std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    store: Arc<Mutex<SessionStore>>,
+    pending: Vec<String>,
+) {
+    tokio::task::spawn_blocking(move || {
+        for id in pending {
+            let name = {
+                let store = store.lock().unwrap();
+                prompt_name(&store, &id)
+            };
+            let Some(name) = name else { continue };
+            let sent = event_tx.send(aivora_tui::UiEvent::SessionName {
+                id: id.clone(),
+                name,
+            });
+            if sent.is_err() {
+                return;
+            }
+        }
+    });
 }
 
 /// Which untitled rows are worth opening in the store this time: the most
@@ -2218,14 +2372,72 @@ fn name_line(text: &str) -> Option<String> {
     Some(out)
 }
 
+/// The branch the preview prints for a session, when there is one at all.
+///
+/// What the store recorded wins, because that is the branch the session actually
+/// ran on. A session stored before the column existed has none, and for those
+/// the issue allows the directory's current branch to stand in — but only while
+/// that directory is still on this disk and still inside a repository, since a
+/// branch read from a folder that is gone, or from one that never was a
+/// checkout, would be a name nobody can act on. It is a stand-in and nothing
+/// more: such a row keeps showing the branch as it is now, which is where the
+/// reader would work if they opened it.
+fn preview_branch(info: &SessionInfo) -> Option<String> {
+    if let Some(stored) = info
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+    {
+        return Some(stored.to_string());
+    }
+    if !in_git_work_tree(&info.cwd) {
+        return None;
+    }
+    working_branch(&info.cwd)
+}
+
+/// A token count in Vibe's compact shape: three significant digits behind a
+/// `k`/`M`/`B`/`T` suffix, so `1234` reads `1.23k` and `12345` reads `12.3k`.
+///
+/// The preview column is narrow and a stored total can run to seven digits, so
+/// the count is rounded to be read at a glance. It is only ever rounded for
+/// display: what the store keeps is exact, and nothing here guesses a count the
+/// store never recorded.
+fn compact_count(tokens: u64) -> String {
+    const SUFFIXES: [&str; 5] = ["", "k", "M", "B", "T"];
+    const SIGNIFICANT: u32 = 3;
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    let value = u128::from(tokens);
+    // Rounding happens on the digit that falls off the third significant digit,
+    // before the group is chosen, so 999 949 becomes `1M` rather than `1000k`.
+    let step = 10u128.pow(decimal_digits(value) - SIGNIFICANT);
+    let rounded = (value + step / 2) / step * step;
+    let group = ((decimal_digits(rounded) - 1) / 3).min(SUFFIXES.len() as u32 - 1);
+    let unit = 1_000u128.pow(group);
+    let whole = rounded / unit;
+    let fraction = format!("{:03}", rounded % unit * 1_000 / unit);
+    let decimals = fraction.trim_end_matches('0');
+    match decimals.is_empty() {
+        true => format!("{whole}{}", SUFFIXES[group as usize]),
+        false => format!("{whole}.{decimals}{}", SUFFIXES[group as usize]),
+    }
+}
+
+/// How many decimal digits `value` is written in.
+fn decimal_digits(value: u128) -> u32 {
+    value.to_string().len() as u32
+}
+
 /// The right-hand column: what the store records about one session, and the tail
 /// of its stored conversation as lines that carry what wrote them.
 ///
 /// The page prints the session's name and its status above these facts, so they
-/// are only what no other column says. Each row is a fact the store holds: a
-/// `Branch` would need a git-branch column the store has never written, and
-/// `Tokens` a count it does not keep, so neither is printed rather than filled
-/// with a guess.
+/// are only what no other column says, in the order Vibe prints them: `First`,
+/// `Folder`, `Branch`, `Model`, `Tokens`, `Id`. A fact the store holds nothing
+/// for is left out rather than filled with a guess.
 fn session_preview(
     store: &SessionStore,
     id: &str,
@@ -2237,6 +2449,9 @@ fn session_preview(
     if !info.cwd.trim().is_empty() {
         facts.push(("Folder".to_string(), info.cwd.clone()));
     }
+    if let Some(branch) = preview_branch(&info) {
+        facts.push(("Branch".to_string(), branch));
+    }
     // The model is printed only when the session actually ran with one.
     if let Some(model) = info
         .model
@@ -2245,6 +2460,20 @@ fn session_preview(
         .filter(|model| !model.is_empty())
     {
         facts.push(("Model".to_string(), model.to_string()));
+    }
+    // Vibe's compact shape, `12.3k in · 456 out`, and only when the store has
+    // numbers: a session whose turns never reported leaves the line out. A
+    // stored zero is a report and prints as `0`, which is why the pair is
+    // printed as it is stored rather than filtered on its total.
+    if let Some((input, output)) = info.tokens_in.zip(info.tokens_out) {
+        facts.push((
+            "Tokens".to_string(),
+            format!(
+                "{} in · {} out",
+                compact_count(input),
+                compact_count(output)
+            ),
+        ));
     }
     facts.push(("Id".to_string(), info.id.clone()));
 
@@ -2395,9 +2624,21 @@ fn send_rows(
     event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
     store: &Arc<Mutex<SessionStore>>,
 ) {
-    match session_rows(&store.lock().unwrap()) {
-        Ok(rows) => {
+    let read = {
+        let store = store.lock().unwrap();
+        session_rows(&store).map(|mut rows| {
+            let pending = name_titleless(&store, &mut rows);
+            (rows, pending)
+        })
+    };
+    match read {
+        Ok((rows, pending)) => {
             let _ = event_tx.send(aivora_tui::UiEvent::Sessions(rows));
+            // The list is on screen; the names it could not afford to read
+            // follow it, so every row ends up named.
+            if !pending.is_empty() {
+                name_the_rest(event_tx.clone(), store.clone(), pending);
+            }
         }
         Err(error) => {
             let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
@@ -2430,6 +2671,51 @@ fn send_preview(
     }
 }
 
+/// Follow one of the page's writes with the list the store now holds, or with a
+/// notice naming the failure.
+///
+/// `refusal` is the sentence the page says when the store will not do it, with
+/// its subject already in it. A refusal the page makes itself never reaches
+/// here: the model will not ask to archive the session this process is driving,
+/// nor one another process holds a lease on, so anything that fails is the
+/// store's own answer and the reader is told what it said rather than left
+/// looking at a row that never moved.
+fn write_and_list(
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    store: &Arc<Mutex<SessionStore>>,
+    written: Result<SessionInfo>,
+    refusal: String,
+) {
+    match written {
+        // The list carries the store's own bits, so re-sending it is what puts
+        // the new archive mark, name or `●` on the row the reader is looking at.
+        Ok(_) => send_rows(event_tx, store),
+        Err(error) => {
+            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
+                "{refusal}: {error:#}"
+            )));
+        }
+    }
+}
+
+/// Mark the session the surface now shows as read, for the `●` the page draws.
+///
+/// The reader is looking at it, so whatever its last turn ended with has been
+/// seen; the TUI asks for the opposite when a turn ends while the page is open
+/// and the reader is somewhere else. A store that refuses is worth a line, but
+/// not worth failing the open over: the conversation is on screen either way.
+fn mark_read(
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    store: &Arc<Mutex<SessionStore>>,
+    id: &str,
+) {
+    if let Err(error) = store.lock().unwrap().set_read(id, true) {
+        let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
+            "Không đánh dấu đã đọc được phiên {id}: {error:#}"
+        )));
+    }
+}
+
 /// Answer one question from the Sessions page.
 ///
 /// Returns the backend and the id of the session to drive from now on when the
@@ -2454,9 +2740,43 @@ fn serve_page(
             send_preview(event_tx, store, &id);
             None
         }
+        // The store's own three: they move nothing on the surface, so the write
+        // and the fresh list are the whole answer. They are answered here rather
+        // than off the loop because a single store call is cheap and the channel
+        // back to the page is here.
+        aivora_tui::UiRequest::Archive { id, archived } => {
+            let written = store.lock().unwrap().set_archived(&id, archived);
+            let refusal = match archived {
+                true => format!("Không lưu trữ được phiên {id}"),
+                false => format!("Không bỏ lưu trữ được phiên {id}"),
+            };
+            write_and_list(event_tx, store, written, refusal);
+            None
+        }
+        aivora_tui::UiRequest::Rename { id, name } => {
+            let written = store.lock().unwrap().rename_session(&id, &name);
+            write_and_list(
+                event_tx,
+                store,
+                written,
+                format!("Không đổi tên được phiên {id}"),
+            );
+            None
+        }
+        aivora_tui::UiRequest::Read { id, read } => {
+            let written = store.lock().unwrap().set_read(&id, read);
+            let refusal = match read {
+                true => format!("Không đánh dấu đã đọc được phiên {id}"),
+                false => format!("Không đánh dấu chưa đọc được phiên {id}"),
+            };
+            write_and_list(event_tx, store, written, refusal);
+            None
+        }
         // The row the reader came from is not a switch: the conversation on
         // screen is this session's already, and rebuilding it would clear it.
+        // The reader did arrive at it though, so it is read from here on.
         aivora_tui::UiRequest::Open(id) if id.trim() == session => {
+            mark_read(event_tx, store, session);
             send_rows(event_tx, store);
             None
         }
@@ -2530,6 +2850,9 @@ fn serve_page(
                     // A new conversation, and every gauge that measured the old
                     // one: the surface starts over from this header.
                     *stats.lock().unwrap() = TurnStats::default();
+                    // The reader is in this session now, so its finished turn has
+                    // been seen: the `●` comes off before the list is re-sent.
+                    mark_read(event_tx, store, &target);
                     let _ = event_tx.send(aivora_tui::UiEvent::Session(header));
                     send_rows(event_tx, store);
                     Some((next, target))
@@ -2997,6 +3320,12 @@ mod tests {
 
     /// A row is named by the store's title, else by the first line of the
     /// session's first prompt, else `Untitled session`: the id is never a name.
+    ///
+    /// The store titles a session from its first user message as it stores it, so
+    /// the middle step is now a guard for a row the store could not title. The
+    /// test reaches it the only way that is left: by asking for a list to be named
+    /// as if the store had sent those rows untitled, which is what an older or
+    /// half-written database looks like.
     #[test]
     fn a_row_is_named_by_its_title_else_its_first_prompt_else_untitled() {
         let dir = TempDir::new("names");
@@ -3008,9 +3337,9 @@ mod tests {
         store
             .create_session("prompted", &cwd)
             .expect("a session with messages");
-        // The store derives no title from a first prompt that is only blanks,
-        // so this row reaches the page without one and is named from the
-        // conversation it stores.
+        // The first message is only blanks, so the store takes the next one that
+        // says anything as the session's title; the binary's own read of the same
+        // conversation is what names a row that reaches it without a title.
         let stored: Vec<String> = [
             Message::user("   "),
             Message::user("  viết   báo cáo\nvề sau đó"),
@@ -3041,13 +3370,32 @@ mod tests {
         );
         assert_eq!(
             name("prompted"),
-            "viết báo cáo",
-            "the first line, flattened"
+            "viết báo cáo về sau đó",
+            "the store's title from the first message that says anything"
         );
         assert_eq!(name("silent"), aivora_tui::sessions::UNTITLED);
         assert!(
             rows.iter().all(|row| row.name() != row.id),
             "no row is listed under its id"
+        );
+
+        // The middle step of the chain, reached with the titles cleared: the
+        // first line of the first prompt, flattened to one line.
+        let mut untitled = rows;
+        for row in untitled.iter_mut() {
+            if row.id == "prompted" {
+                row.title = String::new();
+            }
+        }
+        name_titleless(&store, &mut untitled);
+        assert_eq!(
+            untitled
+                .iter()
+                .find(|row| row.id == "prompted")
+                .expect("listed")
+                .name(),
+            "viết báo cáo",
+            "with no stored title, the first line of the first prompt names it"
         );
     }
 
@@ -3100,12 +3448,12 @@ mod tests {
         assert!(!lookups.contains(&newest), "a titled row is never read");
     }
 
-    /// Every row carries a name, however many untitled sessions the list holds:
-    /// the store is read for the newest [`NAME_LOOKUPS`] of them and the rest
-    /// say `Untitled session`, so no row is ever blank and none is ever listed
-    /// under its `s…` id.
+    /// Every row carries a name, however many sessions the list holds: the store
+    /// titles each one from its first user message as it stores it, so no row is
+    /// ever blank, none is ever listed under its `s…` id, and the background pass
+    /// has nothing left to read.
     #[test]
-    fn every_row_is_named_even_past_the_cap_of_store_reads() {
+    fn every_row_is_named_from_its_own_first_message() {
         let dir = TempDir::new("many-untitled");
         let store = SessionStore::open(&dir.0.join("sessions.db")).expect("a store");
         let cwd = dir.0.to_string_lossy().to_string();
@@ -3150,33 +3498,25 @@ mod tests {
             );
         }
 
-        let named: Vec<&str> = rows
-            .iter()
-            .filter(|row| row.name() != aivora_tui::sessions::UNTITLED)
-            .map(|row| row.id.as_str())
-            .collect();
-        assert_eq!(
-            named.len(),
-            NAME_LOOKUPS,
-            "the store is read for {NAME_LOOKUPS} rows, and no others"
+        assert!(
+            rows.iter().all(|row| row.name().starts_with("phiên số")),
+            "every row is named from the message it stores, past any read cap"
         );
-        let newest: Vec<&str> = rows
-            .iter()
-            .take(NAME_LOOKUPS)
-            .map(|row| row.id.as_str())
-            .collect();
-        assert_eq!(
-            named, newest,
-            "and those are the newest rows, in the order the page lists them"
+
+        // Nothing is left for the background pass: the store titled every row on
+        // the way in, so `name_titleless` has no id to hand over.
+        let mut rows = session_rows(&store).expect("the rows again");
+        let pending = name_titleless(&store, &mut rows);
+        assert!(
+            pending.is_empty(),
+            "the store already named all {total} rows, so {} were offered",
+            pending.len()
         );
-        for row in rows.iter().skip(NAME_LOOKUPS) {
-            assert_eq!(
-                row.name(),
-                aivora_tui::sessions::UNTITLED,
-                "{} is past the cap and still named",
-                row.id
-            );
-        }
+        assert!(
+            rows.iter()
+                .all(|row| row.name() != aivora_tui::sessions::UNTITLED),
+            "and none of them keeps the placeholder"
+        );
     }
 
     /// Whether a name is a session id in disguise.
@@ -3217,7 +3557,7 @@ mod tests {
     }
 
     /// The preview prints the facts the store holds and nothing it does not:
-    /// no branch, no token count, and the model only when one was recorded.
+    /// no token count, and the model only when one was recorded.
     #[test]
     fn the_preview_lists_only_the_facts_the_store_holds() {
         let dir = TempDir::new("facts");
@@ -3235,6 +3575,10 @@ mod tests {
                 .facts
                 .into_iter()
                 .map(|(label, _)| label)
+                // The system temp folder may itself sit inside a repository, in
+                // which case the preview prints the stand-in `Branch` this test
+                // is not about, so it is left out of the comparison.
+                .filter(|label| label != "Branch")
                 .collect::<Vec<String>>()
         };
 
@@ -3246,5 +3590,430 @@ mod tests {
                 .is_none(),
             "an unknown id has no preview"
         );
+    }
+
+    /// Every row carries the store's own bits: unread from `read_at`, archived
+    /// from `archived_at`, the session that started it, the branch, and the token
+    /// pair — and a session that never reported tokens keeps an empty pair rather
+    /// than `0 in · 0 out`.
+    #[test]
+    fn a_row_carries_the_read_archive_branch_token_and_parent_bits() {
+        let dir = TempDir::new("row-bits");
+        let store = SessionStore::open(&dir.0.join("sessions.db")).expect("a store");
+        let cwd = dir.0.to_string_lossy().to_string();
+        store.create_session("parent", &cwd).expect("a session");
+        store.create_session("child", &cwd).expect("a session");
+        store
+            .set_parent("child", Some("parent"))
+            .expect("a recorded starter");
+        store
+            .set_branch("child", Some("aivora-tui"))
+            .expect("a recorded branch");
+        store
+            .add_tokens("child", 1_234, 56)
+            .expect("reported tokens");
+        store.set_archived("child", true).expect("filed away");
+
+        let rows = session_rows(&store).expect("the rows");
+        let child = rows.iter().find(|row| row.id == "child").expect("listed");
+        assert!(
+            child.unread,
+            "a session no reader has opened since its turn ended is unread"
+        );
+        assert!(child.archived, "the store filed it away");
+        assert_eq!(child.parent.as_deref(), Some("parent"));
+        assert_eq!(child.branch, "aivora-tui");
+        assert_eq!(child.tokens, Some((1_234, 56)));
+        assert_eq!(child.glyph(), '●', "an unread session asks for a look");
+
+        // Read again, and the mark comes off.
+        store.set_read("child", true).expect("read");
+        let rows = session_rows(&store).expect("the rows again");
+        let child = rows.iter().find(|row| row.id == "child").expect("listed");
+        assert!(!child.unread);
+        assert_eq!(child.glyph(), '○', "nothing to report once it is read");
+
+        let parent = rows.iter().find(|row| row.id == "parent").expect("listed");
+        assert!(
+            !parent.archived,
+            "only the session filed away is filed away"
+        );
+        assert_eq!(parent.parent, None, "a starter is never guessed");
+        assert_eq!(parent.branch, "", "a folder outside git has no branch");
+        assert_eq!(
+            parent.tokens, None,
+            "nothing reported is not the same as zero"
+        );
+    }
+
+    /// A finished turn writes what only it knows: the tokens its provider
+    /// reported, added to the session's totals rather than replacing them, and the
+    /// branch its directory is on now. A turn whose provider said nothing adds
+    /// nothing, so the session stays unrecorded instead of looking free.
+    #[test]
+    fn a_finished_turn_stores_its_tokens_and_the_branch_it_ran_on() {
+        let dir = TempDir::new("turn-end");
+        let in_git = dir.git_init();
+        let store = Arc::new(Mutex::new(
+            SessionStore::open(&dir.0.join("sessions.db")).expect("a store"),
+        ));
+        let cwd = dir.0.to_string_lossy().to_string();
+        store
+            .lock()
+            .unwrap()
+            .create_session("turn", &cwd)
+            .expect("a session");
+        let (event_tx, event_rx) = mpsc::channel();
+        let stats = Arc::new(Mutex::new(TurnStats::default()));
+
+        // A turn that reported no usage is not a turn that used nothing.
+        record_turn_end(&event_tx, &store, "turn", &stats);
+        let stored = |id: &str| {
+            store
+                .lock()
+                .unwrap()
+                .session_info(id)
+                .expect("the store answers")
+                .expect("a stored session")
+        };
+        assert_eq!(stored("turn").tokens_in, None);
+        assert_eq!(stored("turn").tokens_out, None);
+
+        {
+            let mut stats = stats.lock().unwrap();
+            stats.input_tokens = 900;
+            stats.output_tokens = 40;
+            stats.usage_reported = true;
+        }
+        record_turn_end(&event_tx, &store, "turn", &stats);
+        record_turn_end(&event_tx, &store, "turn", &stats);
+
+        let info = stored("turn");
+        assert_eq!(
+            (info.tokens_in, info.tokens_out),
+            (Some(1_800), Some(80)),
+            "each turn adds to the session's totals"
+        );
+        if in_git {
+            assert_eq!(
+                info.branch,
+                working_branch(&cwd),
+                "the branch the session's folder is on now is recorded"
+            );
+            assert!(
+                info.branch.is_some(),
+                "a fresh repository has a branch checked out"
+            );
+        }
+        assert!(
+            event_rx.try_recv().is_err(),
+            "recording a turn end says nothing to the page"
+        );
+    }
+
+    /// The page's own three write the store and get the list back: archiving
+    /// takes the row out of the default list, renaming changes the name the row is
+    /// drawn under, and marking it read takes the `●` off — each answered with
+    /// fresh rows instead of a notice.
+    #[tokio::test]
+    async fn the_page_archive_rename_and_read_reach_the_store_and_come_back_as_rows() {
+        let dir = TempDir::new("page-writes");
+        let store = Arc::new(Mutex::new(
+            SessionStore::open(&dir.0.join("sessions.db")).expect("a store"),
+        ));
+        let cwd = dir.0.to_string_lossy().to_string();
+        let store_handle = store.lock().unwrap();
+        store_handle
+            .create_session_with("one", &cwd, None, Some("quét dự án"))
+            .expect("a named session");
+        store_handle
+            .create_session_with("two", &cwd, None, Some("viết báo cáo"))
+            .expect("another named session");
+        drop(store_handle);
+
+        let setup = page_setup(&dir.0);
+        let (event_tx, event_rx) = mpsc::channel();
+        let stats = Arc::new(Mutex::new(TurnStats::default()));
+        // The surface is driving a third session, so neither row below is the
+        // current one and the page's own refusals are not in the way.
+        let serve = |request: aivora_tui::UiRequest| {
+            let switched = serve_page(request, &setup, &store, &event_tx, "current", false, &stats);
+            assert!(switched.is_none(), "a store write switches nothing");
+            rows_sent(&event_rx)
+        };
+
+        let rows = serve(aivora_tui::UiRequest::Archive {
+            id: "one".into(),
+            archived: true,
+        });
+        let one = rows
+            .iter()
+            .find(|row| row.id == "one")
+            .expect("still listed");
+        assert!(one.archived, "the row comes back filed away");
+
+        let rows = serve(aivora_tui::UiRequest::Rename {
+            id: "two".into(),
+            name: "tên riêng".into(),
+        });
+        let two = rows.iter().find(|row| row.id == "two").expect("listed");
+        assert_eq!(two.name(), "tên riêng", "the store's name wins from now on");
+
+        // `read: false` is the one the surface asks for itself when a turn ends
+        // while the page is open, and it must land like any other.
+        let rows = serve(aivora_tui::UiRequest::Read {
+            id: "two".into(),
+            read: false,
+        });
+        let two = rows.iter().find(|row| row.id == "two").expect("listed");
+        assert!(two.unread, "the reader was elsewhere when the turn ended");
+
+        let rows = serve(aivora_tui::UiRequest::Read {
+            id: "two".into(),
+            read: true,
+        });
+        let two = rows.iter().find(|row| row.id == "two").expect("listed");
+        assert!(!two.unread, "and it is read again once they are back");
+
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .session_info("one")
+                .expect("the store answers")
+                .expect("a stored session")
+                .archived_at
+                .is_some(),
+            "the archive is in the store, not only on the page"
+        );
+    }
+
+    /// A store that refuses a page write is answered with a notice naming what
+    /// failed, and no rows: a name the page typed itself is never kept in place of
+    /// a write that did not happen.
+    #[tokio::test]
+    async fn a_refused_page_write_says_what_failed_and_sends_no_rows() {
+        let dir = TempDir::new("page-refusal");
+        let store = Arc::new(Mutex::new(
+            SessionStore::open(&dir.0.join("sessions.db")).expect("a store"),
+        ));
+        let cwd = dir.0.to_string_lossy().to_string();
+        store
+            .lock()
+            .unwrap()
+            .create_session("one", &cwd)
+            .expect("a session");
+        let setup = page_setup(&dir.0);
+        let (event_tx, event_rx) = mpsc::channel();
+        let stats = Arc::new(Mutex::new(TurnStats::default()));
+
+        // The store will not keep a blank name, and the page is told so.
+        serve_page(
+            aivora_tui::UiRequest::Rename {
+                id: "one".into(),
+                name: "   ".into(),
+            },
+            &setup,
+            &store,
+            &event_tx,
+            "current",
+            false,
+            &stats,
+        );
+
+        match event_rx.try_recv().expect("the page hears back") {
+            aivora_tui::UiEvent::PageNotice(text) => {
+                assert!(text.starts_with("Không đổi tên được phiên one"), "{text}");
+                assert!(text.contains("empty"), "the store's own words: {text}");
+            }
+            _ => panic!("a refusal is a notice, not rows"),
+        }
+        assert!(
+            event_rx.try_recv().is_err(),
+            "and no list follows a write that never happened"
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .session_info("one")
+                .expect("the store answers")
+                .expect("a stored session")
+                .title,
+            None,
+            "nothing was stored under a blank name"
+        );
+    }
+
+    /// A token count is written the way Vibe writes one: three significant digits
+    /// and a suffix, so a narrow column stays readable and no digit run overflows.
+    #[test]
+    fn a_token_count_is_written_in_vibes_compact_shape() {
+        assert_eq!(compact_count(0), "0");
+        assert_eq!(compact_count(980), "980");
+        assert_eq!(compact_count(1_234), "1.23k");
+        assert_eq!(compact_count(12_345), "12.3k");
+        assert_eq!(compact_count(123_456), "123k");
+        assert_eq!(
+            compact_count(999_949),
+            "1M",
+            "the rounding carries the unit"
+        );
+        assert_eq!(compact_count(1_234_567), "1.23M");
+        assert_eq!(compact_count(1_234_567_890), "1.23B");
+        assert_eq!(compact_count(1_234_567_890_123), "1.23T");
+    }
+
+    /// The preview prints `Branch` and `Tokens` from what the store keeps, in
+    /// Vibe's order and shape, and leaves `Tokens` out for a session whose turns
+    /// never reported any.
+    #[test]
+    fn the_preview_prints_the_stored_branch_and_token_pair() {
+        let dir = TempDir::new("facts-branch");
+        let store = SessionStore::open(&dir.0.join("sessions.db")).expect("a store");
+        let cwd = dir.0.to_string_lossy().to_string();
+        store.create_session("branchy", &cwd).expect("a session");
+        store
+            .set_branch("branchy", Some("aivora-tui"))
+            .expect("a recorded branch");
+        store
+            .add_tokens("branchy", 12_345, 456)
+            .expect("reported tokens");
+
+        let facts = |id: &str| {
+            session_preview(&store, id)
+                .expect("a preview")
+                .expect("a stored session")
+                .facts
+        };
+        let value = |id: &str, label: &str| {
+            facts(id)
+                .into_iter()
+                .find(|(name, _)| name == label)
+                .map(|(_, value)| value)
+        };
+
+        assert_eq!(value("branchy", "Branch").as_deref(), Some("aivora-tui"));
+        assert_eq!(
+            value("branchy", "Tokens").as_deref(),
+            Some("12.3k in · 456 out"),
+            "Vibe's compact shape, both directions"
+        );
+        assert_eq!(
+            facts("branchy")
+                .into_iter()
+                .map(|(label, _)| label)
+                .filter(|label| label != "Folder")
+                .collect::<Vec<String>>(),
+            vec!["First", "Branch", "Tokens", "Id"],
+            "and in the order the page prints them"
+        );
+
+        // A session that reported nothing prints no count at all: a reader seeing
+        // `0 in · 0 out` would believe the session ran for free.
+        assert_eq!(value("branchy", "Folder"), Some(cwd));
+        store
+            .create_session("silent", &dir.0.to_string_lossy())
+            .expect("a session");
+        assert_eq!(
+            value("silent", "Tokens"),
+            None,
+            "no stored count is no line"
+        );
+    }
+
+    /// An old session has no stored branch, and the preview stands in with the
+    /// current branch of its working directory — but only while that directory is
+    /// still on this disk and still a repository, since a branch read from a folder
+    /// that is gone, or from one that never was a checkout, is a name nobody can
+    /// act on.
+    #[test]
+    fn an_old_session_shows_a_branch_only_while_its_folder_is_a_repository() {
+        let repo = TempDir::new("old-branch-repo");
+        let in_git = repo.git_init();
+        let plain = TempDir::new("old-branch-plain");
+        let dir = TempDir::new("old-branch-store");
+        let store = SessionStore::open(&dir.0.join("sessions.db")).expect("a store");
+        let deleted = dir.0.join("đã-xoá").to_string_lossy().to_string();
+        store
+            .create_session("old", &repo.0.to_string_lossy())
+            .expect("a session in a repository");
+        store
+            .create_session("elsewhere", &plain.0.to_string_lossy())
+            .expect("a session in a plain folder");
+        store
+            .create_session("gone", &deleted)
+            .expect("a session whose folder was deleted");
+
+        let branch = |id: &str| {
+            session_preview(&store, id)
+                .expect("a preview")
+                .expect("a stored session")
+                .facts
+                .into_iter()
+                .find(|(label, _)| label == "Branch")
+                .map(|(_, value)| value)
+        };
+
+        if in_git {
+            assert_eq!(
+                branch("old"),
+                working_branch(&repo.0.to_string_lossy()),
+                "an old session stands in with the branch its folder is on now"
+            );
+            assert!(branch("old").is_some(), "a fresh repository is on a branch");
+        }
+        assert_eq!(
+            branch("gone"),
+            None,
+            "a deleted folder has no branch to read"
+        );
+        if working_branch(&plain.0.to_string_lossy()).is_none() {
+            assert_eq!(
+                branch("elsewhere"),
+                None,
+                "a folder outside git has no branch to stand in with"
+            );
+        }
+    }
+
+    /// The Sessions page's runtime as the store writes it: nothing here is reached
+    /// by an archive, a rename or a read, so the values are only those a switch
+    /// would need if one were asked for.
+    fn page_setup(cwd: &Path) -> SessionSetup {
+        SessionSetup {
+            base_url: String::new(),
+            api_key: String::new(),
+            model: "m1".into(),
+            referer: String::new(),
+            title: String::new(),
+            reasoning_effort: String::new(),
+            context_window: None,
+            max_rounds: None,
+            tool_execution: ToolExecutionMode::Sequential,
+            run_budget: None,
+            system_prompt: String::new(),
+            mode: PermissionMode::Ask,
+            yes: false,
+            interactive: true,
+            streaming: false,
+            hooks: Vec::new(),
+            cwd: cwd.to_path_buf(),
+            pending_hook_context: Arc::new(Mutex::new(Vec::new())),
+            debug: false,
+            cfg: AivoraConfig::default(),
+        }
+    }
+
+    /// The rows the page was just sent, skipping whatever else came first.
+    fn rows_sent(
+        event_rx: &std::sync::mpsc::Receiver<aivora_tui::UiEvent>,
+    ) -> Vec<aivora_tui::sessions::Row> {
+        loop {
+            match event_rx.try_recv().expect("the page is sent its rows") {
+                aivora_tui::UiEvent::Sessions(rows) => return rows,
+                _ => continue,
+            }
+        }
     }
 }
