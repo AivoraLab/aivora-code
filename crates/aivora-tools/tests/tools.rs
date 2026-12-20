@@ -1009,7 +1009,7 @@ fn read_numbered_numbers_every_line() {
     // Blank lines are numbered too, in six columns plus a TAB.
     assert_eq!(
         run("read_numbered", json!({"path": file})),
-        format!("     1\tfirst\n     2\t\n     3\tthird\n")
+        "     1\tfirst\n     2\t\n     3\tthird\n"
     );
     let empty = p(&dir, "empty.txt");
     assert_eq!(
