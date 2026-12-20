@@ -130,6 +130,69 @@ fn a_database_written_before_the_sessions_page_columns_existed_still_opens_and_l
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Pins the open-time title backfill against a multi-line prompt: an old
+/// database whose row was stored without a title gets the first non-empty line
+/// of that prompt as its title, so a question typed over several lines reads
+/// as one short label instead of the whole paragraph joined into one line. A
+/// leading blank line is skipped rather than leaving the row untitled.
+#[test]
+fn backfilling_a_title_from_an_old_store_uses_the_first_non_empty_line_only() {
+    let dir = temp_dir("backfill-first-line");
+    let db = dir.join("sessions.db");
+    let prompt = "\n   \nrename the store crate\nkeep the public api\nand add a test\n";
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(PRE_CHANGE_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, cwd, created_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["old2", "/proj/old", 1_700_000_000i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (session, idx, json) VALUES (?1, 0, ?2)",
+            rusqlite::params![
+                "old2",
+                serde_json::json!({"role": "user", "content": prompt}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+
+    let store = SessionStore::open(&db).unwrap();
+    let info = store.session_info("old2").unwrap().unwrap();
+    assert_eq!(info.title.as_deref(), Some("rename the store crate"));
+    let title = info.title.as_deref().unwrap();
+    for rest in ["keep the public api", "and add a test"] {
+        assert!(
+            !title.contains(rest),
+            "the backfilled title must not join later lines: {title:?}"
+        );
+    }
+    assert_eq!(
+        store.load_messages("old2").unwrap(),
+        vec![serde_json::json!({"role": "user", "content": prompt}).to_string()],
+        "the stored prompt is untouched by the title backfill"
+    );
+
+    // The backfill is a one-time fix, not a rewrite: a second open leaves the
+    // title as it is, and an explicit rename still wins over the derived one.
+    drop(store);
+    let store = SessionStore::open(&db).unwrap();
+    assert_eq!(
+        store
+            .session_info("old2")
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("rename the store crate")
+    );
+    let renamed = store.rename_session("old2", "Renamed by hand").unwrap();
+    assert_eq!(renamed.title.as_deref(), Some("Renamed by hand"));
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Pins the archive and read flags as timestamps that persist across a
 /// reopen, and as `None` again once cleared, which is what the page's
 /// default filter and `●` marker read.
