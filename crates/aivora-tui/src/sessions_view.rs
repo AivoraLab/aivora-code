@@ -14,9 +14,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::sessions::{Attention, Column, Kind, ListLine, Page, PreviewRow, Row, Sort};
+use crate::sessions::{Attention, Column, Kind, ListLine, Page, Place, PreviewRow, Row, Sort};
 use crate::{
-    ASSIST_TEXT, CYAN, ERR, GROUP, NOTE, PROMPT, RULE, SELECT_BG, SELECT_TEXT, TOOL_DETAIL,
+    ASSIST_TEXT, CYAN, ERR, GROUP, NOTE, OK, PROMPT, RULE, SELECT_BG, SELECT_TEXT, TOOL_DETAIL,
     USER_TEXT,
 };
 
@@ -49,6 +49,15 @@ const LEAD: u16 = 2;
 /// The cells the mark and its space take. The slot is kept on every row, so no
 /// name starts in a different column from its neighbours'.
 const MARK_W: u16 = 2;
+/// How far a child session is drawn in from the column a top-level row starts
+/// in: one level of the family tree, which is also the lead of its branch mark.
+const INDENT: u16 = 2;
+/// The cells the branch mark `├ ` or `└ ` takes before a child's own glyph. The
+/// glyph keeps its column so a child's state reads exactly like its parent's.
+const BRANCH_W: u16 = 2;
+/// The blank cells between the key (or mark) a help row is about and the words
+/// that say what it does.
+const HELP_GUTTER: u16 = 2;
 /// The mark before the reader's own line in the preview, in the colour the
 /// composer uses for its prompt: the same mark in the same tone is what makes a
 /// stored prompt read as a prompt here.
@@ -56,15 +65,55 @@ const USER_MARK: &str = "> ";
 /// How far a step or a note is indented. A step is detail of the turn above it
 /// rather than words of its own, so it sits under them and not beside them.
 const STEP_INDENT: &str = "  ";
-/// The keys that work while the list has them. Archive, rename, collapse,
-/// unread and the full key help are not implemented, so they are left out: a
-/// footer that lists keys which do nothing is worse than a short footer.
-const KEYS: &str =
-    "↑↓ di chuyển · ← thư mục · Enter mở · n phiên mới · / tìm · s . c g bộ lọc · Esc đóng";
+/// The keys that work while the list has them, in the order a reader learns
+/// them: move, change column, open, then the keys that act on one session, then
+/// the filters. It is longer than a narrow window can hold and is allowed to be
+/// cut, because the help screen spells every one of them out in full.
+const KEYS: &str = "↑↓ di chuyển · ← thư mục · Enter mở · n phiên mới · / tìm · a lưu trữ · r đổi tên · u chưa đọc · Space gập · s . c g bộ lọc · ? trợ giúp · Esc đóng";
 /// And the keys that work while the search field does. Naming the list's keys
 /// here would be a promise the page cannot keep: they do nothing until the
 /// field gives them back.
 const KEYS_SEARCH: &str = "↑↓ di chuyển · →/Enter mở · Esc rời ô tìm";
+/// The rename field's own two keys: one line, saved or dropped.
+const KEYS_RENAME: &str = "Enter lưu · Esc hủy";
+/// The help screen's one key, said the same way the help screen itself says it.
+const KEYS_HELP: &str = "? hoặc Esc đóng";
+/// Every key the page answers and what it does, in the order the help screen
+/// prints them.
+///
+/// This is the page's whole keyboard in one place: a key that is not here is
+/// not answered by the page, so the help screen cannot promise what the key
+/// handler does not do. `s`, `.`, `c` and `g` share a line because they are one
+/// idea — the filter line under the search — and a reader learns them together.
+const HELP_KEYS: [(&str, &str); 13] = [
+    ("↑ ↓", "di chuyển con trỏ trong cột đang chọn"),
+    ("←", "sang cột thư mục"),
+    ("→ Enter", "mở phiên đang chọn, hoặc vào thư mục đang chọn"),
+    ("n", "phiên mới"),
+    ("/", "tìm phiên theo tên, mã và thư mục"),
+    ("a", "lưu trữ phiên đang chọn, hoặc bỏ lưu trữ"),
+    ("r", "đổi tên phiên đang chọn"),
+    ("u", "chuyển phiên đang chọn giữa chưa đọc và đã đọc"),
+    ("Space", "gập hoặc mở nhóm phiên con của phiên đang chọn"),
+    (
+        "s . c g",
+        "bộ lọc: sắp xếp, kho lưu trữ, thư mục này, thư mục đã mất",
+    ),
+    ("PgUp PgDn", "cuộn phần xem trước"),
+    ("?", "mở hoặc đóng trợ giúp này"),
+    ("Esc", "đóng trang"),
+];
+/// The marks the page draws, in the order it ranks them: one line of the help
+/// screen each, and the drawing order is the ladder the whole page uses, so a
+/// reader who learns the list here reads the list anywhere.
+const HELP_MARKS: [Attention; 6] = [
+    Attention::OpenElsewhere,
+    Attention::Waiting,
+    Attention::Working,
+    Attention::Failed,
+    Attention::Unread,
+    Attention::NothingNew,
+];
 /// Said at the foot of the page when the lease on the session belongs to
 /// another live process, where a reader looks after a key did nothing.
 const ELSEWHERE_FOOT: &str =
@@ -140,6 +189,12 @@ pub(crate) fn draw(
     page.clamp_to(plan.body.height as usize);
 
     let painted = paint(frame.buffer_mut(), &plan, page, here, now);
+    // The help screen stands where the columns were, so nothing on it is a
+    // folder or a session: the frame reports no place to click at all, and a
+    // pointer over the keys cannot open what it is only reading about.
+    if page.help() {
+        return Layout::empty();
+    }
     Layout {
         rows: painted.rows,
         folders: painted.folders,
@@ -289,10 +344,31 @@ fn paint(buf: &mut Buffer, plan: &Plan, page: &Page, here: Here<'_>, now: i64) -
         put(buf, plan.title_y, plan.left, plan.width, TITLE, style);
     }
     if plan.search_y < plan.bottom {
-        draw_search(buf, plan.search_y, plan.left, plan.width, page);
+        // The rename field takes the search line while it is open. The two are
+        // never typed into at once, and one place for "what I am typing now" is
+        // what keeps the reader's eye where their keys went.
+        match page.rename_input() {
+            Some(text) => draw_rename(buf, plan.search_y, plan.left, plan.width, text),
+            None => draw_search(buf, plan.search_y, plan.left, plan.width, page),
+        }
     }
     if plan.filter_y < plan.bottom {
         draw_filter(buf, plan.filter_y, plan.left, plan.width, page);
+    }
+
+    // The help screen stands in for the three columns rather than sitting on
+    // top of them: it is the same page answering a different question, and a
+    // popup over a list nobody can act on would only half hide work.
+    if page.help() {
+        draw_help(buf, plan.body);
+        if plan.foot_y >= plan.body.top() && plan.foot_y < plan.bottom {
+            draw_foot(buf, plan.foot_y, plan.left, plan.width, page);
+        }
+        return Painted {
+            rows: Vec::new(),
+            folders: Vec::new(),
+            preview_text: Rect::new(0, 0, 0, 0),
+        };
     }
 
     // The rules run the height of the body only: a rule through the chrome
@@ -325,26 +401,45 @@ fn paint(buf: &mut Buffer, plan: &Plan, page: &Page, here: Here<'_>, now: i64) -
 /// The search field: the slash, then either the placeholder, what was typed, or
 /// what was typed plus a caret while the field holds the keys.
 fn draw_search(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page) {
-    put(buf, y, x, width, "/", ink(PROMPT));
-    let field_x = x.saturating_add(1);
-    let field_w = width.saturating_sub(1);
     // The space after the slash belongs to the field, so the query starts where
     // the placeholder starts and the caret sits right after the last character.
-    let (text, style) = if page.query().is_empty() && !page.searching() {
-        (PLACEHOLDER.to_string(), ink(NOTE))
+    let (text, style, caret) = if page.query().is_empty() && !page.searching() {
+        (PLACEHOLDER.to_string(), ink(NOTE), false)
     } else {
-        (format!(" {}", page.query()), ink(USER_TEXT))
+        (
+            format!(" {}", page.query()),
+            ink(USER_TEXT),
+            page.searching(),
+        )
     };
-    let drawn = fit(&text, field_w as usize);
+    draw_field(buf, Rect::new(x, y, width, 1), '/', &text, style, caret);
+}
+
+/// The rename field: the `r` that opened it, then the name as it is being
+/// edited, with the caret always on. It is the search field's shape on purpose —
+/// one line under the title, one key in front of it, one caret at the end — so a
+/// reader who has typed in one already knows where they are.
+fn draw_rename(buf: &mut Buffer, y: u16, x: u16, width: u16, text: &str) {
+    let row = Rect::new(x, y, width, 1);
+    draw_field(buf, row, 'r', &format!(" {text}"), ink(USER_TEXT), true);
+}
+
+/// A one-line field on `row`, opened by `key`: the key in the prompt's tone,
+/// then what was typed, then the caret when the field is live. The caret is a
+/// drawn cell rather than a terminal cursor, so the page owns it whether or not
+/// the terminal has one to give.
+fn draw_field(buf: &mut Buffer, row: Rect, key: char, text: &str, style: Style, caret: bool) {
+    put(buf, row.y, row.x, row.width, &key.to_string(), ink(PROMPT));
+    let field_x = row.x.saturating_add(1);
+    let field_w = row.width.saturating_sub(1);
+    let drawn = fit(text, field_w as usize);
     let used = drawn.width() as u16;
-    put(buf, y, field_x, field_w, &drawn, style);
-    if page.searching() {
-        // The caret says the field is live, and it is gone the moment the keys
-        // go back to the list.
+    put(buf, row.y, field_x, field_w, &drawn, style);
+    if caret {
         let caret_x = field_x.saturating_add(used);
         put(
             buf,
-            y,
+            row.y,
             caret_x,
             field_w.saturating_sub(used),
             "▌",
@@ -539,25 +634,44 @@ fn draw_list(
             ListLine::Header { label, count } => {
                 draw_header(buf, y, rect.x, rect.width, label, *count);
             }
-            ListLine::Session(index) => {
-                let Some(row) = visible.get(*index) else {
+            ListLine::Session { at, place, hidden } => {
+                let Some(row) = visible.get(*at) else {
                     break;
                 };
-                let picked = *index == page.selected();
+                let picked = *at == page.selected();
                 if picked {
                     // The band covers the whole column rather than the words,
                     // so the chosen row does not read as a ragged edge.
                     let band = Rect::new(rect.x, y, rect.width, 1);
                     blank(buf, band, ink(SELECT_TEXT).bg(SELECT_BG.color()));
                 }
-                let attention = attention_of(row, here);
+                // A child is drawn one level in under the session that started
+                // it, and the branch mark leads the row where a top-level row
+                // leads with its glyph. The glyph itself keeps its column, so a
+                // child's state reads exactly like its parent's.
+                // A child's glyph starts one indent and one branch mark in; a
+                // top-level row's starts in the column the page's margin gives
+                // it.
+                let branch = branch_of(*place);
+                let mut indent = 0;
+                if !branch.is_empty() {
+                    let style = match picked {
+                        true => ink(NOTE).bg(SELECT_BG.color()).add_modifier(Modifier::DIM),
+                        false => ink(NOTE),
+                    };
+                    let branch_x = rect.x.saturating_add(INDENT);
+                    put(buf, y, branch_x, BRANCH_W, branch, style);
+                    indent = INDENT + BRANCH_W;
+                }
+                let glyph_x = rect.x.saturating_add(indent);
+                let attention = attention_of(page, row, here);
                 let glyph = attention.glyph().to_string();
                 let glyph_style = if picked {
                     glyph_ink(attention).bg(SELECT_BG.color())
                 } else {
                     glyph_ink(attention)
                 };
-                put(buf, y, rect.x, 1, &glyph, glyph_style);
+                put(buf, y, glyph_x, 1, &glyph, glyph_style);
                 // The session this process is driving is marked ahead of its
                 // name, so the reader knows which row they came from without
                 // reading the titles.
@@ -570,7 +684,7 @@ fn draw_list(
                     put(
                         buf,
                         y,
-                        rect.x.saturating_add(LEAD),
+                        glyph_x.saturating_add(LEAD),
                         MARK_W - 1,
                         MARK,
                         mark_style,
@@ -578,48 +692,78 @@ fn draw_list(
                 }
 
                 // Everything to the right of the glyph and the mark.
-                let lead = LEAD.saturating_add(MARK_W) as usize;
-                let room = width.saturating_sub(lead);
+                let lead = glyph_x.saturating_sub(rect.x).saturating_add(LEAD + MARK_W);
+                let room = width.saturating_sub(lead as usize);
                 if room == 0 {
-                    painted.push((y, *index));
+                    painted.push((y, *at));
                     continue;
                 }
                 let (tail, tail_w) = pick_tail(&tail_of(row, now), &time_of(row, now), room);
                 let show_tail = tail_w > 0;
-                let name_w = if show_tail { room - tail_w - 1 } else { room };
+                let name_room = if show_tail { room - tail_w - 1 } else { room };
+                // A folded group says after its name how many rows it is
+                // holding. The count keeps room of its own, but the name is
+                // never squeezed out for it: a count with nothing named in
+                // front of it tells the reader nothing at all.
+                let folded = match hidden {
+                    0 => String::new(),
+                    count => format!(" +{count}"),
+                };
+                let folded_w = folded.width();
+                let (name_w, folded) = match name_room >= folded_w + MIN_NAME {
+                    true => (name_room - folded_w, folded),
+                    false => (name_room, String::new()),
+                };
+                let muted = if picked {
+                    ink(SELECT_TEXT)
+                        .bg(SELECT_BG.color())
+                        .add_modifier(Modifier::DIM)
+                } else {
+                    ink(NOTE)
+                };
                 let text_style = if picked {
                     ink(SELECT_TEXT).bg(SELECT_BG.color())
                 } else {
                     ink(USER_TEXT)
                 };
                 let name = fit(row.name(), name_w);
+                let name_used = name.width();
                 put(
                     buf,
                     y,
-                    rect.x.saturating_add(lead as u16),
+                    rect.x.saturating_add(lead),
                     name_w as u16,
                     &name,
                     text_style,
                 );
+                if !folded.is_empty() {
+                    let folded_x = rect.x.saturating_add(lead).saturating_add(name_used as u16);
+                    put(buf, y, folded_x, folded_w as u16, &folded, muted);
+                }
                 if show_tail {
                     // The folder and the time sit against the rule, so the eye
                     // can run down one column of times instead of hunting for
                     // each row's.
-                    let muted = if picked {
-                        ink(SELECT_TEXT)
-                            .bg(SELECT_BG.color())
-                            .add_modifier(Modifier::DIM)
-                    } else {
-                        ink(NOTE)
-                    };
-                    let tail_x = rect.x.saturating_add((lead + name_w + 1) as u16);
+                    let tail_x = rect.x.saturating_add(lead + name_room as u16 + 1);
                     put(buf, y, tail_x, tail_w as u16, &tail, muted);
                 }
-                painted.push((y, *index));
+                painted.push((y, *at));
             }
         }
     }
     painted
+}
+
+/// The mark that leads a child row: `├ ` while a sibling still follows it and
+/// `└ ` when it is the last of its family. A top-level row is led by nothing,
+/// which is why this answers an empty string rather than nothing at all: the
+/// caller draws the mark and the indent together, or neither.
+fn branch_of(place: Place) -> &'static str {
+    match place {
+        Place::Root => "",
+        Place::Middle => "├ ",
+        Place::Last => "└ ",
+    }
 }
 
 /// A group's header: the project in the accent, then the muted count of the
@@ -674,7 +818,7 @@ fn draw_preview(buf: &mut Buffer, rect: Rect, page: &Page, here: Here<'_>) -> Re
     // session at all has no state to name, so it draws none.
     if let Some(row) = row {
         if y < rect.bottom() {
-            let status = status_of(attention_of(row, here));
+            let status = status_of(attention_of(page, row, here));
             put(buf, y, rect.x, rect.width, status, ink(NOTE));
             y = y.saturating_add(1);
         }
@@ -780,6 +924,100 @@ fn draw_preview_row(buf: &mut Buffer, y: u16, x: u16, width: u16, row: &PreviewR
     }
 }
 
+/// The key help: every key the page answers and what it does, then every mark it
+/// draws and what each one says.
+///
+/// It is drawn into the body the three columns would have filled, on the page's
+/// own margin, and it stops at the foot of that body instead of scrolling: a
+/// reader opens it to read it whole, and a window too short for the whole of it
+/// still shows the beginning of each block in the order the page teaches them.
+fn draw_help(buf: &mut Buffer, rect: Rect) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    // Both blocks line up on one column, the widest key of the list, so the
+    // marks under it start where the keys do and the two read as one page
+    // rather than as two lists that happen to be near each other.
+    let column = HELP_KEYS
+        .iter()
+        .map(|(key, _)| key.width())
+        .chain(std::iter::once(1))
+        .max()
+        .unwrap_or(1);
+    let mut y = rect.y;
+    y = match help_title(buf, rect, y, "Phím") {
+        Some(next) => next,
+        None => return,
+    };
+    for (key, does) in HELP_KEYS {
+        y = match help_row(buf, rect, y, column, key, ink(CYAN), does) {
+            Some(next) => next,
+            None => return,
+        };
+    }
+    // One blank row between the blocks: they are two lists of different things,
+    // and running them together would make a mark read as a key.
+    y = match help_title(buf, rect, y.saturating_add(1), "Ký hiệu") {
+        Some(next) => next,
+        None => return,
+    };
+    for mark in HELP_MARKS {
+        y = match help_row(
+            buf,
+            rect,
+            y,
+            column,
+            &mark.glyph().to_string(),
+            glyph_ink(mark),
+            status_of(mark),
+        ) {
+            Some(next) => next,
+            None => return,
+        };
+    }
+}
+
+/// The heading of one block of the help, in the page title's own tone. Answers
+/// the row below it, or nothing once the block has no room to start in.
+fn help_title(buf: &mut Buffer, rect: Rect, y: u16, title: &str) -> Option<u16> {
+    if y >= rect.bottom() {
+        return None;
+    }
+    let style = ink(CYAN).add_modifier(Modifier::BOLD);
+    put(buf, y, rect.x, rect.width, title, style);
+    Some(y.saturating_add(1))
+}
+
+/// One line of the help: a key or a mark in its own tone, then what it does.
+///
+/// Both halves are painted through the same cut, so a line too long for the
+/// window ends in one `…` instead of two half-words. Answers the row below it,
+/// or nothing when the block has reached the foot of the page.
+fn help_row(
+    buf: &mut Buffer,
+    rect: Rect,
+    y: u16,
+    column: usize,
+    lead: &str,
+    lead_style: Style,
+    text: &str,
+) -> Option<u16> {
+    if y >= rect.bottom() {
+        return None;
+    }
+    // The lead is padded to the column and followed by the gutter, so every
+    // line's words start in the same cell however long the key is.
+    let pad = column
+        .saturating_sub(lead.width())
+        .saturating_add(HELP_GUTTER as usize);
+    let head = format!("  {lead}{}", " ".repeat(pad));
+    let used = put_cells(buf, y, rect.x, rect.width, &head, lead_style);
+    let text_x = rect.x.saturating_add(used);
+    let text_w = rect.width.saturating_sub(used);
+    put(buf, y, text_x, text_w, text, ink(USER_TEXT));
+    Some(y.saturating_add(1))
+}
+
 /// The last row: what went wrong or what the binary answered, then the keys
 /// that work right now.
 fn draw_foot(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page) {
@@ -796,11 +1034,20 @@ fn draw_foot(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page) {
         pieces.push((ELSEWHERE_FOOT, ink(PROMPT)));
     }
     // The foot names the keys that work in the mode the page is in, and only
-    // those: the search field has its own, and every other key is asleep.
-    pieces.push((
-        if page.searching() { KEYS_SEARCH } else { KEYS },
-        ink(GROUP),
-    ));
+    // those: the search field, the rename field and the help screen each have
+    // their own, and every other key is asleep behind them. The order is the
+    // order the key handler takes the modes in, so the two cannot disagree
+    // about which one is up.
+    let keys = if page.searching() {
+        KEYS_SEARCH
+    } else if page.help() {
+        KEYS_HELP
+    } else if page.rename_input().is_some() {
+        KEYS_RENAME
+    } else {
+        KEYS
+    };
+    pieces.push((keys, ink(GROUP)));
 
     let mut at = x;
     let mut room = width;
@@ -817,17 +1064,25 @@ fn draw_foot(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page) {
     }
 }
 
-/// What the session is asking of the reader, as this page tells it: the turn
-/// this surface is running counts as working before the store has recorded
-/// anything, and a session another process holds says so whatever else is true.
-fn attention_of(row: &Row, here: Here<'_>) -> Attention {
-    if row.open_elsewhere.is_some() {
-        return Attention::OpenElsewhere;
-    }
-    if row.id == here.id && here.busy {
+/// What the session is asking of the reader, as this page tells it: the page's
+/// own ladder, which knows the one thing only the surface knows — a gate or a
+/// question waiting on the reader for the current session — with this process's
+/// running turn on top of it.
+///
+/// A turn running here is the truth about the current session before the store
+/// has written anything, so it outranks the store's last word on it (`⊗`, `●`,
+/// `○`). It gives way to the two marks this process cannot argue with: a session
+/// another live process holds, and a current session that is waiting on the
+/// reader for an answer, which outranks a turn the reader has been asked to
+/// interrupt. The comparison is the model's own ranking, spelled out in
+/// [`Attention`]'s declaration order, so the view adds a mark without inventing
+/// a second order.
+fn attention_of(page: &Page, row: &Row, here: Here<'_>) -> Attention {
+    let said = page.attention(row);
+    if row.id == here.id && here.busy && said > Attention::Waiting {
         return Attention::Working;
     }
-    row.attention()
+    said
 }
 
 /// What the preview says the session is doing.
@@ -835,26 +1090,36 @@ fn attention_of(row: &Row, here: Here<'_>) -> Attention {
 /// Every session has a line here, including one with nothing to report: the
 /// facts below it say what the session is, and the reader should never have to
 /// work out whether a missing line means "quiet" or "unknown". The ladder is the
-/// one the list's marks use, so the two columns of the page cannot disagree
-/// about the same session — a lease in another live process outranks a turn
-/// here, and the two cannot both be true of a healthy tree anyway, since the
-/// process holding the lease is not this one.
+/// one the list's marks use, and the help screen prints the very same words
+/// beside its marks, so the page cannot explain a glyph two ways — a lease in
+/// another live process outranks a turn here, and the two cannot both be true of
+/// a healthy tree anyway, since the process holding the lease is not this one.
 fn status_of(attention: Attention) -> &'static str {
     match attention {
-        Attention::Working => "Đang chạy",
         Attention::OpenElsewhere => "Đang mở ở tiến trình Aivora khác",
+        Attention::Waiting => "Chờ bạn trả lời",
+        Attention::Working => "Đang chạy",
         Attention::Failed => "Lượt trước bị dừng",
+        Attention::Unread => "Chưa đọc",
         Attention::NothingNew => "Không có gì mới",
     }
 }
 
 /// The colour of a mark: the state it stands for, in the page's own palette
 /// rather than a colour invented for it.
+///
+/// `◐` and `◎` share the prompt's warm orange because both are the reader's to
+/// answer — one from another window, one here. `●` takes the palette's `OK`,
+/// the one tone in it that says something good is waiting rather than something
+/// is wrong: an unread turn is finished work the reader has not seen, and it
+/// must not be coloured like a failure, nor like the cyan of a turn still
+/// running, nor like the warm mark that asks them to come and answer something.
 fn glyph_ink(attention: Attention) -> Style {
     match attention {
         Attention::Working => ink(CYAN),
-        Attention::OpenElsewhere => ink(PROMPT),
+        Attention::OpenElsewhere | Attention::Waiting => ink(PROMPT),
         Attention::Failed => ink(ERR),
+        Attention::Unread => ink(OK),
         Attention::NothingNew => ink(NOTE),
     }
 }
@@ -1104,6 +1369,22 @@ mod tests {
         ]
     }
 
+    /// Four sessions of one project, the first of which started the next two,
+    /// plus one whose starter is not in the list: the shape a family reads as
+    /// when the page draws it.
+    fn family() -> Vec<Row> {
+        let mut rows = vec![
+            row("p", "chủ nhóm", "/d/Kaiyo/Project/aivora-code", NOW),
+            row("c1", "con một", "/d/Kaiyo/Project/aivora-code", NOW - 60),
+            row("c2", "con hai", "/d/Kaiyo/Project/aivora-code", NOW - 120),
+            row("x", "mồ côi", "/d/Kaiyo/Project/aivora-code", NOW - 180),
+        ];
+        rows[1].parent = Some("p".to_string());
+        rows[2].parent = Some("p".to_string());
+        rows[3].parent = Some("không có trong danh sách".to_string());
+        rows
+    }
+
     /// The page drawn into a fixed-size frame, with the map it returned.
     fn render(
         page: &mut Page,
@@ -1252,9 +1533,16 @@ mod tests {
         );
         assert!(rows[2].contains("s sorted by activity"), "{rows:?}");
         assert!(rows[2].contains("g gone folders"), "{rows:?}");
+        // The keys are the last row, and the browsing line is longer than a
+        // 120-column window: it is cut with `…` rather than wrapped, which is
+        // what the help screen is for.
         assert!(
-            rows[29].contains("Esc đóng"),
+            rows[29].starts_with(" ↑↓ di chuyển"),
             "the keys are the last row: {rows:?}"
+        );
+        assert!(
+            rows[29].ends_with('…'),
+            "a foot too long for the window says so: {rows:?}"
         );
 
         // Three columns means two rules, each in the rule colour.
@@ -1481,6 +1769,119 @@ mod tests {
             layout.rows.len(),
             3,
             "the three sessions of the chosen folder"
+        );
+    }
+
+    /// A session another session started is drawn one level in under it, behind
+    /// the branch mark that says whether a sibling still follows, and it keeps
+    /// its own state glyph one column past the mark so a child's state reads
+    /// exactly like its parent's.
+    #[test]
+    fn a_child_is_drawn_under_its_parent_behind_a_branch_mark() {
+        let mut rows = family();
+        rows[1].state = State::Working;
+        let mut page = Page::new(rows, "p");
+        let (terminal, layout) = render(&mut page, 120, 30, "p", NOW);
+        let rules = rule_columns(&terminal, 4);
+        let list_x = rules[0] + 1;
+        let list_w = rules[1] - rules[0] - 1;
+
+        let parent = painted_row(&layout, &page, "p");
+        let middle = painted_row(&layout, &page, "c1");
+        let last = painted_row(&layout, &page, "c2");
+        let orphan = painted_row(&layout, &page, "x");
+
+        // A top-level row leads with its glyph; a child leads with the indent
+        // and the branch, and then the glyph, which has not moved out of its
+        // place relative to the name that follows it.
+        assert_eq!(cells(&terminal, list_x, parent, 2), "○ ", "{parent}");
+        assert_eq!(cells(&terminal, list_x, middle, 4), "  ├ ", "{middle}");
+        assert_eq!(cells(&terminal, list_x, last, 4), "  └ ", "{last}");
+        assert_eq!(
+            cells(&terminal, list_x + 4, middle, 1),
+            "◉",
+            "the child's own glyph, in its own column"
+        );
+        assert_eq!(
+            cells(&terminal, list_x, orphan, 2),
+            "○ ",
+            "a starter nobody can see leaves its child an ordinary row"
+        );
+
+        // The names are one level and one mark in, and the siblings line up, so
+        // a family reads as one block.
+        let parent_name = column_of(&terminal, parent, (list_x, list_w), "chủ nhóm");
+        let middle_name = column_of(&terminal, middle, (list_x, list_w), "con một");
+        let last_name = column_of(&terminal, last, (list_x, list_w), "con hai");
+        assert_eq!(
+            middle_name,
+            parent_name + INDENT + BRANCH_W,
+            "a child's name is one level in"
+        );
+        assert_eq!(last_name, middle_name, "siblings line up");
+
+        // The branch is a quiet mark of structure; the tone of the row belongs
+        // to the state glyph, which keeps its own.
+        let branch_x = column_of(&terminal, middle, (list_x, list_w), "├");
+        assert_eq!(
+            style_at(&terminal, branch_x, middle).fg,
+            Some(NOTE.color()),
+            "the branch mark is muted"
+        );
+        assert_eq!(
+            style_at(&terminal, list_x + 4, middle).fg,
+            Some(CYAN.color()),
+            "and the working child keeps its own tone"
+        );
+        assert!(cells(&terminal, list_x, middle, list_w).contains("con một"));
+    }
+
+    /// A group folded away keeps its parent's row and says on it how many rows
+    /// it is holding, after the name and in the row's muted tone; an open group
+    /// says nothing, because its children are drawn on lines of their own.
+    #[test]
+    fn a_folded_group_says_how_many_rows_it_is_holding() {
+        let mut page = Page::new(family(), "p");
+        page.fold_children();
+        // Off the band, so the count can be read in the tone it is drawn in
+        // rather than in the tone a selected row paints over it.
+        page.step(1);
+        let (terminal, layout) = render(&mut page, 120, 30, "p", NOW);
+        let rules = rule_columns(&terminal, 4);
+        let list_x = rules[0] + 1;
+        let list_w = rules[1] - rules[0] - 1;
+
+        let parent = painted_row(&layout, &page, "p");
+        let line = cells(&terminal, list_x, parent, list_w);
+        assert!(
+            line.contains("chủ nhóm +2"),
+            "the count follows the name: {line:?}"
+        );
+        let count_x = column_of(&terminal, parent, (list_x, list_w), "+2");
+        assert_eq!(
+            style_at(&terminal, count_x, parent).fg,
+            Some(NOTE.color()),
+            "the count is a note on the name, not a second name"
+        );
+
+        // The two children are not painted at all: a folded group is one row.
+        let painted: Vec<String> = layout
+            .rows
+            .iter()
+            .map(|(_, at)| page.visible()[*at].id.clone())
+            .collect();
+        assert_eq!(painted, vec!["p".to_string(), "x".to_string()]);
+
+        // Opening it again puts the children back and takes the count away. The
+        // cursor walks back up to the parent first, because `Space` folds the
+        // group of the row it is on and an ordinary row has none.
+        page.step(-1);
+        page.fold_children();
+        let (terminal, layout) = render(&mut page, 120, 30, "p", NOW);
+        assert_eq!(layout.rows.len(), 4);
+        assert!(
+            !screen(&terminal).iter().any(|row| row.contains("+2")),
+            "an open group hides nothing, so it counts nothing"
         );
     }
 
@@ -1865,37 +2266,143 @@ mod tests {
         );
     }
 
-    /// The foot names the search's keys while the field holds them and the
-    /// list's keys otherwise, and never a key this page cannot answer.
+    /// The foot names the keys of the mode the page is in — browsing,
+    /// searching, renaming, or the help screen — and only those, because a key
+    /// that is asleep is not a key the page can answer.
     #[test]
-    fn the_foot_names_the_search_keys_while_the_field_is_live_and_the_list_keys_otherwise() {
+    fn the_foot_names_the_keys_of_the_mode_the_page_is_in() {
+        // Browsing: every key that works while the list has them, said in full
+        // on a window wide enough to hold the whole line.
         let mut page = Page::new(registry(), "s1");
-        let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
-        let foot = cells(&terminal, 1, 29, 118);
+        let (terminal, _) = render(&mut page, 200, 30, "s1", NOW);
+        let foot = cells(&terminal, 1, 29, 198);
         assert!(
             foot.contains(
-                "↑↓ di chuyển · ← thư mục · Enter mở · n phiên mới · / tìm · s . c g bộ lọc · Esc đóng"
+                "↑↓ di chuyển · ← thư mục · Enter mở · n phiên mới · / tìm · a lưu trữ · r đổi tên · u chưa đọc · Space gập · s . c g bộ lọc · ? trợ giúp · Esc đóng"
             ),
+            "the archive, rename, unread, fold and help keys are offered now: {foot:?}"
+        );
+
+        // Searching: the field's own keys, and none of the list's, which do
+        // nothing until the field gives them back.
+        page.begin_search();
+        let (terminal, _) = render(&mut page, 200, 30, "s1", NOW);
+        let foot = cells(&terminal, 1, 29, 198);
+        assert!(
+            foot.starts_with("↑↓ di chuyển · →/Enter mở · Esc rời ô tìm"),
             "{foot:?}"
         );
-        // Nothing the page cannot do is promised here.
-        for absent in ["lưu trữ", "đổi tên", "Space", "Ctrl", "trợ giúp"] {
-            assert!(!foot.contains(absent), "{absent} is not a key: {foot:?}");
+        for asleep in ["n phiên mới", "Space gập", "trợ giúp"] {
+            assert!(
+                !foot.contains(asleep),
+                "the list's keys are not offered mid-search: {asleep} in {foot:?}"
+            );
+        }
+        page.end_search();
+
+        // Renaming: one line, saved or dropped.
+        assert!(page.begin_rename());
+        let (terminal, _) = render(&mut page, 200, 30, "s1", NOW);
+        let foot = cells(&terminal, 1, 29, 198);
+        assert!(foot.starts_with("Enter lưu · Esc hủy"), "{foot:?}");
+        assert!(
+            !foot.contains("Space gập"),
+            "the list is not being driven while the name is edited: {foot:?}"
+        );
+        page.cancel_rename();
+
+        // The help screen: the one key that closes it.
+        page.toggle_help();
+        let (terminal, _) = render(&mut page, 200, 30, "s1", NOW);
+        let foot = cells(&terminal, 1, 29, 198);
+        assert!(foot.starts_with("? hoặc Esc đóng"), "{foot:?}");
+        assert!(
+            !foot.contains("Enter lưu"),
+            "and no other mode's keys: {foot:?}"
+        );
+    }
+
+    /// The help screen lists every key the page answers with what it does and
+    /// every mark it draws with what each one says, and it stands where the
+    /// three columns were: nothing on it is a folder or a session to click.
+    #[test]
+    fn the_help_screen_lists_every_working_key_and_every_mark() {
+        let mut page = Page::new(registry(), "s1");
+        page.toggle_help();
+        let (terminal, layout) = render(&mut page, 200, 40, "s1", NOW);
+        let rows = screen(&terminal);
+        let text = rows.join("\n");
+
+        // Every line of the help the page hands over is drawn, key and words.
+        for (key, does) in HELP_KEYS {
+            assert!(text.contains(key), "{key} is missing from {rows:?}");
+            assert!(text.contains(does), "{key}'s line is missing: {rows:?}");
+        }
+        // And the keys the page answers are all of them: a key that quietly left
+        // the list would otherwise leave this test nothing to fail on.
+        for key in [
+            "↑ ↓",
+            "←",
+            "→ Enter",
+            "n",
+            "/",
+            "a",
+            "r",
+            "u",
+            "Space",
+            "s . c g",
+            "?",
+            "Esc",
+        ] {
+            assert!(
+                HELP_KEYS.iter().any(|(listed, _)| *listed == key),
+                "{key} has no line of its own"
+            );
         }
 
-        // While the field is live the list's keys are asleep, so the foot says
-        // what the search itself answers.
-        page.begin_search();
-        let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
-        let foot = cells(&terminal, 1, 29, 118);
+        // The marks, in the ladder's order, each with the words the preview's
+        // status line uses, so the page explains a glyph one way only.
+        let glyphs: String = HELP_MARKS.iter().map(|mark| mark.glyph()).collect();
+        assert_eq!(glyphs, "◐◎◉⊗●○", "every mark the list can draw");
+        for mark in HELP_MARKS {
+            let glyph = mark.glyph().to_string();
+            let (y, line) = rows
+                .iter()
+                .enumerate()
+                .find(|(_, line)| line.trim_start().starts_with(&glyph))
+                .unwrap_or_else(|| panic!("{mark:?} has no line: {rows:?}"));
+            assert!(
+                line.contains(status_of(mark)),
+                "{mark:?} should be explained as {:?}: {line:?}",
+                status_of(mark)
+            );
+            let x = column_of(&terminal, y as u16, (0, 200), &glyph);
+            assert_eq!(
+                style_at(&terminal, x, y as u16).fg,
+                glyph_ink(mark).fg,
+                "{mark:?} keeps the tone the list paints it in"
+            );
+        }
+
+        // The columns are gone in the sense that matters: there is no folder to
+        // click, no session to click and no rule between them.
+        assert!(!text.contains("aivora-code"), "no folder column: {rows:?}");
+        assert!(layout.rows.is_empty(), "no row to click while help is up");
+        assert!(layout.folders.is_empty(), "and no folder to click");
+        assert_eq!(layout.preview.width, 0, "no preview column either");
+        assert_eq!(layout.preview_text.width, 0);
         assert!(
-            foot.contains("↑↓ di chuyển · →/Enter mở · Esc rời ô tìm"),
-            "{foot:?}"
+            rule_columns(&terminal, 4).is_empty(),
+            "a page with no columns has no rules: {:?}",
+            rule_columns(&terminal, 4)
         );
-        assert!(
-            !foot.contains("n phiên mới"),
-            "the list's keys are not offered mid-search: {foot:?}"
-        );
+
+        // A window too small for the whole of it is cut, never wrapped or
+        // panicked over, and the page keeps its shape.
+        for (width, height) in [(1u16, 1u16), (1, 12), (3, 6), (40, 8)] {
+            let (terminal, _) = render(&mut page, width, height, "s1", NOW);
+            assert_eq!(screen(&terminal).len(), height as usize);
+        }
     }
 
     /// The row the model calls selected is the one painted as a band, and the
@@ -2029,6 +2536,73 @@ mod tests {
         );
     }
 
+    /// The rename field takes the search line's place while it is open: the `r`
+    /// that opened it in the prompt's tone, the name being edited, and the caret
+    /// — the search field's shape, one line under the title, so a reader who has
+    /// typed in one already knows where they are.
+    #[test]
+    fn the_rename_field_takes_the_search_line_while_it_is_open() {
+        let mut page = Page::new(registry(), "s1");
+        assert!(page.begin_rename());
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let rows = screen(&terminal);
+        assert_eq!(
+            rows[1].trim_start(),
+            "r quét dự án▌",
+            "the field opens on the name, with the caret after it: {rows:?}"
+        );
+        assert!(
+            !rows[1].contains("Search sessions"),
+            "the search placeholder is not behind it: {rows:?}"
+        );
+        let key_x = column_of(&terminal, 1, (0, 120), "r");
+        assert_eq!(
+            style_at(&terminal, key_x, 1).fg,
+            Some(PROMPT.color()),
+            "the key is drawn like the slash of the search field"
+        );
+        let text_x = column_of(&terminal, 1, (0, 120), "quét dự án");
+        assert_eq!(
+            style_at(&terminal, text_x, 1).fg,
+            Some(USER_TEXT.color()),
+            "and the name in the tone of what the reader typed"
+        );
+        let caret_x = column_of(&terminal, 1, (0, 120), "▌");
+        assert_eq!(
+            style_at(&terminal, caret_x, 1).fg,
+            Some(CYAN.color()),
+            "the caret is the accent, and it is always there while editing"
+        );
+        assert!(
+            !layout.rows.is_empty(),
+            "the list is still drawn under the field"
+        );
+
+        // Typing and backspacing move the caret with the text.
+        for character in " mới".chars() {
+            page.type_rename(character);
+        }
+        let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
+        assert_eq!(screen(&terminal)[1].trim_start(), "r quét dự án mới▌");
+        page.backspace_rename();
+        let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
+        assert_eq!(screen(&terminal)[1].trim_start(), "r quét dự án mớ▌");
+
+        // `Esc` puts the search line back, and the name the session had.
+        page.cancel_rename();
+        let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
+        let rows = screen(&terminal);
+        assert_eq!(
+            rows[1].trim_start(),
+            "/ Search sessions",
+            "the field is gone: {rows:?}"
+        );
+        assert!(
+            !rows[1].contains('▌'),
+            "and it took its caret with it: {rows:?}"
+        );
+    }
+
     /// Moving to another session changes both halves of the preview, so the
     /// right column never describes the row above the selected one.
     #[test]
@@ -2130,6 +2704,76 @@ mod tests {
         assert!(
             foot.contains("↑↓ di chuyển"),
             "the keys still follow it: {foot:?}"
+        );
+    }
+
+    /// An unread turn is `●` in the palette's good-news tone and a current
+    /// session waiting on the reader is `◎` in the prompt's: two marks that sit
+    /// apart from the cyan of a turn still running, and the page says the
+    /// waiting one in words under the preview as well.
+    #[test]
+    fn an_unread_row_is_a_filled_circle_and_a_waiting_one_names_itself() {
+        let mut rows = registry();
+        rows[1].unread = true;
+        let mut page = Page::new(rows, "s1");
+        page.set_waiting(true);
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let rules = rule_columns(&terminal, 4);
+        let list_x = rules[0] + 1;
+
+        let unread = painted_row(&layout, &page, "s2");
+        assert_eq!(
+            cells(&terminal, list_x, unread, 1),
+            "●",
+            "a finished turn nobody has read"
+        );
+        assert_eq!(
+            style_at(&terminal, list_x, unread).fg,
+            Some(OK.color()),
+            "unread has a tone of its own, and it is not the tone of a failure"
+        );
+
+        let current = painted_row(&layout, &page, "s1");
+        assert_eq!(
+            cells(&terminal, list_x, current, 1),
+            "◎",
+            "the current session, while the gate is waiting on the reader"
+        );
+        assert_eq!(
+            style_at(&terminal, list_x, current).fg,
+            Some(PROMPT.color()),
+            "and it is the prompt's tone, because it is the reader's to answer"
+        );
+
+        // The preview says the same thing in words, so the mark and the line
+        // under the name cannot disagree.
+        let right_x = rules[1] + 1;
+        let right_w = 118 - rules[1];
+        assert!(
+            cells(&terminal, right_x, 4, right_w).starts_with("Chờ bạn trả lời"),
+            "the status line: {:?}",
+            cells(&terminal, right_x, 4, right_w)
+        );
+
+        // A turn running here does not take `◎` back from a reader who owes an
+        // answer; once they have answered, `◉` is what a running turn shows.
+        let (terminal, layout) = render_live(&mut page, 120, 30, "s1", true, NOW);
+        assert_eq!(
+            cells(&terminal, list_x, painted_row(&layout, &page, "s1"), 1),
+            "◎",
+            "waiting outranks a turn running in this process"
+        );
+        page.set_waiting(false);
+        let (terminal, layout) = render_live(&mut page, 120, 30, "s1", true, NOW);
+        assert_eq!(
+            cells(&terminal, list_x, painted_row(&layout, &page, "s1"), 1),
+            "◉",
+            "the answer given, the turn is what is left to say"
+        );
+        assert_eq!(
+            cells(&terminal, list_x, painted_row(&layout, &page, "s2"), 1),
+            "●",
+            "and another row's unread turn is unaffected by any of it"
         );
     }
 
