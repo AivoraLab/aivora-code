@@ -112,9 +112,18 @@ Aivora process is driving, are refused with a notice rather than archived
 behind your back. `r` renames the session under the cursor: `Enter` keeps the
 name, `Esc` throws it away, and an empty name is not saved. A name the reader
 gave wins over the one taken from the first message, now and after a restart.
-`u` marks it read or unread; a session with an unread turn is `●`. `Space`
-folds or opens the group of sessions that session started, and a folded group
-says `+N`. `?` opens the key list and the marks; `?` or `Esc` closes it.
+`u` marks it read or unread; a session with an unread turn is `●`. A turn that
+ends while the Sessions page is open ran for a reader looking elsewhere, so its
+session keeps that mark until you open it — closing the page does not count as
+reading it. `Space` folds or opens the group of sessions that session started;
+a group starts folded, says `+N`, and the one holding the session you are in
+starts open. `?` opens the key list and the marks; `?` or `Esc` closes it.
+
+A session you switch to comes back with its stored conversation on screen —
+the prompts behind `>`, the answers, and each step with the answer it got — so
+you land where you were instead of on an empty page. The store keeps messages,
+not their details: a replayed step shows its output without a verdict, and a
+replayed turn has no duration.
 
 The marks, in the order they win: `◐` open in another Aivora process, `◎` the
 session you are in is waiting for you to answer something, `◉` a turn is
