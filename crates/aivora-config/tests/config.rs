@@ -78,6 +78,82 @@ fn tool_execution_and_run_budget_parse_and_are_validated() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The pin is on out of the box, so a config that never names the key must not
+/// be the thing that switches it off — including no config file at all.
+#[test]
+fn an_omitted_sticky_prompt_key_reads_as_on() {
+    let dir = temp_dir("sticky-absent");
+    std::fs::write(dir.join("aivora.toml"), "max_rounds = 3\n").unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.enable_sticky_prompt, None, "the key was not written");
+    assert!(cfg.sticky_prompt(), "an absent key means on");
+    assert!(
+        AivoraConfig::default().sticky_prompt(),
+        "a run with no config file pins too"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A written `false` is the only thing that turns the pin off.
+#[test]
+fn a_sticky_prompt_written_false_reads_as_off() {
+    let dir = temp_dir("sticky-off");
+    std::fs::write(dir.join("aivora.toml"), "enable_sticky_prompt = false\n").unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.enable_sticky_prompt, Some(false));
+    assert!(!cfg.sticky_prompt());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Spelling the default out loud is allowed and changes nothing, so a file may
+/// say `true` to make the choice visible to whoever reads it next.
+#[test]
+fn a_sticky_prompt_written_true_reads_as_on() {
+    let dir = temp_dir("sticky-on");
+    std::fs::write(dir.join("aivora.toml"), "enable_sticky_prompt = true\n").unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.enable_sticky_prompt, Some(true));
+    assert!(cfg.sticky_prompt());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One key among many: the pin has to parse beside the turn settings and the
+/// permission tables without disturbing any of them.
+#[test]
+fn the_sticky_prompt_key_parses_alongside_the_rest_of_the_config() {
+    let dir = temp_dir("sticky-together");
+    std::fs::write(
+        dir.join("aivora.toml"),
+        r#"
+max_rounds = 4
+tool_execution = "sequential"
+run_budget_ms = 60000
+enable_sticky_prompt = false
+
+[providers.local]
+base_url = "http://localhost:1234/v1"
+api_key_env = ""
+model = "local-model"
+
+[permissions]
+mode = "accept-edits"
+
+[permissions.rules]
+"read" = "allow"
+"#,
+    )
+    .unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.max_rounds, Some(4));
+    assert_eq!(cfg.tool_execution.as_deref(), Some("sequential"));
+    assert_eq!(cfg.run_budget_ms, Some(60_000));
+    assert!(!cfg.sticky_prompt(), "the pin is off beside all of it");
+    assert_eq!(cfg.profile(Some("local")).unwrap().unwrap().id, "local");
+    assert_eq!(cfg.permissions.mode.as_deref(), Some("accept-edits"));
+    assert_eq!(cfg.permissions.rules.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn config_defaults_and_permission_parsing() {
     let dir = temp_dir("defaults");
