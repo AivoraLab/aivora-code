@@ -2082,6 +2082,18 @@ const HELD_ELSEWHERE: &str = "Phiên này đang mở ở tiến trình Aivora kh
 const PREVIEW_MESSAGES: usize = 120;
 const PREVIEW_WIDTH: usize = 200;
 
+/// How many untitled sessions one list reads the store for.
+///
+/// Naming a session from its first prompt means opening its conversation, and
+/// this machine has hundreds: reading all of them would put the disk in front
+/// of the page every time it lists. The most recently updated rows without a
+/// title are read, and the rest keep [`aivora_tui::sessions::UNTITLED`] until
+/// they are listed again.
+const NAME_LOOKUPS: usize = 40;
+
+/// How wide a name taken from a prompt may be, in characters.
+const NAME_WIDTH: usize = 80;
+
 /// What the event loop woke up for: something to send as a turn, or a question
 /// from the page.
 enum Wake {
@@ -2093,7 +2105,7 @@ enum Wake {
 /// the folder column can count them, newest first.
 fn session_rows(store: &SessionStore) -> Result<Vec<aivora_tui::sessions::Row>> {
     let me = i64::from(std::process::id());
-    let rows = store
+    let mut rows: Vec<aivora_tui::sessions::Row> = store
         .list_sessions(None, 200)?
         .into_iter()
         .map(|info| aivora_tui::sessions::Row {
@@ -2111,7 +2123,13 @@ fn session_rows(store: &SessionStore) -> Result<Vec<aivora_tui::sessions::Row>> 
                 .flatten()
                 .filter(|pid| *pid != me)
                 .and_then(|pid| u32::try_from(pid).ok()),
-            title: info.display_title().to_string(),
+            // The store's title first; `name_titleless` fills in the rows it
+            // never titled. The id is not a name and is never sent as one.
+            title: stored_title(&info).unwrap_or_default().to_string(),
+            // The page hides sessions whose project was deleted, so the row
+            // says which ones those are. Nothing is removed from the store:
+            // only the page decides what a reader is shown.
+            gone: info.cwd.trim().is_empty() || !Path::new(&info.cwd).is_dir(),
             id: info.id,
             cwd: info.cwd,
             model: info.model.unwrap_or_default(),
@@ -2119,11 +2137,96 @@ fn session_rows(store: &SessionStore) -> Result<Vec<aivora_tui::sessions::Row>> 
             updated: info.updated_at,
         })
         .collect();
+    name_titleless(store, &mut rows);
     Ok(rows)
+}
+
+/// The title a reader gave the session, if they gave one.
+fn stored_title(info: &SessionInfo) -> Option<&str> {
+    info.title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+}
+
+/// Name the rows the store never titled, so no row reaches the page as its id.
+///
+/// `SessionInfo::title` is written by a rename, so most rows arrive with
+/// nothing. Their first prompt is in the store and names them far better than
+/// [`aivora_tui::sessions::UNTITLED`], but only the newest [`NAME_LOOKUPS`] of
+/// them are opened (see the constant); the rest say `Untitled session` until a
+/// later list reads them. A session whose store cannot be read — or that has no
+/// user message yet — keeps that name too: one unreadable conversation must not
+/// blank the page.
+fn name_titleless(store: &SessionStore, rows: &mut [aivora_tui::sessions::Row]) {
+    // Which rows to open is decided while their titles are still empty, so the
+    // choice is made before `UNTITLED` is written over them.
+    let lookups = name_lookups(rows);
+    for row in rows.iter_mut().filter(|row| row.title.trim().is_empty()) {
+        row.title = aivora_tui::sessions::UNTITLED.to_string();
+    }
+    for i in lookups {
+        let name = prompt_name(store, &rows[i].id)
+            .unwrap_or_else(|| aivora_tui::sessions::UNTITLED.to_string());
+        rows[i].title = name;
+    }
+}
+
+/// Which untitled rows are worth opening in the store this time: the most
+/// recently updated, at most [`NAME_LOOKUPS`] of them.
+fn name_lookups(rows: &[aivora_tui::sessions::Row]) -> Vec<usize> {
+    let mut titleless: Vec<usize> = (0..rows.len())
+        .filter(|i| rows[*i].title.trim().is_empty())
+        .collect();
+    // Newest first, which is the order a reader looks for a session in.
+    titleless.sort_by_key(|i| std::cmp::Reverse(rows[*i].updated));
+    titleless.truncate(NAME_LOOKUPS);
+    titleless
+}
+
+/// What a session's first prompt calls it: the first non-empty line of its
+/// first `user` message, whitespace collapsed and clipped.
+///
+/// `None` when no stored user message carries text.
+fn prompt_name(store: &SessionStore, id: &str) -> Option<String> {
+    let stored = store.load_messages(id).ok()?;
+    for json in &stored {
+        let Ok(message) = serde_json::from_str::<Message>(json) else {
+            continue;
+        };
+        if message.role != "user" {
+            continue;
+        }
+        // A blank user message says nothing about the session, so the next one
+        // is asked rather than leaving the row untitled.
+        if let Some(name) = name_line(message.content.as_deref().unwrap_or("")) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// The first non-empty line of `text`, one line and cut on a `char` boundary so
+/// a Vietnamese word is never split in half.
+fn name_line(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let flat = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= NAME_WIDTH {
+        return Some(flat);
+    }
+    let mut out: String = flat.chars().take(NAME_WIDTH - 1).collect();
+    out.push('…');
+    Some(out)
 }
 
 /// The right-hand column: what the store records about one session, and the tail
 /// of its stored conversation as plain lines.
+///
+/// The page prints the session's name and its status above these facts, so they
+/// are only what no other column says. Each row is a fact the store holds: a
+/// `Branch` would need a git-branch column the store has never written, and
+/// `Tokens` a count it does not keep, so neither is printed rather than filled
+/// with a guess.
 fn session_preview(
     store: &SessionStore,
     id: &str,
@@ -2131,12 +2234,11 @@ fn session_preview(
     let Some(info) = store.session_info(id)? else {
         return Ok(None);
     };
-    let mut facts = vec![
-        ("First".to_string(), stamp(info.created_at)),
-        ("Folder".to_string(), info.cwd.clone()),
-    ];
-    // The store keeps no token count, so there is no `Tokens` row: a number
-    // nothing measured reads as a fact and is not one.
+    let mut facts = vec![("First".to_string(), stamp(info.created_at))];
+    if !info.cwd.trim().is_empty() {
+        facts.push(("Folder".to_string(), info.cwd.clone()));
+    }
+    // The model is printed only when the session actually ran with one.
     if let Some(model) = info
         .model
         .as_deref()
@@ -2789,5 +2891,167 @@ mod tests {
         assert_eq!(theirs.model, "");
         assert_eq!(theirs.open_elsewhere, Some(other));
         assert_eq!(theirs.glyph(), '◐', "another process wins over the work");
+    }
+
+    /// A row is named by the store's title, else by the first line of the
+    /// session's first prompt, else `Untitled session`: the id is never a name.
+    #[test]
+    fn a_row_is_named_by_its_title_else_its_first_prompt_else_untitled() {
+        let dir = TempDir::new("names");
+        let store = SessionStore::open(&dir.0.join("sessions.db")).expect("a store");
+        let cwd = dir.0.to_string_lossy().to_string();
+        store
+            .create_session_with("renamed", &cwd, None, Some("quét dự án"))
+            .expect("a renamed session");
+        store
+            .create_session("prompted", &cwd)
+            .expect("a session with messages");
+        // The store derives no title from a first prompt that is only blanks,
+        // so this row reaches the page without one and is named from the
+        // conversation it stores.
+        let stored: Vec<String> = [
+            Message::user("   "),
+            Message::user("  viết   báo cáo\nvề sau đó"),
+        ]
+        .iter()
+        .map(|message| serde_json::to_string(message).expect("a message serialises"))
+        .collect();
+        store
+            .replace_messages("prompted", &stored)
+            .expect("stored messages");
+        store
+            .create_session("silent", &cwd)
+            .expect("a session with nothing stored");
+
+        let rows = session_rows(&store).expect("the rows");
+        let name = |id: &str| {
+            rows.iter()
+                .find(|row| row.id == id)
+                .expect("listed")
+                .name()
+                .to_string()
+        };
+
+        assert_eq!(
+            name("renamed"),
+            "quét dự án",
+            "a rename outranks the prompt"
+        );
+        assert_eq!(
+            name("prompted"),
+            "viết báo cáo",
+            "the first line, flattened"
+        );
+        assert_eq!(name("silent"), aivora_tui::sessions::UNTITLED);
+        assert!(
+            rows.iter().all(|row| row.name() != row.id),
+            "no row is listed under its id"
+        );
+    }
+
+    /// A prompt names a row in one line, clipped on a character boundary so a
+    /// Vietnamese word is never split in half.
+    #[test]
+    fn a_long_prompt_is_clipped_on_a_character_boundary() {
+        let long = "viết báo cáo ".repeat(40);
+        let name = name_line(&long).expect("a name");
+
+        assert_eq!(name.chars().count(), NAME_WIDTH);
+        assert!(name.ends_with('…'), "a clipped name says so");
+        assert!(name.starts_with("viết báo cáo"), "and keeps its beginning");
+
+        assert_eq!(name_line("\n   \n\t\n"), None, "blanks are no name");
+        assert_eq!(
+            name_line("  xin  chào  \nthứ hai").as_deref(),
+            Some("xin chào"),
+            "only the first line, whitespace collapsed"
+        );
+    }
+
+    /// Only the newest untitled rows are opened for a name, and a named row is
+    /// never opened: one list must not read every conversation on the disk.
+    #[test]
+    fn the_store_is_read_for_the_newest_untitled_rows_only() {
+        let mut rows: Vec<aivora_tui::sessions::Row> = (0..NAME_LOOKUPS + 5)
+            .map(|i| aivora_tui::sessions::Row {
+                id: format!("s{i}"),
+                updated: i as i64,
+                ..Default::default()
+            })
+            .collect();
+        let newest = NAME_LOOKUPS + 4;
+        rows[newest].title = "đã có tên".to_string();
+
+        let lookups = name_lookups(&rows);
+
+        assert_eq!(lookups.len(), NAME_LOOKUPS, "the work is capped");
+        assert_eq!(
+            rows[lookups[0]].id,
+            format!("s{}", newest - 1),
+            "the newest untitled row comes first"
+        );
+        assert_eq!(
+            rows[lookups[NAME_LOOKUPS - 1]].id,
+            format!("s{}", newest - NAME_LOOKUPS),
+            "and the cap keeps the tail of the newest ones"
+        );
+        assert!(!lookups.contains(&newest), "a titled row is never read");
+    }
+
+    /// A session whose stored folder is not on this disk any more is marked
+    /// gone — an empty folder too — and nothing is deleted for it.
+    #[test]
+    fn a_session_whose_folder_is_gone_is_marked_gone() {
+        let dir = TempDir::new("gone");
+        let store = SessionStore::open(&dir.0.join("sessions.db")).expect("a store");
+        let here = dir.0.to_string_lossy().to_string();
+        let deleted = dir.0.join("thư-mục-đã-xoá").to_string_lossy().to_string();
+        store.create_session("here", &here).expect("a session here");
+        store
+            .create_session("gone", &deleted)
+            .expect("a session in a deleted folder");
+        store
+            .create_session("blank", "")
+            .expect("a session with no folder");
+
+        let rows = session_rows(&store).expect("the rows");
+        let gone = |id: &str| rows.iter().find(|row| row.id == id).expect("listed").gone;
+
+        assert!(!gone("here"));
+        assert!(gone("gone"), "its folder is not a directory any more");
+        assert!(gone("blank"), "an empty folder is on no disk either");
+        assert_eq!(rows.len(), 3, "a gone session is kept, only hidden");
+    }
+
+    /// The preview prints the facts the store holds and nothing it does not:
+    /// no branch, no token count, and the model only when one was recorded.
+    #[test]
+    fn the_preview_lists_only_the_facts_the_store_holds() {
+        let dir = TempDir::new("facts");
+        let store = SessionStore::open(&dir.0.join("sessions.db")).expect("a store");
+        let cwd = dir.0.to_string_lossy().to_string();
+        store.create_session("plain", &cwd).expect("a session");
+        store
+            .create_session_with("modelled", &cwd, Some("m1"), None)
+            .expect("a session with a model");
+
+        let labels = |id: &str| {
+            session_preview(&store, id)
+                .expect("a preview")
+                .expect("a stored session")
+                .facts
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<String>>()
+        };
+
+        assert_eq!(labels("plain"), vec!["First", "Folder", "Id"]);
+        assert_eq!(labels("modelled"), vec!["First", "Folder", "Model", "Id"]);
+        assert!(
+            session_preview(&store, "nobody")
+                .expect("no error")
+                .is_none(),
+            "an unknown id has no preview"
+        );
     }
 }
