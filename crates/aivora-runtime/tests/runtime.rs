@@ -58,7 +58,8 @@ fn create_title_from_first_user_prompt() {
         )
         .unwrap();
     let info = store.session_info("s1").unwrap().unwrap();
-    assert_eq!(info.title.as_deref(), Some("fix the login bug please"));
+    // The first line names the session, so the second line is not joined on.
+    assert_eq!(info.title.as_deref(), Some("fix the login"));
     assert_eq!(info.message_count, 2);
     assert_eq!(store.load_messages("s1").unwrap().len(), 2);
 
@@ -70,6 +71,55 @@ fn create_title_from_first_user_prompt() {
     let title = store.session_info("s2").unwrap().unwrap().title.unwrap();
     assert_eq!(title.chars().count(), TITLE_MAX_CHARS);
     assert!(title.ends_with('…'));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pins a title taken from the first line alone: a prompt typed over three
+/// lines names the session with its first line, so the sessions list shows a
+/// short readable label instead of the whole paragraph run together. The
+/// stored message keeps all three lines, so nothing the user wrote is lost.
+#[test]
+fn a_three_line_first_prompt_names_the_session_with_its_first_line_only() {
+    let (store, dir) = temp_store("title-first-line");
+    store.create_session("s1", "/proj").unwrap();
+    let prompt = "add a retry to the upload\nkeep the old timeout\nand write a test";
+    store
+        .replace_messages("s1", &[msg("user", prompt)])
+        .unwrap();
+    let info = store.session_info("s1").unwrap().unwrap();
+    assert_eq!(info.title.as_deref(), Some("add a retry to the upload"));
+    let title = info.title.as_deref().unwrap();
+    for rest in ["keep the old timeout", "and write a test", "upload keep"] {
+        assert!(
+            !title.contains(rest),
+            "the rest of the message must stay out of the title: {title:?}"
+        );
+    }
+    assert_eq!(
+        store.load_messages("s1").unwrap(),
+        vec![msg("user", prompt)],
+        "only the title is one line; the stored prompt is untouched"
+    );
+
+    // A prompt with no text at all leaves the row untitled, so the page can
+    // keep printing `Untitled session` instead of a title this crate made up.
+    store.create_session("s2", "/proj").unwrap();
+    store
+        .replace_messages("s2", &[msg("user", "   \n\t\n "), msg("user", "  ")])
+        .unwrap();
+    assert_eq!(store.session_info("s2").unwrap().unwrap().title, None);
+
+    // Clipping happens to the chosen line, so a long first line is still cut
+    // to TITLE_MAX_CHARS and never reaches into the lines below it.
+    store.create_session("s3", "/proj").unwrap();
+    let long_prompt = format!("{}\nthe second line", "y".repeat(200));
+    store
+        .replace_messages("s3", &[msg("user", &long_prompt)])
+        .unwrap();
+    let title = store.session_info("s3").unwrap().unwrap().title.unwrap();
+    assert_eq!(title.chars().count(), TITLE_MAX_CHARS);
+    assert!(title.ends_with('…'));
+    assert!(!title.contains("second"), "{title:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
