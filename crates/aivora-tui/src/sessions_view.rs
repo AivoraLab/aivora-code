@@ -14,7 +14,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::sessions::{Column, Page, Row};
+use crate::sessions::{Attention, Column, ListLine, Page, Row, Sort};
 use crate::{CYAN, ERR, GROUP, NOTE, PROMPT, RULE, SELECT_BG, SELECT_TEXT, USER_TEXT};
 
 /// The page keeps one blank column on either side, so no glyph of it touches
@@ -30,42 +30,73 @@ const WITH_FOLDERS: u16 = 100;
 /// The least room a session name keeps for itself before the muted folder and
 /// time earn their space on the same row.
 const MIN_NAME: usize = 8;
-/// Blank cells between the filter and the legend, and between two foot
-/// messages, so neither reads as one sentence.
+/// Blank cells between two foot messages, so neither reads as one sentence.
 const GAP: u16 = 4;
 /// The title of the page.
 const TITLE: &str = "Sessions";
 /// The search field before anything is typed into it.
 const PLACEHOLDER: &str = " Search sessions";
-/// What the list is filtered and sorted by. The other Vibe filters (archived,
-/// this folder, gone folders) are not implemented, so they are not printed.
-const FILTER: &str = "s sorted by activity";
-/// What the glyphs in the list mean. Only the four states this build can tell
-/// apart appear: `●` new reply and `◎` waiting-for-you need a store field the
-/// binary does not send.
-const LEGEND: &str = "○ nothing new · ◉ working · ◐ open elsewhere · ⊗ failed";
-/// The keys that work on this page. Archive, rename, collapse, unread and the
-/// full key help are not implemented, so they are left out: a footer that lists
-/// keys which do nothing is worse than a short footer.
-const KEYS: &str = "↑↓ di chuyển · ← thư mục · Enter mở · n phiên mới · / tìm · Esc đóng";
-/// Said at the top of the preview when the lease on the session belongs to
-/// another live process.
-const ELSEWHERE_TOP: &str = "Đang mở ở tiến trình Aivora khác";
-/// And again at the foot of the page, where a reader looks after a key did
-/// nothing.
+/// What stands between two filters on the line under the search.
+const FILTER_SEP: &str = " · ";
+/// The mark on the row of the session this process is driving. It is not one of
+/// the state glyphs, so it reads as "you are here" rather than as a state.
+const MARK: &str = "▸";
+/// The cells the state glyph and its space take at the start of a session row.
+const LEAD: u16 = 2;
+/// The cells the mark and its space take. The slot is kept on every row, so no
+/// name starts in a different column from its neighbours'.
+const MARK_W: u16 = 2;
+/// The keys that work while the list has them. Archive, rename, collapse,
+/// unread and the full key help are not implemented, so they are left out: a
+/// footer that lists keys which do nothing is worse than a short footer.
+const KEYS: &str =
+    "↑↓ di chuyển · ← thư mục · Enter mở · n phiên mới · / tìm · s . c g bộ lọc · Esc đóng";
+/// And the keys that work while the search field does. Naming the list's keys
+/// here would be a promise the page cannot keep: they do nothing until the
+/// field gives them back.
+const KEYS_SEARCH: &str = "↑↓ di chuyển · →/Enter mở · Esc rời ô tìm";
+/// Said at the foot of the page when the lease on the session belongs to
+/// another live process, where a reader looks after a key did nothing.
 const ELSEWHERE_FOOT: &str =
     "Phiên này đang mở ở tiến trình Aivora khác. Đóng ở đó rồi mở lại ở đây.";
 
-/// What the frame painted, so a click can land on a session row.
+/// What the frame painted, so a click can land on a folder or a session.
 pub(crate) struct Layout {
-    /// Screen rows of the visible sessions, and the index each stands for.
+    /// Screen rows of the painted sessions, and the index into `visible()` each
+    /// stands for. A group's header is not a row: nothing opens from it.
     pub rows: Vec<(u16, usize)>,
+    /// Screen rows of the folder column, and the index into `folders()` each
+    /// stands for.
+    pub folders: Vec<(u16, usize)>,
+    /// The rect the folder column occupied, empty when this width had no room
+    /// for it. The columns share screen rows, so a click is placed by its
+    /// column before its row is looked up.
+    pub folders_area: Rect,
+    /// The rect the session list occupied.
+    pub list: Rect,
+    /// The rect the preview column occupied, empty when this width had no room
+    /// for it.
+    pub preview: Rect,
+}
+
+impl Layout {
+    /// Nothing painted: a frame with no cells to paint into.
+    fn empty() -> Layout {
+        Layout {
+            rows: Vec::new(),
+            folders: Vec::new(),
+            folders_area: Rect::new(0, 0, 0, 0),
+            list: Rect::new(0, 0, 0, 0),
+            preview: Rect::new(0, 0, 0, 0),
+        }
+    }
 }
 
 /// The session this surface is driving, and whether it is driving it now.
 ///
 /// A session is only `◉` while its turn is actually running: an idle session
-/// that claimed to be working would contradict the legend on the same page.
+/// that claimed to be working would contradict the store the same page reads.
+#[derive(Clone, Copy)]
 pub(crate) struct Here<'a> {
     pub id: &'a str,
     pub busy: bool,
@@ -83,22 +114,28 @@ pub(crate) fn draw(
     // to be told how tall the list it cannot show would be.
     if area.width == 0 || area.height == 0 {
         page.clamp_to(0);
-        return Layout { rows: Vec::new() };
+        return Layout::empty();
     }
 
     let plan = Plan::new(area);
-    // The model scrolls by the rows the list actually got, so the plan settles
-    // the height before a single session is painted. Doing it the other way
-    // round would let `top` point past the last row the frame can show.
+    // The model scrolls by the lines the list actually got, so the plan settles
+    // the height before a single line is painted. Doing it the other way round
+    // would let `top` point past the last line the frame can show.
     page.clamp_to(plan.body.height as usize);
 
-    let rows = paint(frame.buffer_mut(), &plan, page, here, now);
-    Layout { rows }
+    let painted = paint(frame.buffer_mut(), &plan, page, here, now);
+    Layout {
+        rows: painted.rows,
+        folders: painted.folders,
+        folders_area: plan.folders.unwrap_or(Rect::new(0, 0, 0, 0)),
+        list: plan.list,
+        preview: plan.preview.unwrap_or(Rect::new(0, 0, 0, 0)),
+    }
 }
 
 /// Where each part of the page goes, worked out once from the frame's rect.
 ///
-/// The chrome is three rows at the top (title, search, filter) and the keys are
+/// The chrome is three rows at the top (title, search, filters) and the keys are
 /// the last row, so the three columns get what is left between them.
 struct Plan {
     /// The page's last row, exclusive.
@@ -202,15 +239,17 @@ impl Plan {
     }
 }
 
-/// Paint the planned page and return the screen row of every session row it
-/// drew, so a click can land on the one under the pointer.
-fn paint(
-    buf: &mut Buffer,
-    plan: &Plan,
-    page: &Page,
-    here: Here<'_>,
-    now: i64,
-) -> Vec<(u16, usize)> {
+/// The rows one frame painted, before they are wrapped in a [`Layout`].
+struct Painted {
+    /// Screen rows of the sessions, and the index into `visible()` each is.
+    rows: Vec<(u16, usize)>,
+    /// Screen rows of the folders, and the index into `folders()` each is.
+    folders: Vec<(u16, usize)>,
+}
+
+/// Paint the planned page and report the screen row of every session row and
+/// folder row it drew, so a click can land on the one under the pointer.
+fn paint(buf: &mut Buffer, plan: &Plan, page: &Page, here: Here<'_>, now: i64) -> Painted {
     // The page sits on top of the transcript, so its whole rect is cleared
     // first, margins included: whatever was there must not read as part of this
     // page.
@@ -233,7 +272,7 @@ fn paint(
         draw_search(buf, plan.search_y, plan.left, plan.width, page);
     }
     if plan.filter_y < plan.bottom {
-        draw_filter(buf, plan.filter_y, plan.left, plan.width);
+        draw_filter(buf, plan.filter_y, plan.left, plan.width, page);
     }
 
     // The rules run the height of the body only: a rule through the chrome
@@ -244,17 +283,18 @@ fn paint(
         }
     }
 
-    if let Some(rect) = plan.folders {
-        draw_folders(buf, rect, page);
-    }
-    let painted = draw_list(buf, plan.list, page, here, now);
+    let folders = match plan.folders {
+        Some(rect) => draw_folders(buf, rect, page),
+        None => Vec::new(),
+    };
+    let rows = draw_list(buf, plan.list, page, here, now);
     if let Some(rect) = plan.preview {
-        draw_preview(buf, rect, page);
+        draw_preview(buf, rect, page, here);
     }
     if plan.foot_y >= plan.body.top() && plan.foot_y < plan.bottom {
         draw_foot(buf, plan.foot_y, plan.left, plan.width, page);
     }
-    painted
+    Painted { rows, folders }
 }
 
 /// The search field: the slash, then either the placeholder, what was typed, or
@@ -288,25 +328,78 @@ fn draw_search(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page) {
     }
 }
 
-/// The filter line and the legend of what the glyphs in the list mean.
-fn draw_filter(buf: &mut Buffer, y: u16, x: u16, width: u16) {
-    put(buf, y, x, width, FILTER, ink(NOTE));
-    let at = x.saturating_add(FILTER.width() as u16 + GAP);
-    put(
-        buf,
-        y,
-        at,
-        width.saturating_sub(FILTER.width() as u16 + GAP),
-        LEGEND,
-        ink(GROUP),
-    );
+/// The line under the search: the four things this page can be sorted and
+/// filtered by. An enabled filter is bright with its key letter in the accent; a
+/// disabled one is a single muted phrase, because it is not doing anything yet.
+fn draw_filter(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page) {
+    let filters = page.filters();
+    let sort = match filters.sort {
+        Sort::Activity => " sorted by activity",
+        Sort::Name => " sorted by name",
+    };
+    // The sort is always on: the list is always ordered by one thing or the
+    // other, so this filter is never drawn as if it were off.
+    let pieces = [
+        ('s', sort, true),
+        ('.', " archived", filters.archived),
+        ('c', " this folder", filters.this_folder),
+        ('g', " gone folders", filters.gone),
+    ];
+
+    let mut at = x;
+    let mut room = width;
+    for (index, (key, label, on)) in pieces.iter().enumerate() {
+        if room == 0 {
+            return;
+        }
+        if index > 0 {
+            let used = put_cells(buf, y, at, room, FILTER_SEP, ink(NOTE));
+            at = at.saturating_add(used);
+            room = room.saturating_sub(used);
+        }
+        let used = put_filter(buf, y, at, room, *key, label, *on);
+        at = at.saturating_add(used);
+        room = room.saturating_sub(used);
+    }
 }
 
-/// The folder column: `All` and every project with its count, the chosen row
-/// marked with `›`.
-fn draw_folders(buf: &mut Buffer, rect: Rect, page: &Page) {
+/// One filter, with the key letter the reader presses to turn it on. `label`
+/// starts with the space that separates the key from its words, so the two
+/// halves meet without the caller counting columns.
+fn put_filter(
+    buf: &mut Buffer,
+    y: u16,
+    x: u16,
+    room: u16,
+    key: char,
+    label: &str,
+    on: bool,
+) -> u16 {
+    if room == 0 {
+        return 0;
+    }
+    if !on {
+        // Off is one muted phrase: nothing here is worth the accent.
+        let text = format!("{key}{label}");
+        return put_cells(buf, y, x, room, &text, ink(NOTE));
+    }
+    let used = put_cells(buf, y, x, room, &key.to_string(), ink(CYAN));
+    used.saturating_add(put_cells(
+        buf,
+        y,
+        x.saturating_add(used),
+        room.saturating_sub(used),
+        label,
+        ink(USER_TEXT),
+    ))
+}
+
+/// The folder column: `All` and every project, each with the mark its sessions
+/// are asking for and how many there are, the chosen row marked with `›`.
+fn draw_folders(buf: &mut Buffer, rect: Rect, page: &Page) -> Vec<(u16, usize)> {
+    let mut painted = Vec::new();
     if rect.width == 0 || rect.height == 0 {
-        return;
+        return painted;
     }
     let width = rect.width as usize;
     // The keys being here is what makes the marker bright; while they are on
@@ -327,15 +420,29 @@ fn draw_folders(buf: &mut Buffer, rect: Rect, page: &Page) {
             };
             put(buf, y, rect.x, 1, "›", marker);
         }
-        // The count is right-aligned against the rule, and the name takes what
-        // is left: a long project name gives way, the number never does.
+
+        // The count is right-aligned against the rule, so a reader can run down
+        // the column of numbers, and the mark sits one blank cell before it:
+        // `aivora-code ◐ 4`, the way Vibe's folder column reads.
         let count = folder.count.to_string();
         let count_w = count.width();
         if width <= count_w {
             put(buf, y, rect.x, rect.width, &count, ink(GROUP));
+            painted.push((y, at));
             continue;
         }
-        let label_w = width - count_w - 1;
+        let count_x = rect.x.saturating_add((width - count_w) as u16);
+        let mark_x = count_x.saturating_sub(2);
+        let label_x = rect.x.saturating_add(2);
+        let label_w = mark_x.saturating_sub(label_x).saturating_sub(1) as usize;
+        if label_w == 0 {
+            // Too narrow for a name and a mark: the count is the part that
+            // still says something true.
+            put(buf, y, rect.x, rect.width, &count, ink(GROUP));
+            painted.push((y, at));
+            continue;
+        }
+
         let label_style = if chosen {
             if live {
                 ink(SELECT_TEXT)
@@ -346,21 +453,18 @@ fn draw_folders(buf: &mut Buffer, rect: Rect, page: &Page) {
             ink(NOTE)
         };
         let label = fit(&folder.label, label_w);
-        put(
-            buf,
-            y,
-            rect.x.saturating_add(2),
-            label_w as u16,
-            &label,
-            label_style,
-        );
-        let count_x = rect.x.saturating_add(width.saturating_sub(count_w) as u16);
+        put(buf, y, label_x, label_w as u16, &label, label_style);
+        let mark = folder.attention.glyph().to_string();
+        put(buf, y, mark_x, 1, &mark, glyph_ink(folder.attention));
         put(buf, y, count_x, count_w as u16, &count, ink(GROUP));
+        painted.push((y, at));
     }
+    painted
 }
 
-/// The session list: one row per visible session from `page.top()`, the
-/// selected one painted as a band across the column.
+/// The session list: the folders' groups, each under its own header, scrolled
+/// by `page.top()` in line units, the selected session painted as a band across
+/// the column.
 fn draw_list(
     buf: &mut Buffer,
     rect: Rect,
@@ -373,93 +477,154 @@ fn draw_list(
         return painted;
     }
     let width = rect.width as usize;
+    let lines = page.lines();
     let visible = page.visible();
-    for offset in 0..rect.height as usize {
-        let index = page.top() + offset;
-        let Some(row) = visible.get(index) else {
+    let top = page.top();
+
+    // A group's header that has scrolled off the top still names the rows under
+    // it, so it is pinned to the first row of the column. It takes the row of
+    // the line the scroll pushed away and nothing below it moves: a list that
+    // jumps every time a header slides past is harder to follow than one whose
+    // first row is briefly a title. It is left off while that row holds the
+    // selected session, because hiding the row the cursor is on would hide
+    // where you are.
+    let pinned = page
+        .header_for(top)
+        .filter(|(header, _, _)| *header < top && top != page.selected_line());
+    let shift = usize::from(pinned.is_some());
+    if let Some((_, label, count)) = &pinned {
+        // The cells are reset first: the line that was here is not painted, and
+        // none of its glyphs may show through the title that replaces it.
+        blank(
+            buf,
+            Rect::new(rect.x, rect.y, rect.width, 1),
+            Style::default(),
+        );
+        draw_header(buf, rect.y, rect.x, rect.width, label, *count);
+    }
+
+    let rows = (rect.height as usize).saturating_sub(shift);
+    for offset in 0..rows {
+        let line = top.saturating_add(offset).saturating_add(shift);
+        let Some(entry) = lines.get(line) else {
             break;
         };
-        let y = rect.y.saturating_add(offset as u16);
-        let picked = index == page.selected();
-        if picked {
-            // The band covers the whole column rather than the words, so the
-            // chosen row does not read as a ragged edge.
-            let band = Rect::new(rect.x, y, rect.width, 1);
-            blank(buf, band, ink(SELECT_TEXT).bg(SELECT_BG.color()));
-        }
-        // The session this process is driving is working exactly while its
-        // turn runs: the store only learns about a turn when one lands, and an
-        // idle session that claimed to be working would be a lie the legend
-        // itself contradicts.
-        let glyph = if row.id == here.id && here.busy {
-            '◉'
-        } else {
-            row.glyph()
-        };
-        let glyph_style = if picked {
-            glyph_ink(glyph).bg(SELECT_BG.color())
-        } else {
-            glyph_ink(glyph)
-        };
-        put(buf, y, rect.x, 1, &glyph.to_string(), glyph_style);
+        let y = rect.y.saturating_add((offset + shift) as u16);
+        match entry {
+            ListLine::Header { label, count } => {
+                draw_header(buf, y, rect.x, rect.width, label, *count);
+            }
+            ListLine::Session(index) => {
+                let Some(row) = visible.get(*index) else {
+                    break;
+                };
+                let picked = *index == page.selected();
+                if picked {
+                    // The band covers the whole column rather than the words,
+                    // so the chosen row does not read as a ragged edge.
+                    let band = Rect::new(rect.x, y, rect.width, 1);
+                    blank(buf, band, ink(SELECT_TEXT).bg(SELECT_BG.color()));
+                }
+                let attention = attention_of(row, here);
+                let glyph = attention.glyph().to_string();
+                let glyph_style = if picked {
+                    glyph_ink(attention).bg(SELECT_BG.color())
+                } else {
+                    glyph_ink(attention)
+                };
+                put(buf, y, rect.x, 1, &glyph, glyph_style);
+                // The session this process is driving is marked ahead of its
+                // name, so the reader knows which row they came from without
+                // reading the titles.
+                if row.id == here.id {
+                    let mark_style = if picked {
+                        ink(CYAN).bg(SELECT_BG.color())
+                    } else {
+                        ink(CYAN)
+                    };
+                    put(
+                        buf,
+                        y,
+                        rect.x.saturating_add(LEAD),
+                        MARK_W - 1,
+                        MARK,
+                        mark_style,
+                    );
+                }
 
-        // Everything to the right of the glyph and its space.
-        let room = width.saturating_sub(2);
-        if room == 0 {
-            painted.push((y, index));
-            continue;
+                // Everything to the right of the glyph and the mark.
+                let lead = LEAD.saturating_add(MARK_W) as usize;
+                let room = width.saturating_sub(lead);
+                if room == 0 {
+                    painted.push((y, *index));
+                    continue;
+                }
+                let (tail, tail_w) = pick_tail(&tail_of(row, now), &time_of(row, now), room);
+                let show_tail = tail_w > 0;
+                let name_w = if show_tail { room - tail_w - 1 } else { room };
+                let text_style = if picked {
+                    ink(SELECT_TEXT).bg(SELECT_BG.color())
+                } else {
+                    ink(USER_TEXT)
+                };
+                let name = fit(row.name(), name_w);
+                put(
+                    buf,
+                    y,
+                    rect.x.saturating_add(lead as u16),
+                    name_w as u16,
+                    &name,
+                    text_style,
+                );
+                if show_tail {
+                    // The folder and the time sit against the rule, so the eye
+                    // can run down one column of times instead of hunting for
+                    // each row's.
+                    let muted = if picked {
+                        ink(SELECT_TEXT)
+                            .bg(SELECT_BG.color())
+                            .add_modifier(Modifier::DIM)
+                    } else {
+                        ink(NOTE)
+                    };
+                    let tail_x = rect.x.saturating_add((lead + name_w + 1) as u16);
+                    put(buf, y, tail_x, tail_w as u16, &tail, muted);
+                }
+                painted.push((y, *index));
+            }
         }
-        let (tail, tail_w) = pick_tail(&tail_of(row, now), &time_of(row, now), room);
-        let show_tail = tail_w > 0;
-        let name_w = if show_tail { room - tail_w - 1 } else { room };
-        let text_style = if picked {
-            ink(SELECT_TEXT).bg(SELECT_BG.color())
-        } else {
-            ink(USER_TEXT)
-        };
-        let name = fit(row.name(), name_w);
-        put(
-            buf,
-            y,
-            rect.x.saturating_add(2),
-            name_w as u16,
-            &name,
-            text_style,
-        );
-        if show_tail {
-            // The folder and the time sit against the rule, so the eye can run
-            // down one column of times instead of hunting for each row's.
-            let muted = if picked {
-                ink(SELECT_TEXT)
-                    .bg(SELECT_BG.color())
-                    .add_modifier(Modifier::DIM)
-            } else {
-                ink(NOTE)
-            };
-            let tail_x = rect.x.saturating_add((2 + name_w + 1) as u16);
-            put(buf, y, tail_x, tail_w as u16, &tail, muted);
-        }
-        painted.push((y, index));
     }
     painted
 }
 
-/// The right-hand column: who the session is, then the stored conversation.
-fn draw_preview(buf: &mut Buffer, rect: Rect, page: &Page) {
+/// A group's header: the project in the accent, then the muted count of the
+/// sessions under it.
+fn draw_header(buf: &mut Buffer, y: u16, x: u16, width: u16, label: &str, count: usize) {
+    if width == 0 {
+        return;
+    }
+    let style = ink(CYAN).add_modifier(Modifier::BOLD);
+    let label = fit(label, width as usize);
+    let used = label.width() as u16;
+    put(buf, y, x, width, &label, style);
+    // One blank cell between the name and the number, so the two do not read as
+    // one word.
+    let at = x.saturating_add(used).saturating_add(1);
+    let room = width.saturating_sub(used.saturating_add(1));
+    put(buf, y, at, room, &count.to_string(), ink(NOTE));
+}
+
+/// The right-hand column: which session this is, what it is doing, the facts
+/// the binary sent about it, then the stored conversation.
+fn draw_preview(buf: &mut Buffer, rect: Rect, page: &Page, here: Here<'_>) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
     let row = page.selected_row();
-    let open_elsewhere = row.is_some_and(|row| row.open_elsewhere.is_some());
     let mut y = rect.y;
 
-    if open_elsewhere && y < rect.bottom() {
-        // Above the name, because it changes what the reader can do with the
-        // session they are looking at, not something about it.
-        put(buf, y, rect.x, rect.width, ELSEWHERE_TOP, ink(PROMPT));
-        y = y.saturating_add(1);
-    }
-
+    // The name of the session this column is about, in the accent: it is the
+    // one thing that says which session the facts under it belong to.
     let name = match (row, page.preview()) {
         (Some(row), _) => row.name().to_string(),
         (None, Some(preview)) => preview.id.clone(),
@@ -469,6 +634,16 @@ fn draw_preview(buf: &mut Buffer, rect: Rect, page: &Page) {
         let style = ink(CYAN).add_modifier(Modifier::BOLD);
         put(buf, y, rect.x, rect.width, &name, style);
         y = y.saturating_add(1);
+    }
+
+    // What it is doing, in the muted tone: a line to glance at, not a second
+    // title. A session with nothing to report says nothing here, so the facts
+    // move up instead of leaving a blank row behind.
+    if let Some(status) = row.and_then(|row| status_of(attention_of(row, here))) {
+        if y < rect.bottom() {
+            put(buf, y, rect.x, rect.width, status, ink(NOTE));
+            y = y.saturating_add(1);
+        }
     }
 
     let Some(preview) = page.preview() else {
@@ -519,7 +694,8 @@ fn draw_preview(buf: &mut Buffer, rect: Rect, page: &Page) {
     }
 }
 
-/// The last row: what went wrong or what the binary answered, then the keys.
+/// The last row: what went wrong or what the binary answered, then the keys
+/// that work right now.
 fn draw_foot(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page) {
     let open_elsewhere = page
         .selected_row()
@@ -533,7 +709,12 @@ fn draw_foot(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page) {
         // pressing Enter on a session another process holds.
         pieces.push((ELSEWHERE_FOOT, ink(PROMPT)));
     }
-    pieces.push((KEYS, ink(GROUP)));
+    // The foot names the keys that work in the mode the page is in, and only
+    // those: the search field has its own, and every other key is asleep.
+    pieces.push((
+        if page.searching() { KEYS_SEARCH } else { KEYS },
+        ink(GROUP),
+    ));
 
     let mut at = x;
     let mut room = width;
@@ -544,22 +725,44 @@ fn draw_foot(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page) {
         let gap = if index == 0 { 0 } else { GAP };
         room = room.saturating_sub(gap);
         at = at.saturating_add(gap);
-        let drawn = fit(text, room as usize);
-        let used = drawn.width() as u16;
-        put(buf, y, at, room, &drawn, *style);
+        let used = put_cells(buf, y, at, room, text, *style);
         at = at.saturating_add(used);
         room = room.saturating_sub(used);
     }
 }
 
-/// The colour of a glyph in the list: the state the row is in, in the page's own
-/// palette rather than a colour invented for it.
-fn glyph_ink(glyph: char) -> Style {
-    match glyph {
-        '◉' => ink(CYAN),
-        '◐' => ink(PROMPT),
-        '⊗' => ink(ERR),
-        _ => ink(NOTE),
+/// What the session is asking of the reader, as this page tells it: the turn
+/// this surface is running counts as working before the store has recorded
+/// anything, and a session another process holds says so whatever else is true.
+fn attention_of(row: &Row, here: Here<'_>) -> Attention {
+    if row.open_elsewhere.is_some() {
+        return Attention::OpenElsewhere;
+    }
+    if row.id == here.id && here.busy {
+        return Attention::Working;
+    }
+    row.attention()
+}
+
+/// What the preview says the session is doing, or nothing when it is quietly
+/// waiting with no news.
+fn status_of(attention: Attention) -> Option<&'static str> {
+    match attention {
+        Attention::Working => Some("Đang chạy"),
+        Attention::OpenElsewhere => Some("Đang mở ở tiến trình khác"),
+        Attention::Failed => Some("Lượt trước bị dừng"),
+        Attention::NothingNew => None,
+    }
+}
+
+/// The colour of a mark: the state it stands for, in the page's own palette
+/// rather than a colour invented for it.
+fn glyph_ink(attention: Attention) -> Style {
+    match attention {
+        Attention::Working => ink(CYAN),
+        Attention::OpenElsewhere => ink(PROMPT),
+        Attention::Failed => ink(ERR),
+        Attention::NothingNew => ink(NOTE),
     }
 }
 
@@ -661,6 +864,18 @@ fn put(buf: &mut Buffer, y: u16, x: u16, width: u16, text: &str, style: Style) {
     }
     let clipped = fit(text, room as usize);
     buf.set_stringn(x, y, clipped, room as usize, style);
+}
+
+/// `put`, reporting how many cells the text took: the filter line and the foot
+/// are built one phrase at a time, and each needs to know where the next one
+/// starts.
+fn put_cells(buf: &mut Buffer, y: u16, x: u16, room: u16, text: &str, style: Style) -> u16 {
+    let drawn = fit(text, room as usize);
+    let used = (drawn.width() as u16)
+        .min(room)
+        .min(buf.area.right().saturating_sub(x));
+    put(buf, y, x, room, &drawn, style);
+    used
 }
 
 /// Clear `area` to blank cells in `style`. The cells are reset rather than
@@ -767,7 +982,7 @@ mod tests {
         now: i64,
     ) -> (Terminal<TestBackend>, Layout) {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
-        let mut layout = Layout { rows: Vec::new() };
+        let mut layout = Layout::empty();
         terminal
             .draw(|frame| {
                 let area = frame.area();
@@ -802,6 +1017,21 @@ mod tests {
             .collect()
     }
 
+    /// The first column of `window` where `needle` starts, so a test can look at
+    /// the style of exactly the glyph it means instead of guessing an offset.
+    fn column_of(
+        terminal: &Terminal<TestBackend>,
+        y: u16,
+        window: (u16, u16),
+        needle: &str,
+    ) -> u16 {
+        let (from, width) = window;
+        let span = needle.width() as u16;
+        (from..from.saturating_add(width))
+            .find(|x| cells(terminal, *x, y, span) == needle)
+            .unwrap_or_else(|| panic!("{needle:?} is not on row {y} in {window:?}"))
+    }
+
     /// The style the frame left on one cell, for the places where colour is the
     /// only thing that tells two rows apart.
     fn style_at(terminal: &Terminal<TestBackend>, x: u16, y: u16) -> Style {
@@ -814,6 +1044,22 @@ mod tests {
         (0..width)
             .filter(|x| cells(terminal, *x, y, 1) == "│")
             .collect()
+    }
+
+    /// The screen row the frame painted `id` on, found through the layout's map
+    /// so a test does not have to know where a group header put it.
+    fn painted_row(layout: &Layout, page: &Page, id: &str) -> u16 {
+        let visible = page.visible();
+        let index = visible
+            .iter()
+            .position(|row| row.id == id)
+            .unwrap_or_else(|| panic!("{id} is not listed"));
+        layout
+            .rows
+            .iter()
+            .find(|(_, at)| *at == index)
+            .map(|(y, _)| *y)
+            .unwrap_or_else(|| panic!("{id} is not painted"))
     }
 
     /// A preview of one session, the way the binary sends it.
@@ -845,11 +1091,7 @@ mod tests {
             "{rows:?}"
         );
         assert!(rows[2].contains("s sorted by activity"), "{rows:?}");
-        assert!(
-            rows[2].contains("○ nothing new"),
-            "the legend is on the same line"
-        );
-        assert!(rows[2].contains("⊗ failed"), "{rows:?}");
+        assert!(rows[2].contains("g gone folders"), "{rows:?}");
         assert!(
             rows[29].contains("Esc đóng"),
             "the keys are the last row: {rows:?}"
@@ -862,7 +1104,8 @@ mod tests {
             assert_eq!(style_at(&terminal, *x, 4).fg, Some(RULE.color()));
         }
 
-        // The left column: `All` with the whole count, then each project.
+        // The left column: `All` with the whole count, then each project, each
+        // with its state mark in front of the count.
         let left = cells(&terminal, 1, 3, rules[0] - 1);
         assert!(left.contains("All"), "{left:?}");
         assert_eq!(
@@ -884,11 +1127,19 @@ mod tests {
             "three sessions in aivora-code"
         );
 
-        // The middle column: the newest first, with its folder and time.
-        let list = cells(&terminal, rules[0] + 1, 3, rules[1] - rules[0] - 1);
-        assert!(list.contains("quét dự án"), "{list:?}");
-        assert!(list.contains("aivora-code"), "{list:?}");
-        assert!(list.contains("just now"), "{list:?}");
+        // The middle column opens with the group header, then the sessions
+        // under it, newest first, each with its folder and time.
+        let list_w = rules[1] - rules[0] - 1;
+        let header = cells(&terminal, rules[0] + 1, 3, list_w);
+        assert!(header.starts_with("aivora-code"), "{header:?}");
+        assert!(
+            !header.contains("quét dự án"),
+            "the header is not a session: {header:?}"
+        );
+        let first = cells(&terminal, rules[0] + 1, 4, list_w);
+        assert!(first.contains("quét dự án"), "{first:?}");
+        assert!(first.contains("aivora-code"), "{first:?}");
+        assert!(first.contains("just now"), "{first:?}");
 
         // The right column names the selected session even before the binary
         // has sent its preview.
@@ -901,6 +1152,438 @@ mod tests {
         assert_eq!(cells(&terminal, 119, 12, 1), " ");
     }
 
+    /// Every folder row, `All` included, carries the mark of the session inside
+    /// it that wants the most attention, one blank cell before its count.
+    #[test]
+    fn every_folder_row_shows_its_mark_before_the_count_including_all() {
+        let mut working = row("s1", "quét dự án", "/d/Kaiyo/Project/aivora-code", NOW);
+        working.state = State::Working;
+        let mut failed = row(
+            "s2",
+            "thử router",
+            "/d/Kaiyo/Project/aivora-router",
+            NOW - 60,
+        );
+        failed.state = State::Failed;
+        let mut held = row("s3", "bot zalo", "/d/Kaiyo/Project/zalo-bot-js", NOW - 120);
+        held.open_elsewhere = Some(4242);
+        let quiet = row("s4", "ghi chú", "/d/Kaiyo/Project/test-aivora", NOW - 180);
+
+        let mut page = Page::new(vec![working, failed, held, quiet], "s1");
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let rules = rule_columns(&terminal, 4);
+        // The whole folder column, up to the rule: the count is its last cell.
+        let window = (1u16, rules[0] - 1);
+
+        // `All` is the sum of the folders under it: one session open elsewhere
+        // makes the whole list's mark an open one.
+        for (y, mark, count, tone) in [
+            (3u16, "◐", 4, PROMPT),
+            (4, "◉", 1, CYAN),
+            (5, "⊗", 1, ERR),
+            (6, "○", 1, NOTE),
+            (7, "◐", 1, PROMPT),
+        ] {
+            let text = cells(&terminal, 1, y, window.1);
+            assert!(
+                text.trim_end().ends_with(&format!("{mark} {count}")),
+                "row {y} should end with its mark and count: {text:?}"
+            );
+            let x = column_of(&terminal, y, window, mark);
+            assert_eq!(
+                style_at(&terminal, x, y).fg,
+                Some(tone.color()),
+                "the mark on row {y} is toned by its state"
+            );
+        }
+
+        // Each folder row is a place a click can land.
+        assert_eq!(
+            layout.folders,
+            vec![(3, 0), (4, 1), (5, 2), (6, 3), (7, 4)],
+            "one entry per painted folder, in the order the model gives them"
+        );
+    }
+
+    /// The line under the search is the four filters of the page, each bright
+    /// while it is on and muted while it is off, and the glyph legend is gone.
+    #[test]
+    fn the_filter_line_lists_four_filters_that_light_up_when_they_are_on() {
+        let mut page = Page::new(registry(), "s1");
+        let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
+        let rows = screen(&terminal);
+        let line = rows[2].clone();
+        assert!(
+            line.contains("s sorted by activity · . archived · c this folder · g gone folders"),
+            "{line:?}"
+        );
+        assert!(
+            !line.contains("nothing new") && !line.contains("open elsewhere"),
+            "the legend no longer lives on this line: {line:?}"
+        );
+
+        let window = (0u16, 120);
+        // The sort is always on, so its key letter is the accent and its words
+        // are bright.
+        let key = column_of(&terminal, 2, window, "s sorted by activity");
+        assert_eq!(style_at(&terminal, key, 2).fg, Some(CYAN.color()));
+        let words = column_of(&terminal, 2, window, " sorted by activity");
+        assert_eq!(style_at(&terminal, words, 2).fg, Some(USER_TEXT.color()));
+        // A filter that is off is one muted phrase, key letter included.
+        for off in [". archived", "c this folder", "g gone folders"] {
+            let x = column_of(&terminal, 2, window, off);
+            assert_eq!(
+                style_at(&terminal, x, 2).fg,
+                Some(NOTE.color()),
+                "{off} is off and muted"
+            );
+        }
+
+        // Turning them on makes the whole phrase bright, and the sort says what
+        // it is sorting by.
+        page.toggle_archived();
+        page.toggle_this_folder();
+        page.toggle_gone();
+        page.toggle_sort();
+        let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
+        let rows = screen(&terminal);
+        assert!(rows[2].contains("s sorted by name"), "{rows:?}");
+        assert!(!rows[2].contains("sorted by activity"), "{rows:?}");
+        for on in [". archived", "c this folder", "g gone folders"] {
+            let x = column_of(&terminal, 2, window, on);
+            assert_eq!(
+                style_at(&terminal, x, 2).fg,
+                Some(CYAN.color()),
+                "{on} is on and its key leads"
+            );
+            let words = column_of(&terminal, 2, window, &on[1..]);
+            assert_eq!(
+                style_at(&terminal, words, 2).fg,
+                Some(USER_TEXT.color()),
+                "{on} is on and bright"
+            );
+        }
+    }
+
+    /// Under `All` the list is split into a group per folder, each opened by a
+    /// header; choosing one folder leaves a flat list with no headers in it.
+    #[test]
+    fn the_list_groups_sessions_under_a_folder_header_and_only_while_showing_all() {
+        let mut page = Page::new(registry(), "s1");
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let rules = rule_columns(&terminal, 4);
+        let list = (rules[0] + 1, rules[1] - rules[0] - 1);
+
+        // The first header is the project, in the accent and in bold, with the
+        // muted count of its sessions after it.
+        let header = cells(&terminal, list.0, 3, list.1);
+        assert!(header.starts_with("aivora-code"), "{header:?}");
+        assert_eq!(style_at(&terminal, list.0, 3).fg, Some(CYAN.color()));
+        assert!(style_at(&terminal, list.0, 3)
+            .add_modifier
+            .contains(Modifier::BOLD));
+        let count_x = list.0 + "aivora-code".width() as u16 + 1;
+        assert_eq!(cells(&terminal, count_x, 3, 1), "3");
+        assert_eq!(
+            style_at(&terminal, count_x, 3).fg,
+            Some(NOTE.color()),
+            "the count is muted, so the name is what stands out"
+        );
+
+        // Every folder that has a session opens a group.
+        for (y, label) in [
+            (7u16, "aivora-router"),
+            (10, "test-aivora"),
+            (13, "zalo-bot-js"),
+        ] {
+            let row = cells(&terminal, list.0, y, list.1);
+            assert!(row.starts_with(label), "a header at {y}: {row:?}");
+        }
+        assert_eq!(
+            layout.rows.len(),
+            8,
+            "eight sessions are painted and no header is a row"
+        );
+
+        // One folder chosen: no headers at all, just its sessions.
+        page.to_folders();
+        page.step(1);
+        page.enter_folder();
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let rules = rule_columns(&terminal, 4);
+        let list = (rules[0] + 1, rules[1] - rules[0] - 1);
+        let first = cells(&terminal, list.0, 3, list.1);
+        assert!(
+            first.starts_with("○ ▸ quét dự án"),
+            "a session row, not a header: {first:?}"
+        );
+        assert_eq!(
+            layout.rows.len(),
+            3,
+            "the three sessions of the chosen folder"
+        );
+    }
+
+    /// A header that has scrolled off the top is pinned to the first row of the
+    /// list, and the rows below it keep the positions they had.
+    #[test]
+    fn a_group_header_that_scrolled_away_pins_to_the_top_without_moving_the_rows_below() {
+        let mut page = Page::new(registry(), "s1");
+        // Five list rows: enough to see one group end and the next begin.
+        page.clamp_to(5);
+        page.step(4);
+        assert_eq!(
+            page.top(),
+            1,
+            "the aivora-code header is the line above the window"
+        );
+        assert_eq!(
+            page.header_for(page.top()),
+            Some((0, "aivora-code".to_string(), 3)),
+            "the top line belongs to the group whose header sits at line 0"
+        );
+
+        let (terminal, layout) = render(&mut page, 120, 9, "s1", NOW);
+        let rules = rule_columns(&terminal, 4);
+        let list = (rules[0] + 1, rules[1] - rules[0] - 1);
+
+        // The pinned header takes the first row and names the group the rows
+        // under it are in.
+        let top_row = cells(&terminal, list.0, 3, list.1);
+        assert!(
+            top_row.starts_with("aivora-code"),
+            "the header is pinned at the top: {top_row:?}"
+        );
+        assert!(
+            top_row.trim_end().ends_with('3'),
+            "and carries its count: {top_row:?}"
+        );
+
+        // The pin took the row of the line that scrolled away, so no session is
+        // painted twice and nothing moved down to make room for it: line 2
+        // lands on row 4 and the rest follow one row apart.
+        assert_eq!(layout.rows, vec![(4, 2), (5, 3), (7, 4)]);
+        let painted: String = layout
+            .rows
+            .iter()
+            .map(|(y, _)| cells(&terminal, list.0, *y, list.1))
+            .collect();
+        assert!(
+            !painted.contains("quét dự án"),
+            "the line the pin replaced is not painted twice: {painted:?}"
+        );
+
+        // The next group's header is still a line of its own, where it was.
+        let next = cells(&terminal, list.0, 6, list.1);
+        assert!(next.starts_with("aivora-router"), "{next:?}");
+    }
+
+    /// The session this process is driving carries a mark of its own, between
+    /// its state glyph and its name, and it is the only row that does.
+    #[test]
+    fn the_current_session_keeps_its_own_mark_ahead_of_its_name() {
+        let mut page = Page::new(registry(), "s2");
+        let (terminal, layout) = render(&mut page, 120, 30, "s2", NOW);
+        let rules = rule_columns(&terminal, 4);
+        let list_x = rules[0] + 1;
+        let list_w = rules[1] - rules[0] - 1;
+
+        let y = painted_row(&layout, &page, "s2");
+        assert_eq!(
+            cells(&terminal, list_x, y, 5),
+            "○ ▸ s",
+            "the mark sits between the glyph and the name"
+        );
+        assert_eq!(
+            style_at(&terminal, list_x + 2, y).fg,
+            Some(CYAN.color()),
+            "and is drawn in the accent"
+        );
+        assert!(
+            cells(&terminal, list_x, y, list_w).contains("sửa footer"),
+            "the name still follows it"
+        );
+
+        let marked: Vec<u16> = layout
+            .rows
+            .iter()
+            .map(|(y, _)| *y)
+            .filter(|y| cells(&terminal, list_x + 2, *y, 1) == MARK)
+            .collect();
+        assert_eq!(marked, vec![y], "only the current session is marked");
+
+        // Every row keeps the mark's cells clear, so no name starts in a column
+        // of its own: the next session lines up with the marked one.
+        let other = painted_row(&layout, &page, "s7");
+        assert_eq!(
+            cells(&terminal, list_x, other, 3),
+            "○  ",
+            "an unmarked row leaves the slot empty"
+        );
+    }
+
+    /// The preview opens with the session's name, then what the session is
+    /// doing, then the facts the binary sent.
+    #[test]
+    fn the_preview_names_the_session_then_says_what_it_is_doing() {
+        let mut rows = registry();
+        rows[2].state = State::Failed;
+        rows[3].open_elsewhere = Some(4242);
+
+        // A turn running here is the truth about the current session, even
+        // before the store has written anything about it.
+        let mut page = Page::new(rows.clone(), "s1");
+        page.set_preview(preview("s1", "deepseek-v4-flash", &["dòng một"]));
+        let (terminal, _) = render_live(&mut page, 120, 30, "s1", true, NOW);
+        let rules = rule_columns(&terminal, 4);
+        let right_x = rules[1] + 1;
+        let right_w = 118 - rules[1];
+        let title = cells(&terminal, right_x, 3, right_w);
+        assert!(title.starts_with("quét dự án"), "{title:?}");
+        assert_eq!(style_at(&terminal, right_x, 3).fg, Some(CYAN.color()));
+        assert!(style_at(&terminal, right_x, 3)
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert!(
+            cells(&terminal, right_x, 4, right_w).starts_with("Đang chạy"),
+            "the status follows the name: {:?}",
+            cells(&terminal, right_x, 4, right_w)
+        );
+        assert_eq!(
+            style_at(&terminal, right_x, 4).fg,
+            Some(NOTE.color()),
+            "in the muted tone, so it does not compete with the name"
+        );
+        assert!(
+            cells(&terminal, right_x, 5, right_w).starts_with("Folder"),
+            "the facts come after the status: {:?}",
+            cells(&terminal, right_x, 5, right_w)
+        );
+
+        // A session another process holds, and one whose last turn was cut off.
+        for (current, status) in [
+            ("s4", "Đang mở ở tiến trình khác"),
+            ("s3", "Lượt trước bị dừng"),
+        ] {
+            let mut page = Page::new(rows.clone(), current);
+            page.set_preview(preview(current, "glm-5", &["dòng khác"]));
+            let (terminal, _) = render(&mut page, 120, 30, current, NOW);
+            let line = cells(&terminal, right_x, 4, right_w);
+            assert!(line.starts_with(status), "{current}: {line:?}");
+        }
+
+        // A session with nothing to report says nothing, and the facts move up
+        // into the row the status would have taken.
+        let mut page = Page::new(rows, "s2");
+        page.set_preview(preview("s2", "glm-5", &["dòng khác"]));
+        let (terminal, _) = render(&mut page, 120, 30, "s2", NOW);
+        assert!(
+            cells(&terminal, right_x, 4, right_w).starts_with("Folder"),
+            "no status line for a quiet session: {:?}",
+            cells(&terminal, right_x, 4, right_w)
+        );
+    }
+
+    /// The foot names the search's keys while the field holds them and the
+    /// list's keys otherwise, and never a key this page cannot answer.
+    #[test]
+    fn the_foot_names_the_search_keys_while_the_field_is_live_and_the_list_keys_otherwise() {
+        let mut page = Page::new(registry(), "s1");
+        let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
+        let foot = cells(&terminal, 1, 29, 118);
+        assert!(
+            foot.contains(
+                "↑↓ di chuyển · ← thư mục · Enter mở · n phiên mới · / tìm · s . c g bộ lọc · Esc đóng"
+            ),
+            "{foot:?}"
+        );
+        // Nothing the page cannot do is promised here.
+        for absent in ["lưu trữ", "đổi tên", "Space", "Ctrl", "trợ giúp"] {
+            assert!(!foot.contains(absent), "{absent} is not a key: {foot:?}");
+        }
+
+        // While the field is live the list's keys are asleep, so the foot says
+        // what the search itself answers.
+        page.begin_search();
+        let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
+        let foot = cells(&terminal, 1, 29, 118);
+        assert!(
+            foot.contains("↑↓ di chuyển · →/Enter mở · Esc rời ô tìm"),
+            "{foot:?}"
+        );
+        assert!(
+            !foot.contains("n phiên mới"),
+            "the list's keys are not offered mid-search: {foot:?}"
+        );
+    }
+
+    /// The row the model calls selected is the one painted as a band, and the
+    /// list starts where `top` says.
+    #[test]
+    fn the_selected_row_is_the_painted_one_and_the_list_follows_top() {
+        let mut page = Page::new(registry(), "s1");
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let rules = rule_columns(&terminal, 4);
+        let list_x = rules[0] + 1;
+
+        let y = painted_row(&layout, &page, "s1");
+        let band = style_at(&terminal, list_x, y);
+        assert_eq!(band.bg, Some(SELECT_BG.color()), "s1 is the band");
+        assert_eq!(
+            band.fg,
+            Some(NOTE.color()),
+            "an idle session's glyph is muted, band or no band"
+        );
+        assert_eq!(
+            style_at(&terminal, list_x + 4, y).fg,
+            Some(SELECT_TEXT.color()),
+            "the name is painted in the selected text colour"
+        );
+        let next = painted_row(&layout, &page, "s2");
+        assert_ne!(
+            style_at(&terminal, list_x, next).bg,
+            Some(SELECT_BG.color()),
+            "and the row under it is not"
+        );
+
+        // A working one keeps its own colour through the selection.
+        let mut busy = Page::new(registry(), "s1");
+        let (terminal, layout) = render_live(&mut busy, 120, 30, "s1", true, NOW);
+        let y = painted_row(&layout, &busy, "s1");
+        assert_eq!(
+            style_at(&terminal, list_x, y).fg,
+            Some(CYAN.color()),
+            "a running turn stays cyan through the band"
+        );
+
+        // A short frame scrolls so the selection stays in it.
+        let mut page = Page::new(registry(), "s1");
+        let (_, layout) = render(&mut page, 120, 8, "s1", NOW);
+        assert_eq!(
+            layout.rows,
+            vec![(3, 0), (4, 2), (5, 3)],
+            "four list rows, one of them the router header"
+        );
+        page.step(5);
+        assert_eq!(page.top(), 8, "the window moved down");
+        let (terminal, layout) = render(&mut page, 120, 8, "s1", NOW);
+        let rules = rule_columns(&terminal, 3);
+        assert_eq!(
+            layout.rows,
+            vec![(4, 7), (6, 5)],
+            "the pinned header holds the first row of the new window"
+        );
+        assert!(
+            cells(&terminal, rules[0] + 1, 3, 40).starts_with("test-aivora"),
+            "the pinned header names the group the window opens in"
+        );
+        assert_eq!(
+            style_at(&terminal, rules[0] + 1, 6).bg,
+            Some(SELECT_BG.color()),
+            "the last painted row is the selected one"
+        );
+    }
+
     /// The chosen folder carries `›`, bright while the keys are in that column
     /// and dim once they are on the list.
     #[test]
@@ -909,7 +1592,6 @@ mod tests {
         page.to_folders();
         page.step(1);
         let (terminal, _) = render_live(&mut page, 120, 30, "s1", true, NOW);
-        let rules = rule_columns(&terminal, 4);
         assert_eq!(
             cells(&terminal, 1, 4, 1),
             "›",
@@ -931,65 +1613,8 @@ mod tests {
             dim.add_modifier.contains(Modifier::DIM),
             "but no longer live"
         );
+        let rules = rule_columns(&terminal, 4);
         assert!(cells(&terminal, rules[0] + 1, 3, 40).contains("quét dự án"));
-    }
-
-    /// The row the model calls selected is the one painted as a band, and the
-    /// list starts where `top` says.
-    #[test]
-    fn the_selected_row_is_the_painted_one_and_the_list_follows_top() {
-        let mut page = Page::new(registry(), "s1");
-        // Four list rows: the body of a twelve-row frame.
-        let (terminal, layout) = render(&mut page, 120, 8, "s1", NOW);
-        let rules = rule_columns(&terminal, 3);
-        let list_x = rules[0] + 1;
-        let band = style_at(&terminal, list_x, 3);
-        assert_eq!(band.bg, Some(SELECT_BG.color()), "s1 is the band");
-        assert_eq!(
-            band.fg,
-            Some(NOTE.color()),
-            "an idle session's glyph is muted, band or no band"
-        );
-        // A working one keeps its own colour through the selection.
-        let mut busy = Page::new(registry(), "s1");
-        let (terminal, _) = render_live(&mut busy, 120, 8, "s1", true, NOW);
-        let rules = rule_columns(&terminal, 3);
-        assert_eq!(
-            style_at(&terminal, rules[0] + 1, 3).fg,
-            Some(CYAN.color()),
-            "a running turn stays cyan through the band"
-        );
-        assert_eq!(
-            style_at(&terminal, list_x + 4, 3).fg,
-            Some(SELECT_TEXT.color()),
-            "the name is painted in the selected text colour"
-        );
-        assert_ne!(
-            style_at(&terminal, list_x, 4).bg,
-            Some(SELECT_BG.color()),
-            "and s2 is not"
-        );
-        assert_eq!(layout.rows, vec![(3, 0), (4, 1), (5, 2), (6, 3)]);
-
-        // Moving five rows down scrolls the window so the selection stays in it.
-        page.step(5);
-        assert_eq!(page.top(), 2, "the window moved down");
-        let (terminal, layout) = render(&mut page, 120, 8, "s1", NOW);
-        assert_eq!(layout.rows, vec![(3, 2), (4, 3), (5, 4), (6, 5)]);
-        assert_ne!(
-            style_at(&terminal, list_x, 3).bg,
-            Some(SELECT_BG.color()),
-            "the band moved with the selection"
-        );
-        assert_eq!(
-            style_at(&terminal, list_x, 6).bg,
-            Some(SELECT_BG.color()),
-            "the last painted row is the selected one"
-        );
-        assert!(
-            cells(&terminal, list_x, 3, 40).contains("thử router"),
-            "the list starts at the model's top"
-        );
     }
 
     /// The search line shows what was typed, and the caret only while the field
@@ -1047,15 +1672,14 @@ mod tests {
         assert!(right.contains("dòng một"), "{right:?}");
 
         page.step(1);
-        page.set_preview(preview("s2", "glm-5", &["đoạn khác"]));
+        page.set_preview(preview("s8", "glm-5", &["đoạn khác"]));
         let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
-        let right = cells(&terminal, right_x, 3, right_w)
-            + &cells(&terminal, right_x, 4, right_w)
-            + &cells(&terminal, right_x, 5, right_w)
-            + &cells(&terminal, right_x, 6, right_w)
-            + &cells(&terminal, right_x, 7, right_w);
+        let right = [3u16, 4, 5, 6, 7, 8]
+            .iter()
+            .map(|y| cells(&terminal, right_x, *y, right_w))
+            .collect::<String>();
         assert!(
-            right.contains("sửa footer"),
+            right.contains("xoá nhánh"),
             "the name followed the cursor: {right:?}"
         );
         assert!(right.contains("glm-5"), "{right:?}");
@@ -1082,44 +1706,49 @@ mod tests {
         rows[3].open_elsewhere = Some(4242);
         let mut page = Page::new(rows, "s1");
 
-        let (terminal, _) = render_live(&mut page, 120, 30, "s1", true, NOW);
+        let (terminal, layout) = render_live(&mut page, 120, 30, "s1", true, NOW);
         let rules = rule_columns(&terminal, 4);
         let list_x = rules[0] + 1;
+        let current = painted_row(&layout, &page, "s1");
         assert_eq!(
-            cells(&terminal, list_x, 3, 1),
+            cells(&terminal, list_x, current, 1),
             "◉",
             "the current session, while its turn runs"
         );
-        assert_eq!(cells(&terminal, list_x, 4, 1), "⊗", "a failed one");
-        assert_eq!(cells(&terminal, list_x, 6, 1), "◐", "one open elsewhere");
-        assert_eq!(cells(&terminal, list_x, 5, 1), "○", "nothing new");
+        let failed = painted_row(&layout, &page, "s2");
+        assert_eq!(cells(&terminal, list_x, failed, 1), "⊗", "a failed one");
+        let quiet = painted_row(&layout, &page, "s3");
+        assert_eq!(cells(&terminal, list_x, quiet, 1), "○", "nothing new");
+        let held = painted_row(&layout, &page, "s4");
+        assert_eq!(cells(&terminal, list_x, held, 1), "◐", "one open elsewhere");
 
         // No turn running here any more: the store's last write speaks, and an
         // idle session is not called working.
-        let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
         let rules = rule_columns(&terminal, 4);
+        let current = painted_row(&layout, &page, "s1");
         assert_eq!(
-            cells(&terminal, rules[0] + 1, 3, 1),
+            cells(&terminal, rules[0] + 1, current, 1),
             "⊗",
             "an idle current session shows what the store recorded"
         );
 
-        // The session another process holds says so above its preview and again
-        // at the foot of the page.
-        page.step(3);
+        // The session another process holds says so in its preview and again at
+        // the foot of the page, where a reader looks after a key did nothing.
+        page.step(5);
+        assert_eq!(page.selected_row().map(|row| row.id.as_str()), Some("s4"));
         let (terminal, _) = render_live(&mut page, 120, 30, "s1", true, NOW);
-        let rows = screen(&terminal);
-        assert!(rows[3].contains("Đang mở ở tiến trình Aivora khác"));
+        let rules = rule_columns(&terminal, 4);
+        let right = cells(&terminal, rules[1] + 1, 4, 118 - rules[1]);
+        assert!(
+            right.starts_with("Đang mở ở tiến trình khác"),
+            "the preview leads with it: {right:?}"
+        );
         let foot = cells(&terminal, 1, 29, 118);
         assert!(foot.contains(ELSEWHERE_FOOT), "{foot:?}");
         assert!(
             foot.contains("↑↓ di chuyển"),
             "the keys still follow it: {foot:?}"
-        );
-        let right = cells(&terminal, rules[1] + 1, 3, 118 - rules[1]);
-        assert!(
-            right.contains(ELSEWHERE_TOP),
-            "the preview leads with it: {right:?}"
         );
     }
 
@@ -1141,20 +1770,33 @@ mod tests {
 
         // And the list paints those words, not a raw count.
         let mut page = Page::new(registry(), "s1");
-        let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
         let rules = rule_columns(&terminal, 4);
+        let list_x = rules[0] + 1;
         let list_w = rules[1] - rules[0] - 1;
-        assert!(cells(&terminal, rules[0] + 1, 4, list_w).contains("5m ago"));
-        assert!(cells(&terminal, rules[0] + 1, 5, list_w).contains("3h ago"));
-        assert!(cells(&terminal, rules[0] + 1, 6, list_w).contains("3d ago"));
-        assert!(cells(&terminal, rules[0] + 1, 7, list_w).contains("1w ago"));
+        for (id, time) in [
+            ("s1", "just now"),
+            ("s2", "5m ago"),
+            ("s3", "3h ago"),
+            ("s4", "3d ago"),
+            ("s5", "1w ago"),
+            ("s6", "2w ago"),
+        ] {
+            let y = painted_row(&layout, &page, id);
+            let row = cells(&terminal, list_x, y, list_w);
+            assert!(row.contains(time), "{id} should read {time}: {row:?}");
+        }
+
         // A session the store never dated shows its folder and no time at all,
         // rather than a number nobody recorded.
         let mut undated = registry();
         undated[1].updated = 0;
         let mut page = Page::new(undated, "s1");
-        let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
-        assert!(!cells(&terminal, rules[0] + 1, 4, list_w).contains("ago"));
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let y = painted_row(&layout, &page, "s2");
+        let row = cells(&terminal, list_x, y, list_w);
+        assert!(row.contains("aivora-code"), "{row:?}");
+        assert!(!row.contains("ago"), "{row:?}");
     }
 
     /// The page gives up the folder column first, at 99 columns, then the
@@ -1181,20 +1823,36 @@ mod tests {
                 "preview at {width} columns"
             );
             assert_eq!(
+                layout.preview.width > 0,
+                with_preview,
+                "the preview rect at {width} columns"
+            );
+            assert_eq!(
                 rows.iter().any(|row| row.contains("All")),
                 with_folders,
                 "folders at {width} columns"
+            );
+            assert_eq!(
+                !layout.folders.is_empty(),
+                with_folders,
+                "the folder rect at {width} columns"
             );
             // Whatever is left, the list draws what it has room for and says
             // where those rows are. One column of page has no list column at
             // all, so nothing is painted there to click on.
             let painted = layout.rows.len();
-            let expected = if width > 2 {
-                page.visible().len().min(8)
+            if width > 2 {
+                assert!(
+                    painted > 0 && painted <= 8,
+                    "list rows at {width} columns: {painted}"
+                );
+                let listed = page.visible().len();
+                for (_, index) in &layout.rows {
+                    assert!(*index < listed, "row {index} at {width} columns");
+                }
             } else {
-                0
-            };
-            assert_eq!(painted, expected, "list rows at {width} columns");
+                assert_eq!(painted, 0, "no list column at {width} columns");
+            }
         }
     }
 
@@ -1206,6 +1864,10 @@ mod tests {
         for (width, height) in [(1u16, 1u16), (1, 30), (3, 3), (120, 1), (120, 4)] {
             let (terminal, layout) = render(&mut empty, width, height, "", NOW);
             assert!(layout.rows.is_empty(), "{width}x{height} paints no rows");
+            assert!(
+                layout.folders.is_empty(),
+                "{width}x{height} paints no folders"
+            );
             assert_eq!(screen(&terminal).len(), height as usize);
         }
 
@@ -1214,6 +1876,10 @@ mod tests {
         let rows = screen(&terminal);
         assert!(rows[0].trim_start().starts_with("Sessions"));
         assert!(rows[3].contains("All"), "{rows:?}");
+        assert!(
+            rows[3].contains('○'),
+            "even a folder with no sessions has a mark: {rows:?}"
+        );
         assert!(layout.rows.is_empty());
 
         // A preview the binary sent with no lines and no facts still owns the
@@ -1239,7 +1905,7 @@ mod tests {
         let list_x = rules[0] + 1;
         let list_w = rules[1] - rules[0] - 1;
         let visible = page.visible();
-        assert_eq!(layout.rows.len(), 4, "four list rows at eight tall");
+        assert_eq!(layout.rows.len(), 3, "three sessions in four list rows");
         for (y, index) in &layout.rows {
             let name = visible[*index].name();
             assert!(
@@ -1252,6 +1918,20 @@ mod tests {
         // rows that were never painted.
         let mut page = Page::new(registry()[..2].to_vec(), "s1");
         let (_, layout) = render(&mut page, 120, 8, "s1", NOW);
-        assert_eq!(layout.rows, vec![(3, 0), (4, 1)]);
+        assert_eq!(layout.rows, vec![(4, 0), (5, 1)]);
+    }
+
+    /// The smallest frames a page can be handed still draw, and say nothing
+    /// they cannot fit.
+    #[test]
+    fn a_one_column_frame_draws_without_panicking() {
+        for height in [1u16, 2, 3, 4, 5, 12] {
+            let mut page = Page::new(registry(), "s1");
+            let (terminal, layout) = render(&mut page, 1, height, "s1", NOW);
+            assert_eq!(layout.preview.width, 0, "no preview in one column");
+            assert!(layout.folders.is_empty(), "no folder column in one column");
+            assert!(layout.rows.is_empty(), "no list column in one column");
+            assert_eq!(screen(&terminal).len(), height as usize);
+        }
     }
 }
