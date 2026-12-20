@@ -14,8 +14,11 @@ use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::sessions::{Attention, Column, ListLine, Page, Row, Sort};
-use crate::{CYAN, ERR, GROUP, NOTE, PROMPT, RULE, SELECT_BG, SELECT_TEXT, USER_TEXT};
+use crate::sessions::{Attention, Column, Kind, ListLine, Page, PreviewRow, Row, Sort};
+use crate::{
+    ASSIST_TEXT, CYAN, ERR, GROUP, NOTE, PROMPT, RULE, SELECT_BG, SELECT_TEXT, TOOL_DETAIL,
+    USER_TEXT,
+};
 
 /// The page keeps one blank column on either side, so no glyph of it touches
 /// the edge of the terminal.
@@ -46,6 +49,13 @@ const LEAD: u16 = 2;
 /// The cells the mark and its space take. The slot is kept on every row, so no
 /// name starts in a different column from its neighbours'.
 const MARK_W: u16 = 2;
+/// The mark before the reader's own line in the preview, in the colour the
+/// composer uses for its prompt: the same mark in the same tone is what makes a
+/// stored prompt read as a prompt here.
+const USER_MARK: &str = "> ";
+/// How far a step or a note is indented. A step is detail of the turn above it
+/// rather than words of its own, so it sits under them and not beside them.
+const STEP_INDENT: &str = "  ";
 /// The keys that work while the list has them. Archive, rename, collapse,
 /// unread and the full key help are not implemented, so they are left out: a
 /// footer that lists keys which do nothing is worse than a short footer.
@@ -77,6 +87,11 @@ pub(crate) struct Layout {
     /// The rect the preview column occupied, empty when this width had no room
     /// for it.
     pub preview: Rect,
+    /// The rect the conversation rows of the preview occupy, empty when this
+    /// width had no room for the column. The name, the status, the facts and
+    /// the rule are above it, so a click inside it can be turned back into the
+    /// drawn row it stands for by counting from its first screen row.
+    pub preview_text: Rect,
 }
 
 impl Layout {
@@ -88,6 +103,7 @@ impl Layout {
             folders_area: Rect::new(0, 0, 0, 0),
             list: Rect::new(0, 0, 0, 0),
             preview: Rect::new(0, 0, 0, 0),
+            preview_text: Rect::new(0, 0, 0, 0),
         }
     }
 }
@@ -130,6 +146,7 @@ pub(crate) fn draw(
         folders_area: plan.folders.unwrap_or(Rect::new(0, 0, 0, 0)),
         list: plan.list,
         preview: plan.preview.unwrap_or(Rect::new(0, 0, 0, 0)),
+        preview_text: painted.preview_text,
     }
 }
 
@@ -245,6 +262,9 @@ struct Painted {
     rows: Vec<(u16, usize)>,
     /// Screen rows of the folders, and the index into `folders()` each is.
     folders: Vec<(u16, usize)>,
+    /// The rect the preview's conversation rows landed in, empty when the
+    /// column was not drawn.
+    preview_text: Rect,
 }
 
 /// Paint the planned page and report the screen row of every session row and
@@ -288,13 +308,18 @@ fn paint(buf: &mut Buffer, plan: &Plan, page: &Page, here: Here<'_>, now: i64) -
         None => Vec::new(),
     };
     let rows = draw_list(buf, plan.list, page, here, now);
-    if let Some(rect) = plan.preview {
-        draw_preview(buf, rect, page, here);
-    }
+    let preview_text = match plan.preview {
+        Some(rect) => draw_preview(buf, rect, page, here),
+        None => Rect::new(0, 0, 0, 0),
+    };
     if plan.foot_y >= plan.body.top() && plan.foot_y < plan.bottom {
         draw_foot(buf, plan.foot_y, plan.left, plan.width, page);
     }
-    Painted { rows, folders }
+    Painted {
+        rows,
+        folders,
+        preview_text,
+    }
 }
 
 /// The search field: the slash, then either the placeholder, what was typed, or
@@ -615,10 +640,16 @@ fn draw_header(buf: &mut Buffer, y: u16, x: u16, width: u16, label: &str, count:
 }
 
 /// The right-hand column: which session this is, what it is doing, the facts
-/// the binary sent about it, then the stored conversation.
-fn draw_preview(buf: &mut Buffer, rect: Rect, page: &Page, here: Here<'_>) {
+/// the binary sent about it, then the stored conversation, one drawn row per row
+/// the model hands over.
+///
+/// The rect it answers with is where the conversation's own rows land. The rows
+/// above it belong to the session rather than to the conversation, so a click
+/// that is turned back into a drawn row has to start counting from there.
+fn draw_preview(buf: &mut Buffer, rect: Rect, page: &Page, here: Here<'_>) -> Rect {
+    let nothing = Rect::new(0, 0, 0, 0);
     if rect.width == 0 || rect.height == 0 {
-        return;
+        return nothing;
     }
     let row = page.selected_row();
     let mut y = rect.y;
@@ -637,17 +668,20 @@ fn draw_preview(buf: &mut Buffer, rect: Rect, page: &Page, here: Here<'_>) {
     }
 
     // What it is doing, in the muted tone: a line to glance at, not a second
-    // title. A session with nothing to report says nothing here, so the facts
-    // move up instead of leaving a blank row behind.
-    if let Some(status) = row.and_then(|row| status_of(attention_of(row, here))) {
+    // title. Every session has this line, even one with nothing to report,
+    // because a column of facts with nothing above it leaves the reader unsure
+    // whether the page knows what the session is doing at all. A page with no
+    // session at all has no state to name, so it draws none.
+    if let Some(row) = row {
         if y < rect.bottom() {
+            let status = status_of(attention_of(row, here));
             put(buf, y, rect.x, rect.width, status, ink(NOTE));
             y = y.saturating_add(1);
         }
     }
 
     let Some(preview) = page.preview() else {
-        return;
+        return nothing;
     };
     let width = rect.width as usize;
     // Labels share one width so the values start on the same column: a column
@@ -660,7 +694,7 @@ fn draw_preview(buf: &mut Buffer, rect: Rect, page: &Page, here: Here<'_>) {
         .unwrap_or(0);
     for (label, value) in &preview.facts {
         if y >= rect.bottom() {
-            return;
+            return nothing;
         }
         let padded = format!(
             "{label}{}",
@@ -681,16 +715,68 @@ fn draw_preview(buf: &mut Buffer, rect: Rect, page: &Page, here: Here<'_>) {
         y = y.saturating_add(1);
     }
 
-    for line in preview.lines.iter().skip(page.preview_top()) {
-        if y >= rect.bottom() {
+    // Whatever room is left belongs to the conversation, whether or not there
+    // are rows to fill it: a region with no height is a region no click can
+    // land in, and this is the one the click-to-fold counts from.
+    let text = Rect::new(rect.x, y, rect.width, rect.bottom().saturating_sub(y));
+    let rows = page.preview_rows();
+    // `preview_top` counts drawn rows, not stored lines, so skipping it here is
+    // what keeps a folded run of steps scrolling as the single row it is.
+    for (offset, row) in rows.iter().skip(page.preview_top()).enumerate() {
+        let offset = offset as u16;
+        if offset >= text.height {
             break;
         }
-        // One stored line is one screen row: wrapping would change the count
-        // that `preview_top` scrolls by, so a long line is cut with `…`
-        // instead.
-        let text = fit(line, width);
-        put(buf, y, rect.x, rect.width, &text, ink(USER_TEXT));
-        y = y.saturating_add(1);
+        let at = text.y.saturating_add(offset);
+        draw_preview_row(buf, at, text.x, text.width, row);
+    }
+    text
+}
+
+/// One row of the conversation, drawn the way what wrote it deserves: the
+/// reader's own words behind the prompt's mark, the answer as plain speech, a
+/// step and a note indented and muted, and a run of steps as one summary the
+/// reader can open.
+fn draw_preview_row(buf: &mut Buffer, y: u16, x: u16, width: u16, row: &PreviewRow) {
+    match row {
+        PreviewRow::Line { kind, text } => match kind {
+            Kind::User => {
+                // The mark in the prompt's colour and the words in the tone
+                // speech is read in, so a stored prompt is told apart from the
+                // answer without reading a word of either.
+                let spans = [(USER_MARK, ink(PROMPT)), (text.as_str(), ink(USER_TEXT))];
+                put_spans(buf, y, x, width, &spans);
+            }
+            Kind::Agent => put(buf, y, x, width, text, ink(ASSIST_TEXT)),
+            Kind::Tool | Kind::ToolResult | Kind::Note => {
+                // A step, its answer and a harness note are detail: they sit
+                // under the turn they belong to, in the muted tones of detail
+                // rather than of speech.
+                let tone = match kind {
+                    Kind::Note => NOTE,
+                    _ => TOOL_DETAIL,
+                };
+                let line = format!("{STEP_INDENT}{text}");
+                put(buf, y, x, width, &line, ink(tone));
+            }
+        },
+        PreviewRow::Steps { count, open, .. } => {
+            let (mark, hint) = if *open {
+                ('▾', " bước · bấm để gập")
+            } else {
+                ('▸', " bước · bấm để mở")
+            };
+            // The count is the one number worth reading on this row, so it is
+            // the one run drawn in the brighter tone inside the muted summary.
+            let lead = format!("{mark} Đã chạy ");
+            let number = count.to_string();
+            let spans = [
+                (lead.as_str(), ink(GROUP)),
+                (number.as_str(), ink(USER_TEXT)),
+                (hint, ink(GROUP)),
+            ];
+            put_spans(buf, y, x, width, &spans);
+        }
     }
 }
 
@@ -744,14 +830,21 @@ fn attention_of(row: &Row, here: Here<'_>) -> Attention {
     row.attention()
 }
 
-/// What the preview says the session is doing, or nothing when it is quietly
-/// waiting with no news.
-fn status_of(attention: Attention) -> Option<&'static str> {
+/// What the preview says the session is doing.
+///
+/// Every session has a line here, including one with nothing to report: the
+/// facts below it say what the session is, and the reader should never have to
+/// work out whether a missing line means "quiet" or "unknown". The ladder is the
+/// one the list's marks use, so the two columns of the page cannot disagree
+/// about the same session — a lease in another live process outranks a turn
+/// here, and the two cannot both be true of a healthy tree anyway, since the
+/// process holding the lease is not this one.
+fn status_of(attention: Attention) -> &'static str {
     match attention {
-        Attention::Working => Some("Đang chạy"),
-        Attention::OpenElsewhere => Some("Đang mở ở tiến trình khác"),
-        Attention::Failed => Some("Lượt trước bị dừng"),
-        Attention::NothingNew => None,
+        Attention::Working => "Đang chạy",
+        Attention::OpenElsewhere => "Đang mở ở tiến trình Aivora khác",
+        Attention::Failed => "Lượt trước bị dừng",
+        Attention::NothingNew => "Không có gì mới",
     }
 }
 
@@ -837,18 +930,28 @@ fn fit(text: &str, cells: usize) -> String {
         return text.to_string();
     }
     // One cell belongs to the ellipsis, so the text keeps the rest.
-    let budget = cells - 1;
+    let mut out = head(text, cells - 1);
+    out.push('…');
+    out
+}
+
+/// The longest run of `text` that fits in `cells` display cells, with no mark of
+/// its own for what it dropped: the caller knows how much room it has and says
+/// so itself.
+///
+/// The cut falls between whole glyphs, so a Vietnamese letter built from a base
+/// and its marks is never halved on the way out.
+fn head(text: &str, cells: usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut used = 0;
     for ch in text.chars() {
         let width = ch.width().unwrap_or(0);
-        if used + width > budget {
+        if used + width > cells {
             break;
         }
         used += width;
         out.push(ch);
     }
-    out.push('…');
     out
 }
 
@@ -878,6 +981,46 @@ fn put_cells(buf: &mut Buffer, y: u16, x: u16, room: u16, text: &str, style: Sty
     used
 }
 
+/// Write a row built from more than one tone, cut to `width` cells with one `…`
+/// at its end when it does not fit. Answers the cells it used.
+///
+/// The preview's rows are pieces of two or three tones — a mark and the words
+/// after it, a number inside a sentence — so the cut is decided once for the
+/// whole row. Cutting each piece on its own would leave two ellipses in the
+/// middle of a row that was only cut once.
+fn put_spans(buf: &mut Buffer, y: u16, x: u16, width: u16, spans: &[(&str, Style)]) -> u16 {
+    if width == 0 || y >= buf.area.bottom() {
+        return 0;
+    }
+    let room = width.min(buf.area.right().saturating_sub(x)) as usize;
+    if room == 0 {
+        return 0;
+    }
+    let total: usize = spans.iter().map(|(text, _)| text.width()).sum();
+    let cut = total > room;
+    // The last cell is kept for the ellipsis, so the cut is marked rather than
+    // left looking like the end of what was written.
+    let mut left = if cut { room - 1 } else { room };
+    let mut at = x;
+    let mut last = Style::default();
+    for (text, style) in spans {
+        if left == 0 {
+            break;
+        }
+        let piece = head(text, left);
+        let used = piece.width();
+        put(buf, y, at, left as u16, &piece, *style);
+        at = at.saturating_add(used as u16);
+        left = left.saturating_sub(used);
+        last = *style;
+    }
+    if cut {
+        put(buf, y, at, 1, "…", last);
+        at = at.saturating_add(1);
+    }
+    at.saturating_sub(x)
+}
+
 /// Clear `area` to blank cells in `style`. The cells are reset rather than
 /// painted over, so nothing of the transcript shows through a colour the page
 /// did not ask for.
@@ -898,7 +1041,7 @@ fn blank(buf: &mut Buffer, area: Rect, style: Style) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sessions::{Preview, State};
+    use crate::sessions::{Preview, PreviewLine, State};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -1062,8 +1205,9 @@ mod tests {
             .unwrap_or_else(|| panic!("{id} is not painted"))
     }
 
-    /// A preview of one session, the way the binary sends it.
-    fn preview(id: &str, model: &str, lines: &[&str]) -> Preview {
+    /// A preview of one session, the way the binary sends it: two facts, then
+    /// the conversation as `(kind, text)` lines, oldest first.
+    fn preview(id: &str, model: &str, lines: &[(Kind, &str)]) -> Preview {
         Preview {
             id: id.to_string(),
             facts: vec![
@@ -1073,8 +1217,24 @@ mod tests {
                 ),
                 ("Model".to_string(), model.to_string()),
             ],
-            lines: lines.iter().map(|line| line.to_string()).collect(),
+            lines: lines
+                .iter()
+                .map(|(kind, text)| PreviewLine {
+                    kind: *kind,
+                    text: (*text).to_string(),
+                })
+                .collect(),
         }
+    }
+
+    /// The conversation rows a frame painted: one string per screen row of the
+    /// region the layout reported, read across the preview column, so a test
+    /// reads the column the way a reader does instead of counting offsets of
+    /// its own.
+    fn conversation(terminal: &Terminal<TestBackend>, layout: &Layout) -> Vec<String> {
+        (layout.preview_text.top()..layout.preview_text.bottom())
+            .map(|y| cells(terminal, layout.preview.x, y, layout.preview.width))
+            .collect()
     }
 
     /// The page is three columns with a rule between each pair, the title and
@@ -1433,7 +1593,11 @@ mod tests {
         // A turn running here is the truth about the current session, even
         // before the store has written anything about it.
         let mut page = Page::new(rows.clone(), "s1");
-        page.set_preview(preview("s1", "deepseek-v4-flash", &["dòng một"]));
+        page.set_preview(preview(
+            "s1",
+            "deepseek-v4-flash",
+            &[(Kind::Agent, "dòng một")],
+        ));
         let (terminal, _) = render_live(&mut page, 120, 30, "s1", true, NOW);
         let rules = rule_columns(&terminal, 4);
         let right_x = rules[1] + 1;
@@ -1460,27 +1624,244 @@ mod tests {
             cells(&terminal, right_x, 5, right_w)
         );
 
-        // A session another process holds, and one whose last turn was cut off.
-        for (current, status) in [
-            ("s4", "Đang mở ở tiến trình khác"),
-            ("s3", "Lượt trước bị dừng"),
+        // The other three states, each on the row under the name: a session
+        // another process holds names that process, one whose turn was cut off
+        // says so, and a quiet one says it has no news rather than nothing at
+        // all.
+        for (current, busy, status) in [
+            ("s1", true, "Đang chạy"),
+            ("s4", false, "Đang mở ở tiến trình Aivora khác"),
+            ("s3", false, "Lượt trước bị dừng"),
+            ("s2", false, "Không có gì mới"),
         ] {
             let mut page = Page::new(rows.clone(), current);
-            page.set_preview(preview(current, "glm-5", &["dòng khác"]));
-            let (terminal, _) = render(&mut page, 120, 30, current, NOW);
+            page.set_preview(preview(current, "glm-5", &[(Kind::Agent, "dòng khác")]));
+            let (terminal, _) = render_live(&mut page, 120, 30, current, busy, NOW);
+            let name = cells(&terminal, right_x, 3, right_w);
+            assert!(!name.trim().is_empty(), "{current} is named: {name:?}");
             let line = cells(&terminal, right_x, 4, right_w);
             assert!(line.starts_with(status), "{current}: {line:?}");
+            assert_eq!(
+                style_at(&terminal, right_x, 4).fg,
+                Some(NOTE.color()),
+                "{current}'s status is muted"
+            );
+            assert!(
+                cells(&terminal, right_x, 5, right_w).starts_with("Folder"),
+                "{current}'s facts follow the status: {:?}",
+                cells(&terminal, right_x, 5, right_w)
+            );
         }
+    }
 
-        // A session with nothing to report says nothing, and the facts move up
-        // into the row the status would have taken.
-        let mut page = Page::new(rows, "s2");
-        page.set_preview(preview("s2", "glm-5", &["dòng khác"]));
-        let (terminal, _) = render(&mut page, 120, 30, "s2", NOW);
+    /// The reader's own line opens with the prompt's mark in the prompt's
+    /// colour and runs on in the tone speech is read in; a line too long for
+    /// the column is cut with `…` rather than wrapped, because a wrapped line
+    /// would be a drawn row the scroll does not count.
+    #[test]
+    fn a_user_line_is_drawn_behind_the_prompt_mark() {
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(preview(
+            "s1",
+            "glm-5",
+            &[(Kind::User, "quét giúp anh thư mục này")],
+        ));
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let at = layout.preview_text;
+        assert_eq!(cells(&terminal, layout.preview.x, at.y, 2), USER_MARK);
+        assert_eq!(
+            style_at(&terminal, layout.preview.x, at.y).fg,
+            Some(PROMPT.color()),
+            "the mark is the composer's own mark"
+        );
+        assert_eq!(
+            style_at(&terminal, layout.preview.x + 2, at.y).fg,
+            Some(USER_TEXT.color()),
+            "and the words behind it are the reader's"
+        );
         assert!(
-            cells(&terminal, right_x, 4, right_w).starts_with("Folder"),
-            "no status line for a quiet session: {:?}",
-            cells(&terminal, right_x, 4, right_w)
+            cells(&terminal, layout.preview.x + 2, at.y, at.width - 2).starts_with("quét giúp anh"),
+            "the line itself follows the mark"
+        );
+
+        page.set_preview(preview(
+            "s1",
+            "glm-5",
+            &[(
+                Kind::User,
+                "một câu rất dài mà cột xem trước không đủ chỗ để vẽ hết trên một dòng",
+            )],
+        ));
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let line = cells(
+            &terminal,
+            layout.preview.x,
+            layout.preview_text.y,
+            layout.preview.width,
+        );
+        assert!(line.trim_end().ends_with('…'), "{line:?}");
+        assert_eq!(page.preview_rows().len(), 1, "one stored line, one row");
+    }
+
+    /// A run of tool steps is one row: it says how many ran and how to open
+    /// them, in the muted tone of detail, with the count the one bright run in
+    /// the sentence.
+    #[test]
+    fn a_run_of_three_tool_steps_folds_into_one_drawn_row() {
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(preview(
+            "s1",
+            "glm-5",
+            &[
+                (Kind::User, "kiểm tra giúp anh"),
+                (Kind::Tool, "read_file src/main.rs"),
+                (Kind::Tool, "shell cargo test"),
+                (Kind::Tool, "shell cargo clippy"),
+                (Kind::Agent, "xong rồi"),
+            ],
+        ));
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let rows = conversation(&terminal, &layout);
+        assert_eq!(
+            page.preview_rows().len(),
+            3,
+            "a prompt, one folded run and an answer"
+        );
+        assert!(rows[0].starts_with("> kiểm tra giúp anh"), "{rows:?}");
+        assert!(
+            rows[1].starts_with("▸ Đã chạy 3 bước · bấm để mở"),
+            "{rows:?}"
+        );
+        assert!(rows[2].starts_with("xong rồi"), "{rows:?}");
+        // None of the steps is on the page while the run is folded.
+        assert!(!rows.join("").contains("cargo clippy"), "{rows:?}");
+
+        let y = layout.preview_text.y + 1;
+        assert_eq!(
+            style_at(&terminal, layout.preview.x, y).fg,
+            Some(GROUP.color()),
+            "the summary is detail, so it is muted"
+        );
+        let count_x = layout.preview.x + "▸ Đã chạy ".width() as u16;
+        assert_eq!(cells(&terminal, count_x, y, 1), "3", "the count is there");
+        assert_eq!(
+            style_at(&terminal, count_x, y).fg,
+            Some(USER_TEXT.color()),
+            "and it is the one bright run"
+        );
+        assert_eq!(
+            style_at(&terminal, count_x + 1, y).fg,
+            Some(GROUP.color()),
+            "the words after it are muted again"
+        );
+    }
+
+    /// Opening the run draws its steps under the summary, two cells in and in
+    /// the colour of detail, and the hint turns from opening to folding.
+    #[test]
+    fn an_opened_run_draws_its_three_step_lines_under_the_summary() {
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(preview(
+            "s1",
+            "glm-5",
+            &[
+                (Kind::User, "kiểm tra giúp anh"),
+                (Kind::Tool, "read_file src/main.rs"),
+                (Kind::Tool, "shell cargo test"),
+                (Kind::Tool, "shell cargo clippy"),
+                (Kind::Agent, "xong rồi"),
+            ],
+        ));
+        assert!(page.click_preview(1), "the summary row takes the click");
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let rows = conversation(&terminal, &layout);
+        assert!(
+            rows[1].starts_with("▾ Đã chạy 3 bước · bấm để gập"),
+            "{rows:?}"
+        );
+        for (offset, step) in [
+            "read_file src/main.rs",
+            "shell cargo test",
+            "shell cargo clippy",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let row = &rows[2 + offset];
+            assert!(
+                row.starts_with(&format!("{STEP_INDENT}{step}")),
+                "step {offset} is indented under the summary: {row:?}"
+            );
+        }
+        assert!(rows[5].starts_with("xong rồi"), "{rows:?}");
+        assert_eq!(
+            style_at(&terminal, layout.preview.x + 2, layout.preview_text.y + 2).fg,
+            Some(TOOL_DETAIL.color()),
+            "a step is detail, not speech"
+        );
+    }
+
+    /// `preview_top` counts drawn rows, so one row of scroll over a folded run
+    /// steps past the whole run and never into the middle of it.
+    #[test]
+    fn the_preview_starts_the_conversation_at_the_drawn_row_it_is_scrolled_to() {
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(preview(
+            "s1",
+            "glm-5",
+            &[
+                (Kind::User, "kiểm tra giúp anh"),
+                (Kind::Tool, "read_file src/main.rs"),
+                (Kind::Tool, "shell cargo test"),
+                (Kind::Tool, "shell cargo clippy"),
+                (Kind::Agent, "xong rồi"),
+            ],
+        ));
+        assert_eq!(page.preview_rows().len(), 3);
+        page.scroll_preview(1);
+        assert_eq!(page.preview_top(), 1);
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let rows = conversation(&terminal, &layout);
+        assert!(
+            rows[0].starts_with("▸ Đã chạy 3 bước"),
+            "the run is the first row now: {rows:?}"
+        );
+        assert!(
+            !rows.join("").contains("kiểm tra"),
+            "the prompt above it has gone: {rows:?}"
+        );
+        assert!(rows[1].starts_with("xong rồi"), "{rows:?}");
+    }
+
+    /// The layout says where the conversation's own rows begin, so a click on
+    /// the first of them can be turned back into the drawn row it stands for:
+    /// the name, the status, the facts and the rule above it are not rows to
+    /// fold.
+    #[test]
+    fn the_layout_reports_where_the_conversation_rows_start() {
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(preview("s1", "glm-5", &[(Kind::Agent, "dòng đầu")]));
+        let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let at = layout.preview_text;
+        assert_eq!(at.x, layout.preview.x, "the rows span the column");
+        assert_eq!(at.width, layout.preview.width);
+        assert_eq!(at.bottom(), layout.preview.bottom(), "down to its last row");
+        assert_eq!(
+            cells(&terminal, at.x, at.y, at.width).trim_end(),
+            "dòng đầu",
+            "the first conversation row lands on the first row it reports"
+        );
+        assert!(
+            cells(&terminal, at.x, layout.preview.y, at.width).starts_with("quét dự án"),
+            "the name is above it, not in it"
+        );
+        assert!(
+            cells(&terminal, at.x, layout.preview.y + 1, at.width).starts_with("Không có gì mới"),
+            "and so is the status"
+        );
+        assert!(
+            cells(&terminal, at.x, at.y - 1, at.width).starts_with("──"),
+            "the rule parts them from it"
         );
     }
 
@@ -1656,7 +2037,7 @@ mod tests {
         page.set_preview(preview(
             "s1",
             "deepseek-v4-flash",
-            &["dòng một", "dòng hai"],
+            &[(Kind::Agent, "dòng một"), (Kind::Agent, "dòng hai")],
         ));
         let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
         let rules = rule_columns(&terminal, 4);
@@ -1672,7 +2053,7 @@ mod tests {
         assert!(right.contains("dòng một"), "{right:?}");
 
         page.step(1);
-        page.set_preview(preview("s8", "glm-5", &["đoạn khác"]));
+        page.set_preview(preview("s8", "glm-5", &[(Kind::Agent, "đoạn khác")]));
         let (terminal, _) = render(&mut page, 120, 30, "s1", NOW);
         let right = [3u16, 4, 5, 6, 7, 8]
             .iter()
@@ -1741,7 +2122,7 @@ mod tests {
         let rules = rule_columns(&terminal, 4);
         let right = cells(&terminal, rules[1] + 1, 4, 118 - rules[1]);
         assert!(
-            right.starts_with("Đang mở ở tiến trình khác"),
+            right.starts_with("Đang mở ở tiến trình Aivora khác"),
             "the preview leads with it: {right:?}"
         );
         let foot = cells(&terminal, 1, 29, 118);
@@ -1814,7 +2195,11 @@ mod tests {
             (1, false, false),
         ] {
             let mut page = Page::new(registry(), "s1");
-            page.set_preview(preview("s1", "deepseek-v4-flash", &["dòng một"]));
+            page.set_preview(preview(
+                "s1",
+                "deepseek-v4-flash",
+                &[(Kind::Agent, "dòng một")],
+            ));
             let (terminal, layout) = render(&mut page, width, 12, "s1", NOW);
             let rows = screen(&terminal);
             assert_eq!(
@@ -1826,6 +2211,11 @@ mod tests {
                 layout.preview.width > 0,
                 with_preview,
                 "the preview rect at {width} columns"
+            );
+            assert_eq!(
+                layout.preview_text.width > 0,
+                with_preview,
+                "the conversation rect at {width} columns"
             );
             assert_eq!(
                 rows.iter().any(|row| row.contains("All")),
@@ -1929,6 +2319,10 @@ mod tests {
             let mut page = Page::new(registry(), "s1");
             let (terminal, layout) = render(&mut page, 1, height, "s1", NOW);
             assert_eq!(layout.preview.width, 0, "no preview in one column");
+            assert_eq!(
+                layout.preview_text.width, 0,
+                "and no conversation to fold in one column"
+            );
             assert!(layout.folders.is_empty(), "no folder column in one column");
             assert!(layout.rows.is_empty(), "no list column in one column");
             assert_eq!(screen(&terminal).len(), height as usize);
