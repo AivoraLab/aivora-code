@@ -12,6 +12,16 @@ how full the model's window is.
 
 ### Added
 
+- A Sessions page in the TUI, opened by `/sessions`, by the footer's
+  `← sessions` or by `←` on an empty input: the 200 most recent stored sessions
+  across every directory, each with the directory it belongs to
+  with a count, what it is doing (`◉` here, `◐` in another Aivora process, `⊗`
+  after a process died mid-turn, `○` otherwise) and the conversation of the row
+  under the cursor, with search, folder filtering, a preview scroll, `n` for a
+  new session and `Esc` to close. Opening, searching and previewing never touch
+  the running turn — it keeps streaming behind the page, and closing the page
+  shows everything it wrote. Opening another session while a turn runs is
+  refused with a notice; so is a session another process holds a lease on.
 - A sticky prompt in the TUI: scrolled up, the user message that opens the
   section at the top stays on the first row, drawn over the page so nothing
   below it moves. It appears once the prompt's own text has left the screen,
@@ -23,8 +33,8 @@ how full the model's window is.
   `ctx ▁ 18%` and then `ctx ▁`. It measures the last request against the
   profile's `context_limit`; a run with no profile at all has no window to
   measure, and gets no gauge rather than a bar over a guessed limit.
-- The footer opens with a `← sessions` link; `←` on an empty composer runs the
-  same `/sessions` command, because Aivora has no separate Sessions page.
+- The footer opens with a `← sessions` link, and `/sessions` prints no line
+  list any more: both open the page.
 
 ### Changed
 
@@ -36,7 +46,7 @@ how full the model's window is.
   page shows where the conversation turned without calling a correction a new
   question.
 - The footer no longer carries the session id or the session's token total;
-  the gauge takes that room, and `/sessions` names a run.
+  the gauge takes that room, and the Sessions page names a run.
 
 A long session stops dying: the conversation is compacted when it approaches
 the window or when the endpoint refuses it, and a message typed mid-turn now
