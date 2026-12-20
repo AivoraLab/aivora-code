@@ -118,8 +118,48 @@ pub struct Preview {
     /// `(label, value)` in the order the page prints them. The binary leaves out
     /// what the store never recorded rather than inventing it.
     pub facts: Vec<(String, String)>,
-    /// The stored conversation, oldest first, flattened to plain lines.
-    pub lines: Vec<String>,
+    /// The stored conversation, oldest first.
+    pub lines: Vec<PreviewLine>,
+}
+
+/// One stored line, with what wrote it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewLine {
+    pub kind: Kind,
+    pub text: String,
+}
+
+/// Who wrote a line of the conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A prompt the reader sent: drawn with `>`.
+    User,
+    /// The agent's answer.
+    Agent,
+    /// One step the agent took. Steps in a row fold into one row.
+    Tool,
+    /// What a step answered. It folds with its call, and is not a step of its
+    /// own: a summary that counted both would tell the reader it did twice the
+    /// work it did.
+    ToolResult,
+    /// Anything the harness wrote.
+    Note,
+}
+
+/// A row of the preview as it is drawn: a stored line, or a run of tool steps
+/// folded into one row the reader can open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewRow {
+    Line {
+        kind: Kind,
+        text: String,
+    },
+    /// A run of consecutive tool steps, from `first` line and `count` long.
+    Steps {
+        first: usize,
+        count: usize,
+        open: bool,
+    },
 }
 
 /// Which column the keys act on.
@@ -230,6 +270,8 @@ pub struct Page {
     /// First visible session row.
     top: usize,
     preview: Option<Preview>,
+    /// Runs of tool steps the reader opened, keyed by the line they start on.
+    open_steps: std::collections::BTreeSet<usize>,
     /// First visible preview line.
     preview_top: usize,
     /// Rows the session list can show, from the last frame.
@@ -672,10 +714,74 @@ impl Page {
         self.searching = false;
     }
 
-    /// Scroll the preview by `by` lines, clamped to what it holds.
+    /// The preview as it is drawn: runs of tool steps folded into one row each,
+    /// unless the reader opened them.
+    pub fn preview_rows(&self) -> Vec<PreviewRow> {
+        let Some(preview) = &self.preview else {
+            return Vec::new();
+        };
+        let mut rows: Vec<PreviewRow> = Vec::new();
+        let mut at = 0;
+        while at < preview.lines.len() {
+            let line = &preview.lines[at];
+            if !matches!(line.kind, Kind::Tool | Kind::ToolResult) {
+                rows.push(PreviewRow::Line {
+                    kind: line.kind,
+                    text: line.text.clone(),
+                });
+                at += 1;
+                continue;
+            }
+            let first = at;
+            while at < preview.lines.len()
+                && matches!(preview.lines[at].kind, Kind::Tool | Kind::ToolResult)
+            {
+                at += 1;
+            }
+            // What the reader counts as work is the calls, not their answers.
+            let calls = preview.lines[first..at]
+                .iter()
+                .filter(|line| line.kind == Kind::Tool)
+                .count();
+            let count = calls.max(1);
+            let open = calls <= 1 || self.open_steps.contains(&first);
+            rows.push(PreviewRow::Steps { first, count, open });
+            if open {
+                for index in first..at {
+                    rows.push(PreviewRow::Line {
+                        kind: Kind::Tool,
+                        text: preview.lines[index].text.clone(),
+                    });
+                }
+            }
+        }
+        rows
+    }
+
+    /// A click on a row of the preview: a folded run of steps opens or closes,
+    /// and anything else is not a thing to click. Answers whether it took the
+    /// click.
+    pub fn click_preview(&mut self, row: usize) -> bool {
+        let Some(PreviewRow::Steps { first, count, .. }) = self.preview_rows().get(row).cloned()
+        else {
+            return false;
+        };
+        if count < 2 {
+            return false;
+        }
+        if !self.open_steps.remove(&first) {
+            self.open_steps.insert(first);
+        }
+        // The rows below changed, so the scroll has to be sane again.
+        let last = self.preview_rows().len().saturating_sub(1);
+        self.preview_top = self.preview_top.min(last);
+        true
+    }
+
+    /// Scroll the preview by `by` rows, clamped to what it holds.
     pub fn scroll_preview(&mut self, by: isize) {
-        let lines = self.preview.as_ref().map(|p| p.lines.len()).unwrap_or(0);
-        let last = lines.saturating_sub(1);
+        let rows = self.preview_rows().len();
+        let last = rows.saturating_sub(1);
         self.preview_top = (self.preview_top as isize + by).clamp(0, last as isize) as usize;
     }
 
@@ -875,7 +981,10 @@ mod tests {
         page.set_preview(Preview {
             id: "s2".to_string(),
             facts: Vec::new(),
-            lines: vec!["không phải phiên này".to_string()],
+            lines: vec![PreviewLine {
+                kind: Kind::Agent,
+                text: "không phải phiên này".to_string(),
+            }],
         });
         assert!(page.preview().is_none(), "s2 is not the selected row");
         assert_eq!(page.wants_preview(), Some("s1"), "and it still wants one");
@@ -883,7 +992,10 @@ mod tests {
         page.set_preview(Preview {
             id: "s1".to_string(),
             facts: vec![("Folder".to_string(), "/p".to_string())],
-            lines: vec!["dòng".to_string()],
+            lines: vec![PreviewLine {
+                kind: Kind::Agent,
+                text: "dòng".to_string(),
+            }],
         });
         assert_eq!(page.preview().map(|p| p.id.as_str()), Some("s1"));
         assert_eq!(page.wants_preview(), None, "no second request");
@@ -1035,6 +1147,132 @@ mod tests {
         let (at, label, _) = page.header_for(4).expect("the second group");
         assert_eq!(at, 3);
         assert_eq!(label, "aivora-router");
+    }
+
+    /// A run of tool steps folds into one row, and clicking that row opens it;
+    /// a single step is already a row of its own and folds nothing.
+    #[test]
+    fn a_run_of_tool_steps_folds_and_the_click_opens_it() {
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(preview_with(&[
+            (Kind::User, "quét dự án"),
+            (Kind::Tool, "read_file src/main.rs"),
+            (Kind::Tool, "shell cargo test"),
+            (Kind::Tool, "shell cargo clippy"),
+            (Kind::Agent, "xong"),
+        ]));
+        // user, one folded run, answer.
+        assert_eq!(page.preview_rows().len(), 3);
+        assert!(matches!(
+            page.preview_rows()[1],
+            PreviewRow::Steps {
+                count: 3,
+                open: false,
+                ..
+            }
+        ));
+
+        assert!(page.click_preview(1), "the summary row takes the click");
+        assert_eq!(page.preview_rows().len(), 6, "the three steps are drawn");
+        assert!(matches!(
+            page.preview_rows()[1],
+            PreviewRow::Steps {
+                count: 3,
+                open: true,
+                ..
+            }
+        ));
+        assert!(page.click_preview(1), "and the click closes it again");
+        assert_eq!(page.preview_rows().len(), 3);
+
+        // A row that is not a folded run is not a thing to click.
+        assert!(!page.click_preview(0), "the prompt row folds nothing");
+        assert!(
+            !page.click_preview(9),
+            "and neither does a row that is not there"
+        );
+    }
+
+    /// A step and its answer are one step: the summary counts the calls, not
+    /// both halves, or it would tell the reader it did twice the work.
+    #[test]
+    fn a_call_and_its_result_count_as_one_step() {
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(preview_with(&[
+            (Kind::Tool, "read_file"),
+            (Kind::ToolResult, "42 dòng"),
+            (Kind::Tool, "shell"),
+            (Kind::ToolResult, "xong"),
+            (Kind::Agent, "đã xong"),
+        ]));
+        let rows = page.preview_rows();
+        assert_eq!(rows.len(), 2, "one summary and the answer");
+        assert!(
+            matches!(rows[0], PreviewRow::Steps { count: 2, .. }),
+            "two calls, four lines: {rows:?}"
+        );
+        assert!(page.click_preview(0), "the pair folds and opens as one");
+        assert_eq!(
+            page.preview_rows().len(),
+            6,
+            "opened: summary, two calls and their two answers, the answer"
+        );
+    }
+
+    /// A lone tool step is its own row: folding one line into one line would
+    /// cost a click and gain nothing.
+    #[test]
+    fn a_single_tool_step_is_its_own_row() {
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(preview_with(&[
+            (Kind::Tool, "read_file src/main.rs"),
+            (Kind::Agent, "xong"),
+        ]));
+        assert!(matches!(
+            page.preview_rows()[0],
+            PreviewRow::Steps {
+                count: 1,
+                open: true,
+                ..
+            }
+        ));
+        assert!(!page.click_preview(0), "one step does not fold");
+    }
+
+    /// Scrolling the preview counts drawn rows, so an opened run moves the
+    /// scroll further than a folded one.
+    #[test]
+    fn the_preview_scroll_counts_drawn_rows() {
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(preview_with(&[
+            (Kind::Tool, "một"),
+            (Kind::Tool, "hai"),
+            (Kind::Tool, "ba"),
+        ]));
+        page.scroll_preview(99);
+        assert_eq!(page.preview_top(), 0, "one folded row has nowhere to go");
+        page.click_preview(0);
+        page.scroll_preview(99);
+        assert_eq!(
+            page.preview_top(),
+            3,
+            "four drawn rows, three of them below"
+        );
+    }
+
+    /// Build a preview from `(kind, text)` pairs.
+    fn preview_with(lines: &[(Kind, &str)]) -> Preview {
+        Preview {
+            id: "s1".to_string(),
+            facts: Vec::new(),
+            lines: lines
+                .iter()
+                .map(|(kind, text)| PreviewLine {
+                    kind: *kind,
+                    text: (*text).to_string(),
+                })
+                .collect(),
+        }
     }
 
     /// A click selects; a second click on the same session is the page's cue to
