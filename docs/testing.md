@@ -70,6 +70,11 @@ when the question is "did the parser do the right thing".
 | `a_turn_keeps_arriving_while_the_page_is_open` | a reply and a note written while the page is up are in the transcript once it closes |
 | `the_page_takes_the_keys_it_is_open_for` | a `/` and a letter on the page are a search, and the composer never sees them |
 | `opening_the_current_session_closes_the_page` | `Enter` on the row the reader came from closes the page instead of asking for a switch |
+| `a_click_on_a_folder_filters_the_list` | a click on a folder row cuts the middle column to it, and `All` brings the list back |
+| `a_second_click_on_the_selected_session_opens_it` | the first click selects, the second opens, and the current session's own row closes the page |
+| `the_wheel_scrolls_what_is_under_it` | over the preview the wheel scrolls the conversation; over the list it moves the selection |
+| `a_renamed_tool_shows_the_same_argument_under_either_name` | `shell`/`bash` show the command and `search_text`/`grep`, `find_files`/`glob` show the pattern |
+| `the_read_tools_show_the_path_they_were_given` | every read tool, new name and old, shows the path it was given |
 
 The Sessions page has two more layers of its own. Its model
 (`crates/aivora-tui/src/sessions.rs`) owns the folders, the search, the
