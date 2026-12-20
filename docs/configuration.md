@@ -127,8 +127,8 @@ max_rounds = 8   # optional; omit this key for a turn with no cap
 
 A user turn keeps going as long as the model calls tools, then ends
 when the model answers with no tool call — no round cap by default.
-This is the shape of soketlabs/loop's turn loop, which counts rounds
-only to number spans, never to stop.
+This is the shape of a reference turn loop, which counts rounds only to
+number spans, never to stop.
 
 Set `max_rounds` to opt into a bound: that many tool rounds run and
 then one final call is made with no tools offered, so the model can
@@ -168,11 +168,12 @@ keeps its `tool_call`/`tool_result` pairing and the next request is
 valid.
 
 A tool also declares its own mode, and that declaration settles the
-batch: `read`, `grep`, `glob`, `ls` and the seven file readers (`slice`,
-`head`, `tail`, `nl`, `wc`, `sed`, `outline`) say they may run beside
-another call, `write`, `edit`, `bash` and `todo` say they may not, and a
-tool this build does not know is treated as effectful. The declaration
-can never widen what the permission gate allows.
+batch: `read_file`, `search_text`, `find_files`, `list_dir` and the six
+file readers (`read_lines`, `read_start`, `read_end`, `read_numbered`,
+`count_file`, `list_symbols`) say they may run beside another call,
+`write_file`, `edit_file`, `shell` and `update_todos` say they may not,
+and a tool this build does not know is treated as effectful. The
+declaration can never widen what the permission gate allows.
 
 ## Run budget
 
