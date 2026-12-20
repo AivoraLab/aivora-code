@@ -206,7 +206,7 @@ items it is the milestone that delivered them.
 | Manual `/compact` | done | M2 | In both the REPL and the TUI, on the same path an automatic compaction takes; it reports how many messages went, or why there was nothing to cut. |
 | Automatic compaction near the context limit | done | M2 | Threshold check before each request using `profile.context_limit` (a window under 4096 is rejected) and the latest reported `usage.input_tokens` as the anchor; 16384-token reserve, ~20000 kept. |
 | Recovery from a provider context-overflow error | done | M2 | A refusal that reads as too long compacts once and retries exactly once; quota, timeout and auth errors never trigger it. Bounded at 8 compactions per turn. |
-| Context-usage display / token meter | partial | M2 | The footer shows reported usage per turn, and a compaction announces its estimate; there is no live meter for the whole conversation. |
+| Context-usage display / token meter | done | M2 | The TUI footer measures the last request's reported usage against the profile's `context_limit` (`ctx <bar> 23k/131k`, narrowing to `ctx ▁ 18%` and `ctx ▁`). A run with no provider profile at all has no window and gets no gauge; a profile that omits `context_limit` reports the documented default of 131072, the same window compaction measures against. The REPL still only announces a compaction's estimate. |
 | Summarize-and-resume handoff | done | M2 | The summary is stored with the transcript (one message after the system prompt), so a resume continues from it and refreshes only `history[0]`. |
 | Cutting never splits a tool call from its results | done | M2 | A cut lands only on a user message or a final assistant one; when no clean cut exists, older tool output is shortened in place and the pairing survives. |
 
@@ -220,6 +220,7 @@ items it is the milestone that delivered them.
 | Multiline input, input history, completion | missing | M3 | Line-based stdin. |
 | Keybindings (mode cycling, editor, interrupt) | partial | M3 | Ctrl+C cancels, F2 toggles mouse capture, Ctrl+E toggles tool groups, PgUp/PgDn/Ctrl+U/Ctrl+D/Shift+Arrows/Home/End scroll. No mode cycling and no external editor. |
 | Themes and color schemes | missing | M3 | |
+| Prompt of the section pinned at the top while scrolled up | done | M3 | The user message that opens the section stays on the first row once its own text has left the screen, drawn over the page so nothing below it moves; a steering message joins it on a second row on a page of 24 rows or more, a page under 15 rows never pins, a click scrolls back to the message, and `enable_sticky_prompt = false` turns it off. |
 | Markdown rendering, diff view, tool-call cards, spinner | partial | M3 | Headings, bold, inline code, fenced blocks and lists render (0.2.2), and a tool call shows the argument that matters with its result indented under it. No diff view, no bordered cards, no spinner. |
 | External editor integration | missing | M4 | |
 | Clipboard and image paste | missing | M4 | |
