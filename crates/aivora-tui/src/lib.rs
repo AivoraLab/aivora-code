@@ -720,6 +720,13 @@ pub enum UiRequest {
     Preview(String),
     /// Open `id` here, or start a fresh session when the id is empty.
     Open(String),
+    /// Put `id` in the drawer, or take it out: the store keeps the timestamp.
+    Archive { id: String, archived: bool },
+    /// Give `id` the reader's own name, which the store must remember so a
+    /// title taken from its first message cannot win over it later.
+    Rename { id: String, name: String },
+    /// Mark `id` read or unread, for the `●` the list shows.
+    Read { id: String, read: bool },
 }
 
 pub enum UiEvent {
@@ -756,6 +763,13 @@ pub enum UiEvent {
     SessionPreview(sessions::Preview),
     /// A line the page says back, such as why an open was refused.
     PageNotice(String),
+    /// One session's name, read after the list was sent: the page opens
+    /// naming only the rows it could afford to read, and fills in the rest as
+    /// they land.
+    SessionName {
+        id: String,
+        name: String,
+    },
     /// The agent moved to another session: the surface starts its page over
     /// with this header, because the conversation it was showing is not this
     /// session's any more.
@@ -1160,6 +1174,14 @@ impl App {
         self.page = None;
         self.page_rows.clear();
         self.preview_asked = None;
+        // Coming back is reading: a turn that ended while the page was up left
+        // this session marked unread, and the reader has now seen it.
+        if !self.header.session.is_empty() {
+            self.ask(UiRequest::Read {
+                id: self.header.session.clone(),
+                read: true,
+            });
+        }
         self.scroll_to_end();
     }
 
@@ -1227,6 +1249,51 @@ impl App {
             }
             return;
         }
+        // The help screen and the rename field take the keys while they are
+        // up: the page behind them is not being driven.
+        if self.page.as_ref().is_some_and(sessions::Page::help) {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+                if let Some(page) = self.page.as_mut() {
+                    page.toggle_help();
+                }
+            }
+            return;
+        }
+        if self
+            .page
+            .as_ref()
+            .is_some_and(|page| page.rename_input().is_some())
+        {
+            match key.code {
+                KeyCode::Enter => {
+                    if let Some((id, name)) =
+                        self.page.as_mut().and_then(sessions::Page::take_rename)
+                    {
+                        if let Some(page) = self.page.as_mut() {
+                            page.apply_rename(&id, name.clone());
+                        }
+                        self.ask(UiRequest::Rename { id, name });
+                    }
+                }
+                KeyCode::Esc => {
+                    if let Some(page) = self.page.as_mut() {
+                        page.cancel_rename();
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(page) = self.page.as_mut() {
+                        page.backspace_rename();
+                    }
+                }
+                KeyCode::Char(character) if !ctrl => {
+                    if let Some(page) = self.page.as_mut() {
+                        page.type_rename(character);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match key.code {
             KeyCode::Esc => self.close_page(),
             KeyCode::Up | KeyCode::Char('k') => self.page_step(-1),
@@ -1276,6 +1343,41 @@ impl App {
             KeyCode::Char('c') => self.filter_page(|page| page.toggle_this_folder()),
             KeyCode::Char('g') => self.filter_page(|page| page.toggle_gone()),
             KeyCode::Char('n') => self.ask(UiRequest::Open(String::new())),
+            KeyCode::Char('?') => {
+                if let Some(page) = self.page.as_mut() {
+                    page.toggle_help();
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(page) = self.page.as_mut() {
+                    page.fold_children();
+                }
+            }
+            // The model refuses what cannot be acted on — the session this
+            // process is driving, and one another process holds — and says why;
+            // only what it allows reaches the store.
+            KeyCode::Char('a') => {
+                let waiting = self.approval.is_some();
+                if let Some((id, archived)) = self
+                    .page
+                    .as_mut()
+                    .and_then(|page| page.toggle_archive(waiting))
+                {
+                    self.ask(UiRequest::Archive { id, archived });
+                }
+            }
+            KeyCode::Char('r') => {
+                if let Some(page) = self.page.as_mut() {
+                    page.begin_rename();
+                }
+            }
+            KeyCode::Char('u') => {
+                if let Some((id, unread)) =
+                    self.page.as_mut().and_then(sessions::Page::toggle_unread)
+                {
+                    self.ask(UiRequest::Read { id, read: !unread });
+                }
+            }
             _ => {}
         }
     }
@@ -1871,6 +1973,11 @@ fn run_inner(
                         page.set_preview(preview);
                     }
                 }
+                UiEvent::SessionName { id, name } => {
+                    if let Some(page) = app.page.as_mut() {
+                        page.rename(&id, name);
+                    }
+                }
                 UiEvent::PageNotice(text) => {
                     if let Some(page) = app.page.as_mut() {
                         page.set_notice(Some(text));
@@ -1928,6 +2035,15 @@ fn run_inner(
                     cancel_sent = false;
                     // The next prompt opens a turn of its own.
                     app.turn_opened = false;
+                    // The turn ended while the Sessions page was up: the reader
+                    // was looking somewhere else, so its session has news they
+                    // have not seen. Opening it again marks it read.
+                    if app.page.is_some() && !app.header.session.is_empty() {
+                        app.ask(UiRequest::Read {
+                            id: app.header.session.clone(),
+                            read: false,
+                        });
+                    }
                     // Nothing folds here: what it did is already one line per
                     // item, and the reader closes it with a click if they want.
                     app.status = "ready".into();
@@ -2327,6 +2443,9 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             .unwrap_or(0);
         let busy = app.busy;
         if let Some(page) = app.page.as_mut() {
+            // A question the gate is waiting on is the reader's to answer, and
+            // the page says so with `◎` on the session that asked it.
+            page.set_waiting(app.approval.is_some());
             let here = sessions_view::Here { id: &current, busy };
             let layout = sessions_view::draw(frame, area, page, here, now);
             app.page_rows = layout.rows;
