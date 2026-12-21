@@ -1746,3 +1746,45 @@ fn the_day3_readers_call_the_crate() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `read_file` reads the way the six readers do, so the whole-file tool and the
+/// ranged ones cannot disagree about the same bytes:
+///
+/// - text that is not UTF-8 comes back with one U+FFFD per invalid sequence,
+///   and no error;
+/// - a file behind a UTF-16 byte-order mark comes back as its own text;
+/// - the binary sample is still refused, with the file's size in the message.
+#[test]
+fn read_file_decodes_lossily_and_refuses_only_a_binary_sample() {
+    let dir = temp_dir("read_file-decoding");
+    let latin1 = p(&dir, "latin1.txt");
+    std::fs::write(
+        &latin1,
+        [
+            b'c', b'a', b'f', 0xe9, b' ', b'a', b'u', b' ', b'l', b'a', b'i', b't', b'\n',
+        ],
+    )
+    .unwrap();
+    let out = run("read_file", json!({"path": latin1}));
+    assert!(out.contains('\u{FFFD}'), "a replacement character: {out}");
+    assert!(out.contains("lait"), "and the rest of the line: {out}");
+
+    let utf16 = p(&dir, "utf16.txt");
+    std::fs::write(&utf16, [0xff, 0xfe, b'a', 0x00, b'b', 0x00, b'\n', 0x00]).unwrap();
+    assert_eq!(
+        run("read_file", json!({"path": utf16})),
+        "ab\n",
+        "a marked UTF-16 file is its text"
+    );
+
+    let binary = p(&dir, "bin.dat");
+    std::fs::write(&binary, [0x7f, b'E', b'L', b'F', 0, 1, 2]).unwrap();
+    let err = run_err("read_file", json!({"path": binary}));
+    assert!(err.contains("read_file:"), "names the tool: {err}");
+    assert!(err.contains(&binary), "names the path: {err}");
+    assert!(
+        err.contains("looks like a binary file (7 bytes)"),
+        "and the size: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
