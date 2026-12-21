@@ -1110,3 +1110,156 @@ fn a_single_path_tool_still_carries_one_subject() {
     assert_eq!(search.subject.as_deref(), Some("x"));
     assert!(search.extra_subjects.is_empty());
 }
+
+// -------------------------------------------------- the write-side surface
+
+/// The six tools that change the file system take the class their effect names,
+/// so a mode or a rule can talk about a delete separately from an edit.
+#[test]
+fn the_six_write_tools_classify_by_their_effect() {
+    use aivora_gate::ToolKind;
+    for tool in ["make_dir", "copy_path", "stamp_path", "write_many_files"] {
+        assert_eq!(classify_tool(tool), ToolKind::Write, "{tool}");
+    }
+    assert_eq!(classify_tool("delete_path"), ToolKind::Delete);
+    assert_eq!(classify_tool("move_path"), ToolKind::Move);
+    // The old spellings follow them, and the pre-rename aliases still do.
+    assert_eq!(classify_tool("delete_file"), ToolKind::Delete);
+    assert_eq!(classify_tool("rename"), ToolKind::Move);
+    // Nothing read-only slipped into the new classes.
+    for tool in ["read_file", "count_file", "list_symbols", "read_lines"] {
+        assert_eq!(classify_tool(tool), ToolKind::Read, "{tool}");
+    }
+    assert_eq!(classify_tool("search_text"), ToolKind::Search);
+    assert_eq!(classify_tool("find_files"), ToolKind::Search);
+    assert_eq!(classify_tool("list_dir"), ToolKind::List);
+}
+
+/// `read-only` and `plan` deny every tool that changes the file system, through
+/// the gate itself: the modes decide nothing else about these calls.
+#[test]
+fn read_only_and_plan_modes_deny_every_write_tool() {
+    let calls = [
+        ("make_dir", serde_json::json!({"path": "made"})),
+        ("delete_path", serde_json::json!({"path": "gone.txt"})),
+        (
+            "copy_path",
+            serde_json::json!({"from": "a.txt", "to": "b.txt"}),
+        ),
+        (
+            "move_path",
+            serde_json::json!({"from": "a.txt", "to": "b.txt"}),
+        ),
+        ("stamp_path", serde_json::json!({"path": "a.txt"})),
+        (
+            "write_many_files",
+            serde_json::json!({"paths": ["a.txt"], "content": "x"}),
+        ),
+    ];
+    for mode in [Mode::ReadOnly, Mode::Plan] {
+        let mut g = gate_with(mode, vec![]);
+        for (tool, args) in &calls {
+            let v = g.decide(&CallRequest::new(*tool).with_args(args.clone()));
+            assert_eq!(v.decision, Decision::Deny, "{mode:?}/{tool}: {}", v.reason);
+            assert_eq!(v.layer, Layer::Mode, "{mode:?}/{tool}");
+        }
+    }
+    // In ask mode they ask, and in full access they run: the classes are not
+    // denied outright.
+    let mut g = Gate::default();
+    for (tool, args) in &calls {
+        assert_eq!(
+            g.decide(&CallRequest::new(*tool).with_args(args.clone()))
+                .decision,
+            Decision::Ask,
+            "{tool}"
+        );
+    }
+    let mut g = gate_with(Mode::FullAccess, vec![]);
+    for (tool, args) in &calls {
+        assert_eq!(
+            g.decide(&CallRequest::new(*tool).with_args(args.clone()))
+                .decision,
+            Decision::Allow,
+            "{tool}"
+        );
+    }
+}
+
+/// Every path a write carries is a subject: the source, the destination and each
+/// tee target. A deny or an ask that names any one of them decides the call, the
+/// same way it would on a single-path tool.
+#[test]
+fn a_rule_that_names_any_path_of_a_write_decides_it() {
+    // The source of a copy.
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![rule("copy_path(**/secret*)", Decision::Deny)],
+    );
+    let copy = |from: &str, to: &str| {
+        CallRequest::new("copy_path").with_args(serde_json::json!({"from": from, "to": to}))
+    };
+    assert_eq!(
+        g.decide(&copy("src/secret/a.txt", "src/b.txt")).decision,
+        Decision::Deny,
+        "the source"
+    );
+    // The destination.
+    assert_eq!(
+        g.decide(&copy("src/a.txt", "src/secret/b.txt")).decision,
+        Decision::Deny,
+        "the destination"
+    );
+    assert_eq!(
+        g.decide(&copy("src/a.txt", "src/b.txt")).decision,
+        Decision::Allow,
+        "neither"
+    );
+
+    // One element of a tee's `paths`.
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![rule("write_many_files(**/secret*)", Decision::Deny)],
+    );
+    let tee = |paths: &[&str]| {
+        CallRequest::new("write_many_files")
+            .with_args(serde_json::json!({"paths": paths, "content": "x"}))
+    };
+    assert_eq!(
+        g.decide(&tee(&["plain.txt", "src/secret/tee.txt"]))
+            .decision,
+        Decision::Deny,
+        "the second target"
+    );
+    assert_eq!(
+        g.decide(&tee(&["plain.txt", "other.txt"])).decision,
+        Decision::Allow
+    );
+
+    // An ask on the destination asks, and does not silently allow.
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![rule("move_path(**/secret*)", Decision::Ask)],
+    );
+    let moved = CallRequest::new("move_path")
+        .with_args(serde_json::json!({"from": "src/a.txt", "to": "notes/secret.txt"}));
+    let v = g.decide(&moved);
+    assert_eq!(v.decision, Decision::Ask, "{}", v.reason);
+    assert_eq!(v.rule_key.as_deref(), Some("move_path(**/secret*)"));
+
+    // The record still names the tool as called and the rule that matched, with
+    // both of a copy's paths in the summary.
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![rule("copy_path(**/secret*)", Decision::Deny)],
+    );
+    let _ = g.decide(&copy("src/a.txt", "src/secret/b.txt"));
+    let record = g.log().last().expect("the decision was logged");
+    assert_eq!(record.tool, "copy_path");
+    assert_eq!(record.rule_key.as_deref(), Some("copy_path(**/secret*)"));
+    assert!(
+        record.subject_summary.contains("a.txt") && record.subject_summary.contains("b.txt"),
+        "both ends in the record: {}",
+        record.subject_summary
+    );
+}
