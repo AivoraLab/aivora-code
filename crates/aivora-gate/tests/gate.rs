@@ -1001,3 +1001,112 @@ fn subject_extraction_from_args_by_tool() {
         .with_args(serde_json::json!({"command": "rm x"}));
     assert_eq!(r.subject.as_deref(), Some("ls"));
 }
+
+// ------------------------------------------------ both sides of a comparison
+
+/// A comparison reads two files, so both of them are subjects of the call: a
+/// pattern rule that names either side has exactly the effect it has on a
+/// single-path tool. Without the second subject in the request, a deny written
+/// for `read_file` would wave a comparison of the same pair straight through.
+#[test]
+fn a_rule_that_names_either_side_decides_the_comparison() {
+    let call = |left: &str, right: &str| {
+        CallRequest::new("compare_files")
+            .with_args(serde_json::json!({"left": left, "right": right}))
+    };
+
+    // The tool key may be the tool or a glob over tools; the pattern names a path.
+    for key in ["compare_files(**/secret*)", "*(**/secret*)"] {
+        let mut g = gate_with(Mode::FullAccess, vec![rule(key, Decision::Deny)]);
+        // The left side.
+        let v = g.decide(&call("src/secret/a.txt", "src/b.txt"));
+        assert_eq!(v.decision, Decision::Deny, "{key} left: {}", v.reason);
+        assert_eq!(v.layer, Layer::Rule);
+        assert_eq!(v.rule_key.as_deref(), Some(key));
+        // The right side.
+        let v = g.decide(&call("src/a.txt", "src/secret/b.txt"));
+        assert_eq!(v.decision, Decision::Deny, "{key} right: {}", v.reason);
+        assert_eq!(v.rule_key.as_deref(), Some(key));
+        // Neither side: full access still allows.
+        assert_eq!(
+            g.decide(&call("src/a.txt", "src/b.txt")).decision,
+            Decision::Allow,
+            "{key} neither"
+        );
+    }
+
+    // An ask-level rule on one side asks; it must not be skipped as "no subject".
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![rule("compare_files(**/secret*)", Decision::Ask)],
+    );
+    assert_eq!(
+        g.decide(&call("src/a.txt", "src/secret/b.txt")).decision,
+        Decision::Ask
+    );
+    assert_eq!(
+        g.decide(&call("notes/secret.txt", "src/b.txt")).decision,
+        Decision::Ask,
+        "a relative path matches **/secret* as well"
+    );
+    assert_eq!(
+        g.decide(&call("src/a.txt", "src/b.txt")).decision,
+        Decision::Allow
+    );
+
+    // An allow covers a side only when it covers both: the side it does not name
+    // must not be waved through.
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![
+            rule("compare_files(src/*)", Decision::Allow),
+            rule("compare_files", Decision::Ask),
+        ],
+    );
+    assert_eq!(
+        g.decide(&call("src/a.txt", "other/b.txt")).decision,
+        Decision::Ask,
+        "an allow on one side does not cover the other"
+    );
+    assert_eq!(
+        g.decide(&call("src/a.txt", "src/b.txt")).decision,
+        Decision::Allow
+    );
+
+    // The record names the tool as called and the rule that matched.
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![rule("*(**/secret*)", Decision::Deny)],
+    );
+    let _ = g.decide(&call("src/a.txt", "src/secret/b.txt"));
+    let record = g.log().last().expect("the decision was logged");
+    assert_eq!(record.tool, "compare_files");
+    assert_eq!(record.rule_key.as_deref(), Some("*(**/secret*)"));
+    assert!(
+        record.subject_summary.contains("src/a.txt") && record.subject_summary.contains("b.txt"),
+        "the record shows both sides: {}",
+        record.subject_summary
+    );
+}
+
+/// The single-path tools still carry exactly one subject, so their behaviour is
+/// untouched by the second-subject plumbing.
+#[test]
+fn a_single_path_tool_still_carries_one_subject() {
+    let call =
+        CallRequest::new("read_file").with_args(serde_json::json!({"path": "src/secret/a.txt"}));
+    assert_eq!(call.subject.as_deref(), Some("src/secret/a.txt"));
+    assert!(call.extra_subjects.is_empty(), "{:?}", call.extra_subjects);
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![rule("read_file(**/secret*)", Decision::Deny)],
+    );
+    assert_eq!(g.decide(&call).decision, Decision::Deny);
+
+    // The same for a search call: its pattern is the subject, and the directory
+    // it searches is not a second one.
+    let search = CallRequest::new("search_text")
+        .with_args(serde_json::json!({"pattern": "x", "path": "src"}));
+    assert_eq!(search.subject.as_deref(), Some("x"));
+    assert!(search.extra_subjects.is_empty());
+}
