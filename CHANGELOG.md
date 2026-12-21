@@ -56,6 +56,31 @@ has a queue for "after this turn" as well as "into this turn".
   — come back as an error instead of a panic.
 - None of the six has a write path: each opens a file, reads it and returns
   text, and the filesystem is otherwise never touched.
+- The six read-only tools, and fifteen more, now run on an in-process core in
+  `crates/aivora-exec` that this project implements itself: the file access
+  with a verified cache, the decoding rules, the line kernels, the ranges, the
+  symbol tables and the day-3 filters, paths, hashing, comparison and query
+  modules live there, and `aivora-tools` is only the tool-facing wrapper over
+  them. Nothing the model sees changes for the six: they keep their refusals,
+  a file that is not valid UTF-8 and one that reads as binary, while the
+  reading, decoding, windowing, counting and symbol rules come from the core.
+- Fifteen more read-only tools, all served by that core: `file_info` (a path's
+  kind, size and timestamps), `compare_files` (the lines that differ, with
+  unchanged lines kept as context), `sort_lines` (sorted, reversed,
+  de-duplicated, numeric or case-insensitive, or `check` for whether the file
+  is already in order), `unique_lines` (repeats collapsed, optionally counted,
+  ignoring case or keeping only the repeated ones), `select_columns` (chosen
+  fields, split on a delimiter or white space), `translate_chars` (characters
+  mapped or deleted line by line), `query_json` (one filter over a JSON
+  document), `process_fields` (a small field program over each line),
+  `convert_encoding` (read as one encoding, printed as another: utf-8,
+  utf-16le, utf-16be, latin1), `path_file_name` (basename), `path_dir_name`
+  (dirname), `resolve_path` (absolute, normalised), `dir_size` (bytes a tree
+  holds), `find_program` (where a command name would run from, nothing
+  executed) and `hash_file` (md5, sha1, sha256, sha384, sha512).
+- `query_json` and `process_fields` implement documented subsets and refuse
+  the rest: a filter or field construct outside the subset comes back as an
+  error that names it, never as an answer guessed at.
 
 ### Changed
 
