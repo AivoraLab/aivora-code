@@ -81,6 +81,32 @@ has a queue for "after this turn" as well as "into this turn".
 - `query_json` and `process_fields` implement documented subsets and refuse
   the rest: a filter or field construct outside the subset comes back as an
   error that names it, never as an answer guessed at.
+- Six write tools, so the filesystem changes without a shell: `make_dir` (one
+  `mkdir: created directory 'P'` per directory, shallowest first),
+  `delete_path` (`rm: removed 'P'`, an empty directory without `recursive`),
+  `copy_path` (`cp: 'FROM' -> 'TO'`) and `move_path` (`mv: renamed` when a
+  rename did it, `mv: 'FROM' -> 'TO'` when the bytes were copied), both
+  refusing an existing destination unless `overwrite` is set, `stamp_path`
+  (`touch 'P'`) and `write_many_files` (one payload, its content reported once
+  however many files took it). All six change the filesystem, are classified
+  Write, Delete or Move, run `ExecutionMode::Sequential`, are refused outright
+  by `read-only` and `plan` modes, and otherwise pass the gate like every other
+  call.
+- `shell` runs a common command line in process instead of starting a shell:
+  the builtins, `;`, `&&`, `||` and pipelines, the four redirections, and the
+  file commands answered by the kernels the read tools use — `cat`, `head`,
+  `tail`, `wc`, `nl`, `sort`, `uniq`, `cut`, `tr`, `grep`, `ls`, `find`, `du`,
+  `which`, `realpath`, `basename`, `dirname`, `awk`, `jq`, `iconv`, `stat`,
+  `diff`, the checksum names, and the write kernel behind `mkdir`, `rm`, `cp`,
+  `mv` and `touch`. Anything else — an external program, a construct outside
+  the subset, a flag or a pattern it does not model, a pipe where a path is
+  needed — is handed back and still goes the old way, behind the same gate and
+  blocklist, with secret-looking variables filtered on both paths.
+- `read_lines` on a file too large for the cache no longer holds it whole: it
+  reads a block at a time and the decoder runs only as far as the highest line
+  the request names, later blocks counted rather than decoded. Every byte is
+  still read, because the banner's line count has to be exact; what the stream
+  saves is the decoded text.
 
 ### Changed
 
