@@ -5,6 +5,11 @@
 //! caller asking for five ranges pays for one read, and no range boundary can
 //! land inside a character: the text is already text, and lines are split on
 //! `\n` and nowhere else.
+//!
+//! That one read also carries the binary verdict. A payload whose sample is
+//! binary is refused here, in the wording the rest of the crate uses, so a caller
+//! that wants ranges does not have to read the file a second time just to learn
+//! that it is not text.
 
 use std::path::Path;
 
@@ -59,6 +64,13 @@ pub struct LineChunk {
 /// Chunks come back in the order they were asked for, duplicates included. A file
 /// that cannot be read is an error of the shape `<path>: <cause>`, ready for a
 /// caller to prefix with its own tool name.
+///
+/// A payload whose sample is binary is refused as
+/// `<path> looks like a binary file (<n> bytes)`, before any range is resolved, so
+/// one read answers both "what do these lines say" and "is this text at all".
+/// Everything else about the bytes is the decoder's business: a payload that is
+/// not valid UTF-8 is repaired rather than refused, and a payload behind a UTF-16
+/// byte-order mark is its text.
 pub fn read_lines(path: &Path, ranges: &[RangeRequest]) -> Result<Vec<LineChunk>> {
     if ranges.is_empty() {
         // Nothing was asked for, so nothing needs reading — and a missing file
@@ -68,6 +80,15 @@ pub fn read_lines(path: &Path, ranges: &[RangeRequest]) -> Result<Vec<LineChunk>
     let bytes =
         read_file_verified(path).map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
     let decoded = decode(&bytes);
+    // The verdict comes with the decode that was needed anyway, so a caller does
+    // not have to read the file again to learn that it is not text.
+    if decoded.is_binary {
+        anyhow::bail!(
+            "{} looks like a binary file ({} bytes)",
+            path.display(),
+            bytes.len()
+        );
+    }
     let lines: Vec<&str> = lines_of(&decoded.text).collect();
     let total = lines.len();
     Ok(ranges
@@ -307,19 +328,69 @@ mod tests {
     }
 
     #[test]
-    fn a_payload_that_is_not_text_is_decoded_rather_than_refused() {
+    fn a_payload_that_is_not_utf8_is_decoded_rather_than_refused() {
         let dir = TempDir::new().expect("temporary directory");
-        // A NUL, two bytes that are not UTF-8, then a readable line: the range
-        // reader has no binary verdict of its own and hands back both lines, with
-        // the unusable run repaired.
-        let path = write(&dir, "blob.bin", b"\x00\x01\xff\xfe\nplain ascii\n");
+        // Single-byte text: the decoder repairs the accent and the reader hands
+        // both lines back. Only a binary sample is a refusal.
+        let path = write(&dir, "latin1.txt", b"caf\xe9 au lait\nplain ascii\n");
 
         let chunk = read_one(&path, range(1, Some(2)));
         assert_eq!(chunk.total, 2);
-        assert_eq!(chunk.lines.len(), 2);
-        assert!(chunk.lines[0].contains('\u{0}'));
-        assert!(chunk.lines[0].contains('\u{fffd}'));
-        assert_eq!(chunk.lines[1], "plain ascii");
+        assert_eq!(
+            chunk.lines,
+            vec!["caf\u{fffd} au lait".to_string(), "plain ascii".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_binary_payload_is_refused_by_the_range_reader() {
+        let dir = TempDir::new().expect("temporary directory");
+        // A NUL in the sample: the crate's binary verdict, in the wording every
+        // other reader uses.
+        let body = b"\x00\x01\xff\xfe\nplain ascii\n";
+        let path = write(&dir, "blob.bin", body);
+
+        let error = read_lines(&path, &[range(1, Some(2))]).expect_err("binary must fail");
+        assert_eq!(
+            format!("{error}"),
+            format!(
+                "{} looks like a binary file ({} bytes)",
+                path.display(),
+                body.len()
+            )
+        );
+
+        // The refusal comes before any range is resolved, so even a range that
+        // would have covered nothing is not answered.
+        assert!(read_lines(&path, &[range(90, Some(99))]).is_err());
+    }
+
+    #[test]
+    fn a_marked_utf16_file_reads_its_ranges_as_text() {
+        let dir = TempDir::new().expect("temporary directory");
+        let mut body = vec![0xFF, 0xFE];
+        for unit in "Một\nHai\nBa\nBốn\n".encode_utf16() {
+            body.extend_from_slice(&unit.to_le_bytes());
+        }
+        let path = write(&dir, "utf16.txt", &body);
+
+        // Half of this file's bytes are NULs and it is still text: the mark
+        // decides, so its ranges are its decoded lines.
+        let chunk = read_one(&path, range(2, Some(3)));
+        assert_eq!(chunk.total, 4, "the text's own line count");
+        assert!(!chunk.past_eof);
+        assert_eq!(chunk.lines, vec!["Hai".to_string(), "Ba".to_string()]);
+
+        let chunk = read_one(&path, range(1, None));
+        assert_eq!(
+            chunk.lines,
+            vec![
+                "Một".to_string(),
+                "Hai".to_string(),
+                "Ba".to_string(),
+                "Bốn".to_string()
+            ]
+        );
     }
 
     #[test]

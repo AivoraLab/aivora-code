@@ -402,6 +402,13 @@ fn push_number(out: &mut String, number: usize, width: usize) {
 ///
 /// `bytes` is the file's length, read from its metadata, so a caller that needs
 /// only the byte count should take it from the metadata and not call this at all.
+///
+/// A payload whose sample is binary is refused as
+/// `<path> looks like a binary file (<n> bytes)`, in the wording every reader here
+/// uses, so no caller has to read the file first to ask whether it is text. The
+/// verdict costs nothing extra: the sample is inside the first block this function
+/// reads anyway, and a marked payload is decoded here anyway, so the refusal comes
+/// from that decode's `is_binary` rather than from a second pass over the bytes.
 pub fn count_file(path: &Path) -> Result<Counts> {
     let mut file = File::open(path).map_err(|error| io_error(path, &error))?;
     let metadata = file.metadata().map_err(|error| io_error(path, &error))?;
@@ -409,18 +416,35 @@ pub fn count_file(path: &Path) -> Result<Counts> {
 
     // The first block decides how the rest is read: a UTF-16 mark means the whole
     // file has to be decoded as one text, and anything else is UTF-8, which can be
-    // counted as it streams.
-    let mut got = file
-        .read(&mut block)
-        .map_err(|error| io_error(path, &error))?;
+    // counted as it streams. Filling it rather than taking one read to be its whole
+    // length is what makes the sample below the same window the decoder samples.
+    let mut got = fill_block(&mut file, &mut block).map_err(|error| io_error(path, &error))?;
     if starts_with_utf16_mark(&block[..got]) {
         let mut payload = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
         payload.extend_from_slice(&block[..got]);
         file.read_to_end(&mut payload)
             .map_err(|error| io_error(path, &error))?;
         let decoded = crate::decode::decode(&payload);
-        let counts = TextScan::of_text(&decoded.text);
+        if decoded.is_binary {
+            anyhow::bail!(
+                "{} looks like a binary file ({} bytes)",
+                path.display(),
+                payload.len()
+            );
+        }
+        let mut counts = TextScan::of_text(&decoded.text);
+        // A stream has no length of its own, so what was read is the answer; a
+        // regular file's own length still wins in `with_file_length`.
+        counts.bytes = payload.len();
         return Ok(with_file_length(counts, &metadata));
+    }
+    if sample_holds_nul(&block[..got]) {
+        anyhow::bail!(
+            "{} looks like a binary file ({} bytes)",
+            path.display(),
+            length_for_refusal(&mut file, &metadata, got)
+                .map_err(|error| io_error(path, &error))?
+        );
     }
 
     let mut scan = TextScan::default();
@@ -431,6 +455,51 @@ pub fn count_file(path: &Path) -> Result<Counts> {
             .map_err(|error| io_error(path, &error))?;
     }
     Ok(with_file_length(scan.finish(), &metadata))
+}
+
+/// Fill `block` from the file, or as much of it as the file has, and say how much
+/// that was.
+///
+/// One `read` may return less than was asked for, so filling is what makes the
+/// leading bytes a complete sample rather than a fragment of one.
+fn fill_block(file: &mut File, block: &mut [u8]) -> io::Result<usize> {
+    let mut got = 0usize;
+    while got < block.len() {
+        match file.read(&mut block[got..])? {
+            0 => break,
+            read => got += read,
+        }
+    }
+    Ok(got)
+}
+
+/// Whether a leading sample holds a NUL byte.
+///
+/// This is the window and the test [`crate::decode`] reports as `is_binary` for a
+/// payload that carries no UTF-16 mark of its own, so the counter and the decoder
+/// cannot disagree about what looks binary.
+fn sample_holds_nul(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .take(crate::cache::BINARY_PROBE_BYTES)
+        .any(|byte| *byte == 0)
+}
+
+/// The length a refusal names: the file's own when it has one.
+///
+/// A pipe or a device has no length to report, so what is left of it is read to
+/// answer honestly rather than quoting the part that happened to arrive first.
+fn length_for_refusal(
+    file: &mut File,
+    metadata: &std::fs::Metadata,
+    seen: usize,
+) -> io::Result<usize> {
+    if metadata.is_file() {
+        return Ok(usize::try_from(metadata.len()).unwrap_or(usize::MAX));
+    }
+    let mut rest = Vec::new();
+    file.read_to_end(&mut rest)?;
+    Ok(seen.saturating_add(rest.len()))
 }
 
 /// Take the byte column from the file's own length when it has one.
@@ -1256,14 +1325,73 @@ mod tests {
     }
 
     #[test]
-    fn counting_a_binary_file_still_counts() {
+    fn counting_refuses_a_binary_sample() {
         let dir = temp_dir();
-        let path = write(&dir, "binary.bin", b"ab\0cd\n");
-        let counts = count_file(&path).unwrap();
-        assert_eq!(counts.bytes, 6);
-        assert_eq!(counts.lines, 1);
-        assert_eq!(counts.words, 1, "a NUL is not whitespace");
-        assert_eq!(counts.chars, 6);
+        // The wording and the length every other reader uses: the file's own.
+        let body = b"\x7fELF\x00\x01\x02\n";
+        let path = write(&dir, "blob.bin", body);
+        let error = count_file(&path).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!(
+                "{} looks like a binary file ({} bytes)",
+                path.display(),
+                body.len()
+            )
+        );
+
+        // One NUL on the last byte of the sample is enough.
+        let mut inside = vec![b'a'; BINARY_PROBE_BYTES - 1];
+        inside.push(0);
+        let path = write(&dir, "nul-inside.bin", &inside);
+        assert_eq!(
+            count_file(&path).unwrap_err().to_string(),
+            format!(
+                "{} looks like a binary file ({} bytes)",
+                path.display(),
+                inside.len()
+            )
+        );
+
+        // A NUL past the sample is not sampled, so the file is counted as text.
+        let mut outside = vec![b'a'; BINARY_PROBE_BYTES];
+        outside.push(0);
+        let path = write(&dir, "nul-outside.txt", &outside);
+        let counts = count_file(&path).expect("a NUL past the sample is not sampled");
+        assert_eq!(counts.bytes, outside.len());
+        assert_eq!(counts.chars, outside.len(), "the NUL is one character");
+    }
+
+    #[test]
+    fn counting_a_marked_utf16_file_is_not_a_binary_refusal() {
+        let dir = temp_dir();
+        // Half of this payload's bytes are NULs and it is text: the mark decides,
+        // so the counter counts it instead of refusing it.
+        let mut body = vec![0xFF, 0xFE];
+        for unit in "Một hai\nba\n".encode_utf16() {
+            body.extend_from_slice(&unit.to_le_bytes());
+        }
+        let path = write(&dir, "utf16-marked.txt", &body);
+
+        let counts = count_file(&path).expect("a marked payload is text");
+        assert_eq!(counts.lines, 2);
+        assert_eq!(counts.chars, "Một hai\nba\n".chars().count());
+        assert_eq!(counts.words, 3);
+        assert!(counts.ends_with_newline);
+        assert_eq!(counts.bytes, body.len());
+
+        // A mark in front of a body that is not UTF-16 text is still refused, with
+        // the length of what was read.
+        let marked_blob = [0xFF, 0xFE, 0x00, 0x00, 0x41, 0x00];
+        let path = write(&dir, "marked-blob.bin", &marked_blob);
+        assert_eq!(
+            count_file(&path).unwrap_err().to_string(),
+            format!(
+                "{} looks like a binary file ({} bytes)",
+                path.display(),
+                marked_blob.len()
+            )
+        );
     }
 
     #[test]
