@@ -62,7 +62,6 @@ aivora-telemetry = { path = "crates/aivora-telemetry" }
 aivora-config = { path = "crates/aivora-config" }
 aivora-gate = { path = "crates/aivora-gate" }
 aivora-tui = { path = "crates/aivora-tui" }
-aivora-exec = { path = "crates/aivora-exec" }
 tokio.workspace = true
 anyhow.workspace = true
 clap.workspace = true
