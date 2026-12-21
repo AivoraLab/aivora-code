@@ -55,8 +55,11 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{bail, Result};
+
+use crate::cancel::{self, cancelled, Poller};
 
 /// Options for [`sort_lines`].
 #[derive(Debug, Clone, Default)]
@@ -142,17 +145,101 @@ const COUNT_WIDTH: usize = 7;
 /// and `{text}` is that line. `reverse` inverts the required order and `unique`
 /// additionally makes two lines with equal keys a disorder. An ordered file
 /// answers with the empty string, which is what the command prints.
-pub fn sort_lines(path: &Path, opts: &SortOptions) -> Result<String> {
+///
+/// `cancel` is the turn's flag: set, it stops the work and answers `cancelled`.
+pub fn sort_lines(path: &Path, opts: &SortOptions, cancel: Option<&AtomicBool>) -> Result<String> {
     let mut lines = lines_of(path)?;
+    cancel::check(cancel)?;
     if opts.check {
-        return check_order(path, &lines, opts);
+        return check_order(path, &lines, opts, cancel);
     }
 
-    lines.sort_by(|a, b| compare(a, b, opts));
+    sort_stably(&mut lines, opts, cancel)?;
     if opts.unique {
         lines.dedup_by(|a, b| equal_key(a, b, opts));
     }
     Ok(join_lines(&lines))
+}
+
+/// The most lines sorted on their own before the runs are merged.
+const SORT_RUN: usize = 1 << 16;
+
+/// Sort `lines` stably, checking the flag between runs and during the merges.
+///
+/// Sorting a million lines is the longest thing this module does, and one
+/// `sort_by` cannot be interrupted from inside: its comparator has no way to say
+/// "stop" that would not also break the total order it promised the sort. So the
+/// lines are sorted a run at a time with a poll between runs, and the runs are
+/// merged pairwise with a poll every few thousand comparisons. A stable merge of
+/// stable runs is the same permutation a single stable sort produces, which is
+/// what makes this an interruption story rather than a change of answer.
+fn sort_stably(
+    lines: &mut Vec<String>,
+    opts: &SortOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    for run in lines.chunks_mut(SORT_RUN) {
+        cancel::check(cancel)?;
+        run.sort_by(|a, b| compare(a, b, opts));
+    }
+    if lines.len() <= SORT_RUN {
+        return Ok(());
+    }
+
+    let mut source = std::mem::take(lines);
+    let mut merged: Vec<String> = Vec::with_capacity(source.len());
+    let mut width = SORT_RUN;
+    while width < source.len() {
+        cancel::check(cancel)?;
+        merged.clear();
+        let mut start = 0;
+        while start < source.len() {
+            let middle = start.saturating_add(width).min(source.len());
+            let end = start
+                .saturating_add(width.saturating_mul(2))
+                .min(source.len());
+            merge_runs(&mut merged, &mut source, (start, middle, end), opts, cancel)?;
+            start = end;
+        }
+        std::mem::swap(&mut source, &mut merged);
+        width = width.saturating_mul(2);
+    }
+    *lines = source;
+    Ok(())
+}
+
+/// Merge the two sorted runs `source[left..middle]` and `source[middle..right]`
+/// into `out`, moving each line out of `source` as it is taken.
+///
+/// A tie takes the left run's line, which is what keeps the whole sort stable.
+fn merge_runs(
+    out: &mut Vec<String>,
+    source: &mut [String],
+    (left, middle, right): (usize, usize, usize),
+    opts: &SortOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    let mut poller = Poller::new(cancel);
+    let (mut head, mut tail) = (left, middle);
+    while head < middle && tail < right {
+        if poller.step() {
+            return Err(cancelled());
+        }
+        if compare(&source[head], &source[tail], opts) == Ordering::Greater {
+            out.push(std::mem::take(&mut source[tail]));
+            tail += 1;
+        } else {
+            out.push(std::mem::take(&mut source[head]));
+            head += 1;
+        }
+    }
+    for line in &mut source[head..middle] {
+        out.push(std::mem::take(line));
+    }
+    for line in &mut source[tail..right] {
+        out.push(std::mem::take(line));
+    }
+    Ok(())
 }
 
 /// The file's lines with duplicates collapsed as `opts` asks.
@@ -384,8 +471,17 @@ fn join_lines(lines: &[String]) -> String {
 }
 
 /// Report the first line that is out of order, as `sort -c` does.
-fn check_order(path: &Path, lines: &[String], opts: &SortOptions) -> Result<String> {
+fn check_order(
+    path: &Path,
+    lines: &[String],
+    opts: &SortOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
+    let mut poller = Poller::new(cancel);
     for (index, pair) in lines.windows(2).enumerate() {
+        if poller.step() {
+            return Err(cancelled());
+        }
         let (previous, current) = (&pair[0], &pair[1]);
         let out_of_order = compare(previous, current, opts) == Ordering::Greater
             || (opts.unique && equal_key(previous, current, opts));
@@ -659,7 +755,7 @@ mod tests {
         let path = write(&dir, "normal.txt", "banana\napple\ncherry\nApple\n");
 
         assert_eq!(
-            sort_lines(&path, &ascending()).expect("sort"),
+            sort_lines(&path, &ascending(), None).expect("sort"),
             "Apple\napple\nbanana\ncherry\n",
             "every upper-case letter sorts before every lower-case one"
         );
@@ -675,7 +771,7 @@ mod tests {
             ..ascending()
         };
         assert_eq!(
-            sort_lines(&path, &opts).expect("sort -r"),
+            sort_lines(&path, &opts, None).expect("sort -r"),
             "cherry\nbanana\napple\n",
         );
     }
@@ -690,7 +786,7 @@ mod tests {
             ..ascending()
         };
         assert_eq!(
-            sort_lines(&path, &opts).expect("sort -u"),
+            sort_lines(&path, &opts, None).expect("sort -u"),
             "x\ny\nz\n",
             "sorting brings the two halves of a duplicate run together"
         );
@@ -707,7 +803,7 @@ mod tests {
             ..ascending()
         };
         assert_eq!(
-            sort_lines(&path, &opts).expect("sort -nu"),
+            sort_lines(&path, &opts, None).expect("sort -nu"),
             "1\n02\n",
             "1, 1.0 and 1 are one number; 02 is another"
         );
@@ -723,7 +819,7 @@ mod tests {
             ..ascending()
         };
         assert_eq!(
-            sort_lines(&path, &opts).expect("sort -n"),
+            sort_lines(&path, &opts, None).expect("sort -n"),
             "-3\nabc\n2.5\n7\n9\n10\n",
             "a line with no number counts as zero and keeps its place by text"
         );
@@ -740,7 +836,7 @@ mod tests {
             ..ascending()
         };
         assert_eq!(
-            sort_lines(&path, &opts).expect("sort -nr"),
+            sort_lines(&path, &opts, None).expect("sort -nr"),
             "10\n9\n7\n2.5\nabc\n-3\n",
         );
     }
@@ -755,7 +851,7 @@ mod tests {
             ..ascending()
         };
         assert_eq!(
-            sort_lines(&path, &opts).expect("sort -n"),
+            sort_lines(&path, &opts, None).expect("sort -n"),
             "-0\n0\n",
             "both are zero, so the last resort compares the lines and the dash wins"
         );
@@ -766,7 +862,7 @@ mod tests {
             ..ascending()
         };
         assert_eq!(
-            sort_lines(&path, &opts).expect("sort -nu"),
+            sort_lines(&path, &opts, None).expect("sort -nu"),
             "-0\n",
             "they are one value, so unique keeps only the head of the run"
         );
@@ -778,7 +874,7 @@ mod tests {
             ..ascending()
         };
         assert_eq!(
-            sort_lines(&path, &opts).expect("sort -n"),
+            sort_lines(&path, &opts, None).expect("sort -n"),
             "\n-0\n0\n",
             "a line with no number counts as zero and sorts before the zeros"
         );
@@ -794,7 +890,7 @@ mod tests {
             ..ascending()
         };
         assert_eq!(
-            sort_lines(&path, &opts).expect("sort -f"),
+            sort_lines(&path, &opts, None).expect("sort -f"),
             "A\na\nB\nb\n",
             "the fold makes b and B equal, and a stable sort keeps B first"
         );
@@ -805,7 +901,7 @@ mod tests {
             ..ascending()
         };
         assert_eq!(
-            sort_lines(&path, &opts).expect("sort -fu"),
+            sort_lines(&path, &opts, None).expect("sort -fu"),
             "A\nB\n",
             "the first spelling of each folded pair survives"
         );
@@ -821,7 +917,7 @@ mod tests {
             ..ascending()
         };
         assert_eq!(
-            sort_lines(&path, &opts).expect("sort -f"),
+            sort_lines(&path, &opts, None).expect("sort -f"),
             "a\nÁ\ná\n",
             "Á and á are different lines: only ASCII is folded"
         );
@@ -836,17 +932,17 @@ mod tests {
             check: true,
             ..ascending()
         };
-        assert_eq!(sort_lines(&path, &opts).expect("sort -c"), "");
+        assert_eq!(sort_lines(&path, &opts, None).expect("sort -c"), "");
 
         // Equal neighbours are in order; only with `unique` are they a fault.
         let path = write(&dir, "equal.txt", "apple\napple\nbanana\n");
-        assert_eq!(sort_lines(&path, &opts).expect("sort -c"), "");
+        assert_eq!(sort_lines(&path, &opts, None).expect("sort -c"), "");
         let opts = SortOptions {
             check: true,
             unique: true,
             ..ascending()
         };
-        let error = sort_lines(&path, &opts).expect_err("duplicate in check mode");
+        let error = sort_lines(&path, &opts, None).expect_err("duplicate in check mode");
         assert_eq!(
             error.to_string(),
             format!("{}:2: disorder: apple", path.display())
@@ -862,7 +958,7 @@ mod tests {
             check: true,
             ..ascending()
         };
-        let error = sort_lines(&path, &opts).expect_err("disordered file");
+        let error = sort_lines(&path, &opts, None).expect_err("disordered file");
         assert_eq!(
             error.to_string(),
             format!("{}:3: disorder: b", path.display())
@@ -873,7 +969,8 @@ mod tests {
             reverse: true,
             ..ascending()
         };
-        let error = sort_lines(&path, &opts).expect_err("ascending file is disordered backwards");
+        let error =
+            sort_lines(&path, &opts, None).expect_err("ascending file is disordered backwards");
         assert_eq!(
             error.to_string(),
             format!("{}:2: disorder: c", path.display())
@@ -885,12 +982,12 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let path = write(&dir, "empty.txt", "");
 
-        assert_eq!(sort_lines(&path, &ascending()).expect("sort"), "");
+        assert_eq!(sort_lines(&path, &ascending(), None).expect("sort"), "");
         let opts = SortOptions {
             check: true,
             ..ascending()
         };
-        assert_eq!(sort_lines(&path, &opts).expect("sort -c"), "");
+        assert_eq!(sort_lines(&path, &opts, None).expect("sort -c"), "");
     }
 
     #[test]
@@ -898,7 +995,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let path = dir.path().join("absent.txt");
 
-        let error = sort_lines(&path, &ascending()).expect_err("missing file");
+        let error = sort_lines(&path, &ascending(), None).expect_err("missing file");
         let message = error.to_string();
         assert!(message.contains("absent.txt"), "path in message: {message}");
         assert!(
@@ -912,7 +1009,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let path = write_bytes(&dir, "blob.bin", b"abc\0def\n");
 
-        let error = sort_lines(&path, &ascending()).expect_err("binary file");
+        let error = sort_lines(&path, &ascending(), None).expect_err("binary file");
         assert_eq!(
             error.to_string(),
             format!("{} looks like a binary file (8 bytes)", path.display())
@@ -925,7 +1022,7 @@ mod tests {
         let path = write(&dir, "viet.txt", "Táo\ncam\nChuối\ntáo\n");
 
         assert_eq!(
-            sort_lines(&path, &ascending()).expect("sort"),
+            sort_lines(&path, &ascending(), None).expect("sort"),
             "Chuối\nTáo\ncam\ntáo\n",
         );
     }
@@ -935,7 +1032,10 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let path = write(&dir, "crlf.txt", "b\r\na\r\nc\r\n");
 
-        assert_eq!(sort_lines(&path, &ascending()).expect("sort"), "a\nb\nc\n");
+        assert_eq!(
+            sort_lines(&path, &ascending(), None).expect("sort"),
+            "a\nb\nc\n"
+        );
     }
 
     #[test]
@@ -945,7 +1045,7 @@ mod tests {
         let path = write(&dir, "long.txt", &format!("{long}\n"));
 
         assert_eq!(
-            sort_lines(&path, &ascending()).expect("sort"),
+            sort_lines(&path, &ascending(), None).expect("sort"),
             format!("{long}\n"),
         );
     }
@@ -1560,5 +1660,87 @@ mod tests {
             translate_chars(&path, &opts).expect("tr -s '' ''"),
             "aaab\n"
         );
+    }
+
+    // ---- the turn's cancel flag, and the sort's own permutation ----------
+
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// A flag that is already set: the operation is asked to stop before it starts.
+    fn stopped_flag() -> AtomicBool {
+        AtomicBool::new(true)
+    }
+
+    /// A flag another thread sets a moment from now.
+    fn stop_soon() -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let flag = Arc::clone(&flag);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1));
+                flag.store(true, AtomicOrdering::Relaxed);
+            })
+        };
+        (flag, setter)
+    }
+
+    #[test]
+    fn a_stopped_sort_answers_cancelled() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = write(&dir, "lines.txt", "bravo\nalpha\ncharlie\n");
+        let flag = stopped_flag();
+
+        assert_eq!(
+            sort_lines(&path, &ascending(), Some(&flag))
+                .unwrap_err()
+                .to_string(),
+            "cancelled"
+        );
+
+        // Check mode polls too, once per pair it compares.
+        let checking = SortOptions {
+            check: true,
+            ..SortOptions::default()
+        };
+        assert_eq!(
+            sort_lines(&path, &checking, Some(&flag))
+                .unwrap_err()
+                .to_string(),
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn a_sort_stops_when_the_flag_is_set_from_another_thread() {
+        let dir = TempDir::new().expect("temp dir");
+        let body: String = (0..400_000usize)
+            .map(|line| format!("{:06}\n", (line * 7919) % 1_000_003))
+            .collect();
+        let path = write(&dir, "big.txt", &body);
+
+        let (flag, setter) = stop_soon();
+        let error = sort_lines(&path, &ascending(), Some(&flag)).expect_err("must stop");
+        setter.join().expect("the setter");
+        assert_eq!(error.to_string(), "cancelled");
+    }
+
+    #[test]
+    fn sorting_in_runs_is_the_permutation_one_stable_sort_makes() {
+        // More lines than one run, with repeats, so the merge path is what this
+        // covers and the tie-break between equal keys has to survive it.
+        let count = SORT_RUN + 500;
+        let mut lines: Vec<String> = (0..count)
+            .map(|line| format!("{}", (line * 7919) % 1_000))
+            .collect();
+        let opts = ascending();
+        let mut expected = lines.clone();
+        expected.sort_by(|a, b| compare(a, b, &opts));
+
+        sort_stably(&mut lines, &opts, None).expect("sort");
+
+        assert_eq!(lines, expected, "the runs and the merges lost the order");
     }
 }
