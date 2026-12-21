@@ -630,7 +630,15 @@ mod tests {
         // Both were served: the second cannot be a fresh read, because a fresh
         // read would be a different allocation.
         assert!(Arc::ptr_eq(&first, &second), "the entry was not shared");
-        assert_eq!(store_shared().entries.len(), 1, "one file, one entry");
+        // Both spellings name that one entry, because the key is the resolved
+        // path. Asserted per path rather than as a count of the whole store:
+        // other tests fill the same store while this one runs.
+        assert_eq!(
+            resolve(&odd),
+            resolve(&path),
+            "one key for the two spellings"
+        );
+        assert_eq!(remembered(&odd), Some(13), "the entry the second read used");
     }
 
     #[test]
@@ -822,9 +830,10 @@ mod tests {
             &*read_file_verified(&link).expect("read through the link"),
             b"through the link\n"
         );
-        // The link resolves to the target, so there is one entry, for the target.
+        // The link resolves to the target, so the entry is the target's key, and
+        // asserted per path rather than as a count of the store other tests fill.
         assert_eq!(remembered(&target), Some(17));
-        assert_eq!(store_shared().entries.len(), 1);
+        assert_eq!(resolve(&link), resolve(&target), "one key for the link too");
     }
 
     #[test]
