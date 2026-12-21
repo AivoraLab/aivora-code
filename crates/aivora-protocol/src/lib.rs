@@ -274,6 +274,21 @@ impl ToolKind {
                 | "read_numbered"
                 | "count_file"
                 | "list_symbols"
+                | "file_info"
+                | "compare_files"
+                | "sort_lines"
+                | "unique_lines"
+                | "select_columns"
+                | "translate_chars"
+                | "query_json"
+                | "process_fields"
+                | "convert_encoding"
+                | "path_file_name"
+                | "path_dir_name"
+                | "resolve_path"
+                | "dir_size"
+                | "find_program"
+                | "hash_file"
         ) {
             return ToolKind::Read;
         }

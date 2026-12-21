@@ -341,6 +341,10 @@ pub fn classify_tool(tool: &str) -> ToolKind {
         "read" | "read_file" | "view" | "view_file" | "cat" => ToolKind::Read,
         "read_lines" | "read_start" | "read_end" | "read_numbered" | "count_file"
         | "list_symbols" => ToolKind::Read,
+        "file_info" | "compare_files" | "sort_lines" | "unique_lines" | "select_columns"
+        | "translate_chars" | "query_json" | "process_fields" | "convert_encoding"
+        | "path_file_name" | "path_dir_name" | "resolve_path" | "dir_size" | "find_program"
+        | "hash_file" => ToolKind::Read,
         "grep" | "search_text" | "glob" | "find_files" | "search" | "find" | "ripgrep" => {
             ToolKind::Search
         }
