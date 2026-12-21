@@ -70,6 +70,23 @@
 //! - `select(cond)` — the value itself for every truthy result of `cond`,
 //!   nothing otherwise.
 //!
+//! # What a filter may cost
+//!
+//! An evaluation has a ceiling: at most 1,000,000 values may be produced by it,
+//! and one comparison may pair at most that many values against each other. The
+//! subset has no loop in it, so the only way to ask for more is a cross product —
+//! `[.[] == .[]]` over a 20 000-element array would compare 400 million values,
+//! half a minute of one core — and that is refused instead of run:
+//!
+//! ```text
+//! filter `[.[] == .[]]` is too expensive: this evaluation would compare
+//! 400,000,000 values (limit 1,000,000)
+//! ```
+//!
+//! A million values is far more than any filter over a realistic document
+//! produces, so the whole subset below stays usable, including a comparison of a
+//! few hundred elements against a few hundred.
+//!
 //! # What is refused, and how
 //!
 //! Everything else fails with one error shape:
@@ -152,8 +169,11 @@
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{anyhow, Result};
+
+use crate::cancel;
 
 use crate::text::read_text;
 
@@ -184,7 +204,10 @@ const SUBSET: &str = "supported: `.a`, `.a.b`, `.[\"key\"]`, `.[0]`, `.[1:3]`, `
 /// result, and an empty string when the filter produces nothing. `Err` carries
 /// a message for the caller to prefix with its tool name; see the module
 /// documentation for the three shapes it can take.
-pub fn query_json(path: &Path, filter: &str) -> Result<String> {
+///
+/// `cancel` is the turn's flag: set, it stops the work and answers `cancelled`.
+pub fn query_json(path: &Path, filter: &str, cancel: Option<&AtomicBool>) -> Result<String> {
+    cancel::check(cancel)?;
     let query = compile(filter)?;
     let document = read_text(path)?;
     // A byte-order mark is not JSON, and a file written on Windows may carry
@@ -198,8 +221,9 @@ pub fn query_json(path: &Path, filter: &str) -> Result<String> {
         parse_documents(body).map_err(|e| anyhow!("{}: {}", path.display(), e.describe(body)))?;
 
     let mut out = String::new();
+    let mut cost = Cost::new(filter, cancel);
     for value in &values {
-        for result in run(&query, value)? {
+        for result in run(&query, value, &mut cost)? {
             write_value(&result, 0, true, &mut out);
             out.push('\n');
         }
@@ -1426,7 +1450,21 @@ impl Parser {
 /// A filter can produce any number of results — `.[]` over an array produces one
 /// per element, `a, b` produces two, `select` may produce none — so a result is
 /// a list, and the caller prints them in order.
-fn run(query: &Query, input: &Datum) -> Result<Vec<Datum>> {
+/// Evaluate `query` on `input`, charging what the result costs.
+///
+/// The wrapper is what makes the ceiling cheap to enforce: every node reports
+/// how many values it produced, and the budget answers before the next node
+/// runs.
+fn run(query: &Query, input: &Datum, cost: &mut Cost<'_>) -> Result<Vec<Datum>> {
+    // One poll per evaluation step: a filter over a large document is one step
+    // per element, so this is where a stopped query is noticed.
+    cancel::check(cost.cancel)?;
+    let out = evaluate(query, input, cost)?;
+    cost.charge(out.len())?;
+    Ok(out)
+}
+
+fn evaluate(query: &Query, input: &Datum, cost: &mut Cost<'_>) -> Result<Vec<Datum>> {
     match query {
         Query::Identity => Ok(vec![input.clone()]),
         Query::Literal(value) => Ok(vec![value.clone()]),
@@ -1447,19 +1485,22 @@ fn run(query: &Query, input: &Datum) -> Result<Vec<Datum>> {
         },
         Query::Chain(left, right) => {
             let mut out = Vec::new();
-            for value in run(left, input)? {
-                out.extend(run(right, &value)?);
+            for value in run(left, input, cost)? {
+                out.extend(run(right, &value, cost)?);
             }
             Ok(out)
         }
         Query::Both(left, right) => {
-            let mut out = run(left, input)?;
-            out.extend(run(right, input)?);
+            let mut out = run(left, input, cost)?;
+            out.extend(run(right, input, cost)?);
             Ok(out)
         }
         Query::Compare(left, comparison, right) => {
-            let lefts = run(left, input)?;
-            let rights = run(right, input)?;
+            let lefts = run(left, input, cost)?;
+            let rights = run(right, input, cost)?;
+            // The cross product is refused before it is built, which is the
+            // whole point of the ceiling: the work is never done.
+            cost.afford_pairing(&lefts, &rights)?;
             let mut out = Vec::with_capacity(lefts.len() * rights.len());
             for a in &lefts {
                 for b in &rights {
@@ -1471,7 +1512,7 @@ fn run(query: &Query, input: &Datum) -> Result<Vec<Datum>> {
         Query::Function(function) => apply(*function, input),
         Query::Select(condition) => {
             let mut out = Vec::new();
-            for value in run(condition, input)? {
+            for value in run(condition, input, cost)? {
                 if truthy(&value) {
                     out.push(input.clone());
                 }
@@ -1480,9 +1521,88 @@ fn run(query: &Query, input: &Datum) -> Result<Vec<Datum>> {
         }
         Query::Gather(inner) => match inner {
             None => Ok(vec![Datum::List(Vec::new())]),
-            Some(inner) => Ok(vec![Datum::List(run(inner, input)?)]),
+            Some(inner) => Ok(vec![Datum::List(run(inner, input, cost)?)]),
         },
     }
+}
+
+/// The most values one evaluation may produce.
+///
+/// This subset has no loop in it, so the only way to ask for enormous work is a
+/// cross product: `[.[] == .[]]` over a 20 000-element array compares 400
+/// million values, which is half a minute of one core and a four-hundred-
+/// million-value allocation for an answer nobody reads. A million values is far
+/// more than any filter over a realistic document produces — the whole
+/// documented subset stays usable, including a comparison of a few hundred
+/// elements against a few hundred — and a filter that crosses it fails in
+/// milliseconds rather than minutes.
+const MAX_VALUES: usize = 1_000_000;
+
+/// What an evaluation may still spend, and the flag that stops it.
+struct Cost<'a> {
+    /// The filter as the caller wrote it, for the message.
+    filter: &'a str,
+    /// The turn's flag.
+    cancel: Option<&'a AtomicBool>,
+    /// Values produced so far, over the whole evaluation.
+    produced: usize,
+}
+
+impl<'a> Cost<'a> {
+    fn new(filter: &'a str, cancel: Option<&'a AtomicBool>) -> Self {
+        Self {
+            filter,
+            cancel,
+            produced: 0,
+        }
+    }
+
+    /// Account for the `count` values a node produced.
+    ///
+    /// Charged per node as well as in total, so the message can say what the one
+    /// node asked for, and answered before its values are used.
+    fn charge(&mut self, count: usize) -> Result<()> {
+        if count > MAX_VALUES {
+            return Err(self.too_expensive("produce", count));
+        }
+        self.produced = self.produced.saturating_add(count);
+        if self.produced > MAX_VALUES {
+            return Err(self.too_expensive("produce", self.produced));
+        }
+        Ok(())
+    }
+
+    /// Refuse a comparison whose cross product is over the ceiling.
+    fn afford_pairing(&mut self, lefts: &[Datum], rights: &[Datum]) -> Result<()> {
+        let pairs = lefts.len().saturating_mul(rights.len());
+        if pairs > MAX_VALUES {
+            return Err(self.too_expensive("compare", pairs));
+        }
+        Ok(())
+    }
+
+    /// The one refusal this module has for a filter that asks for too much.
+    fn too_expensive(&self, what: &str, count: usize) -> anyhow::Error {
+        anyhow!(
+            "filter `{}` is too expensive: this evaluation would {what} {} values (limit {})",
+            self.filter,
+            grouped(count),
+            grouped(MAX_VALUES)
+        )
+    }
+}
+
+/// `count` with thousands separators, the way a limit is quoted back.
+fn grouped(count: usize) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 fn index_into(input: &Datum, index: i64) -> Result<Vec<Datum>> {
@@ -1806,7 +1926,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let path = directory.path().join("document.json");
         std::fs::write(&path, bytes).expect("the fixture is written");
-        query_json(&path, filter)
+        query_json(&path, filter, None)
     }
 
     fn printed(bytes: &[u8], filter: &str) -> String {
@@ -2052,7 +2172,7 @@ mod tests {
     fn a_missing_file_is_an_error_that_names_it() {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let path = directory.path().join("absent.json");
-        let error = query_json(&path, ".")
+        let error = query_json(&path, ".", None)
             .expect_err("a missing file must fail")
             .to_string();
         assert!(error.contains("absent.json"), "{error}");
@@ -2065,7 +2185,7 @@ mod tests {
         let path = directory.path().join("blob.bin");
         let bytes = [0x00, 0x01, 0x02, 0xFF, b'{', b'}'];
         std::fs::write(&path, bytes).expect("the fixture is written");
-        let error = query_json(&path, ".")
+        let error = query_json(&path, ".", None)
             .expect_err("a binary file must fail")
             .to_string();
         assert_eq!(
@@ -2234,7 +2354,7 @@ mod tests {
     fn a_refused_filter_is_reported_before_the_file_is_read() {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let path = directory.path().join("absent.json");
-        let error = query_json(&path, "map(.a)")
+        let error = query_json(&path, "map(.a)", None)
             .expect_err("the filter is refused")
             .to_string();
         assert!(error.contains("is not supported"), "{error}");
@@ -2257,5 +2377,117 @@ mod tests {
         assert_eq!(printed(b"[1,2]", ".[] | select(. > 9)"), "");
         assert_eq!(printed(b"null", "values"), "");
         assert_eq!(printed(b"[]", ".[]"), "");
+    }
+
+    // ---- the turn's cancel flag, and what a filter may cost --------------
+
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// A flag that is already set: the operation is asked to stop before it starts.
+    fn stopped_flag() -> AtomicBool {
+        AtomicBool::new(true)
+    }
+
+    /// A flag another thread sets a moment from now.
+    fn stop_soon() -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let flag = Arc::clone(&flag);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1));
+                flag.store(true, AtomicOrdering::Relaxed);
+            })
+        };
+        (flag, setter)
+    }
+
+    /// A JSON array of the numbers `0..count`, written to a fixture of its own.
+    fn number_array(count: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("array.json");
+        let numbers: Vec<String> = (0..count).map(|number| number.to_string()).collect();
+        std::fs::write(&path, format!("[{}]", numbers.join(","))).expect("the fixture");
+        (directory, path)
+    }
+
+    #[test]
+    fn a_stopped_query_answers_cancelled() {
+        let (_dir, path) = number_array(3);
+        let flag = stopped_flag();
+
+        assert_eq!(
+            query_json(&path, ".", Some(&flag)).unwrap_err().to_string(),
+            "cancelled"
+        );
+
+        // The poll comes before the filter is compiled and before the file is
+        // opened, so a stopped turn outranks a mistyped filter and a missing path.
+        let missing = path.with_file_name("gone.json");
+        assert_eq!(
+            query_json(&missing, ".[", Some(&flag))
+                .unwrap_err()
+                .to_string(),
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn a_query_stops_when_the_flag_is_set_from_another_thread() {
+        let (_dir, path) = number_array(400_000);
+        let (flag, setter) = stop_soon();
+        let error = query_json(&path, ".[]", Some(&flag)).expect_err("must stop");
+        setter.join().expect("the setter");
+        assert_eq!(error.to_string(), "cancelled");
+    }
+
+    #[test]
+    fn a_cross_product_over_the_ceiling_is_refused_before_it_is_built() {
+        // `[.[] == .[]]` on 20 000 elements is 400 million values: half a minute
+        // of work and a 400-million-value allocation if nothing stops it.
+        let (_dir, path) = number_array(20_000);
+        let started = Instant::now();
+        let error = query_json(&path, "[.[] == .[]] | length", None).expect_err("must be refused");
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            error.to_string(),
+            "filter `[.[] == .[]] | length` is too expensive: this evaluation would compare \
+             400,000,000 values (limit 1,000,000)"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the refusal has to come before the work, not after it: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn the_ceiling_leaves_the_documented_subset_usable() {
+        // A comparison of a few hundred elements against a few hundred: 90 000
+        // values, well inside the ceiling.
+        let numbers: Vec<String> = (0..300).map(|number| number.to_string()).collect();
+        let document = format!("[{}]", numbers.join(","));
+        assert_eq!(
+            printed(document.as_bytes(), "[.[] == .[]] | length"),
+            "90000\n"
+        );
+
+        // And the ordinary shapes still answer.
+        assert_eq!(printed(b"[3, 1, 2]", "sort | .[0]"), "1\n");
+        assert_eq!(printed(b"{\"a\": 1, \"b\": 2}", "keys | length"), "2\n");
+        assert_eq!(printed(b"[1, 2, 3]", "add"), "6\n");
+    }
+
+    #[test]
+    fn a_total_over_the_ceiling_is_refused_as_well() {
+        // Each node stays inside the ceiling; the evaluation as a whole does not.
+        let (_dir, path) = number_array(300_000);
+        let error = query_json(&path, ".[] , .[] , .[] , .[]", None).expect_err("must be refused");
+        let message = error.to_string();
+        assert!(message.contains("is too expensive"), "{message}");
+        assert!(message.contains("would produce"), "{message}");
+        assert!(message.contains("limit 1,000,000"), "{message}");
     }
 }
