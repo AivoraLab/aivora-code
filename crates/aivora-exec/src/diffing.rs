@@ -89,8 +89,11 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
+
+use crate::cancel::{self, cancelled, Poller};
 
 /// The most cells one LCS table may hold: 4 194 304 cells, 16 MiB as `u32`.
 ///
@@ -125,22 +128,29 @@ const MAX_CONTEXT: usize = 100_000;
 /// case where a finer answer buys nothing anyway.
 const MAX_TABLE_WORK: usize = 1 << 26;
 
-/// How much of the table budget is left.
+/// The alignment's running budget, and the turn's flag.
 #[derive(Debug)]
-struct Work {
+struct Work<'a> {
     /// Cells that may still be spent on tables.
     left: usize,
+    /// The flag the turn sets to stop this, polled once per region and once per
+    /// few thousand table cells.
+    cancel: Option<&'a AtomicBool>,
+    /// Whether the flag was seen set. The alignment has no way to return an error
+    /// from inside its recursion, so it stops touching the work and the caller
+    /// turns this into `cancelled`.
+    stopped: bool,
 }
 
-impl Default for Work {
-    fn default() -> Self {
+impl<'a> Work<'a> {
+    fn new(cancel: Option<&'a AtomicBool>) -> Self {
         Self {
             left: MAX_TABLE_WORK,
+            cancel,
+            stopped: false,
         }
     }
-}
 
-impl Work {
     /// Reserve `cells` of the budget, or answer `false` if there are not that
     /// many left to reserve.
     fn claim(&mut self, cells: usize) -> bool {
@@ -149,6 +159,20 @@ impl Work {
         }
         self.left -= cells;
         true
+    }
+
+    /// Count one step against the flag, and answer whether the work is over.
+    ///
+    /// Once stopped it stays stopped, so every loop that asks again leaves
+    /// immediately and the recursion unwinds without doing any more work.
+    fn halt(&mut self, poller: &mut Poller<'_>) -> bool {
+        if self.stopped {
+            return true;
+        }
+        if poller.step() {
+            self.stopped = true;
+        }
+        self.stopped
     }
 }
 
@@ -254,11 +278,21 @@ impl Side {
 ///   one way the two matchers may pick different (equally short) alignments, so
 ///   which of the repeated lines is called changed can differ. Hunk boundaries
 ///   and the total number of changed lines still agree.
-pub fn compare_files(left: &Path, right: &Path, context: usize) -> Result<String> {
+///
+/// `cancel` is the turn's flag: set, it stops the work and answers `cancelled`.
+pub fn compare_files(
+    left: &Path,
+    right: &Path,
+    context: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
+    cancel::check(cancel)?;
     let a = Side::read(left)?;
     let b = Side::read(right)?;
+    cancel::check(cancel)?;
 
-    let ops = split_unterminated_last_line(align(&a.lines, &b.lines), &a, &b);
+    let ops = split_unterminated_last_line(align(&a.lines, &b.lines, cancel)?, &a, &b);
+    cancel::check(cancel)?;
     if ops.iter().all(|op| matches!(op, Edit::Pair(..))) {
         // Identical: the command prints nothing at all, not even a header.
         return Ok(String::new());
@@ -267,7 +301,7 @@ pub fn compare_files(left: &Path, right: &Path, context: usize) -> Result<String
 }
 
 /// Align two files line by line.
-fn align(left: &[String], right: &[String]) -> Vec<Edit> {
+fn align(left: &[String], right: &[String], cancel: Option<&AtomicBool>) -> Result<Vec<Edit>> {
     // Interning turns line comparison into an integer comparison: two long
     // lines are compared once, when they are interned, and never again.
     let mut ids: HashMap<&str, u32> = HashMap::new();
@@ -275,9 +309,12 @@ fn align(left: &[String], right: &[String]) -> Vec<Edit> {
     let right_ids = intern(right, &mut ids);
 
     let mut ops = Vec::with_capacity(left_ids.len() + right_ids.len());
-    let mut budget = Work::default();
+    let mut budget = Work::new(cancel);
     align_region(&left_ids, &right_ids, 0, 0, 0, &mut budget, &mut ops);
-    ops
+    if budget.stopped {
+        return Err(cancelled());
+    }
+    Ok(ops)
 }
 
 /// Give every distinct line a small integer, sharing one table between the two
@@ -306,9 +343,15 @@ fn align_region(
     left_at: usize,
     right_at: usize,
     depth: usize,
-    work: &mut Work,
+    work: &mut Work<'_>,
     ops: &mut Vec<Edit>,
 ) {
+    // One poll per region: a region is at least one line of work, and the regions
+    // of a real diff number in the tens.
+    if cancel::stopped(work.cancel) {
+        work.stopped = true;
+        return;
+    }
     let mut head = 0;
     while head < left.len() && head < right.len() && left[head] == right[head] {
         ops.push(Edit::Pair(left_at + head, right_at + head));
@@ -329,6 +372,9 @@ fn align_region(
     let mid_left = &left[..left.len() - tail];
     let mid_right = &right[..right.len() - tail];
 
+    if work.stopped {
+        return;
+    }
     match (mid_left.is_empty(), mid_right.is_empty()) {
         (true, true) => {}
         (true, false) => keep_only_right(mid_right, right_at, ops),
@@ -336,7 +382,7 @@ fn align_region(
         (false, false) => {
             let cells = mid_left.len().saturating_mul(mid_right.len());
             if cells <= MAX_TABLE_CELLS && work.claim(cells) {
-                table_align(mid_left, mid_right, left_at, right_at, ops);
+                table_align(mid_left, mid_right, left_at, right_at, work, ops);
             } else {
                 let anchors = if depth < MAX_ANCHOR_DEPTH {
                     unique_anchors(mid_left, mid_right)
@@ -417,13 +463,26 @@ fn keep_only_right(lines: &[u32], right_at: usize, ops: &mut Vec<Edit>) {
 /// which puts a change on the left-hand side of a block and is the tie-break the
 /// reference command makes too, so the two agree on inputs where the alignment
 /// is genuinely ambiguous.
-fn table_align(left: &[u32], right: &[u32], left_at: usize, right_at: usize, ops: &mut Vec<Edit>) {
+fn table_align(
+    left: &[u32],
+    right: &[u32],
+    left_at: usize,
+    right_at: usize,
+    work: &mut Work<'_>,
+    ops: &mut Vec<Edit>,
+) {
     let rows = left.len();
     let columns = right.len();
     let stride = columns + 1;
     let mut table = vec![0u32; (rows + 1) * stride];
+    // One step per column: the table is what this costs, so the poll rides on the
+    // cells rather than on the rows.
+    let mut poller = Poller::new(work.cancel);
     for row in (0..rows).rev() {
         for column in (0..columns).rev() {
+            if work.halt(&mut poller) {
+                return;
+            }
             let here = row * stride + column;
             table[here] = if left[row] == right[column] {
                 table[here + stride + 1] + 1
@@ -435,6 +494,9 @@ fn table_align(left: &[u32], right: &[u32], left_at: usize, right_at: usize, ops
 
     let (mut row, mut column) = (0, 0);
     while row < rows && column < columns {
+        if work.halt(&mut poller) {
+            return;
+        }
         if left[row] == right[column] {
             ops.push(Edit::Pair(left_at + row, right_at + column));
             row += 1;
@@ -688,7 +750,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let left = fixture(&dir, "left.txt", left_text);
         let right = fixture(&dir, "right.txt", right_text);
-        let text = compare_files(&left, &right, context).expect("compare");
+        let text = compare_files(&left, &right, context, None).expect("compare");
         text.replace(&left.display().to_string(), "L")
             .replace(&right.display().to_string(), "R")
     }
@@ -730,13 +792,13 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let present = fixture(&dir, "left.txt", "a\n");
         let absent = dir.path().join("absent.txt");
-        let error = compare_files(&present, &absent, 3).expect_err("missing file");
+        let error = compare_files(&present, &absent, 3, None).expect_err("missing file");
         let message = error.to_string();
         assert!(message.contains("cannot read"), "{message}");
         assert!(message.contains("absent.txt"), "{message}");
 
         // Either side missing is the same failure.
-        let error = compare_files(&absent, &present, 3).expect_err("missing file");
+        let error = compare_files(&absent, &present, 3, None).expect_err("missing file");
         assert!(error.to_string().contains("absent.txt"));
     }
 
@@ -753,9 +815,9 @@ mod tests {
             binary.display(),
             payload.len()
         );
-        let error = compare_files(&binary, &text, 3).expect_err("binary");
+        let error = compare_files(&binary, &text, 3, None).expect_err("binary");
         assert_eq!(error.to_string(), expected);
-        let error = compare_files(&text, &binary, 3).expect_err("binary");
+        let error = compare_files(&text, &binary, 3, None).expect_err("binary");
         assert_eq!(error.to_string(), expected);
     }
 
@@ -937,7 +999,8 @@ mod tests {
         let left: Vec<u32> = vec![1, 2, 3];
         let right: Vec<u32> = vec![1, 2, 4];
         let mut ops = Vec::new();
-        let mut spent = Work { left: 0 };
+        let mut spent = Work::new(None);
+        spent.left = 0;
         align_region(&left, &right, 0, 0, 0, &mut spent, &mut ops);
         assert_eq!(
             ops,
@@ -996,7 +1059,7 @@ mod tests {
         // hunk is the whole file and no arithmetic overflows.
         let whole = "--- L\n+++ R\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n";
         for context in [usize::MAX, usize::MAX - 1, MAX_CONTEXT + 5, 1_000_000] {
-            let text = compare_files(&left, &right, context).expect("compare");
+            let text = compare_files(&left, &right, context, None).expect("compare");
             assert_eq!(
                 text.replace(&left.display().to_string(), "L")
                     .replace(&right.display().to_string(), "R"),
@@ -1005,7 +1068,7 @@ mod tests {
         }
 
         // A directory is not a file: an error naming it, not a panic.
-        let error = compare_files(dir.path(), &right, 3).expect_err("directory");
+        let error = compare_files(dir.path(), &right, 3, None).expect_err("directory");
         assert!(
             error
                 .to_string()
@@ -1015,7 +1078,7 @@ mod tests {
 
         // A file that does not exist but is named like one: same shape.
         let absent = dir.path().join("nope.txt");
-        let error = compare_files(&left, &absent, 3).expect_err("absent");
+        let error = compare_files(&left, &absent, 3, None).expect_err("absent");
         assert!(error.to_string().contains("nope.txt"), "{error}");
     }
 
@@ -1029,7 +1092,7 @@ mod tests {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
         fs::write(&left, bytes).expect("fixture write");
-        assert_eq!(compare_files(&left, &right, 3).expect("compare"), "");
+        assert_eq!(compare_files(&left, &right, 3, None).expect("compare"), "");
     }
 
     #[test]
@@ -1039,7 +1102,7 @@ mod tests {
         let left: Vec<u32> = vec![9, 1, 2, 3, 9, 4, 5];
         let right: Vec<u32> = vec![9, 2, 3, 9, 4, 6, 5];
         let mut table = Vec::new();
-        table_align(&left, &right, 0, 0, &mut table);
+        table_align(&left, &right, 0, 0, &mut Work::new(None), &mut table);
 
         let mut anchored = Vec::new();
         let anchors = unique_anchors(&left, &right);
@@ -1052,7 +1115,7 @@ mod tests {
                 from_left,
                 from_right,
                 0,
-                &mut Work::default(),
+                &mut Work::new(None),
                 &mut anchored,
             );
             anchored.push(Edit::Pair(at_left, at_right));
@@ -1065,7 +1128,7 @@ mod tests {
             from_left,
             from_right,
             0,
-            &mut Work::default(),
+            &mut Work::new(None),
             &mut anchored,
         );
         assert_eq!(table, anchored);
@@ -1087,7 +1150,7 @@ mod tests {
         ];
         for (left, right) in cases {
             let mut ops = Vec::new();
-            align_region(&left, &right, 0, 0, 0, &mut Work::default(), &mut ops);
+            align_region(&left, &right, 0, 0, 0, &mut Work::new(None), &mut ops);
             let (mut at_left, mut at_right) = (0, 0);
             let mut rebuilt = Vec::new();
             for op in ops {
@@ -1123,5 +1186,79 @@ mod tests {
         assert_eq!(longest_increasing(&[1, 2, 3]), vec![0, 1, 2]);
         assert_eq!(longest_increasing(&[3, 2, 1]), vec![2]);
         assert_eq!(longest_increasing(&[3, 0, 4, 1, 2]), vec![1, 3, 4]);
+    }
+
+    // ---- the turn's cancel flag -----------------------------------------
+
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// A flag that is already set: the operation is asked to stop before it starts.
+    fn stopped_flag() -> AtomicBool {
+        AtomicBool::new(true)
+    }
+
+    /// A flag another thread sets a moment from now.
+    fn stop_soon() -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let flag = Arc::clone(&flag);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1));
+                flag.store(true, AtomicOrdering::Relaxed);
+            })
+        };
+        (flag, setter)
+    }
+
+    #[test]
+    fn a_stopped_comparison_answers_cancelled() {
+        let dir = TempDir::new().expect("temp dir");
+        let left = fixture(&dir, "left.txt", "alpha\nbravo\n");
+        let right = fixture(&dir, "right.txt", "alpha\ncharlie\n");
+        let flag = stopped_flag();
+
+        assert_eq!(
+            compare_files(&left, &right, 3, Some(&flag))
+                .unwrap_err()
+                .to_string(),
+            "cancelled"
+        );
+
+        // Asked before the files are read: a missing path answers `cancelled`
+        // rather than the read error.
+        let missing = dir.path().join("gone.txt");
+        assert_eq!(
+            compare_files(&missing, &missing, 3, Some(&flag))
+                .unwrap_err()
+                .to_string(),
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn a_comparison_stops_when_the_flag_is_set_from_another_thread() {
+        let dir = TempDir::new().expect("temp dir");
+        // Two long files that differ every hundredth line, so the alignment is
+        // real work rather than a common prefix and suffix with nothing between.
+        let mut left_text = String::new();
+        let mut right_text = String::new();
+        for line in 0..60_000 {
+            left_text.push_str(&format!("line {line}\n"));
+            if line % 100 == 0 {
+                right_text.push_str(&format!("line {line} changed\n"));
+            } else {
+                right_text.push_str(&format!("line {line}\n"));
+            }
+        }
+        let left = fixture(&dir, "left.txt", &left_text);
+        let right = fixture(&dir, "right.txt", &right_text);
+
+        let (flag, setter) = stop_soon();
+        let error = compare_files(&left, &right, 3, Some(&flag)).expect_err("must stop");
+        setter.join().expect("the setter");
+        assert_eq!(error.to_string(), "cancelled");
     }
 }
