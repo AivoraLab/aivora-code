@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aivora-exec = { path = "../aivora-exec" }
 serde_json.workspace = true
 anyhow.workspace = true
 regex.workspace = true
