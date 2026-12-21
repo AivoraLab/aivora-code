@@ -65,10 +65,13 @@
 //! characters, the same lossy display the commands use.
 
 use anyhow::Result;
+
+use crate::cancel::{self, cancelled, Poller};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// One file's facts: size, kind, permission bits and the three timestamps the
@@ -115,14 +118,17 @@ pub fn file_info(path: &Path) -> Result<String> {
 /// first and a directory's children follow it) and labelled relative to the
 /// working directory when the tree is inside it. Without `all` the single row
 /// echoes the argument instead.
-pub fn dir_size(path: &Path, all: bool) -> Result<String> {
+///
+/// `cancel` is the turn's flag: set, it stops the work and answers `cancelled`.
+pub fn dir_size(path: &Path, all: bool, cancel: Option<&AtomicBool>) -> Result<String> {
+    cancel::check(cancel)?;
     let meta = fs::metadata(path).map_err(|err| io_error(path, &err))?;
     if !meta.is_dir() {
         return Ok(format!("{}\t{}\n", kib(meta.len()), display_path(path)));
     }
     let cwd = std::env::current_dir().ok();
     let root = absolute(path, cwd.as_deref())?;
-    let totals = tree_totals(&root);
+    let totals = tree_totals(&root, cancel)?;
     if !all {
         let total = totals.get(&root).copied().unwrap_or(0);
         return Ok(format!("{}\t{}\n", kib(total), display_path(path)));
@@ -130,7 +136,11 @@ pub fn dir_size(path: &Path, all: bool) -> Result<String> {
     let mut rows: Vec<(PathBuf, u64)> = totals.into_iter().collect();
     rows.sort_by(|left, right| left.0.cmp(&right.0));
     let mut out = String::new();
+    let mut poller = Poller::new(cancel);
     for (dir, size) in rows {
+        if poller.step() {
+            return Err(cancelled());
+        }
         out.push_str(&format!(
             "{}\t{}\n",
             kib(size),
@@ -155,14 +165,22 @@ pub fn dir_size(path: &Path, all: bool) -> Result<String> {
 ///
 /// An empty name, a name holding a NUL byte, and a name nothing answers to are
 /// errors.
-pub fn find_program(name: &str) -> Result<String> {
+///
+/// `cancel` is the turn's flag: set, it stops the work and answers `cancelled`.
+pub fn find_program(name: &str, base: Option<&Path>) -> Result<String> {
     if name.is_empty() {
         anyhow::bail!("empty program name");
     }
     if name.contains('\0') {
         anyhow::bail!("program name contains a NUL byte");
     }
-    let cwd = std::env::current_dir().ok();
+    // A lookup belongs to the session the caller is running in, not to whatever
+    // directory this process happens to sit in, so `base` wins when it is given.
+    // The process directory is only the fallback for a caller that has no base.
+    let cwd = match base {
+        Some(base) => Some(base.to_path_buf()),
+        None => std::env::current_dir().ok(),
+    };
     let path_var = std::env::var_os("PATH");
     let extensions = runnable_extensions();
     match locate(name, cwd.as_deref(), path_var.as_deref(), &extensions) {
@@ -322,16 +340,20 @@ fn octal_label(meta: &fs::Metadata) -> &'static str {
 /// The walk is iterative and does not follow links: a link inside the tree is
 /// neither a file nor a directory here, so it adds nothing and is not entered,
 /// which is how the command treats one.
-fn tree_totals(root: &Path) -> HashMap<PathBuf, u64> {
+fn tree_totals(root: &Path, cancel: Option<&AtomicBool>) -> Result<HashMap<PathBuf, u64>> {
     let mut totals: HashMap<PathBuf, u64> = HashMap::new();
     totals.insert(root.to_path_buf(), 0);
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
+        // One poll per directory, and one per entry below: a tree of a hundred
+        // thousand files is the longest walk this module does.
+        cancel::check(cancel)?;
         let Ok(entries) = fs::read_dir(&dir) else {
             // Unreadable: no rows of its own, no error line.
             continue;
         };
         for entry in entries.flatten() {
+            cancel::check(cancel)?;
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
@@ -355,7 +377,7 @@ fn tree_totals(root: &Path) -> HashMap<PathBuf, u64> {
             }
         }
     }
-    totals
+    Ok(totals)
 }
 
 // ---------------------------------------------------------------------------
@@ -917,7 +939,7 @@ mod tests {
     fn dir_size_summarises_a_tree_in_kibibytes() {
         let dir = temp_dir();
         let root = tree(&dir);
-        let out = dir_size(&root, false).expect("the size of a tree");
+        let out = dir_size(&root, false, None).expect("the size of a tree");
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 1, "the summary is one row: {out:?}");
         let (size, label) = lines[0].split_once('\t').expect("a size and a label");
@@ -933,7 +955,7 @@ mod tests {
     fn dir_size_lists_every_directory_with_all() {
         let dir = temp_dir();
         let root = tree(&dir);
-        let out = dir_size(&root, true).expect("the listing of a tree");
+        let out = dir_size(&root, true, None).expect("the listing of a tree");
         let root_text = display_path(&root);
         let rows: Vec<(String, String)> = out
             .lines()
@@ -960,11 +982,11 @@ mod tests {
         let empty = dir.path().join("empty");
         fs::create_dir(&empty).expect("the fixture directory");
         assert_eq!(
-            dir_size(&empty, false).expect("the size of an empty directory"),
+            dir_size(&empty, false, None).expect("the size of an empty directory"),
             format!("0\t{}\n", display_path(&empty))
         );
         assert_eq!(
-            dir_size(&empty, true).expect("the listing of an empty directory"),
+            dir_size(&empty, true, None).expect("the listing of an empty directory"),
             format!("0\t{}\n", display_path(&empty))
         );
     }
@@ -973,7 +995,7 @@ mod tests {
     fn dir_size_of_a_missing_path_is_an_error() {
         let dir = temp_dir();
         let missing = dir.path().join("nowhere");
-        let err = dir_size(&missing, false).expect_err("a missing path has no size");
+        let err = dir_size(&missing, false, None).expect_err("a missing path has no size");
         assert!(err
             .to_string()
             .starts_with(&format!("{}: ", missing.display())));
@@ -985,7 +1007,7 @@ mod tests {
         let root = dir.path().join("mixed");
         fs::create_dir(&root).expect("the fixture directory");
         fs::write(root.join("blob.bin"), vec![0u8; 4096]).expect("the fixture file");
-        let out = dir_size(&root, false).expect("the size of a directory holding bytes");
+        let out = dir_size(&root, false, None).expect("the size of a directory holding bytes");
         assert_eq!(out, format!("4\t{}\n", display_path(&root)));
     }
 
@@ -996,7 +1018,7 @@ mod tests {
         fs::create_dir(&root).expect("the fixture directory");
         fs::write(root.join("Tiếng Việt.txt"), "Tiếng Việt\n".as_bytes()).expect("a fixture file");
         fs::write(root.join("crlf.txt"), b"one\r\ntwo\r\n").expect("a fixture file");
-        let out = dir_size(&root, false).expect("the size of a Vietnamese tree");
+        let out = dir_size(&root, false, None).expect("the size of a Vietnamese tree");
         let size = out.split_once('\t').expect("a size").0;
         assert_eq!(size, "1", "13 + 10 bytes round up to one kibibyte");
     }
@@ -1007,7 +1029,7 @@ mod tests {
         let root = dir.path().join("long");
         fs::create_dir(&root).expect("the fixture directory");
         fs::write(root.join("long.txt"), vec![b'x'; 200_000]).expect("the fixture file");
-        let out = dir_size(&root, false).expect("the size of a long line");
+        let out = dir_size(&root, false, None).expect("the size of a long line");
         assert_eq!(out.split_once('\t').expect("a size").0, "196");
     }
 
@@ -1017,7 +1039,7 @@ mod tests {
         let path = write(&dir, "a.txt", b"hello\nworld\n");
         for all in [false, true] {
             assert_eq!(
-                dir_size(&path, all).expect("the size of one file"),
+                dir_size(&path, all, None).expect("the size of one file"),
                 format!("1\t{}\n", display_path(&path)),
                 "a file is one row in both modes"
             );
@@ -1034,7 +1056,7 @@ mod tests {
         if symlink(&target, &root.join("alias.txt")).is_err() {
             return;
         }
-        let out = dir_size(&root, true).expect("the listing of a tree with a link");
+        let out = dir_size(&root, true, None).expect("the listing of a tree with a link");
         let rows: Vec<&str> = out.lines().collect();
         assert_eq!(rows.len(), 1, "a link is not a directory: {out:?}");
         assert_eq!(rows[0], format!("2\t{}", display_path(&root)));
@@ -1167,9 +1189,13 @@ mod tests {
 
     #[test]
     fn find_program_refuses_bad_arguments() {
-        assert!(find_program("").is_err(), "an empty name names nothing");
-        assert!(find_program("a\0b").is_err(), "a NUL is not a name");
-        let err = find_program("surely-not-a-program-2f4c9a").expect_err("nothing answers to this");
+        assert!(
+            find_program("", None).is_err(),
+            "an empty name names nothing"
+        );
+        assert!(find_program("a\0b", None).is_err(), "a NUL is not a name");
+        let err =
+            find_program("surely-not-a-program-2f4c9a", None).expect_err("nothing answers to this");
         assert_eq!(
             err.to_string(),
             "surely-not-a-program-2f4c9a: not found on PATH"
@@ -1179,7 +1205,7 @@ mod tests {
     #[test]
     fn find_program_finds_a_program_the_host_really_has() {
         let name = if cfg!(windows) { "cmd" } else { "sh" };
-        let found = find_program(name).expect("the host's own shell");
+        let found = find_program(name, None).expect("the host's own shell");
         let path = found.trim_end();
         assert!(!path.is_empty());
         assert!(Path::new(path).is_file(), "{path} is a file");
@@ -1499,5 +1525,98 @@ mod tests {
             "a .. at the root does not swallow the drive"
         );
         assert_eq!(display_path(&lexical(Path::new("D:/a/./b/"))), "D:/a/b");
+    }
+
+    // ---- the turn's cancel flag, and the session directory --------------
+
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// A flag that is already set: the operation is asked to stop before it starts.
+    fn stopped_flag() -> AtomicBool {
+        AtomicBool::new(true)
+    }
+
+    /// A flag another thread sets a moment from now: the work starts with it clear
+    /// and has to notice that it was set.
+    fn stop_soon() -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let flag = Arc::clone(&flag);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1));
+                flag.store(true, AtomicOrdering::Relaxed);
+            })
+        };
+        (flag, setter)
+    }
+
+    #[test]
+    fn a_stopped_dir_size_answers_before_it_walks() {
+        let dir = temp_dir();
+        let tree = dir.path().join("tree");
+        fs::create_dir_all(tree.join("child")).expect("the tree");
+        fs::write(tree.join("child").join("a.txt"), b"x").expect("a file");
+        let flag = stopped_flag();
+
+        // A path that is not even there answers `cancelled` rather than the
+        // metadata error: the poll comes before any of the work.
+        let missing = dir.path().join("gone");
+        assert_eq!(
+            dir_size(&missing, true, Some(&flag))
+                .unwrap_err()
+                .to_string(),
+            "cancelled"
+        );
+        assert_eq!(
+            dir_size(&tree, false, Some(&flag)).unwrap_err().to_string(),
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn a_dir_size_stops_when_the_flag_is_set_from_another_thread() {
+        let dir = temp_dir();
+        let tree = dir.path().join("wide");
+        for outer in 0..40 {
+            let parent = tree.join(format!("d{outer}"));
+            fs::create_dir_all(&parent).expect("a directory");
+            for inner in 0..40 {
+                fs::write(parent.join(format!("f{inner}.txt")), b"x").expect("a file");
+            }
+        }
+
+        let (flag, setter) = stop_soon();
+        let error = dir_size(&tree, true, Some(&flag)).expect_err("must stop");
+        setter.join().expect("the setter");
+        assert_eq!(error.to_string(), "cancelled");
+    }
+
+    #[test]
+    fn a_relative_program_name_is_resolved_against_the_base() {
+        let dir = temp_dir();
+        let program = write(&dir, "tools/mark", b"#!/bin/sh\n");
+        make_runnable(&program);
+
+        // With the session directory given, the relative name resolves under it.
+        let found = find_program("tools/mark", Some(dir.path())).expect("found under the base");
+        assert!(
+            found.contains("tools/mark"),
+            "names the file it found: {found}"
+        );
+
+        // With no base it falls back to the process directory, which holds no
+        // such file, so the same name finds nothing there.
+        assert!(
+            find_program("tools/mark", None).is_err(),
+            "the process directory has no tools/mark"
+        );
+
+        // An absolute name needs no base, which is the fallback still working.
+        let absolute =
+            find_program(&program.display().to_string(), None).expect("an absolute name");
+        assert!(absolute.contains("tools/mark"), "{absolute}");
     }
 }
