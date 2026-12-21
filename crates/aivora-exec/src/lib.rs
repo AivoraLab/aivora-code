@@ -18,6 +18,7 @@
 //! result is rendered.
 
 mod cache;
+mod cancel;
 mod decode;
 mod diffing;
 mod encoding;
