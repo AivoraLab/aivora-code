@@ -15,8 +15,8 @@ the protocol envelopes it subscribes to, and answers approvals through
 | `aivora-protocol` | Versioned event model and envelope shared by every surface, plus the print-mode result object and exit codes. |
 | `aivora-backend` | The contract surfaces drive: `AgentBackend`, `Host`, turn handles and outcomes, backend errors, and the cancellation token that wakes waiters. Depends on `aivora-protocol` only. |
 | `aivora-agent` | The turn loop: context assembly, continuation on truncation, tool dispatch through the gate, event emission. No UI. |
-| `aivora-exec` | The in-process file-reading core the read-only tools call: file access with a verified cache, decoding, the line kernels, ranges, symbols, and the day-3 filters, paths, hashing, comparison and query modules. Depends on nothing in the workspace but `anyhow`. |
-| `aivora-tools` | The twenty-nine tools (`read_file`, `write_file`, `edit_file`, `shell`, `search_text`, `find_files`, `list_dir`, `update_todos`, the six readers `read_lines`, `read_start`, `read_end`, `read_numbered`, `count_file`, `list_symbols`, and the fifteen day-3 readers `file_info`, `compare_files`, `sort_lines`, `unique_lines`, `select_columns`, `translate_chars`, `query_json`, `process_fields`, `convert_encoding`, `path_file_name`, `path_dir_name`, `resolve_path`, `dir_size`, `find_program`, `hash_file`): definitions, argument validation, execution, shared output budget. |
+| `aivora-exec` | The in-process core the tools run on: file access with a verified cache, decoding, the line kernels, ranges, symbols, the day-3 filters, paths, hashing, comparison and query modules, the write operations, and the command runner that answers a common command line without spawning a shell. Depends on nothing in the workspace but `anyhow`. |
+| `aivora-tools` | The thirty-five tools (`read_file`, `write_file`, `edit_file`, `shell`, `search_text`, `find_files`, `list_dir`, `update_todos`, the six readers `read_lines`, `read_start`, `read_end`, `read_numbered`, `count_file`, `list_symbols`, the fifteen day-3 readers `file_info`, `compare_files`, `sort_lines`, `unique_lines`, `select_columns`, `translate_chars`, `query_json`, `process_fields`, `convert_encoding`, `path_file_name`, `path_dir_name`, `resolve_path`, `dir_size`, `find_program`, `hash_file`, and the six write tools `make_dir`, `delete_path`, `copy_path`, `move_path`, `stamp_path`, `write_many_files`): definitions, argument validation, execution, shared output budget. |
 | `aivora-gate` | The single permission gate: modes, pattern/plain rules, catastrophic-command blocklist, session grants, decision records. |
 | `aivora-runtime` | The host layer: owns the agent, transcript, recorder and hooks for a turn and publishes its events, plus durable SQLite sessions — append-only event log, message history, list/resume, process lease, export/import. |
 | `aivora-telemetry` | Project-local SQLite event sink (`.aivora/events.sqlite`) with queryable projections and usage summaries. |
@@ -44,8 +44,8 @@ aivora (binary)
 ```
 
 `aivora-protocol` depends on nothing else in the workspace; it is the
-shared vocabulary. `aivora-exec` is the file-reading core the
-read-only tools call, and it depends on nothing in the workspace but
+shared vocabulary. `aivora-exec` is the core every tool runs on,
+reads and writes alike, and it depends on nothing in the workspace but
 `anyhow`. `aivora-backend` depends only on the protocol, so a daemon
 client can link the contract without the agent, the store or a UI. The
 provider never learns about tools or sessions, the agent never renders
