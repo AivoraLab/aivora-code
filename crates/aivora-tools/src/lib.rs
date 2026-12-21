@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The names the model is offered, in the order they are sent.
-pub const TOOL_NAMES: [&str; 29] = [
+pub const TOOL_NAMES: [&str; 35] = [
     "read_file",
     "write_file",
     "edit_file",
@@ -59,6 +59,12 @@ pub const TOOL_NAMES: [&str; 29] = [
     "dir_size",
     "find_program",
     "hash_file",
+    "make_dir",
+    "delete_path",
+    "copy_path",
+    "move_path",
+    "stamp_path",
+    "write_many_files",
 ];
 
 /// Tools that only read. They may run beside each other, because none of them
@@ -401,6 +407,59 @@ pub fn definitions() -> Vec<Value> {
                     "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
                     "algorithm":{"type":"string","enum":["md5","sha1","sha256","sha384","sha512"],"description":"Digest algorithm to use"}},
                 "required":["path","algorithm"]}}}),
+        json!({"type":"function","function":{
+            "name":"make_dir",
+            "description":"Create a directory, with its parents when `parents` is true. It changes the file system and is not read-only: the new directory is there afterwards.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"Directory to create, relative to the working directory or absolute"},
+                    "parents":{"type":"boolean","description":"Create missing parent directories too (default false)"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"delete_path",
+            "description":"Delete a file or a directory, the latter only with `recursive`. It changes the file system and is not read-only: what it removes is gone.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File or directory to delete"},
+                    "recursive":{"type":"boolean","description":"Delete a directory and everything in it (default false)"},
+                    "force":{"type":"boolean","description":"Ignore a path that is not there (default false)"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"copy_path",
+            "description":"Copy a file or, with `recursive`, a directory tree, replacing an existing destination only with `overwrite`. It changes the file system and is not read-only.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "from":{"type":"string","description":"Source path"},
+                    "to":{"type":"string","description":"Destination path"},
+                    "recursive":{"type":"boolean","description":"Copy a directory and everything in it (default false)"},
+                    "overwrite":{"type":"boolean","description":"Replace an existing destination (default false)"}},
+                "required":["from","to"]}}}),
+        json!({"type":"function","function":{
+            "name":"move_path",
+            "description":"Move or rename a file or directory, replacing an existing destination only with `overwrite`. It changes the file system and is not read-only: the source is gone afterwards.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "from":{"type":"string","description":"Source path"},
+                    "to":{"type":"string","description":"Destination path"},
+                    "overwrite":{"type":"boolean","description":"Replace an existing destination (default false)"}},
+                "required":["from","to"]}}}),
+        json!({"type":"function","function":{
+            "name":"stamp_path",
+            "description":"Set a file's modification time to now, creating it first when `create` is true. It changes the file system and is not read-only.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File to stamp"},
+                    "create":{"type":"boolean","description":"Create the file when it does not exist (default false)"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"write_many_files",
+            "description":"Write the same content to several files at once, appending instead of replacing with `append`. It changes the file system and is not read-only.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "paths":{"type":"array","minItems":1,"items":{"type":"string"},"description":"Files to write, each a path relative to the working directory or absolute"},
+                    "content":{"type":"string","description":"Text to write into every file"},
+                    "append":{"type":"boolean","description":"Append to each file instead of replacing it (default false)"}},
+                "required":["paths","content"]}}}),
     ]
 }
 
@@ -469,6 +528,12 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
         "dir_size" => &["path", "all"],
         "find_program" => &["name"],
         "hash_file" => &["path", "algorithm"],
+        "make_dir" => &["path", "parents"],
+        "delete_path" => &["path", "recursive", "force"],
+        "copy_path" => &["from", "to", "recursive", "overwrite"],
+        "move_path" => &["from", "to", "overwrite"],
+        "stamp_path" => &["path", "create"],
+        "write_many_files" => &["paths", "content", "append"],
         _ => return Err(format!("unknown tool: {name}")),
     };
     for key in obj.keys() {
@@ -606,6 +671,35 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
         "hash_file" => check((|| {
             req_str(args, "path", true)?;
             required_algorithm(args)
+        })()),
+        "make_dir" => check((|| {
+            req_str(args, "path", true)?;
+            opt_bool(args, "parents")
+        })()),
+        "delete_path" => check((|| {
+            req_str(args, "path", true)?;
+            opt_bool(args, "recursive")?;
+            opt_bool(args, "force")
+        })()),
+        "copy_path" => check((|| {
+            req_str(args, "from", true)?;
+            req_str(args, "to", true)?;
+            opt_bool(args, "recursive")?;
+            opt_bool(args, "overwrite")
+        })()),
+        "move_path" => check((|| {
+            req_str(args, "from", true)?;
+            req_str(args, "to", true)?;
+            opt_bool(args, "overwrite")
+        })()),
+        "stamp_path" => check((|| {
+            req_str(args, "path", true)?;
+            opt_bool(args, "create")
+        })()),
+        "write_many_files" => check((|| {
+            required_paths(args)?;
+            req_str(args, "content", false)?;
+            opt_bool(args, "append")
         })()),
         _ => unreachable!("known-tool match above covers this"),
     }
@@ -789,8 +883,14 @@ pub fn execute_in_cancel(
         if let Some(obj) = cleaned.as_object_mut() {
             // `left` and `right` are paths like `path` is: a comparison given as
             // bare names must resolve in the session's folder, not in whatever
-            // directory the process happens to run in.
-            for key in ["path", "cwd", "left", "right"] {
+            // directory the process happens to run in. `from`/`to` are paths only
+            // for the two tools that move bytes between them — `convert_encoding`
+            // names encodings with those keys — and `paths` is a whole array.
+            let mut keys: Vec<&str> = vec!["path", "cwd", "left", "right"];
+            if matches!(name, "copy_path" | "move_path") {
+                keys.extend(["from", "to"]);
+            }
+            for key in keys {
                 if let Some(p) = obj.get(key).and_then(|x| x.as_str()) {
                     let path = std::path::Path::new(p);
                     if path.is_relative() {
@@ -798,6 +898,19 @@ pub fn execute_in_cancel(
                             key.to_string(),
                             Value::String(cwd.join(path).to_string_lossy().into_owned()),
                         );
+                    }
+                }
+            }
+            if name == "write_many_files" {
+                if let Some(items) = obj.get_mut("paths").and_then(|v| v.as_array_mut()) {
+                    for item in items.iter_mut() {
+                        if let Some(p) = item.as_str() {
+                            let path = std::path::Path::new(p);
+                            if path.is_relative() {
+                                *item =
+                                    Value::String(cwd.join(path).to_string_lossy().into_owned());
+                            }
+                        }
                     }
                 }
             }
@@ -863,7 +976,7 @@ pub fn execute_in_cancel(
         ),
         "list_dir" => search::ls(args.get("path").and_then(|v| v.as_str()).unwrap_or(".")),
         "update_todos" => todo(args),
-        "read_lines" => lines::read_lines(args),
+        "read_lines" => lines::read_lines(args, cancel),
         "read_start" => lines::read_start(args),
         "read_end" => lines::read_end(args),
         "read_numbered" => lines::read_numbered(args),
@@ -1007,6 +1120,74 @@ pub fn execute_in_cancel(
                 )),
             },
         ),
+        "make_dir" => budgeted_write(
+            "make_dir",
+            &[str_arg(args, "path")],
+            aivora_exec::make_dir(
+                Path::new(str_arg(args, "path")),
+                bool_arg(args, "parents"),
+                cancel,
+            ),
+        ),
+        "delete_path" => budgeted_write(
+            "delete_path",
+            &[str_arg(args, "path")],
+            aivora_exec::delete_path(
+                Path::new(str_arg(args, "path")),
+                bool_arg(args, "recursive"),
+                bool_arg(args, "force"),
+                cancel,
+            ),
+        ),
+        "copy_path" => budgeted_write(
+            "copy_path",
+            &[str_arg(args, "from"), str_arg(args, "to")],
+            aivora_exec::copy_path(
+                Path::new(str_arg(args, "from")),
+                Path::new(str_arg(args, "to")),
+                bool_arg(args, "recursive"),
+                bool_arg(args, "overwrite"),
+                cancel,
+            ),
+        ),
+        "move_path" => budgeted_write(
+            "move_path",
+            &[str_arg(args, "from"), str_arg(args, "to")],
+            aivora_exec::move_path(
+                Path::new(str_arg(args, "from")),
+                Path::new(str_arg(args, "to")),
+                bool_arg(args, "overwrite"),
+                cancel,
+            ),
+        ),
+        "stamp_path" => budgeted_write(
+            "stamp_path",
+            &[str_arg(args, "path")],
+            aivora_exec::stamp_path(
+                Path::new(str_arg(args, "path")),
+                bool_arg(args, "create"),
+                cancel,
+            ),
+        ),
+        "write_many_files" => {
+            let targets: Vec<&str> = args
+                .get("paths")
+                .and_then(|v| v.as_array())
+                .map(|items| items.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let files: Vec<std::path::PathBuf> =
+                targets.iter().map(std::path::PathBuf::from).collect();
+            budgeted_write(
+                "write_many_files",
+                &targets,
+                aivora_exec::write_many_files(
+                    &files,
+                    str_arg(args, "content"),
+                    bool_arg(args, "append"),
+                    cancel,
+                ),
+            )
+        }
         _ => anyhow::bail!("unknown tool: {name}"),
     }
 }
@@ -1047,6 +1228,36 @@ fn budgeted(tool: &str, result: Result<String>) -> Result<String> {
         &text,
         &format!("Ask {tool} for less: one result is capped at 50,000 bytes / 2,000 lines."),
     ))
+}
+
+/// A tool that changes the file system: the same budget as every other result,
+/// and every path it touched dropped from the crate's read cache — only once the
+/// call has succeeded, because a failed write changed nothing worth forgetting.
+fn budgeted_write(tool: &str, touched: &[&str], result: Result<String>) -> Result<String> {
+    let text = budgeted(tool, result)?;
+    for path in touched.iter().filter(|path| !path.is_empty()) {
+        aivora_exec::invalidate(Path::new(path));
+    }
+    Ok(text)
+}
+
+/// The `paths` array of `write_many_files`: at least one path, each a non-empty
+/// string.
+fn required_paths(args: &Value) -> std::result::Result<(), String> {
+    let items = args
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .ok_or("\"paths\" must be an array of file paths")?;
+    if items.is_empty() {
+        return Err("\"paths\" must not be empty".to_string());
+    }
+    for (i, item) in items.iter().enumerate() {
+        match item.as_str() {
+            Some(path) if !path.trim().is_empty() => {}
+            _ => return Err(format!("paths[{i}] must be a non-empty string")),
+        }
+    }
+    Ok(())
 }
 
 /// An optional one-character argument, for the separators.
@@ -1306,6 +1517,34 @@ fn bash_cancel(
     let clamped = requested > BASH_MAX_TIMEOUT_MS;
     let timeout = Duration::from_millis(requested.min(BASH_MAX_TIMEOUT_MS));
 
+    // A line the crate can reproduce runs in process: microseconds instead of a
+    // whole shell being started. The gate and the blocklist have already approved
+    // it — that happens above, in the agent — so this only decides how to run it.
+    let environment = shell_environment();
+    let workdir = cwd.map(Path::new).unwrap_or_else(|| Path::new("."));
+    match aivora_exec::try_run(&aivora_exec::Request {
+        command,
+        cwd: workdir,
+        env: &environment,
+        timeout,
+        cancel,
+    }) {
+        Some(Ok(outcome)) => {
+            // The engine does not say which paths it wrote, so nothing cached
+            // from before the line is trusted: one clear, and the next read costs
+            // a read. Clearing is the cheapest rule that cannot miss a write, and
+            // the command's own exit status has nothing to do with it — a failed
+            // line may still have touched something.
+            aivora_exec::clear_cache();
+            let mut text = outcome.stdout;
+            text.push_str(&outcome.stderr);
+            let body = shell_body(&text, clamped, requested, 0);
+            return Ok(format!("{body}\n[exit {}]", outcome.code));
+        }
+        Some(Err(error)) => anyhow::bail!("shell: {error}"),
+        None => {}
+    }
+
     #[cfg(windows)]
     let mut cmd = {
         let mut c = Command::new("cmd");
@@ -1430,11 +1669,48 @@ fn bash_cancel(
 
     let text = String::from_utf8_lossy(&output).to_string();
     let exit = status.and_then(|s| s.code()).unwrap_or(-1);
+    let body = shell_body(&text, clamped, requested, dropped_bytes);
+
+    if timed_out {
+        anyhow::bail!(
+            "shell timed out after {} ms and the command was killed. \
+             Retry with a larger timeoutMs (max {}), split the command into smaller steps, \
+             or make it print progress. Partial output:\n{}\n[exit {}]",
+            timeout.as_millis(),
+            BASH_MAX_TIMEOUT_MS,
+            body,
+            exit
+        );
+    }
+    Ok(format!("{body}\n[exit {exit}]"))
+}
+
+/// The environment a command may see: everything except the names that carry a
+/// credential, by name shape — API keys, tokens, secrets — so a command cannot
+/// print or exfiltrate them. Both runners read this one map.
+fn shell_environment() -> std::collections::BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(name, _)| {
+            let name = name.to_ascii_uppercase();
+            !(name == "API_KEY"
+                || name.ends_with("_API_KEY")
+                || name.ends_with("_TOKEN")
+                || name.ends_with("_SECRET"))
+        })
+        .collect()
+}
+
+/// One shell result as the model reads it: the tail of the output within the
+/// shared budget, the notice when it was cut, the spill file that keeps the whole
+/// of it, and the clamped-timeout note. The exit line is the caller's, because a
+/// run that timed out reports it inside its error instead.
+fn shell_body(text: &str, clamped: bool, requested: u64, dropped_bytes: usize) -> String {
     // Reserve room for the notices so the whole result fits budget.
     let (tail, truncated) =
-        budget::truncate_tail(&text, budget::MAX_BYTES - 512, budget::MAX_LINES - 4);
+        budget::truncate_tail(text, budget::MAX_BYTES - 512, budget::MAX_LINES - 4);
     let spill = if truncated || dropped_bytes > 0 {
-        spill_output(&text)
+        spill_output(text)
     } else {
         None
     };
@@ -1467,19 +1743,7 @@ fn bash_cancel(
             requested, BASH_MAX_TIMEOUT_MS
         ));
     }
-
-    if timed_out {
-        anyhow::bail!(
-            "shell timed out after {} ms and the command was killed. \
-             Retry with a larger timeoutMs (max {}), split the command into smaller steps, \
-             or make it print progress. Partial output:\n{}\n[exit {}]",
-            timeout.as_millis(),
-            BASH_MAX_TIMEOUT_MS,
-            body,
-            exit
-        );
-    }
-    Ok(format!("{body}\n[exit {exit}]"))
+    body
 }
 
 fn spawn_reader<R: Read + Send + 'static>(mut pipe: R, tx: std::sync::mpsc::Sender<Vec<u8>>) {
