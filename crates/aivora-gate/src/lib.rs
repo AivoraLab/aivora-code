@@ -641,14 +641,20 @@ impl CallContext {
 
 /// One tool call presented to the gate. `subject` is the call's main
 /// argument (command / path / search pattern / URL) used for pattern
-/// rules, mode checks and the blocklist; `args` is the full argument
-/// object, used only for its SHA-256 fingerprint in the record —
-/// argument values are never written to the log.
+/// rules, mode checks and the blocklist; `extra_subjects` holds the rest of a
+/// call's path arguments, because a comparison reads two files and a rule that
+/// names either side must decide the call. `args` is the full argument object,
+/// used only for its SHA-256 fingerprint in the record — argument values are
+/// never written to the log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallRequest {
     pub tool: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
+    /// Every further path the call carries, after `subject`. Empty for the
+    /// single-path tools, which behave exactly as they did before it existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_subjects: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<serde_json::Value>,
     #[serde(default)]
@@ -660,6 +666,7 @@ impl CallRequest {
         Self {
             tool: tool.into(),
             subject: None,
+            extra_subjects: Vec::new(),
             args: None,
             context: CallContext::default(),
         }
@@ -670,11 +677,31 @@ impl CallRequest {
         self
     }
 
-    /// Attach the full arguments; the subject is extracted from them
-    /// (command/path/pattern/url, by tool kind) if not already set.
+    /// Attach one more path the call carries, after the first.
+    pub fn with_extra_subject(mut self, subject: impl Into<String>) -> Self {
+        self.extra_subjects.push(subject.into());
+        self
+    }
+
+    /// Every path (or command, pattern, host) this call carries, the main one
+    /// first. A single-path call yields exactly one, so nothing that predates
+    /// the second subject changes behaviour.
+    pub fn subjects(&self) -> Vec<&str> {
+        let mut all: Vec<&str> = self.subject.as_deref().into_iter().collect();
+        all.extend(self.extra_subjects.iter().map(String::as_str));
+        all
+    }
+
+    /// Attach the full arguments; the subjects are extracted from them
+    /// (command/path/pattern/url, by tool kind) if no subject is set yet, and a
+    /// file tool's further paths are kept as extra subjects.
     pub fn with_args(mut self, args: serde_json::Value) -> Self {
         if self.subject.is_none() {
-            self.subject = extract_subject(&self.tool, &args);
+            let mut subjects = extract_subjects(&self.tool, &args);
+            if !subjects.is_empty() {
+                self.subject = Some(subjects.remove(0));
+                self.extra_subjects = subjects;
+            }
         }
         self.args = Some(args);
         self
@@ -690,18 +717,34 @@ impl CallRequest {
     }
 }
 
-fn extract_subject(tool: &str, args: &serde_json::Value) -> Option<String> {
-    let keys: &[&str] = match classify_tool(tool) {
+/// Every subject the call carries, in the order its kind reads them.
+///
+/// A file tool may name more than one path — a comparison names two — and each
+/// of them is a subject, so a rule that matches either side decides the call.
+/// The other kinds carry one subject (a command, a pattern and its search
+/// directory, a URL), and only the first present one is taken, exactly as
+/// before.
+fn extract_subjects(tool: &str, args: &serde_json::Value) -> Vec<String> {
+    let kind = classify_tool(tool);
+    let keys: &[&str] = match kind {
         ToolKind::Bash => &["command", "cmd", "script"],
-        ToolKind::Read | ToolKind::Write | ToolKind::List => &["path", "file_path", "file", "dir"],
+        ToolKind::Read | ToolKind::Write | ToolKind::List => {
+            &["path", "file_path", "file", "dir", "left", "right"]
+        }
         ToolKind::Search => &["pattern", "query", "path"],
         ToolKind::Todo => &[],
         ToolKind::Web => &["url", "query"],
         ToolKind::Unknown => &["command", "path", "pattern", "url", "query"],
     };
-    keys.iter()
-        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
-        .map(|s| s.to_string())
+    let present = || {
+        keys.iter()
+            .filter_map(|key| args.get(*key).and_then(|value| value.as_str()))
+    };
+    if matches!(kind, ToolKind::Read | ToolKind::Write | ToolKind::List) {
+        present().map(|s| s.to_string()).collect()
+    } else {
+        present().take(1).map(|s| s.to_string()).collect()
+    }
 }
 
 /// The gate's answer for one call, before/without execution.
@@ -1376,6 +1419,13 @@ impl Gate {
         best
     }
 
+    /// Whether a pattern rule of this decision names this call.
+    ///
+    /// A deny or an ask that names either side decides the call, exactly as it
+    /// would with one subject; an allow has to cover every side, the way a bash
+    /// allow has to cover every segment — otherwise the side it does not name
+    /// would be waved through. With one subject (every single-path tool) the two
+    /// readings are the same one the gate always used.
     fn pattern_matches(
         &self,
         req: &CallRequest,
@@ -1383,7 +1433,27 @@ impl Gate {
         pattern: &str,
         decision: Decision,
     ) -> bool {
-        let subject = req.subject.as_deref().unwrap_or("");
+        let subjects = req.subjects();
+        if subjects.is_empty() {
+            return self.pattern_matches_subject("", kind, pattern, decision);
+        }
+        match decision {
+            Decision::Deny | Decision::Ask => subjects
+                .iter()
+                .any(|subject| self.pattern_matches_subject(subject, kind, pattern, decision)),
+            Decision::Allow => subjects
+                .iter()
+                .all(|subject| self.pattern_matches_subject(subject, kind, pattern, decision)),
+        }
+    }
+
+    fn pattern_matches_subject(
+        &self,
+        subject: &str,
+        kind: ToolKind,
+        pattern: &str,
+        decision: Decision,
+    ) -> bool {
         match kind {
             ToolKind::Bash => {
                 // Both dialects: `cmd` does not honour `sh` quoting
@@ -1795,7 +1865,10 @@ fn subject_summary(req: &CallRequest, kind: ToolKind) -> String {
                 programs.join(" ; ")
             }
         }
-        ToolKind::Read | ToolKind::Write | ToolKind::List => subject.to_string(),
+        ToolKind::Read | ToolKind::Write | ToolKind::List => {
+            // Every side of a comparison, so the record shows the whole call.
+            req.subjects().join(" ")
+        }
         ToolKind::Search => {
             // The pattern itself may contain anything; log its size,
             // plus the search path when the caller supplied one.
