@@ -1073,16 +1073,12 @@ fn aliased_arg<'a>(args: &'a Value, key: &str, alias: &str) -> &'a str {
 }
 
 fn read_file(path: &str) -> Result<String> {
-    let bytes = std::fs::read(path).with_context(|| format!("read_file: cannot read {path}"))?;
-    if bytes.iter().take(8_192).any(|b| *b == 0) {
-        anyhow::bail!(
-            "read_file: {} looks like a binary file ({} bytes); use shell or search_text instead",
-            path,
-            bytes.len()
-        );
-    }
-    let text = String::from_utf8(bytes)
-        .map_err(|e| anyhow::anyhow!("read_file: {path} is not valid UTF-8 text ({e})"))?;
+    // The crate reads, decodes and refuses a binary sample, so this tool shows
+    // a file the way the six readers show it: one cached read, replacement
+    // characters where the bytes were not UTF-8, a UTF-16 body behind its mark
+    // as its own text. What is left here is the empty-file courtesy and the
+    // budget.
+    let text = text::read_text(path, "read_file")?;
     if text.is_empty() {
         return Ok(format!("{path} is empty"));
     }
