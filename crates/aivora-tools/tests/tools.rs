@@ -1,7 +1,7 @@
 //! Independent behavior tests for the model-facing tools, exercised
 //! through the public `execute` / `validate` / `definitions` surface.
 
-use aivora_tools::{definitions, execute, execute_in, validate, TOOL_NAMES};
+use aivora_tools::{definitions, execute, execute_in, execute_in_cancel, validate, TOOL_NAMES};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1785,6 +1785,78 @@ fn read_file_decodes_lossily_and_refuses_only_a_binary_sample() {
     assert!(
         err.contains("looks like a binary file (7 bytes)"),
         "and the size: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------- the session directory and the flag
+
+/// Every path argument resolves against the session's folder, including the two
+/// a comparison carries: given as bare names, `left` and `right` must find the
+/// files that exist in the session directory. Without that, the crate would look
+/// for them in the process directory, where these names do not exist.
+#[test]
+fn compare_files_resolves_each_side_against_the_session_directory() {
+    let dir = temp_dir("compare-cwd");
+    std::fs::write(dir.join("left.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(dir.join("right.txt"), "one\nthree\n").unwrap();
+    let out = execute_in(
+        "compare_files",
+        &json!({"left": "left.txt", "right": "right.txt"}),
+        &dir,
+    )
+    .expect("both sides resolve in the session directory");
+    assert!(out.contains("two"), "the left side was read: {out}");
+    assert!(out.contains("three"), "and the right one: {out}");
+
+    // The same bare names with no session directory land in the process folder,
+    // which holds nothing by these names: the call fails rather than quietly
+    // comparing something else.
+    let err = execute(
+        "compare_files",
+        &json!({"left": "aivora-no-such-left.txt", "right": "aivora-no-such-right.txt"}),
+    )
+    .expect_err("no session directory, no such files");
+    assert!(err.to_string().contains("cannot read"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The cancel flag is threaded into the crate, not merely accepted: a flag that
+/// is already set makes the work stop with `cancelled`, and the same calls with
+/// a flag that is not set do the work.
+#[test]
+fn a_cancelled_call_stops_inside_the_crate() {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = temp_dir("cancel-flag");
+    let file = p(&dir, "body.txt");
+    std::fs::write(&file, "beta\nalpha\n").unwrap();
+
+    let set = AtomicBool::new(true);
+    for (tool, args) in [
+        ("sort_lines", json!({"path": file})),
+        ("hash_file", json!({"path": file, "algorithm": "sha256"})),
+    ] {
+        let err = execute_in_cancel(tool, &args, &dir, Some(&set))
+            .expect_err("a set flag stops the work");
+        assert!(err.to_string().contains("cancelled"), "{tool}: {err}");
+    }
+
+    let clear = AtomicBool::new(false);
+    let sorted = execute_in_cancel("sort_lines", &json!({"path": file}), &dir, Some(&clear))
+        .expect("a flag that is not set lets the work run");
+    assert!(sorted.starts_with("alpha"), "{sorted}");
+    let digest = execute_in_cancel(
+        "hash_file",
+        &json!({"path": file, "algorithm": "sha256"}),
+        &dir,
+        Some(&clear),
+    )
+    .expect("the hash runs too");
+    assert_eq!(
+        digest.split_whitespace().next().unwrap_or("").len(),
+        64,
+        "{digest}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
