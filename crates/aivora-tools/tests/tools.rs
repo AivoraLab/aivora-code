@@ -658,7 +658,7 @@ fn an_unknown_tool_fails_safe_to_sequential() {
 /// spellings among them.
 #[test]
 fn the_advertised_set_is_exactly_the_registered_names() {
-    const NEW: [&str; 29] = [
+    const NEW: [&str; 35] = [
         "read_file",
         "write_file",
         "edit_file",
@@ -688,6 +688,12 @@ fn the_advertised_set_is_exactly_the_registered_names() {
         "dir_size",
         "find_program",
         "hash_file",
+        "make_dir",
+        "delete_path",
+        "copy_path",
+        "move_path",
+        "stamp_path",
+        "write_many_files",
     ];
     assert_eq!(TOOL_NAMES, NEW, "the names the model is offered");
     let defs = definitions();
@@ -1324,10 +1330,8 @@ fn null_path_or_cwd_still_uses_the_session_directory() {
     )
     .expect("find_files runs");
     assert!(out.contains("marker.txt"), "{out}");
-    // shell with a null cwd runs there: ask the shell what directory it is in.
-    #[cfg(windows)]
-    let cmd = "cd";
-    #[cfg(not(windows))]
+    // A shell command with a null cwd runs there: ask what directory it is in.
+    // `pwd` is the same line on both hosts now that it runs in process.
     let cmd = "pwd";
     let out = execute_in("shell", &json!({"command": cmd, "cwd": null}), &dir).expect("shell runs");
     assert!(out.contains(&here), "{cmd} should print {here}: {out}");
@@ -1858,5 +1862,206 @@ fn a_cancelled_call_stops_inside_the_crate() {
         64,
         "{digest}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------- the write tools
+
+/// The six tools that change the file system, through the dispatcher: each one
+/// reaches its kernel and the changes are there afterwards.
+#[test]
+fn the_six_write_tools_do_their_work() {
+    let dir = temp_dir("write-tools");
+    // make_dir, with parents that do not exist yet.
+    run(
+        "make_dir",
+        json!({"path": p(&dir, "deep/inside"), "parents": true}),
+    );
+    assert!(dir.join("deep").join("inside").is_dir());
+
+    // write_many_files: two paths, one content, echoed back.
+    let one = p(&dir, "one.txt");
+    let two = p(&dir, "two.txt");
+    let out = run(
+        "write_many_files",
+        json!({"paths": [one, two], "content": "shared line\n"}),
+    );
+    assert!(out.contains("shared line"), "the content is echoed: {out}");
+    assert_eq!(std::fs::read_to_string(&one).unwrap(), "shared line\n");
+    assert_eq!(std::fs::read_to_string(&two).unwrap(), "shared line\n");
+    // …and `append` adds instead of replacing.
+    run(
+        "write_many_files",
+        json!({"paths": [one], "content": "second\n", "append": true}),
+    );
+    assert_eq!(
+        std::fs::read_to_string(&one).unwrap(),
+        "shared line\nsecond\n"
+    );
+
+    // copy_path, then move_path, then stamp_path on a new file.
+    let copy = p(&dir, "copy.txt");
+    run("copy_path", json!({"from": one, "to": copy}));
+    assert_eq!(
+        std::fs::read_to_string(&copy).unwrap(),
+        "shared line\nsecond\n"
+    );
+    let moved = p(&dir, "moved.txt");
+    run("move_path", json!({"from": copy, "to": moved}));
+    assert!(!std::path::Path::new(&copy).exists(), "the source is gone");
+    assert!(std::path::Path::new(&moved).exists());
+    run(
+        "stamp_path",
+        json!({"path": p(&dir, "fresh.txt"), "create": true}),
+    );
+    assert!(dir.join("fresh.txt").exists());
+
+    // delete_path: a file, then an empty directory.
+    run("delete_path", json!({"path": two}));
+    assert!(!std::path::Path::new(&two).exists());
+    let folder = p(&dir, "made");
+    run("make_dir", json!({"path": folder}));
+    run("delete_path", json!({"path": folder}));
+    assert!(!dir.join("made").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A write tool resolves a relative path in the session's folder, never in the
+/// process directory — the same rule every reader follows.
+#[test]
+fn the_write_tools_resolve_relative_paths_in_the_session_directory() {
+    let session = temp_dir("write-cwd");
+    let process_dir = std::env::current_dir().expect("a process directory");
+
+    execute_in(
+        "make_dir",
+        &json!({"path": "sub", "parents": true}),
+        &session,
+    )
+    .expect("make_dir in the session");
+    execute_in(
+        "write_many_files",
+        &json!({"paths": ["one.txt", "sub/two.txt"], "content": "x\n"}),
+        &session,
+    )
+    .expect("write_many_files in the session");
+    execute_in(
+        "copy_path",
+        &json!({"from": "one.txt", "to": "sub/copied.txt"}),
+        &session,
+    )
+    .expect("copy_path in the session");
+    execute_in(
+        "move_path",
+        &json!({"from": "sub/copied.txt", "to": "moved.txt"}),
+        &session,
+    )
+    .expect("move_path in the session");
+    execute_in("delete_path", &json!({"path": "one.txt"}), &session)
+        .expect("delete_path in the session");
+
+    assert!(
+        session.join("sub").is_dir(),
+        "the relative directory landed"
+    );
+    assert!(session.join("sub/two.txt").exists());
+    assert!(session.join("moved.txt").exists());
+    assert!(!session.join("sub/copied.txt").exists());
+    assert!(!session.join("one.txt").exists());
+    // And none of it landed beside the test binary.
+    for name in ["sub", "one.txt", "moved.txt"] {
+        assert!(
+            !process_dir.join(name).exists(),
+            "{name} was written in the process directory"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&session);
+}
+
+/// A directory with something in it is refused without `recursive`, and nothing
+/// is removed when it is.
+#[test]
+fn delete_path_refuses_a_non_empty_directory_without_recursive() {
+    let dir = temp_dir("delete-recursive");
+    let folder = p(&dir, "kept");
+    run("make_dir", json!({"path": folder}));
+    let inside = p(&dir, "kept/inside.txt");
+    run(
+        "write_many_files",
+        json!({"paths": [inside], "content": "x\n"}),
+    );
+    let err = run_err("delete_path", json!({"path": folder}));
+    assert!(err.contains("recursive"), "{err}");
+    assert!(dir.join("kept").join("inside.txt").exists(), "still there");
+
+    run("delete_path", json!({"path": folder, "recursive": true}));
+    assert!(!dir.join("kept").exists(), "gone with recursive");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// -------------------------------------------------------------------- shell
+
+/// A line the crate can run in process does not start a shell: `tr` is not a
+/// command `cmd` has, so this answer can only come from the in-process runner.
+#[test]
+fn shell_runs_a_posix_line_in_process() {
+    let out = run("shell", json!({"command": "echo hi | tr a-z A-Z"}));
+    assert_eq!(out, "HI\n[exit 0]", "{out}");
+    // And a plain one keeps the shape every caller sees.
+    let out = run("shell", json!({"command": "echo hi"}));
+    assert_eq!(out, "hi\n[exit 0]", "{out}");
+}
+
+/// An external program still runs the old way, and its result has the shape it
+/// always had.
+#[test]
+fn shell_still_runs_an_external_command() {
+    let out = run("shell", json!({"command": "git --version"}));
+    assert!(out.contains("git version"), "{out}");
+    assert!(out.trim_end().ends_with("[exit 0]"), "{out}");
+}
+
+/// The environment a command sees has no credentials in it: `env` is an
+/// in-process builtin, so this reads the in-process runner's own map.
+#[test]
+fn shell_hides_a_secret_from_an_in_process_command() {
+    std::env::set_var("AIVORA_INPROC_API_KEY", "sekrit-in-proc");
+    std::env::set_var("AIVORA_INPROC_PLAIN", "visible-in-proc");
+    let out = run("shell", json!({"command": "env"}));
+    assert!(
+        !out.contains("sekrit-in-proc"),
+        "the api key is not in the environment: {out}"
+    );
+    assert!(
+        out.contains("visible-in-proc"),
+        "the ordinary variable is: {out}"
+    );
+    std::env::remove_var("AIVORA_INPROC_API_KEY");
+    std::env::remove_var("AIVORA_INPROC_PLAIN");
+}
+
+/// A write tool drops what the reader cached: the same-length rewrite it makes is
+/// read back as the new bytes, even after the file's own timestamp is put back to
+/// the one the cached entry recorded — which is exactly the read a stale cache
+/// would answer with the old text.
+#[test]
+fn a_write_tool_drops_what_the_reader_cached() {
+    let dir = temp_dir("write-invalidate");
+    let file = p(&dir, "body.txt");
+    run("write_file", json!({"path": file, "content": "aaaa\n"}));
+    assert_eq!(run("read_file", json!({"path": file})), "aaaa\n");
+    let stamp = std::fs::metadata(&file).unwrap().modified().unwrap();
+    // Age the entry out of the crate's racy window: from here on a matching
+    // signature is trusted, which is the window a write tool has to close.
+    std::thread::sleep(std::time::Duration::from_millis(2_100));
+    run(
+        "write_many_files",
+        json!({"paths": [file], "content": "bbbb\n"}),
+    );
+    let handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    handle.set_modified(stamp).unwrap();
+    drop(handle);
+    let out = run("read_file", json!({"path": file}));
+    assert_eq!(out, "bbbb\n", "the cache was dropped by the write");
     let _ = std::fs::remove_dir_all(&dir);
 }
