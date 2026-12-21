@@ -64,7 +64,10 @@ const READ_LINES_CUT_MARKER_BYTES: usize = 80;
 /// markers and no banners, so its figure is the same number the
 /// `[line cut: N of M bytes]` marker prints. That notice never counts
 /// a banner or a separator as a line.
-pub(crate) fn read_lines(args: &Value) -> anyhow::Result<String> {
+pub(crate) fn read_lines(
+    args: &Value,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<String> {
     let path = path_arg(args, "read_lines")?;
     // The empty-file courtesy comes from the file's metadata, so the file is not
     // read twice: the crate's range reader below reads it once and already
@@ -80,7 +83,7 @@ pub(crate) fn read_lines(args: &Value) -> anyhow::Result<String> {
         .into_iter()
         .map(|(start, end)| aivora_exec::RangeRequest { start, end })
         .collect();
-    let chunks = aivora_exec::read_lines(Path::new(path), &ranges)
+    let chunks = aivora_exec::read_lines(Path::new(path), &ranges, cancel)
         .map_err(|e| anyhow::anyhow!("read_lines: {e}"))?;
 
     // `out` is what the model reads; the counters below keep two
@@ -428,13 +431,19 @@ fn digits(n: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{budget, count_file, read_end, read_lines, read_numbered, read_start, split_lines};
+    use super::{budget, count_file, read_end, read_numbered, read_start, split_lines};
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// One of the five tools under test, as the dispatcher calls it.
     type ToolFn = fn(&Value) -> anyhow::Result<String>;
+
+    /// `read_lines` the way the dispatcher calls it for a turn that is not asking
+    /// anything to stop, which is what a tool under test needs.
+    fn read_lines(args: &Value) -> anyhow::Result<String> {
+        super::read_lines(args, None)
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
