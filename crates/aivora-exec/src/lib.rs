@@ -24,9 +24,11 @@ mod diffing;
 mod encoding;
 mod fields;
 mod filters;
+mod fs_write;
 mod hash;
 mod jsonq;
 mod meta;
+mod posix;
 mod slice;
 mod symbols;
 mod text;
@@ -40,9 +42,11 @@ pub use filters::{
     select_columns, sort_lines, translate_chars, unique_lines, ColumnOptions, SortOptions,
     TranslateOptions, UniqueOptions,
 };
+pub use fs_write::{copy_path, delete_path, make_dir, move_path, stamp_path, write_many_files};
 pub use hash::{algorithm_names, hash_file, parse_algorithm, Algorithm};
 pub use jsonq::query_json;
 pub use meta::{dir_size, file_info, find_program, path_dir_name, path_file_name, resolve_path};
+pub use posix::{try_run, Outcome, Request};
 pub use slice::{parse_range_spec, read_lines, LineChunk, RangeRequest};
 pub use symbols::{list_symbols, Symbol};
 pub use text::{
