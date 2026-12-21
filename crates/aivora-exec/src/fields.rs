@@ -127,8 +127,11 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{anyhow, Result};
+
+use crate::cancel;
 
 /// How the records of a text are cut into fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,11 +160,19 @@ const MAX_EXPRESSION_DEPTH: usize = 32;
 /// so is unreadable text in a string or a regular expression. Nothing here
 /// reads a file: the caller reads through the crate's verified reader, which is
 /// what refuses a binary sample and reports a missing path.
-pub fn process_fields(text: &str, program: &str, field_sep: Option<char>) -> Result<String> {
+///
+/// `cancel` is the turn's flag: set, it stops the work and answers `cancelled`.
+pub fn process_fields(
+    text: &str,
+    program: &str,
+    field_sep: Option<char>,
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
+    cancel::check(cancel)?;
     let tokens = tokenize(program)?;
     let rules = Parser::new(&tokens).program()?;
     let mut run = Run::new(split_for(field_sep));
-    run.execute(&rules, text)
+    run.execute(&rules, text, cancel)
 }
 
 /// The splitting rule `field_sep` asks for.
@@ -545,7 +556,12 @@ impl Run {
     }
 
     /// Run `rules` over `text` and return what they printed.
-    fn execute(&mut self, rules: &[Rule], text: &str) -> Result<String> {
+    fn execute(
+        &mut self,
+        rules: &[Rule],
+        text: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String> {
         let mut openings = Vec::new();
         let mut on_record = Vec::new();
         let mut closings = Vec::new();
@@ -563,6 +579,9 @@ impl Run {
         // `NF` are what it prints.
         if !on_record.is_empty() || !closings.is_empty() {
             for record in Records::new(text) {
+                // One poll per record: a program over a million records spends
+                // its time here, and one load beside one record is nothing.
+                cancel::check(cancel)?;
                 self.start_record(record);
                 for rule in &on_record {
                     if self.selects(&rule.pattern)? {
@@ -2251,11 +2270,11 @@ mod tests {
         );
         let text = text_of(&path).unwrap();
         assert_eq!(
-            process_fields(&text, "{ print $2 }", None).unwrap(),
+            process_fields(&text, "{ print $2 }", None, None).unwrap(),
             "beta\nepsilon\n\n\n"
         );
         assert_eq!(
-            process_fields(&text, "{ print }", None).unwrap(),
+            process_fields(&text, "{ print }", None, None).unwrap(),
             text,
             "a bare print reproduces the records"
         );
@@ -2271,7 +2290,7 @@ mod tests {
         );
         let text = text_of(&path).unwrap();
         assert_eq!(
-            process_fields(&text, "{ print NR, NF, $NF }", None).unwrap(),
+            process_fields(&text, "{ print NR, NF, $NF }", None, None).unwrap(),
             "1 3 gamma\n2 2 epsilon\n3 0 \n4 1 zeta\n"
         );
     }
@@ -2280,7 +2299,7 @@ mod tests {
     fn a_separator_keeps_empty_fields() {
         let text = "a:b:c\nx::y\n:lead\n\nlast:\n";
         assert_eq!(
-            process_fields(text, "{ print NF, $1, $NF }", Some(':')).unwrap(),
+            process_fields(text, "{ print NF, $1, $NF }", Some(':'), None).unwrap(),
             "3 a c\n3 x y\n2  lead\n0  \n2 last \n"
         );
     }
@@ -2289,11 +2308,11 @@ mod tests {
     fn a_tab_separator_splits_tab_separated_records() {
         let text = "name\tage\tcity\nAn\t30\tHue\n";
         assert_eq!(
-            process_fields(text, "{ print $2 }", Some('\t')).unwrap(),
+            process_fields(text, "{ print $2 }", Some('\t'), None).unwrap(),
             "age\n30\n"
         );
         assert_eq!(
-            process_fields(text, "{ print $2 }", None).unwrap(),
+            process_fields(text, "{ print $2 }", None, None).unwrap(),
             "age\n30\n",
             "a tab is white space, so the default splits there too"
         );
@@ -2302,7 +2321,7 @@ mod tests {
     #[test]
     fn a_separator_does_not_become_the_output_separator() {
         assert_eq!(
-            process_fields("a:b\n", "{ print $1, $2 }", Some(':')).unwrap(),
+            process_fields("a:b\n", "{ print $1, $2 }", Some(':'), None).unwrap(),
             "a b\n"
         );
     }
@@ -2311,17 +2330,20 @@ mod tests {
     fn an_index_past_the_last_field_reads_as_nothing() {
         let text = "one two\n";
         assert!(
-            process_fields(text, "{ print \"[\" $9 }", None).is_err(),
+            process_fields(text, "{ print \"[\" $9 }", None, None).is_err(),
             "juxtaposition is refused, so a field has to be asked for on its own"
         );
-        assert_eq!(process_fields(text, "{ print $9 }", None).unwrap(), "\n");
         assert_eq!(
-            process_fields(text, "{ print $9 == 0, $9 == \"\" }", None).unwrap(),
+            process_fields(text, "{ print $9 }", None, None).unwrap(),
+            "\n"
+        );
+        assert_eq!(
+            process_fields(text, "{ print $9 == 0, $9 == \"\" }", None, None).unwrap(),
             "1 1\n",
             "a missing field is zero against a number and empty against text"
         );
         assert_eq!(
-            process_fields(text, "{ print $(NF), $(2) }", None).unwrap(),
+            process_fields(text, "{ print $(NF), $(2) }", None, None).unwrap(),
             "two two\n"
         );
     }
@@ -2332,32 +2354,32 @@ mod tests {
     fn a_pattern_selects_records() {
         let text = "alpha beta gamma\ndelta epsilon\n\nzeta\n";
         assert_eq!(
-            process_fields(text, "NR==2", None).unwrap(),
+            process_fields(text, "NR==2", None, None).unwrap(),
             "delta epsilon\n"
         );
         assert_eq!(
-            process_fields(text, "NR>2 { print $1 }", None).unwrap(),
+            process_fields(text, "NR>2 { print $1 }", None, None).unwrap(),
             "\nzeta\n"
         );
         assert_eq!(
-            process_fields(text, "$1==\"delta\" { print $2 }", None).unwrap(),
+            process_fields(text, "$1==\"delta\" { print $2 }", None, None).unwrap(),
             "epsilon\n"
         );
         assert_eq!(
-            process_fields(text, "/epsi/ { print NR }", None).unwrap(),
+            process_fields(text, "/epsi/ { print NR }", None, None).unwrap(),
             "2\n"
         );
         assert_eq!(
-            process_fields(text, "{ }", None).unwrap(),
+            process_fields(text, "{ }", None, None).unwrap(),
             "",
             "an empty action prints nothing"
         );
         assert_eq!(
-            process_fields(text, "NR<=1 || NR>=4 { print \"n\", NR }", None).unwrap(),
+            process_fields(text, "NR<=1 || NR>=4 { print \"n\", NR }", None, None).unwrap(),
             "n 1\nn 4\n"
         );
         assert_eq!(
-            process_fields(text, "NF==0 && NR==3 { print \"blank\" }", None).unwrap(),
+            process_fields(text, "NF==0 && NR==3 { print \"blank\" }", None, None).unwrap(),
             "blank\n"
         );
     }
@@ -2366,21 +2388,21 @@ mod tests {
     fn numbers_compare_as_numbers_and_words_as_words() {
         let text = "007\n 10 \n1e3\n-0.5\n+7\n.5\n";
         assert_eq!(
-            process_fields(text, "$1 == 7 { print $1 }", None).unwrap(),
+            process_fields(text, "$1 == 7 { print $1 }", None, None).unwrap(),
             "007\n+7\n",
             "a field that reads as a number compares as one"
         );
         assert_eq!(
-            process_fields(text, "$1 > 9 { print $1 }", None).unwrap(),
+            process_fields(text, "$1 > 9 { print $1 }", None, None).unwrap(),
             "10\n1e3\n"
         );
         assert_eq!(
-            process_fields(text, "$1 == \"007\" { print NR }", None).unwrap(),
+            process_fields(text, "$1 == \"007\" { print NR }", None, None).unwrap(),
             "1\n",
             "text stays text against a string"
         );
         assert_eq!(
-            process_fields(text, "{ print 1.5, 2, 0.1, -3 }", None).unwrap(),
+            process_fields(text, "{ print 1.5, 2, 0.1, -3 }", None, None).unwrap(),
             "1.5 2 0.1 -3\n".repeat(6)
         );
     }
@@ -2388,7 +2410,7 @@ mod tests {
     #[test]
     fn a_comparison_prints_as_one_or_zero() {
         assert_eq!(
-            process_fields("a b\n", "{ print ($1 == \"a\"), !$3 }", None).unwrap(),
+            process_fields("a b\n", "{ print ($1 == \"a\"), !$3 }", None, None).unwrap(),
             "1 1\n"
         );
     }
@@ -2402,18 +2424,19 @@ mod tests {
             process_fields(
                 text,
                 "BEGIN { print \"b\" } { print $1 } END { print \"e\", NR, NF }",
+                None,
                 None
             )
             .unwrap(),
             "b\n10\n20\n3\ne 3 1\n"
         );
         assert_eq!(
-            process_fields(text, "BEGIN { print NR, NF }", None).unwrap(),
+            process_fields(text, "BEGIN { print NR, NF }", None, None).unwrap(),
             "0 0\n",
             "nothing has been read yet"
         );
         assert_eq!(
-            process_fields(text, "END { print NR }", None).unwrap(),
+            process_fields(text, "END { print NR }", None, None).unwrap(),
             "3\n"
         );
     }
@@ -2422,15 +2445,21 @@ mod tests {
     fn several_rules_and_statements_run_in_order() {
         let text = "a b\nc d\n";
         assert_eq!(
-            process_fields(text, "{ print $1 } NR==2 { print $2 }", None).unwrap(),
+            process_fields(text, "{ print $1 } NR==2 { print $2 }", None, None).unwrap(),
             "a\nc\nd\n"
         );
         assert_eq!(
-            process_fields(text, "{ print $1; print $2 }", None).unwrap(),
+            process_fields(text, "{ print $1; print $2 }", None, None).unwrap(),
             "a\nb\nc\nd\n"
         );
         assert_eq!(
-            process_fields(text, "BEGIN {\n  print \"one\"\n  print \"two\"\n}\n", None).unwrap(),
+            process_fields(
+                text,
+                "BEGIN {\n  print \"one\"\n  print \"two\"\n}\n",
+                None,
+                None
+            )
+            .unwrap(),
             "one\ntwo\n"
         );
     }
@@ -2438,7 +2467,7 @@ mod tests {
     #[test]
     fn a_comment_and_a_blank_line_are_skipped() {
         assert_eq!(
-            process_fields("a b\n", "# the second column\n\n{ print $2 }\n", None).unwrap(),
+            process_fields("a b\n", "# the second column\n\n{ print $2 }\n", None, None).unwrap(),
             "b\n"
         );
     }
@@ -2450,13 +2479,16 @@ mod tests {
         let dir = scratch();
         let path = fixture(&dir, "empty.txt", b"");
         let text = text_of(&path).unwrap();
-        assert_eq!(process_fields(&text, "{ print $1 }", None).unwrap(), "");
         assert_eq!(
-            process_fields(&text, "END { print NR, NF }", None).unwrap(),
+            process_fields(&text, "{ print $1 }", None, None).unwrap(),
+            ""
+        );
+        assert_eq!(
+            process_fields(&text, "END { print NR, NF }", None, None).unwrap(),
             "0 0\n"
         );
         assert_eq!(
-            process_fields(&text, "{ print }", None).unwrap(),
+            process_fields(&text, "{ print }", None, None).unwrap(),
             "",
             "no records means no print"
         );
@@ -2468,11 +2500,11 @@ mod tests {
         let path = fixture(&dir, "crlf.txt", b"one\r\ntwo three\r\n\r\n");
         let text = text_of(&path).unwrap();
         assert_eq!(
-            process_fields(&text, "{ print $1 }", None).unwrap(),
+            process_fields(&text, "{ print $1 }", None, None).unwrap(),
             "one\ntwo\n\n"
         );
         assert_eq!(
-            process_fields(&text, "{ print $0 }", None).unwrap(),
+            process_fields(&text, "{ print $0 }", None, None).unwrap(),
             "one\ntwo three\n\n"
         );
     }
@@ -2484,25 +2516,28 @@ mod tests {
         let path = fixture(&dir, "vi.txt", body.as_bytes());
         let text = text_of(&path).unwrap();
         assert_eq!(
-            process_fields(&text, "{ print $2 }", None).unwrap(),
+            process_fields(&text, "{ print $2 }", None, None).unwrap(),
             "đang\nthứ\n"
         );
         assert_eq!(
-            process_fields(&text, "/việc/ { print NR }", None).unwrap(),
+            process_fields(&text, "/việc/ { print NR }", None, None).unwrap(),
             "1\n"
         );
-        assert_eq!(process_fields(&text, "{ print $0 }", None).unwrap(), body);
+        assert_eq!(
+            process_fields(&text, "{ print $0 }", None, None).unwrap(),
+            body
+        );
     }
 
     #[test]
     fn a_multi_byte_separator_is_one_character() {
         assert_eq!(
-            process_fields("việc\n", "{ print NF, $1, $2 }", Some('ệ')).unwrap(),
+            process_fields("việc\n", "{ print NF, $1, $2 }", Some('ệ'), None).unwrap(),
             "2 vi c\n",
             "the split lands between the characters around ệ"
         );
         assert_eq!(
-            process_fields("Tôi đang làm việc ở đây\n", "{ print $2 }", Some('ệ')).unwrap(),
+            process_fields("Tôi đang làm việc ở đây\n", "{ print $2 }", Some('ệ'), None).unwrap(),
             "c ở đây\n"
         );
     }
@@ -2544,15 +2579,15 @@ mod tests {
         let path = fixture(&dir, "long.txt", body.as_bytes());
         let text = text_of(&path).unwrap();
         assert_eq!(
-            process_fields(&text, "{ print NF, $NF }", None).unwrap(),
+            process_fields(&text, "{ print NF, $NF }", None, None).unwrap(),
             "12000 value11999\n"
         );
         assert_eq!(
-            process_fields(&text, "{ print $12000 }", None).unwrap(),
+            process_fields(&text, "{ print $12000 }", None, None).unwrap(),
             "value11999\n"
         );
         assert_eq!(
-            process_fields(&text, "{ print $0 }", None).unwrap(),
+            process_fields(&text, "{ print $0 }", None, None).unwrap(),
             body,
             "a long record is handed back whole"
         );
@@ -2564,7 +2599,7 @@ mod tests {
         let path = fixture(&dir, "bare.txt", b"one two");
         let text = text_of(&path).unwrap();
         assert_eq!(
-            process_fields(&text, "{ print NR, $2 } END { print NR }", None).unwrap(),
+            process_fields(&text, "{ print NR, $2 } END { print NR }", None, None).unwrap(),
             "1 two\n1\n"
         );
     }
@@ -2572,10 +2607,10 @@ mod tests {
     #[test]
     fn a_lone_newline_is_one_empty_record() {
         assert_eq!(
-            process_fields("\n", "{ print NR, NF }", None).unwrap(),
+            process_fields("\n", "{ print NR, NF }", None, None).unwrap(),
             "1 0\n"
         );
-        assert_eq!(process_fields("", "{ print NR }", None).unwrap(), "");
+        assert_eq!(process_fields("", "{ print NR }", None, None).unwrap(), "");
     }
 
     // ---- regular expressions ------------------------------------------
@@ -2603,7 +2638,7 @@ mod tests {
         ];
         for (program, expected) in cases {
             assert_eq!(
-                process_fields(text, program, None).unwrap(),
+                process_fields(text, program, None, None).unwrap(),
                 expected,
                 "program {program}"
             );
@@ -2625,7 +2660,7 @@ mod tests {
             "/[z-a]/ { print }",
             "/a/z { print }",
         ] {
-            let error = process_fields("a\n", program, None)
+            let error = process_fields("a\n", program, None, None)
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -2673,7 +2708,7 @@ mod tests {
             ("{ print 1e }", "exponent"),
         ];
         for (program, needle) in cases {
-            let error = process_fields("a b\n", program, None)
+            let error = process_fields("a b\n", program, None, None)
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -2682,7 +2717,7 @@ mod tests {
             );
         }
         assert_eq!(
-            process_fields("a b\n", "{ print ($1 == 1) }", None).unwrap(),
+            process_fields("a b\n", "{ print ($1 == 1) }", None, None).unwrap(),
             "0\n",
             "a comparison in parentheses is read, not refused"
         );
@@ -2692,7 +2727,7 @@ mod tests {
     fn an_empty_program_is_legal_and_prints_nothing() {
         for program in ["", "   ", "\n\n", "# only a comment\n"] {
             assert_eq!(
-                process_fields("a b\nc d\n", program, None).unwrap(),
+                process_fields("a b\nc d\n", program, None, None).unwrap(),
                 "",
                 "program {program:?}"
             );
@@ -2702,9 +2737,63 @@ mod tests {
     #[test]
     fn deeply_nested_expressions_are_refused_rather_than_overflowing() {
         let program = format!("{{ print {}1{} }}", "(".repeat(200), ")".repeat(200));
-        let error = process_fields("a\n", &program, None)
+        let error = process_fields("a\n", &program, None, None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("nest deeper"), "gave: {error}");
+    }
+
+    // ---- the turn's cancel flag -----------------------------------------
+
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// A flag that is already set: the operation is asked to stop before it starts.
+    fn stopped_flag() -> AtomicBool {
+        AtomicBool::new(true)
+    }
+
+    /// A flag another thread sets a moment from now.
+    fn stop_soon() -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let flag = Arc::clone(&flag);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1));
+                flag.store(true, AtomicOrdering::Relaxed);
+            })
+        };
+        (flag, setter)
+    }
+
+    #[test]
+    fn a_stopped_field_program_answers_cancelled() {
+        let flag = stopped_flag();
+        assert_eq!(
+            process_fields("alpha beta\n", "{print $2}", None, Some(&flag))
+                .unwrap_err()
+                .to_string(),
+            "cancelled"
+        );
+        // Even a program that prints only on the way out is stopped first.
+        assert_eq!(
+            process_fields("alpha beta\n", "END {print NR}", None, Some(&flag))
+                .unwrap_err()
+                .to_string(),
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn a_field_program_stops_when_the_flag_is_set_from_another_thread() {
+        // Records are what a program costs, so the flag has to be noticed between
+        // them: a fifth of a million is long enough to outlast the setter.
+        let text = "alpha beta gamma\n".repeat(200_000);
+        let (flag, setter) = stop_soon();
+        let error = process_fields(&text, "{print $2}", None, Some(&flag)).expect_err("must stop");
+        setter.join().expect("the setter");
+        assert_eq!(error.to_string(), "cancelled");
     }
 }
