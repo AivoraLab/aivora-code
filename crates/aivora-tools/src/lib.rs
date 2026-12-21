@@ -787,7 +787,10 @@ pub fn execute_in_cancel(
         &cleaned
     } else {
         if let Some(obj) = cleaned.as_object_mut() {
-            for key in ["path", "cwd"] {
+            // `left` and `right` are paths like `path` is: a comparison given as
+            // bare names must resolve in the session's folder, not in whatever
+            // directory the process happens to run in.
+            for key in ["path", "cwd", "left", "right"] {
                 if let Some(p) = obj.get(key).and_then(|x| x.as_str()) {
                     let path = std::path::Path::new(p);
                     if path.is_relative() {
@@ -876,6 +879,7 @@ pub fn execute_in_cancel(
                 Path::new(str_arg(args, "left")),
                 Path::new(str_arg(args, "right")),
                 uint_arg(args, "context").unwrap_or(DEFAULT_DIFF_CONTEXT),
+                cancel,
             ),
         ),
         "sort_lines" => budgeted(
@@ -889,6 +893,7 @@ pub fn execute_in_cancel(
                     ignore_case: bool_arg(args, "ignoreCase"),
                     check: bool_arg(args, "check"),
                 },
+                cancel,
             ),
         ),
         "unique_lines" => budgeted(
@@ -929,7 +934,11 @@ pub fn execute_in_cancel(
         ),
         "query_json" => budgeted(
             "query_json",
-            aivora_exec::query_json(Path::new(str_arg(args, "path")), str_arg(args, "filter")),
+            aivora_exec::query_json(
+                Path::new(str_arg(args, "path")),
+                str_arg(args, "filter"),
+                cancel,
+            ),
         ),
         "process_fields" => {
             // The crate takes the text, so the read is the tools' own; its errors
@@ -941,6 +950,7 @@ pub fn execute_in_cancel(
                         &body,
                         str_arg(args, "program"),
                         char_arg(args, "fieldSeparator"),
+                        cancel,
                     ),
                 ),
                 Err(error) => Err(error),
@@ -952,6 +962,7 @@ pub fn execute_in_cancel(
                 Path::new(str_arg(args, "path")),
                 args.get("from").and_then(|v| v.as_str()),
                 str_arg(args, "to"),
+                cancel,
             ),
         ),
         "path_file_name" => budgeted(
@@ -968,17 +979,26 @@ pub fn execute_in_cancel(
         ),
         "dir_size" => budgeted(
             "dir_size",
-            aivora_exec::dir_size(Path::new(str_arg(args, "path")), bool_arg(args, "all")),
+            aivora_exec::dir_size(
+                Path::new(str_arg(args, "path")),
+                bool_arg(args, "all"),
+                cancel,
+            ),
         ),
         "find_program" => budgeted(
             "find_program",
-            aivora_exec::find_program(str_arg(args, "name")),
+            // A relative name with a separator resolves against the session's
+            // folder, like every other path this crate is handed.
+            aivora_exec::find_program(
+                str_arg(args, "name"),
+                (!cwd.as_os_str().is_empty()).then_some(cwd),
+            ),
         ),
         "hash_file" => budgeted(
             "hash_file",
             match aivora_exec::parse_algorithm(str_arg(args, "algorithm")) {
                 Some(algorithm) => {
-                    aivora_exec::hash_file(Path::new(str_arg(args, "path")), algorithm)
+                    aivora_exec::hash_file(Path::new(str_arg(args, "path")), algorithm, cancel)
                 }
                 None => Err(anyhow::anyhow!(
                     "unknown algorithm {:?} (supported: {})",
