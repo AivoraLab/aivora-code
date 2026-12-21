@@ -19,6 +19,7 @@ mod symbols;
 mod text;
 mod walk;
 
+use aivora_exec::{ColumnOptions, SortOptions, TranslateOptions, UniqueOptions};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::io::Read;
@@ -28,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The names the model is offered, in the order they are sent.
-pub const TOOL_NAMES: [&str; 14] = [
+pub const TOOL_NAMES: [&str; 29] = [
     "read_file",
     "write_file",
     "edit_file",
@@ -43,11 +44,26 @@ pub const TOOL_NAMES: [&str; 14] = [
     "read_numbered",
     "count_file",
     "list_symbols",
+    "file_info",
+    "compare_files",
+    "sort_lines",
+    "unique_lines",
+    "select_columns",
+    "translate_chars",
+    "query_json",
+    "process_fields",
+    "convert_encoding",
+    "path_file_name",
+    "path_dir_name",
+    "resolve_path",
+    "dir_size",
+    "find_program",
+    "hash_file",
 ];
 
 /// Tools that only read. They may run beside each other, because none of them
 /// can see the others' effects.
-const READ_ONLY_TOOLS: [&str; 10] = [
+const READ_ONLY_TOOLS: [&str; 25] = [
     "read_file",
     "search_text",
     "find_files",
@@ -58,6 +74,21 @@ const READ_ONLY_TOOLS: [&str; 10] = [
     "read_numbered",
     "count_file",
     "list_symbols",
+    "file_info",
+    "compare_files",
+    "sort_lines",
+    "unique_lines",
+    "select_columns",
+    "translate_chars",
+    "query_json",
+    "process_fields",
+    "convert_encoding",
+    "path_file_name",
+    "path_dir_name",
+    "resolve_path",
+    "dir_size",
+    "find_program",
+    "hash_file",
 ];
 
 /// The name this build answers to for `name`.
@@ -239,6 +270,137 @@ pub fn definitions() -> Vec<Value> {
                     "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
                     "maxLines":{"type":"integer","minimum":0,"description":"Maximum entries to list (default 200, 0 = all)"}},
                 "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"file_info",
+            "description":"Show one file's facts: whether it is a file or a directory, its size and its timestamps. It only reads: nothing about the path is changed.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"compare_files",
+            "description":"Compare two text files and print the lines that differ, keeping a few unchanged lines around each difference so the change has context. It only reads: neither file is written.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "left":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "right":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "context":{"type":"integer","minimum":0,"description":"Lines of unchanged text to keep around each difference (default 3)"}},
+                "required":["left","right"]}}}),
+        json!({"type":"function","function":{
+            "name":"sort_lines",
+            "description":"Sort a text file's lines, optionally reversed, de-duplicated, numeric or case-insensitive, or with `check` only say whether the file is already in order. It only reads: the sorted text is printed, never written back.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "reverse":{"type":"boolean","description":"Descending instead of ascending (default false)"},
+                    "unique":{"type":"boolean","description":"Drop duplicate lines, keeping one of each (default false)"},
+                    "numeric":{"type":"boolean","description":"Compare by numeric value (default false)"},
+                    "ignoreCase":{"type":"boolean","description":"Compare case-insensitively (default false)"},
+                    "check":{"type":"boolean","description":"Only report whether the file is already sorted (default false)"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"unique_lines",
+            "description":"Collapse a text file's repeated lines, optionally counting them, ignoring case, or keeping only the repeated ones. It only reads: nothing is written back.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "count":{"type":"boolean","description":"Prefix each line with its number of occurrences (default false)"},
+                    "ignoreCase":{"type":"boolean","description":"Lines differing only in case count as one (default false)"},
+                    "onlyRepeated":{"type":"boolean","description":"Print only the lines that occur more than once (default false)"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"select_columns",
+            "description":"Print only the chosen fields of every line of a text file, split on a delimiter or on whitespace runs. It only reads: nothing is written back.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "fields":{"type":"string","description":"Field numbers or ranges to print, e.g. 1,3-5"},
+                    "delimiter":{"type":"string","minLength":1,"maxLength":1,"description":"Input field separator, one character (default: whitespace runs)"},
+                    "outputDelimiter":{"type":"string","minLength":1,"maxLength":1,"description":"Output field separator, one character (default: the input separator)"},
+                    "onlyDelimited":{"type":"boolean","description":"Keep only the lines that contain a separator (default false)"},
+                    "complement":{"type":"boolean","description":"Print the fields that were not selected (default false)"}},
+                "required":["path","fields"]}}}),
+        json!({"type":"function","function":{
+            "name":"translate_chars",
+            "description":"Translate the characters in `from` into the characters in `to` on every line of a text file, or delete them. It only reads: the file itself keeps its own characters.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "from":{"type":"string","description":"Characters to translate from"},
+                    "to":{"type":"string","description":"Characters to translate to (empty when deleting)"},
+                    "delete":{"type":"boolean","description":"Delete the characters in from instead of translating them (default false)"},
+                    "squeeze":{"type":"boolean","description":"Collapse runs of a translated character into one (default false)"}},
+                "required":["path","from","to"]}}}),
+        json!({"type":"function","function":{
+            "name":"query_json",
+            "description":"Run one filter expression over a JSON file and print what it selects. It only reads: the document is never rewritten.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "filter":{"type":"string","description":"Filter expression to apply to the document"}},
+                "required":["path","filter"]}}}),
+        json!({"type":"function","function":{
+            "name":"process_fields",
+            "description":"Run a small field program over the fields of every line of a text file, split on a separator or on whitespace runs. It only reads: nothing is written back.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "program":{"type":"string","description":"Field program to run over every line"},
+                    "fieldSeparator":{"type":"string","minLength":1,"maxLength":1,"description":"Field separator, one character (default: whitespace runs)"}},
+                "required":["path","program"]}}}),
+        json!({"type":"function","function":{
+            "name":"convert_encoding",
+            "description":"Read a file in one encoding and print its text in another, so a Latin-1 or UTF-16 file can be read as UTF-8. It only reads: the file keeps its own encoding.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "from":{"type":"string","description":"The file's current encoding (default: detect it); one of utf-8, utf-16le, utf-16be, latin1"},
+                    "to":{"type":"string","description":"The encoding to print in; one of utf-8, utf-16le, utf-16be, latin1"}},
+                "required":["path","to"]}}}),
+        json!({"type":"function","function":{
+            "name":"path_file_name",
+            "description":"Print the last part of a path, the way a shell's basename does. It only reads: nothing on disk is touched.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"path_dir_name",
+            "description":"Print the directory a path sits in, the way a shell's dirname does. It only reads: nothing on disk is touched.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"resolve_path",
+            "description":"Print the absolute, normalised form of a path, the way a shell's realpath does. It only reads: nothing on disk is touched.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"dir_size",
+            "description":"Add up the bytes a directory tree holds, optionally including hidden entries. It only reads: nothing on disk is touched.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "all":{"type":"boolean","description":"Include hidden entries in the total (default false)"}},
+                "required":["path"]}}}),
+        json!({"type":"function","function":{
+            "name":"find_program",
+            "description":"Print the path of the program a command name would run. It only reads: nothing is executed.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "name":{"type":"string","description":"Command name to look up, e.g. cargo"}},
+                "required":["name"]}}}),
+        json!({"type":"function","function":{
+            "name":"hash_file",
+            "description":"Print a file's digest in the chosen algorithm (md5, sha1, sha256, sha384, sha512). It only reads: the file is never modified.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
+                    "algorithm":{"type":"string","enum":["md5","sha1","sha256","sha384","sha512"],"description":"Digest algorithm to use"}},
+                "required":["path","algorithm"]}}}),
     ]
 }
 
@@ -278,6 +440,35 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
         "read_numbered" => &["path"],
         "count_file" => &["path"],
         "list_symbols" => &["path", "maxLines"],
+        "file_info" => &["path"],
+        "compare_files" => &["left", "right", "context"],
+        "sort_lines" => &[
+            "path",
+            "reverse",
+            "unique",
+            "numeric",
+            "ignoreCase",
+            "check",
+        ],
+        "unique_lines" => &["path", "count", "ignoreCase", "onlyRepeated"],
+        "select_columns" => &[
+            "path",
+            "fields",
+            "delimiter",
+            "outputDelimiter",
+            "onlyDelimited",
+            "complement",
+        ],
+        "translate_chars" => &["path", "from", "to", "delete", "squeeze"],
+        "query_json" => &["path", "filter"],
+        "process_fields" => &["path", "program", "fieldSeparator"],
+        "convert_encoding" => &["path", "from", "to"],
+        "path_file_name" => &["path"],
+        "path_dir_name" => &["path"],
+        "resolve_path" => &["path"],
+        "dir_size" => &["path", "all"],
+        "find_program" => &["name"],
+        "hash_file" => &["path", "algorithm"],
         _ => return Err(format!("unknown tool: {name}")),
     };
     for key in obj.keys() {
@@ -355,6 +546,66 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
         "list_symbols" => check((|| {
             req_str(args, "path", true)?;
             opt_uint(args, "maxLines")
+        })()),
+        "file_info" | "path_file_name" | "path_dir_name" | "resolve_path" => {
+            check(req_str(args, "path", true))
+        }
+        "compare_files" => check((|| {
+            req_str(args, "left", true)?;
+            req_str(args, "right", true)?;
+            opt_uint(args, "context")
+        })()),
+        "sort_lines" => check((|| {
+            req_str(args, "path", true)?;
+            opt_bool(args, "reverse")?;
+            opt_bool(args, "unique")?;
+            opt_bool(args, "numeric")?;
+            opt_bool(args, "ignoreCase")?;
+            opt_bool(args, "check")
+        })()),
+        "unique_lines" => check((|| {
+            req_str(args, "path", true)?;
+            opt_bool(args, "count")?;
+            opt_bool(args, "ignoreCase")?;
+            opt_bool(args, "onlyRepeated")
+        })()),
+        "select_columns" => check((|| {
+            req_str(args, "path", true)?;
+            req_str(args, "fields", true)?;
+            opt_char(args, "delimiter")?;
+            opt_char(args, "outputDelimiter")?;
+            opt_bool(args, "onlyDelimited")?;
+            opt_bool(args, "complement")
+        })()),
+        "translate_chars" => check((|| {
+            req_str(args, "path", true)?;
+            req_str(args, "from", true)?;
+            req_str(args, "to", false)?;
+            opt_bool(args, "delete")?;
+            opt_bool(args, "squeeze")
+        })()),
+        "query_json" => check((|| {
+            req_str(args, "path", true)?;
+            req_str(args, "filter", true)
+        })()),
+        "process_fields" => check((|| {
+            req_str(args, "path", true)?;
+            req_str(args, "program", true)?;
+            opt_char(args, "fieldSeparator")
+        })()),
+        "convert_encoding" => check((|| {
+            req_str(args, "path", true)?;
+            opt_encoding(args, "from")?;
+            req_str(args, "to", true)
+        })()),
+        "dir_size" => check((|| {
+            req_str(args, "path", true)?;
+            opt_bool(args, "all")
+        })()),
+        "find_program" => check(req_str(args, "name", true)),
+        "hash_file" => check((|| {
+            req_str(args, "path", true)?;
+            required_algorithm(args)
         })()),
         _ => unreachable!("known-tool match above covers this"),
     }
@@ -615,6 +866,127 @@ pub fn execute_in_cancel(
         "read_numbered" => lines::read_numbered(args),
         "count_file" => lines::count_file(args),
         "list_symbols" => symbols::list_symbols(args),
+        "file_info" => budgeted(
+            "file_info",
+            aivora_exec::file_info(Path::new(str_arg(args, "path"))),
+        ),
+        "compare_files" => budgeted(
+            "compare_files",
+            aivora_exec::compare_files(
+                Path::new(str_arg(args, "left")),
+                Path::new(str_arg(args, "right")),
+                uint_arg(args, "context").unwrap_or(DEFAULT_DIFF_CONTEXT),
+            ),
+        ),
+        "sort_lines" => budgeted(
+            "sort_lines",
+            aivora_exec::sort_lines(
+                Path::new(str_arg(args, "path")),
+                &SortOptions {
+                    reverse: bool_arg(args, "reverse"),
+                    unique: bool_arg(args, "unique"),
+                    numeric: bool_arg(args, "numeric"),
+                    ignore_case: bool_arg(args, "ignoreCase"),
+                    check: bool_arg(args, "check"),
+                },
+            ),
+        ),
+        "unique_lines" => budgeted(
+            "unique_lines",
+            aivora_exec::unique_lines(
+                Path::new(str_arg(args, "path")),
+                &UniqueOptions {
+                    count: bool_arg(args, "count"),
+                    ignore_case: bool_arg(args, "ignoreCase"),
+                    only_repeated: bool_arg(args, "onlyRepeated"),
+                },
+            ),
+        ),
+        "select_columns" => budgeted(
+            "select_columns",
+            aivora_exec::select_columns(
+                Path::new(str_arg(args, "path")),
+                &ColumnOptions {
+                    fields: str_arg(args, "fields").to_string(),
+                    delimiter: char_arg(args, "delimiter"),
+                    output_delimiter: char_arg(args, "outputDelimiter"),
+                    only_delimited: bool_arg(args, "onlyDelimited"),
+                    complement: bool_arg(args, "complement"),
+                },
+            ),
+        ),
+        "translate_chars" => budgeted(
+            "translate_chars",
+            aivora_exec::translate_chars(
+                Path::new(str_arg(args, "path")),
+                &TranslateOptions {
+                    from: str_arg(args, "from").to_string(),
+                    to: str_arg(args, "to").to_string(),
+                    delete: bool_arg(args, "delete"),
+                    squeeze: bool_arg(args, "squeeze"),
+                },
+            ),
+        ),
+        "query_json" => budgeted(
+            "query_json",
+            aivora_exec::query_json(Path::new(str_arg(args, "path")), str_arg(args, "filter")),
+        ),
+        "process_fields" => {
+            // The crate takes the text, so the read is the tools' own; its errors
+            // already name this tool, so they are not prefixed twice.
+            match text::read_text(str_arg(args, "path"), "process_fields") {
+                Ok(body) => budgeted(
+                    "process_fields",
+                    aivora_exec::process_fields(
+                        &body,
+                        str_arg(args, "program"),
+                        char_arg(args, "fieldSeparator"),
+                    ),
+                ),
+                Err(error) => Err(error),
+            }
+        }
+        "convert_encoding" => budgeted(
+            "convert_encoding",
+            aivora_exec::convert_encoding(
+                Path::new(str_arg(args, "path")),
+                args.get("from").and_then(|v| v.as_str()),
+                str_arg(args, "to"),
+            ),
+        ),
+        "path_file_name" => budgeted(
+            "path_file_name",
+            aivora_exec::path_file_name(str_arg(args, "path")),
+        ),
+        "path_dir_name" => budgeted(
+            "path_dir_name",
+            aivora_exec::path_dir_name(str_arg(args, "path")),
+        ),
+        "resolve_path" => budgeted(
+            "resolve_path",
+            aivora_exec::resolve_path(Path::new(str_arg(args, "path"))),
+        ),
+        "dir_size" => budgeted(
+            "dir_size",
+            aivora_exec::dir_size(Path::new(str_arg(args, "path")), bool_arg(args, "all")),
+        ),
+        "find_program" => budgeted(
+            "find_program",
+            aivora_exec::find_program(str_arg(args, "name")),
+        ),
+        "hash_file" => budgeted(
+            "hash_file",
+            match aivora_exec::parse_algorithm(str_arg(args, "algorithm")) {
+                Some(algorithm) => {
+                    aivora_exec::hash_file(Path::new(str_arg(args, "path")), algorithm)
+                }
+                None => Err(anyhow::anyhow!(
+                    "unknown algorithm {:?} (supported: {})",
+                    str_arg(args, "algorithm"),
+                    aivora_exec::algorithm_names().join(", ")
+                )),
+            },
+        ),
         _ => anyhow::bail!("unknown tool: {name}"),
     }
 }
@@ -622,6 +994,75 @@ pub fn execute_in_cancel(
 /// Safe after `validate`: required string arguments are present.
 fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {
     args.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+/// An optional boolean, `false` when it is not given.
+fn bool_arg(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// An optional non-negative integer as a `usize`.
+fn uint_arg(args: &Value, key: &str) -> Option<usize> {
+    args.get(key)
+        .and_then(|v| v.as_u64())
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+}
+
+/// An optional single-character string.
+fn char_arg(args: &Value, key: &str) -> Option<char> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.chars().next())
+}
+
+/// How many unchanged lines `compare_files` keeps around a difference when the
+/// caller does not say.
+const DEFAULT_DIFF_CONTEXT: usize = 3;
+
+/// A tool's output: the crate's error with the tool's name in front, then the
+/// shared budget with a hint that names the tool.
+fn budgeted(tool: &str, result: Result<String>) -> Result<String> {
+    let text = result.map_err(|error| anyhow::anyhow!("{tool}: {error}"))?;
+    Ok(budget::truncate_head(
+        &text,
+        &format!("Ask {tool} for less: one result is capped at 50,000 bytes / 2,000 lines."),
+    ))
+}
+
+/// An optional one-character argument, for the separators.
+fn opt_char(args: &Value, key: &str) -> std::result::Result<(), String> {
+    match given(args, key) {
+        None => Ok(()),
+        Some(v) => match v.as_str() {
+            Some(s) if s.chars().count() == 1 => Ok(()),
+            _ => Err(format!("{key:?} must be a single character")),
+        },
+    }
+}
+
+/// An optional encoding name, from the crate's list of the ones it can convert.
+fn opt_encoding(args: &Value, key: &str) -> std::result::Result<(), String> {
+    let names = aivora_exec::encoding_names();
+    match given(args, key) {
+        None => Ok(()),
+        Some(v) => match v.as_str() {
+            Some(name) if names.iter().any(|n| n.eq_ignore_ascii_case(name)) => Ok(()),
+            _ => Err(format!("{key:?} must be one of: {}", names.join(", "))),
+        },
+    }
+}
+
+/// The required `algorithm` of `hash_file`, named by the crate's own list, so
+/// the error tells the model what it can ask for.
+fn required_algorithm(args: &Value) -> std::result::Result<(), String> {
+    let supported = aivora_exec::algorithm_names().join(", ");
+    match args.get("algorithm").and_then(|v| v.as_str()) {
+        Some(name) if aivora_exec::parse_algorithm(name).is_some() => Ok(()),
+        Some(name) => Err(format!(
+            "unknown algorithm {name:?} (supported: {supported})"
+        )),
+        None => Err("missing required argument \"algorithm\"".to_string()),
+    }
 }
 
 fn aliased_arg<'a>(args: &'a Value, key: &str, alias: &str) -> &'a str {
@@ -662,6 +1103,9 @@ fn write_file(path: &str, content: &str) -> Result<String> {
             .with_context(|| format!("write_file: cannot create parent folders for {path}"))?;
     }
     std::fs::write(target, content).with_context(|| format!("write_file: cannot write {path}"))?;
+    // A same-length rewrite can keep the size and the timestamp the reader
+    // cached, so the cache is told the bytes under this path changed.
+    aivora_exec::invalidate(target);
     Ok(format!(
         "{} {} ({} bytes)",
         if existed { "overwrote" } else { "created" },
@@ -700,6 +1144,7 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
         let line = text[..pos].matches('\n').count() + 1;
         std::fs::write(path, text.replacen(old, new, 1))
             .with_context(|| format!("edit_file: cannot write {path}"))?;
+        aivora_exec::invalidate(Path::new(path));
         return Ok(edit_report(path, "exact", line, old, new));
     }
 
@@ -728,6 +1173,7 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
             let line = text[..pos].matches('\n').count() + 1;
             std::fs::write(path, text.replacen(old, new, 1))
                 .with_context(|| format!("edit_file: cannot write {path}"))?;
+            aivora_exec::invalidate(Path::new(path));
             return Ok(edit_report(path, "exact", line, old, new));
         }
         anyhow::bail!(
@@ -756,6 +1202,7 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
         joined.push_str(ending);
     }
     std::fs::write(path, joined).with_context(|| format!("edit_file: cannot write {path}"))?;
+    aivora_exec::invalidate(Path::new(path));
     Ok(edit_report(
         path,
         "whitespace-normalized",
