@@ -550,6 +550,12 @@ fn is_bare_drive(text: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// What the loader will run, in the order `PATHEXT` gives it.
+///
+/// Gated with the three functions that read it, because all three are the Windows
+/// half of the program lookup: elsewhere there is no `PATHEXT` and no extension
+/// guessing to fall back on, so an ungated list would be a constant nothing can
+/// use.
+#[cfg(windows)]
 const DEFAULT_EXTENSIONS: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
 
 /// `PATHEXT` as a candidate list: trimmed, dotted, lower-cased, de-duplicated
@@ -610,10 +616,7 @@ fn locate(
     if name.contains('/') || name.contains('\\') || name.contains(':') {
         let candidate = Path::new(name);
         let candidate = if resolves_against_cwd(candidate) {
-            match cwd {
-                Some(base) => base.join(candidate),
-                None => return None,
-            }
+            cwd?.join(candidate)
         } else {
             candidate.to_path_buf()
         };

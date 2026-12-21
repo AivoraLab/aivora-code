@@ -274,9 +274,9 @@ fn utf16_text(bytes: &[u8], order: ByteOrder, path: &Path) -> Result<String> {
     let mut text = String::with_capacity(body.len() / 2);
     // Pairs are consumed in one loop rather than collected, so a 20 MB file costs
     // the size of its text and not a second copy of its code units.
-    let mut pairs = body.chunks_exact(2).enumerate();
+    let mut pairs = body.as_chunks::<2>().0.iter().enumerate();
     while let Some((position, pair)) = pairs.next() {
-        let unit = order.unit([pair[0], pair[1]]);
+        let unit = order.unit(*pair);
         let at = start + position * 2;
         let character = if (0xD800..0xDC00).contains(&unit) {
             // A lead surrogate is only a character together with the trailing one
@@ -289,7 +289,7 @@ fn utf16_text(bytes: &[u8], order: ByteOrder, path: &Path) -> Result<String> {
                     at
                 );
             };
-            let trail = order.unit([next[0], next[1]]);
+            let trail = order.unit(*next);
             if !(0xDC00..0xE000).contains(&trail) {
                 anyhow::bail!(
                     "invalid {} in {} at byte {}: a lead surrogate followed by U+{:04X}",

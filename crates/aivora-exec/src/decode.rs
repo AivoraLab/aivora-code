@@ -129,12 +129,14 @@ fn utf16_text(body: &[u8], order: Endianness) -> Option<String> {
     if body.is_empty() {
         return Some(String::new());
     }
-    if !body.len().is_multiple_of(2) {
+    let (pairs, leftover) = body.as_chunks::<2>();
+    if !leftover.is_empty() {
+        // Half a code unit at the end: a truncated payload, so not text.
         return None;
     }
-    let units = body.chunks_exact(2).map(|pair| match order {
-        Endianness::Little => u16::from_le_bytes([pair[0], pair[1]]),
-        Endianness::Big => u16::from_be_bytes([pair[0], pair[1]]),
+    let units = pairs.iter().map(|pair| match order {
+        Endianness::Little => u16::from_le_bytes(*pair),
+        Endianness::Big => u16::from_be_bytes(*pair),
     });
     let mut text = String::with_capacity(body.len() / 2);
     for unit in char::decode_utf16(units) {
