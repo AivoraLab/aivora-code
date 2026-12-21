@@ -56,7 +56,6 @@ dependencies = [
  "aivora-agent",
  "aivora-backend",
  "aivora-config",
- "aivora-exec",
  "aivora-gate",
  "aivora-protocol",
  "aivora-provider",
