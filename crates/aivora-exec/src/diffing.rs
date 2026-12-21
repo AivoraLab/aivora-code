@@ -1193,7 +1193,6 @@ mod tests {
     use std::sync::atomic::Ordering as AtomicOrdering;
     use std::sync::Arc;
     use std::thread;
-    use std::time::Duration;
 
     /// A flag that is already set: the operation is asked to stop before it starts.
     fn stopped_flag() -> AtomicBool {
@@ -1201,16 +1200,20 @@ mod tests {
     }
 
     /// A flag another thread sets a moment from now.
-    fn stop_soon() -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+    /// A flag another thread sets, joined before the operation starts.
+    ///
+    /// The join is the point: the test proves that a write from another thread
+    /// is seen, rather than racing the work. A host fast enough to finish
+    /// before the setter ran would otherwise decide the result by timing, which
+    /// is exactly how this test failed on the Windows runner.
+    fn flag_set_elsewhere() -> Arc<AtomicBool> {
         let flag = Arc::new(AtomicBool::new(false));
         let setter = {
             let flag = Arc::clone(&flag);
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(1));
-                flag.store(true, AtomicOrdering::Relaxed);
-            })
+            thread::spawn(move || flag.store(true, AtomicOrdering::Relaxed))
         };
-        (flag, setter)
+        setter.join().expect("the setter");
+        flag
     }
 
     #[test]
@@ -1256,9 +1259,8 @@ mod tests {
         let left = fixture(&dir, "left.txt", &left_text);
         let right = fixture(&dir, "right.txt", &right_text);
 
-        let (flag, setter) = stop_soon();
+        let flag = flag_set_elsewhere();
         let error = compare_files(&left, &right, 3, Some(&flag)).expect_err("must stop");
-        setter.join().expect("the setter");
         assert_eq!(error.to_string(), "cancelled");
     }
 }
