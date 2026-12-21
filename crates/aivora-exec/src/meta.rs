@@ -720,6 +720,35 @@ mod tests {
         path
     }
 
+    /// Give a fixture the execute bit where the platform has one.
+    ///
+    /// A program is a file the loader will start, and on Unix that is a mode
+    /// bit: a fixture left at 0644 is a data file and [`locate`] must not
+    /// answer it. Windows has no such bit — the extension decides there — so
+    /// this does nothing.
+    fn make_runnable(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                .expect("an executable mode on the fixture");
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
+    /// What [`resolve_path`] has to answer for `path`: the canonical form when
+    /// this host can produce one, and the path as written when it cannot.
+    ///
+    /// The expectation is built this way on purpose. A temporary directory is
+    /// reached through an 8.3 short name on some hosts (`C:/Users/RUNNER~1/…`)
+    /// and canonicalisation lengthens it, so hard-coding the written spelling
+    /// asserts the machine rather than the function.
+    fn resolved_text(path: &Path) -> String {
+        let settled = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        format!("{}\n", display_path(&settled))
+    }
+
     /// The value of one labelled line of a `file_info` block.
     fn field<'a>(block: &'a str, label: &str) -> &'a str {
         block
@@ -1041,7 +1070,9 @@ mod tests {
         let bin = dir.path().join("bin");
         fs::create_dir(&bin).expect("the fixture bin directory");
         for name in names {
-            fs::write(bin.join(name), b"#!/bin/sh\nexit 0\n").expect("a fixture program");
+            let program = bin.join(name);
+            fs::write(&program, b"#!/bin/sh\nexit 0\n").expect("a fixture program");
+            make_runnable(&program);
         }
         let path_var = OsString::from(&bin);
         (bin, path_var)
@@ -1065,7 +1096,9 @@ mod tests {
         let (bin, path_var) = fake_path(&dir, &[&name]);
         let cwd = dir.path().join("here");
         fs::create_dir(&cwd).expect("the fixture working directory");
-        fs::write(cwd.join(&name), b"#!/bin/sh\n").expect("a local program");
+        let local = cwd.join(&name);
+        fs::write(&local, b"#!/bin/sh\n").expect("a local program");
+        make_runnable(&local);
         let found = locate("mark", Some(&cwd), Some(&path_var), &runnable_extensions())
             .expect("the local program");
         assert_eq!(found, cwd.join(&name));
@@ -1091,7 +1124,9 @@ mod tests {
         fs::create_dir(&second).expect("the fixture directory");
         let name = executable_name("tool");
         fs::write(first.join(&name), b"one").expect("a fixture program");
+        make_runnable(&first.join(&name));
         fs::write(second.join(&name), b"two").expect("a fixture program");
+        make_runnable(&second.join(&name));
         let path_var = std::env::join_paths([&first, &second]).expect("a two-entry PATH");
         let found =
             locate("tool", None, Some(&path_var), &runnable_extensions()).expect("the first match");
@@ -1119,7 +1154,9 @@ mod tests {
         let marker = dir.path().join("ran.txt");
         let name = executable_name("mark");
         let body = format!("echo ran > {}\n", marker.display());
-        fs::write(bin.join(&name), body.as_bytes()).expect("a fixture program");
+        let program = bin.join(&name);
+        fs::write(&program, body.as_bytes()).expect("a fixture program");
+        make_runnable(&program);
         let path_var = OsString::from(&bin);
         let found = locate("mark", None, Some(&path_var), &runnable_extensions())
             .expect("the fixture program");
@@ -1234,6 +1271,10 @@ mod tests {
 
     // ---- path_file_name / path_dir_name --------------------------------
 
+    /// Basename over the spellings that mean the same thing on every host.
+    ///
+    /// A drive spelling is not one of them: `C:/` is a root on Windows and a
+    /// directory called `C:` on Unix, so those live in the test below.
     #[test]
     fn path_file_name_reports_the_last_component() {
         let cases: &[(&str, &str)] = &[
@@ -1249,14 +1290,27 @@ mod tests {
             (".", "."),
             ("/", "/"),
             ("//", "//"),
-            ("C:", "C:"),
-            ("C:/", "C:/"),
-            ("C:/x/", "x"),
             ("", ""),
             (r"a\b\c.txt", "c.txt"),
             ("Tiếng Việt/tệp.txt", "tệp.txt"),
             ("mixed/Tiếng Việt.txt", "Tiếng Việt.txt"),
         ];
+        for (input, expected) in cases {
+            assert_eq!(
+                path_file_name(input).expect("a basename"),
+                format!("{expected}\n"),
+                "basename of {input:?}"
+            );
+        }
+    }
+
+    /// A drive root has no last component on Windows, so the command's fallback
+    /// answers the path itself. On Unix the same text names a directory called
+    /// `C:`, which is a different question and a different answer.
+    #[cfg(windows)]
+    #[test]
+    fn path_file_name_reads_a_drive_root_as_windows_does() {
+        let cases: &[(&str, &str)] = &[("C:", "C:"), ("C:/", "C:/"), ("C:/x/", "x"), ("C:/x", "x")];
         for (input, expected) in cases {
             assert_eq!(
                 path_file_name(input).expect("a basename"),
@@ -1275,6 +1329,14 @@ mod tests {
         );
     }
 
+    /// Dirname over the spellings that mean the same thing on every host.
+    ///
+    /// `C:`, `C:/` and `C://` stay here on purpose: a bare drive is a root
+    /// everywhere, and this module answers `C:/` for it on every host (see the
+    /// module note). `C:x` and `C:/x` do not: the first is a drive-relative
+    /// path on Windows and a file called `C:x` on Unix, the second a directory
+    /// under a drive root there and a directory called `C:` here, so both are
+    /// in the Windows-only test below.
     #[test]
     fn path_dir_name_reports_the_parent() {
         let cases: &[(&str, &str)] = &[
@@ -1294,13 +1356,32 @@ mod tests {
             ("C:", "C:/"),
             ("C:/", "C:/"),
             ("C://", "C:/"),
-            ("C:x", "C:"),
             ("C:x/y", "C:x"),
-            ("C:/x", "C:/"),
             ("", "."),
             (r"a\b\c.txt", "a/b"),
             (r"..\x", ".."),
             ("mixed/Tiếng Việt.txt", "mixed"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                path_dir_name(input).expect("a dirname"),
+                format!("{expected}\n"),
+                "dirname of {input:?}"
+            );
+        }
+    }
+
+    /// A drive-relative path and a path under a drive root, which only Windows
+    /// parses the way these expectations describe.
+    #[cfg(windows)]
+    #[test]
+    fn path_dir_name_reads_drive_paths_as_windows_does() {
+        let cases: &[(&str, &str)] = &[
+            ("C:x", "C:"),
+            ("C:/x", "C:/"),
+            ("C:/x/y", "C:/x"),
+            ("C:/x/y/z", "C:/x/y"),
+            ("C:x/y", "C:x"),
         ];
         for (input, expected) in cases {
             assert_eq!(
@@ -1318,7 +1399,7 @@ mod tests {
         let dir = temp_dir();
         let path = write(&dir, "a.txt", b"hello\n");
         let out = resolve_path(&path).expect("an absolute path");
-        assert_eq!(out, format!("{}\n", display_path(&path)));
+        assert_eq!(out, resolved_text(&path));
         assert!(!out.contains('\\'), "printed with / separators: {out:?}");
         assert!(Path::new(out.trim_end()).is_absolute());
     }
@@ -1344,7 +1425,7 @@ mod tests {
         let out = resolve_path(&spelled).expect("a missing leaf is not an error");
         assert_eq!(
             out,
-            format!("{}\n", display_path(&dir.path().join("missing.txt"))),
+            resolved_text(&dir.path().join("missing.txt")),
             ".. is cancelled even though nothing exists there"
         );
     }
@@ -1353,7 +1434,7 @@ mod tests {
     fn resolve_path_of_nothing_is_the_working_directory() {
         let out = resolve_path(Path::new("")).expect("the working directory");
         let cwd = std::env::current_dir().expect("a working directory");
-        assert_eq!(out, format!("{}\n", display_path(&cwd)));
+        assert_eq!(out, resolved_text(&cwd));
     }
 
     #[test]
@@ -1370,7 +1451,7 @@ mod tests {
         let path = write(&dir, "blob.bin", &[0u8, 1, 2, 3]);
         assert_eq!(
             resolve_path(&path).expect("a binary path is still a path"),
-            format!("{}\n", display_path(&path))
+            resolved_text(&path)
         );
     }
 
@@ -1384,7 +1465,7 @@ mod tests {
         }
         assert_eq!(
             resolve_path(&link).expect("a resolved link"),
-            format!("{}\n", display_path(&target)),
+            resolved_text(&target),
             "canonicalisation resolves the link, as realpath does"
         );
     }
@@ -1395,8 +1476,22 @@ mod tests {
         assert!(err.to_string().contains("NUL"));
     }
 
+    /// `..` never swallows a root, whichever root the host spells.
     #[test]
     fn lexical_normalisation_stops_at_the_root() {
+        assert_eq!(
+            display_path(&lexical(Path::new("/a/../../b"))),
+            "/b",
+            "a .. at the root cancels what it can and keeps the root"
+        );
+        assert_eq!(display_path(&lexical(Path::new("/a/./b/"))), "/a/b");
+    }
+
+    /// The same rule for a drive root, which only Windows parses as a root: on
+    /// Unix `D:` is a directory name and `..` is entitled to cancel it.
+    #[cfg(windows)]
+    #[test]
+    fn lexical_normalisation_keeps_a_drive_root() {
         assert_eq!(
             display_path(&lexical(Path::new("D:/a/../../b"))),
             "D:/b",
