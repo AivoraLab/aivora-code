@@ -12,7 +12,7 @@ code that builds and passes its tests. Rows still flip to demonstrated
 only when a milestone's pass criteria are actually run; see the status
 section of `BUILD-PLAN.md`.
 
-**Counts: 199 behaviors — 114 done, 30 partial, 55 missing.**
+**Counts: 205 behaviors — 120 done, 30 partial, 55 missing.**
 
 Status key: `done` = implemented in the user-facing surface,
 `partial` = partly implemented or library-only, `missing` = not
@@ -155,9 +155,9 @@ items it is the milestone that delivered them.
 | `write_file` whole file, creating parent folders | done | M0 | Reports created vs overwrote and byte count. |
 | `edit_file` exact unique-match replacement | done | M0 | Ambiguous matches refused; whitespace-normalized fallback. |
 | Multi-edit / patch tool | missing | M2 | One replacement per call. |
-| `shell` execution (cmd on Windows, sh elsewhere) | done | M0 | Merged stdout+stderr, exit code, cwd, timeout default 120s max 600s. |
+| `shell` execution, in process where it can be | done | M0 | A line the in-process runner can reproduce is answered without spawning anything; an external program, an unsupported construct or an unmodelled flag is handed to the real shell (cmd on Windows, sh elsewhere), behind the same gate and blocklist. Merged stdout+stderr, exit code, cwd, timeout default 120s max 600s. |
 | Shell output spill to a temp file when truncated | done | M0 | Tail kept in context; retained output path named. |
-| API-key environment variables scrubbed from shell commands | done | M0 | `*_API_KEY` removed from the child environment. |
+| API-key environment variables scrubbed from shell commands | done | M0 | `*_API_KEY` removed from the child environment, and filtered from the environment the in-process runner reads on the path that spawns nothing. |
 | Background/long-running shell tasks with poll and kill | missing | M3 | Commands run to completion or timeout. |
 | `search_text` regex search with output modes | done | M0 | Content/files/count, glob filter, ignore-case, hidden opt-in; 500-result and 2,000-char line caps. |
 | `find_files` path matching | done | M0 | Bare pattern matches basename at any depth. |
@@ -193,7 +193,13 @@ items it is the milestone that delivered them.
 | `dir_size` the bytes a directory tree holds | done | M1 | Adds up the bytes of a tree, hidden entries optional. |
 | `find_program` where a command name would run from | done | M1 | The path a command name would resolve to; nothing is executed. |
 | `hash_file` a file's digest | done | M1 | md5, sha1, sha256, sha384 or sha512; the file is never modified. |
-| Twenty-five read-only tools: gate kind, parallel mode, bounded output | done | M1 | `read_file`, `search_text`, `find_files`, `list_dir`, the six readers and the fifteen day-3 readers are `ToolKind::Read`, so `read-only` and `plan` allow them, and `ExecutionMode::Parallel`, so one runs beside another read-only call (see Parallel tool execution, M3); output still passes the shared budget of 50 KB / 2,000 lines with truncation announced in-band. The readers beyond those four run on the in-process core in `crates/aivora-exec` and keep their refusals: a file that is not valid UTF-8, a file that reads as binary, a missing file and bad arguments return an error to the model instead of a panic. |
+| `make_dir` a directory | done | M1 | Creates one directory, or the chain with `parents`, reporting `mkdir: created directory 'P'` once per directory created, shallowest first, and `already exists` where `parents` meets one. Classified Write, so it runs alone and the gate decides. |
+| `delete_path` a file or an empty directory | done | M1 | Reports `rm: removed 'P'`; a forced delete of a path that is not there answers nothing. An empty directory goes without `recursive`, one holding anything is refused with a sentence naming the flag. Classified Delete. |
+| `copy_path` a file or tree | done | M1 | Reports `cp: 'FROM' -> 'TO'`, naming where the bytes really landed when the destination was an existing directory. An existing destination is refused unless `overwrite` is set. Classified Write. |
+| `move_path` a file or tree | done | M1 | Reports `mv: renamed` when a rename did it and `mv: 'FROM' -> 'TO'` when the bytes were copied and the source removed; an existing destination needs `overwrite`. Classified Move. |
+| `stamp_path` a modification time | done | M1 | Reports the `touch 'P'` line it performed, and nothing when `create` is false and the path is not there. Classified Write. |
+| `write_many_files` one payload, several files | done | M1 | Writes the same content to every named file and reports that content once, however many files took it. Classified Write, one call at a time. |
+| Twenty-five read-only tools: gate kind, parallel mode, bounded output | done | M1 | `read_file`, `search_text`, `find_files`, `list_dir`, the six readers and the fifteen day-3 readers are `ToolKind::Read`, so `read-only` and `plan` allow them, and `ExecutionMode::Parallel`, so one runs beside another read-only call (see Parallel tool execution, M3); output still passes the shared budget of 50 KB / 2,000 lines with truncation announced in-band. The readers beyond those four run on the in-process core in `crates/aivora-exec` and keep their refusals: a file that is not valid UTF-8, a file that reads as binary, a missing file and bad arguments return an error to the model instead of a panic. The six write tools are the other side of that line: `make_dir`, `delete_path`, `copy_path`, `move_path`, `stamp_path` and `write_many_files` are classified Write, Delete or Move, run `ExecutionMode::Sequential`, and a `read-only` or `plan` mode refuses them before anything runs. |
 
 ## Streaming, reasoning, provider
 
