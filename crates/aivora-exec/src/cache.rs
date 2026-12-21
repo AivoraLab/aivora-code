@@ -605,6 +605,10 @@ mod tests {
         let _guard = guarded();
         let dir = tempfile::tempdir().expect("temporary directory");
         let path = fixture(&dir, "notes.txt", b"one spelling\n");
+        // The second spelling travels through a directory, so that directory has
+        // to exist: a path component cannot be resolved past a name that is not
+        // there on a case-sensitive host.
+        std::fs::create_dir_all(dir.path().join("sub")).expect("the intermediate directory");
         let odd = dir
             .path()
             .join(".")

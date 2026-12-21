@@ -1140,6 +1140,7 @@ mod tests {
         fs::create_dir(&nested).expect("the fixture directory");
         let program = nested.join(executable_name("mark"));
         fs::write(&program, b"exit 0\n").expect("a fixture program");
+        make_runnable(&program);
         let as_argument = program.to_string_lossy().replace('\\', "/");
         let found = locate(&as_argument, None, None, &runnable_extensions())
             .expect("an absolute program path");
