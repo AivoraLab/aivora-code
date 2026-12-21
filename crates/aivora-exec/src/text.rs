@@ -19,8 +19,8 @@ use std::path::Path;
 use anyhow::Result;
 
 /// The block size both the buffered head reader and the backward tail scan use,
-/// and the chunk the counter streams with.
-const BLOCK_BYTES: usize = 64 * 1024;
+/// and the chunk the counter and the range reader stream with.
+pub(crate) const BLOCK_BYTES: usize = 64 * 1024;
 
 /// The widest number column [`read_numbered`] will honour.
 pub const MAX_FORMAT_WIDTH: usize = 4096;
@@ -265,7 +265,7 @@ enum Window {
 ///
 /// Such a payload is text whose bytes are half NULs, which is the one case where
 /// a byte window of a text file is not a window of text.
-fn starts_with_utf16_mark(payload: &[u8]) -> bool {
+pub(crate) fn starts_with_utf16_mark(payload: &[u8]) -> bool {
     matches!(payload, [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..])
 }
 
@@ -462,7 +462,7 @@ pub fn count_file(path: &Path) -> Result<Counts> {
 ///
 /// One `read` may return less than was asked for, so filling is what makes the
 /// leading bytes a complete sample rather than a fragment of one.
-fn fill_block(file: &mut File, block: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn fill_block(file: &mut File, block: &mut [u8]) -> io::Result<usize> {
     let mut got = 0usize;
     while got < block.len() {
         match file.read(&mut block[got..])? {
@@ -478,7 +478,7 @@ fn fill_block(file: &mut File, block: &mut [u8]) -> io::Result<usize> {
 /// This is the window and the test [`crate::decode`] reports as `is_binary` for a
 /// payload that carries no UTF-16 mark of its own, so the counter and the decoder
 /// cannot disagree about what looks binary.
-fn sample_holds_nul(bytes: &[u8]) -> bool {
+pub(crate) fn sample_holds_nul(bytes: &[u8]) -> bool {
     bytes
         .iter()
         .take(crate::cache::BINARY_PROBE_BYTES)
@@ -641,7 +641,7 @@ impl TextScan {
 
 /// Whether `bytes` starts a character without finishing one, which is the only
 /// way a run of bytes that is not a character can be innocent.
-fn is_unfinished(bytes: &[u8]) -> bool {
+pub(crate) fn is_unfinished(bytes: &[u8]) -> bool {
     matches!(std::str::from_utf8(bytes), Err(problem) if problem.error_len().is_none())
 }
 
