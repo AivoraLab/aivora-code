@@ -246,9 +246,15 @@ impl GrantGroup {
     }
 
     /// The grant group a tool belongs to, if any.
+    /// The group a tool's approval is remembered under.
+    ///
+    /// Deleting and moving are grouped with editing: `file-edits` already means
+    /// "this session may change the workspace", so one group keeps the config
+    /// surface a caller already knows. A separate delete group would need its own
+    /// key, parsing and docs for an approval nobody asked to give apart.
     pub fn for_tool(tool: &str) -> Option<GrantGroup> {
         match classify_tool(tool) {
-            ToolKind::Write => Some(GrantGroup::FileEdits),
+            ToolKind::Write | ToolKind::Delete | ToolKind::Move => Some(GrantGroup::FileEdits),
             ToolKind::Bash => Some(GrantGroup::Bash),
             ToolKind::Web => Some(GrantGroup::Web),
             _ => None,
@@ -328,6 +334,12 @@ pub enum ToolKind {
     /// network effect, so every mode allows it without asking.
     Todo,
     Write,
+    /// Removing a path. A write to the file system like `Write`, but nothing can
+    /// bring back what it took, so the modes name it on its own.
+    Delete,
+    /// Moving or renaming a path: the source is gone and the destination has
+    /// appeared, which is neither a plain edit nor a plain delete.
+    Move,
     Bash,
     Web,
     Unknown,
@@ -350,10 +362,11 @@ pub fn classify_tool(tool: &str) -> ToolKind {
         }
         "ls" | "list_dir" | "list" | "list_files" | "dir" => ToolKind::List,
         "todo" | "update_todos" | "todos" | "todo_write" => ToolKind::Todo,
-        "write" | "write_file" | "edit" | "edit_file" | "create" | "create_file" | "delete"
-        | "delete_file" | "remove" | "move" | "rename" | "mkdir" | "patch" | "apply_patch" => {
-            ToolKind::Write
-        }
+        "write" | "write_file" | "edit" | "edit_file" | "create" | "create_file" | "mkdir"
+        | "make_dir" | "copy_path" | "stamp_path" | "write_many_files" | "patch"
+        | "apply_patch" => ToolKind::Write,
+        "delete" | "delete_file" | "remove" | "delete_path" | "rm" => ToolKind::Delete,
+        "move" | "rename" | "move_path" => ToolKind::Move,
         "bash" | "shell" | "exec" | "run" | "run_command" | "terminal" => ToolKind::Bash,
         "web" | "web_fetch" | "web_search" | "fetch" | "fetch_url" | "http" | "http_get"
         | "browse" => ToolKind::Web,
@@ -728,7 +741,7 @@ fn extract_subjects(tool: &str, args: &serde_json::Value) -> Vec<String> {
     let kind = classify_tool(tool);
     let keys: &[&str] = match kind {
         ToolKind::Bash => &["command", "cmd", "script"],
-        ToolKind::Read | ToolKind::Write | ToolKind::List => {
+        ToolKind::Read | ToolKind::Write | ToolKind::Delete | ToolKind::Move | ToolKind::List => {
             &["path", "file_path", "file", "dir", "left", "right"]
         }
         ToolKind::Search => &["pattern", "query", "path"],
@@ -740,8 +753,33 @@ fn extract_subjects(tool: &str, args: &serde_json::Value) -> Vec<String> {
         keys.iter()
             .filter_map(|key| args.get(*key).and_then(|value| value.as_str()))
     };
-    if matches!(kind, ToolKind::Read | ToolKind::Write | ToolKind::List) {
-        present().map(|s| s.to_string()).collect()
+    if matches!(
+        kind,
+        ToolKind::Read | ToolKind::Write | ToolKind::Delete | ToolKind::Move | ToolKind::List
+    ) {
+        let mut subjects: Vec<String> = present().map(|subject| subject.to_string()).collect();
+        // A copy or a move names both ends, and each end is a subject of the
+        // call. `from`/`to` are paths only for those two tools: for
+        // `convert_encoding` they name encodings, which no path rule should see.
+        if matches!(tool.to_lowercase().as_str(), "copy_path" | "move_path") {
+            subjects.extend(
+                ["from", "to"]
+                    .iter()
+                    .filter_map(|key| args.get(*key).and_then(|value| value.as_str()))
+                    .map(|subject| subject.to_string()),
+            );
+        }
+        // `paths` is an array of targets — a tee writes every one of them — so
+        // each element is a subject too.
+        if let Some(items) = args.get("paths").and_then(|value| value.as_array()) {
+            subjects.extend(
+                items
+                    .iter()
+                    .filter_map(|value| value.as_str())
+                    .map(|subject| subject.to_string()),
+            );
+        }
+        subjects
     } else {
         present().take(1).map(|s| s.to_string()).collect()
     }
@@ -1478,7 +1516,11 @@ impl Gate {
                     }
                 }
             }
-            ToolKind::Read | ToolKind::Write | ToolKind::List => {
+            ToolKind::Read
+            | ToolKind::Write
+            | ToolKind::Delete
+            | ToolKind::Move
+            | ToolKind::List => {
                 // Match against the path as written, expanded,
                 // resolved, and relative to the workspace root / cwd,
                 // so `write(src/*)`, `write(~/secrets/*)` and
@@ -1527,11 +1569,11 @@ impl Gate {
                         Decision::Allow,
                         format!("{mode} mode allows read/search/list/todo tools"),
                     ),
-                    ToolKind::Write => (
+                    ToolKind::Write | ToolKind::Delete | ToolKind::Move => (
                         Decision::Deny,
                         format!(
-                            "{mode} mode denies file edits; switch to ask or \
-                             accept-edits mode to edit"
+                            "{mode} mode denies file edits, deletions and moves; switch to ask \
+                             or accept-edits mode to change the workspace"
                         ),
                     ),
                     ToolKind::Bash => match req.subject.as_deref() {
@@ -1576,9 +1618,10 @@ impl Gate {
                         Decision::Allow,
                         "ask mode allows read/search/list/todo tools".to_string(),
                     ),
-                    ToolKind::Write => {
-                        (Decision::Ask, "ask mode asks before file edits".to_string())
-                    }
+                    ToolKind::Write | ToolKind::Delete | ToolKind::Move => (
+                        Decision::Ask,
+                        "ask mode asks before file edits, deletions and moves".to_string(),
+                    ),
                     ToolKind::Bash => (
                         Decision::Ask,
                         "ask mode asks before running commands".to_string(),
@@ -1595,7 +1638,9 @@ impl Gate {
                     Decision::Allow,
                     "accept-edits mode allows read/search/list/todo tools".to_string(),
                 ),
-                ToolKind::Write => self.accept_edits_decision(req),
+                ToolKind::Write | ToolKind::Delete | ToolKind::Move => {
+                    self.accept_edits_decision(req)
+                }
                 ToolKind::Bash => (
                     Decision::Ask,
                     "accept-edits mode still asks before running commands".to_string(),
@@ -1865,8 +1910,9 @@ fn subject_summary(req: &CallRequest, kind: ToolKind) -> String {
                 programs.join(" ; ")
             }
         }
-        ToolKind::Read | ToolKind::Write | ToolKind::List => {
-            // Every side of a comparison, so the record shows the whole call.
+        ToolKind::Read | ToolKind::Write | ToolKind::Delete | ToolKind::Move | ToolKind::List => {
+            // Every side of a comparison, every target of a tee, so the record
+            // shows the whole call.
             req.subjects().join(" ")
         }
         ToolKind::Search => {
