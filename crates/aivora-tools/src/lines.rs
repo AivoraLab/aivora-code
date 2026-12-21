@@ -14,7 +14,7 @@
 //! honest account of the file text the model actually received.
 
 use crate::budget;
-use crate::text::{read_text, refuse_binary, refuse_binary_bytes};
+use crate::text::read_text;
 use serde_json::Value;
 use std::path::Path;
 
@@ -66,12 +66,15 @@ const READ_LINES_CUT_MARKER_BYTES: usize = 80;
 /// a banner or a separator as a line.
 pub(crate) fn read_lines(args: &Value) -> anyhow::Result<String> {
     let path = path_arg(args, "read_lines")?;
-    // The crate's text read answers both of the tool's questions: a failed read
-    // or a binary sample is the error, and a file with no text at all is the
-    // `is empty` courtesy.
-    let text = read_text(path, "read_lines")?;
-    if text.is_empty() {
-        return Ok(empty(path));
+    // The empty-file courtesy comes from the file's metadata, so the file is not
+    // read twice: the crate's range reader below reads it once and already
+    // refuses a binary sample with the same message and number this tool used to
+    // produce. A missing file is refused in the wording this tool has always
+    // used — `cannot read {path}: {cause}` — whichever call finds it missing.
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => return Ok(empty(path)),
+        Ok(_) => {}
+        Err(e) => anyhow::bail!("read_lines: cannot read {path}: {e}"),
     }
     let ranges: Vec<aivora_exec::RangeRequest> = ranges_items(args)?
         .into_iter()
@@ -276,8 +279,8 @@ pub(crate) fn read_numbered(args: &Value) -> anyhow::Result<String> {
 /// it reports for such a line.
 pub(crate) fn count_file(args: &Value) -> anyhow::Result<String> {
     let path = path_arg(args, "count_file")?;
-    // Counting says nothing about binary, so the verdict is asked for first.
-    refuse_binary(path, "count_file")?;
+    // The crate's counter decides about a binary sample itself, with the same
+    // message and the same size, so the file is opened once.
     let counts =
         aivora_exec::count_file(Path::new(path)).map_err(|e| anyhow::anyhow!("count_file: {e}"))?;
     let lines = counts.lines + usize::from(counts.bytes > 0 && !counts.ends_with_newline);
@@ -309,10 +312,17 @@ fn window_text(path: &str, tool: &str, want: usize, window: Window) -> anyhow::R
         Window::End => aivora_exec::read_end(Path::new(path), want),
     }
     .map_err(|e| anyhow::anyhow!("{tool}: {e}"))?;
-    refuse_binary_bytes(&bytes, path, tool)?;
-    let text = aivora_exec::decode(&bytes).text;
+    // One decode answers both questions: what the window says, and whether it is
+    // text at all. Nothing is read or decoded a second time.
+    let decoded = aivora_exec::decode(&bytes);
+    if decoded.is_binary {
+        anyhow::bail!(
+            "{tool}: {path} looks like a binary file ({} bytes)",
+            bytes.len()
+        );
+    }
     let mut out = String::new();
-    for line in text.lines() {
+    for line in decoded.text.lines() {
         out.push_str(line.strip_suffix('\r').unwrap_or(line));
         out.push('\n');
     }
