@@ -292,6 +292,15 @@ impl ToolKind {
         ) {
             return ToolKind::Read;
         }
+        // The tools that change the file system are matched the same way: a
+        // whole name, before the token loop, to the kind the stream already has
+        // for it.
+        match name.as_str() {
+            "make_dir" | "copy_path" | "stamp_path" | "write_many_files" => return ToolKind::Edit,
+            "delete_path" => return ToolKind::Delete,
+            "move_path" => return ToolKind::Move,
+            _ => {}
+        }
         for token in name
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|t| !t.is_empty())
