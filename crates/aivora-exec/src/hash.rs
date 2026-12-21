@@ -42,11 +42,14 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 use md5::Md5;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
+
+use crate::cancel;
 
 /// How many bytes one read from the file may bring back.
 ///
@@ -113,7 +116,10 @@ pub fn algorithm_names() -> &'static [&'static str] {
 ///
 /// A directory, a missing file and a file that cannot be opened are all errors: a
 /// digest that could not be computed is never reported as one.
-pub fn hash_file(path: &Path, algorithm: Algorithm) -> Result<String> {
+///
+/// `cancel` is the turn's flag: set, it stops the work and answers `cancelled`.
+pub fn hash_file(path: &Path, algorithm: Algorithm, cancel: Option<&AtomicBool>) -> Result<String> {
+    cancel::check(cancel)?;
     // Asked before opening, because on Windows opening a directory fails with an
     // "access denied" that describes the mechanism rather than the mistake.
     let metadata = fs::metadata(path).map_err(|e| unreadable(path, &e))?;
@@ -122,11 +128,11 @@ pub fn hash_file(path: &Path, algorithm: Algorithm) -> Result<String> {
     }
 
     let digest = match algorithm {
-        Algorithm::Md5 => digest_of::<Md5>(path)?,
-        Algorithm::Sha1 => digest_of::<Sha1>(path)?,
-        Algorithm::Sha256 => digest_of::<Sha256>(path)?,
-        Algorithm::Sha384 => digest_of::<Sha384>(path)?,
-        Algorithm::Sha512 => digest_of::<Sha512>(path)?,
+        Algorithm::Md5 => digest_of::<Md5>(path, cancel)?,
+        Algorithm::Sha1 => digest_of::<Sha1>(path, cancel)?,
+        Algorithm::Sha256 => digest_of::<Sha256>(path, cancel)?,
+        Algorithm::Sha384 => digest_of::<Sha384>(path, cancel)?,
+        Algorithm::Sha512 => digest_of::<Sha512>(path, cancel)?,
     };
     Ok(digest_line(&to_hex(&digest), &path.display().to_string()))
 }
@@ -141,11 +147,14 @@ fn unreadable(path: &Path, error: &io::Error) -> anyhow::Error {
 /// Generic over the digest type so the five algorithms share one read loop: the
 /// only thing that differs between them is the type parameter and its output
 /// length.
-fn digest_of<D: Digest>(path: &Path) -> Result<Vec<u8>> {
+fn digest_of<D: Digest>(path: &Path, cancel: Option<&AtomicBool>) -> Result<Vec<u8>> {
     let mut file = File::open(path).map_err(|e| unreadable(path, &e))?;
     let mut hasher = D::new();
     let mut buffer = vec![0u8; CHUNK_BYTES];
     loop {
+        // One poll per chunk: the chunk is what the digest costs, so a poll on
+        // every one of them is both prompt and free in proportion.
+        cancel::check(cancel)?;
         match file.read(&mut buffer) {
             Ok(0) => break,
             Ok(got) => hasher.update(&buffer[..got]),
@@ -300,13 +309,13 @@ mod tests {
 
         for (algorithm, abc_digest, empty_digest) in cases {
             assert_eq!(
-                hash_file(&abc, algorithm).unwrap(),
+                hash_file(&abc, algorithm, None).unwrap(),
                 expected(abc_digest, &abc),
                 "{} of abc",
                 algorithm.name()
             );
             assert_eq!(
-                hash_file(&empty, algorithm).unwrap(),
+                hash_file(&empty, algorithm, None).unwrap(),
                 expected(empty_digest, &empty),
                 "{} of nothing",
                 algorithm.name()
@@ -318,7 +327,7 @@ mod tests {
     fn the_line_is_the_shape_a_checksum_reader_parses() {
         let dir = temp_dir();
         let path = write(&dir, "hello.txt", b"hello\n");
-        let line = hash_file(&path, Algorithm::Sha256).unwrap();
+        let line = hash_file(&path, Algorithm::Sha256, None).unwrap();
 
         assert!(line.ends_with('\n'), "the command terminates the line");
         assert_eq!(
@@ -342,7 +351,7 @@ mod tests {
             (Algorithm::Sha384, 96),
             (Algorithm::Sha512, 128),
         ] {
-            let line = hash_file(&path, algorithm).unwrap();
+            let line = hash_file(&path, algorithm, None).unwrap();
             assert_eq!(digest_column(&line, &path).len(), width);
         }
     }
@@ -364,7 +373,7 @@ mod tests {
     fn an_empty_file_hashes_rather_than_failing() {
         let dir = temp_dir();
         let path = write(&dir, "empty.txt", b"");
-        let line = hash_file(&path, Algorithm::Md5).unwrap();
+        let line = hash_file(&path, Algorithm::Md5, None).unwrap();
         assert_eq!(line, expected("d41d8cd98f00b204e9800998ecf8427e", &path));
     }
 
@@ -372,7 +381,7 @@ mod tests {
     fn a_missing_file_is_an_error() {
         let dir = temp_dir();
         let missing = dir.path().join("not-here.txt");
-        let error = hash_file(&missing, Algorithm::Sha256).expect_err("must fail");
+        let error = hash_file(&missing, Algorithm::Sha256, None).expect_err("must fail");
         let message = format!("{error}");
         assert!(
             message.contains("cannot read") && message.contains("not-here.txt"),
@@ -383,7 +392,7 @@ mod tests {
     #[test]
     fn a_directory_is_an_error() {
         let dir = temp_dir();
-        let error = hash_file(dir.path(), Algorithm::Sha256).expect_err("must fail");
+        let error = hash_file(dir.path(), Algorithm::Sha256, None).expect_err("must fail");
         assert!(format!("{error}").contains("is a directory"), "got {error}");
     }
 
@@ -395,7 +404,7 @@ mod tests {
         let bytes = [0u8, 1, 2, 0, 0xFF, 0xFE, b'a', 0];
         let path = write(&dir, "blob.bin", &bytes);
 
-        let line = hash_file(&path, Algorithm::Sha256).unwrap();
+        let line = hash_file(&path, Algorithm::Sha256, None).unwrap();
         assert_eq!(
             digest_column(&line, &path),
             to_hex(&Sha256::digest(bytes)),
@@ -405,7 +414,7 @@ mod tests {
         // Not the digest of the same bytes with the NULs taken out, either: the
         // sample rule that governs text must not leak into hashing.
         let stripped = write(&dir, "stripped.bin", &[1u8, 2, 0xFF, 0xFE, b'a']);
-        let stripped_line = hash_file(&stripped, Algorithm::Sha256).unwrap();
+        let stripped_line = hash_file(&stripped, Algorithm::Sha256, None).unwrap();
         assert_ne!(
             digest_column(&stripped_line, &stripped),
             digest_column(&line, &path),
@@ -419,7 +428,7 @@ mod tests {
         let text = "Tiếng Việt có dấu: Đặng, ữ, ỹ — 日本語 😀\n";
         let path = write(&dir, "viet.txt", text.as_bytes());
 
-        let line = hash_file(&path, Algorithm::Sha256).unwrap();
+        let line = hash_file(&path, Algorithm::Sha256, None).unwrap();
         assert_eq!(
             digest_column(&line, &path),
             to_hex(&Sha256::digest(text.as_bytes()))
@@ -427,7 +436,7 @@ mod tests {
         // The same text under a different name is the same digest: the name is
         // printed, never hashed.
         let twin = write(&dir, "viet-copy.txt", text.as_bytes());
-        let twin_line = hash_file(&twin, Algorithm::Sha256).unwrap();
+        let twin_line = hash_file(&twin, Algorithm::Sha256, None).unwrap();
         assert_eq!(
             digest_column(&twin_line, &twin),
             digest_column(&line, &path)
@@ -440,8 +449,8 @@ mod tests {
         let crlf = write(&dir, "crlf.txt", b"one\r\ntwo\r\n");
         let lf = write(&dir, "lf.txt", b"one\ntwo\n");
 
-        let crlf_digest = digest_column(&hash_file(&crlf, Algorithm::Sha256).unwrap(), &crlf);
-        let lf_digest = digest_column(&hash_file(&lf, Algorithm::Sha256).unwrap(), &lf);
+        let crlf_digest = digest_column(&hash_file(&crlf, Algorithm::Sha256, None).unwrap(), &crlf);
+        let lf_digest = digest_column(&hash_file(&lf, Algorithm::Sha256, None).unwrap(), &lf);
         assert_ne!(crlf_digest, lf_digest, "the CRs are hashed, not normalised");
         assert_eq!(crlf_digest, to_hex(&Sha256::digest(b"one\r\ntwo\r\n")));
     }
@@ -454,14 +463,14 @@ mod tests {
         let bytes = vec![b'x'; CHUNK_BYTES * 3 + 17];
         let path = write(&dir, "long.txt", &bytes);
 
-        let line = hash_file(&path, Algorithm::Sha512).unwrap();
+        let line = hash_file(&path, Algorithm::Sha512, None).unwrap();
         assert_eq!(digest_column(&line, &path), to_hex(&Sha512::digest(&bytes)));
 
         // The same bytes cut into one shorter file would differ, which is what
         // makes the assertion above about the whole file and not a prefix.
         let prefix = write(&dir, "prefix.txt", &bytes[..CHUNK_BYTES]);
         assert_ne!(
-            hash_file(&prefix, Algorithm::Sha512).unwrap(),
+            hash_file(&prefix, Algorithm::Sha512, None).unwrap(),
             line,
             "a prefix is not the whole file"
         );
@@ -471,8 +480,78 @@ mod tests {
     fn hashing_twice_gives_the_same_answer() {
         let dir = temp_dir();
         let path = write(&dir, "twice.txt", b"same bytes\n");
-        let first = hash_file(&path, Algorithm::Sha1).unwrap();
-        let second = hash_file(&path, Algorithm::Sha1).unwrap();
+        let first = hash_file(&path, Algorithm::Sha1, None).unwrap();
+        let second = hash_file(&path, Algorithm::Sha1, None).unwrap();
         assert_eq!(first, second, "nothing about the answer is incidental");
+    }
+
+    // ---- the turn's cancel flag -----------------------------------------
+
+    use std::io::Write;
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// A flag that is already set: the operation is asked to stop before it starts.
+    fn stopped_flag() -> AtomicBool {
+        AtomicBool::new(true)
+    }
+
+    /// A flag another thread sets a moment from now.
+    fn stop_soon() -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let flag = Arc::clone(&flag);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1));
+                flag.store(true, AtomicOrdering::Relaxed);
+            })
+        };
+        (flag, setter)
+    }
+
+    #[test]
+    fn a_stopped_hash_answers_cancelled() {
+        let dir = temp_dir();
+        let path = write(&dir, "abc.txt", b"abc");
+        let flag = stopped_flag();
+
+        assert_eq!(
+            hash_file(&path, Algorithm::Sha256, Some(&flag))
+                .unwrap_err()
+                .to_string(),
+            "cancelled"
+        );
+
+        // Asked before the file is opened: a missing path answers `cancelled`
+        // rather than the read error.
+        let missing = dir.path().join("gone.txt");
+        assert_eq!(
+            hash_file(&missing, Algorithm::Md5, Some(&flag))
+                .unwrap_err()
+                .to_string(),
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn a_hash_stops_when_the_flag_is_set_from_another_thread() {
+        let dir = temp_dir();
+        let path = dir.path().join("big.bin");
+        // Sixteen megabytes of the same block: a few hundred milliseconds of
+        // digesting, so a flag set a millisecond in has to be seen by the loop
+        // that reads it.
+        let mut file = fs::File::create(&path).expect("the fixture");
+        let block = vec![0x5a_u8; 1 << 20];
+        for _ in 0..16 {
+            file.write_all(&block).expect("a block");
+        }
+        drop(file);
+
+        let (flag, setter) = stop_soon();
+        let error = hash_file(&path, Algorithm::Sha512, Some(&flag)).expect_err("must stop");
+        setter.join().expect("the setter");
+        assert_eq!(error.to_string(), "cancelled");
     }
 }
