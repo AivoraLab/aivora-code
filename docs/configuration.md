@@ -168,11 +168,13 @@ keeps its `tool_call`/`tool_result` pairing and the next request is
 valid.
 
 A tool also declares its own mode, and that declaration settles the
-batch: `read_file`, `search_text`, `find_files`, `list_dir` and the six
+batch: `read_file`, `search_text`, `find_files`, `list_dir`, the six
 file readers (`read_lines`, `read_start`, `read_end`, `read_numbered`,
-`count_file`, `list_symbols`) say they may run beside another call,
-`write_file`, `edit_file`, `shell` and `update_todos` say they may not,
-and a tool this build does not know is treated as effectful. The
+`count_file`, `list_symbols`) and the fifteen day-3 readers say they may
+run beside another call, while `write_file`, `edit_file`, `shell`,
+`update_todos` and the six write tools (`make_dir`, `delete_path`,
+`copy_path`, `move_path`, `stamp_path`, `write_many_files`) say they may
+not, and a tool this build does not know is treated as effectful. The
 declaration can never widen what the permission gate allows.
 
 ## Run budget
