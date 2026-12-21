@@ -50,8 +50,11 @@
 //! code units, no unpaired surrogate — and a NUL byte is not evidence of anything.
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
+
+use crate::cancel::{self, cancelled, Poller};
 
 /// The encodings this build can read, as the tool lists them.
 ///
@@ -123,8 +126,16 @@ fn supported_sources() -> String {
 /// An empty file is empty text, not a failure. A missing file, a directory, an
 /// unsupported encoding and a payload that is not the encoding it was said to be
 /// are all errors: this function never answers with text it could not decode.
-pub fn convert_encoding(path: &Path, from: Option<&str>, to: &str) -> Result<String> {
+///
+/// `cancel` is the turn's flag: set, it stops the work and answers `cancelled`.
+pub fn convert_encoding(
+    path: &Path,
+    from: Option<&str>,
+    to: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
     require_utf8_target(to)?;
+    cancel::check(cancel)?;
 
     let source = match from {
         None => None,
@@ -143,14 +154,15 @@ pub fn convert_encoding(path: &Path, from: Option<&str>, to: &str) -> Result<Str
         // No claim to check: the crate's decoder decides, keeping a UTF-8 or
         // UTF-16 byte-order mark and repairing what is not text.
         None => {
+            cancel::check(cancel)?;
             let decoded = crate::decode::decode(&bytes);
             refuse_binary(path, decoded.is_binary, bytes.len())?;
             Ok(decoded.text)
         }
-        Some(Source::Utf8) => utf8_text(&bytes, path),
-        Some(Source::Utf16Le) => utf16_text(&bytes, ByteOrder::Little, path),
-        Some(Source::Utf16Be) => utf16_text(&bytes, ByteOrder::Big, path),
-        Some(Source::Latin1) => latin1_text(&bytes, path),
+        Some(Source::Utf8) => utf8_text(&bytes, path, cancel),
+        Some(Source::Utf16Le) => utf16_text(&bytes, ByteOrder::Little, path, cancel),
+        Some(Source::Utf16Be) => utf16_text(&bytes, ByteOrder::Big, path, cancel),
+        Some(Source::Latin1) => latin1_text(&bytes, path, cancel),
     }
 }
 
@@ -193,7 +205,8 @@ fn refuse_binary(path: &Path, is_binary: bool, len: usize) -> Result<()> {
 /// address to look at instead of a line to guess. It is also the rule that keeps
 /// an explicit claim honest for a payload that opens with a UTF-16 byte-order
 /// mark, which detection would decode as UTF-16 and an explicit `utf-8` must not.
-fn utf8_text(bytes: &[u8], path: &Path) -> Result<String> {
+fn utf8_text(bytes: &[u8], path: &Path, cancel: Option<&AtomicBool>) -> Result<String> {
+    cancel::check(cancel)?;
     // Asked, never recomputed: the probe window and the NUL rule live in one place.
     refuse_binary(path, crate::decode::decode(bytes).is_binary, bytes.len())?;
     match std::str::from_utf8(bytes) {
@@ -207,13 +220,22 @@ fn utf8_text(bytes: &[u8], path: &Path) -> Result<String> {
 }
 
 /// One byte per character, the way ISO-8859-1 defines it.
-fn latin1_text(bytes: &[u8], path: &Path) -> Result<String> {
+fn latin1_text(bytes: &[u8], path: &Path, cancel: Option<&AtomicBool>) -> Result<String> {
+    cancel::check(cancel)?;
     // The text the decoder would produce is UTF-8 text and is not wanted here; its
     // binary verdict is, and asking for it is what keeps the window and the rule in
     // one place. The price is one extra pass over the payload, which is the right
     // trade for not having a second copy of the rule that could disagree with it.
     refuse_binary(path, crate::decode::decode(bytes).is_binary, bytes.len())?;
-    Ok(bytes.iter().map(|byte| char::from(*byte)).collect())
+    let mut text = String::with_capacity(bytes.len());
+    let mut poller = Poller::new(cancel);
+    for byte in bytes {
+        if poller.step() {
+            return Err(cancelled());
+        }
+        text.push(char::from(*byte));
+    }
+    Ok(text)
 }
 
 /// Which end of a UTF-16 code unit comes first.
@@ -257,7 +279,12 @@ impl ByteOrder {
 /// character. A payload that ends with half a code unit, or that holds an unpaired
 /// surrogate, is not the encoding it was said to be and is reported with the offset
 /// of the offending byte.
-fn utf16_text(bytes: &[u8], order: ByteOrder, path: &Path) -> Result<String> {
+fn utf16_text(
+    bytes: &[u8],
+    order: ByteOrder,
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
     let marked = bytes.len() >= 2 && bytes[..2] == order.mark();
     let start = if marked { 2 } else { 0 };
     let body = &bytes[start..];
@@ -274,8 +301,12 @@ fn utf16_text(bytes: &[u8], order: ByteOrder, path: &Path) -> Result<String> {
     let mut text = String::with_capacity(body.len() / 2);
     // Pairs are consumed in one loop rather than collected, so a 20 MB file costs
     // the size of its text and not a second copy of its code units.
+    let mut poller = Poller::new(cancel);
     let mut pairs = body.as_chunks::<2>().0.iter().enumerate();
     while let Some((position, pair)) = pairs.next() {
+        if poller.step() {
+            return Err(cancelled());
+        }
         let unit = order.unit(*pair);
         let at = start + position * 2;
         let character = if (0xD800..0xDC00).contains(&unit) {
@@ -400,7 +431,7 @@ mod tests {
         let path = write(&dir, "plain.txt", "hello\nworld\n".as_bytes());
         for label in [None, Some("utf-8")] {
             assert_eq!(
-                convert_encoding(&path, label, "utf-8").unwrap(),
+                convert_encoding(&path, label, "utf-8", None).unwrap(),
                 "hello\nworld\n"
             );
         }
@@ -412,7 +443,7 @@ mod tests {
         let path = write(&dir, "empty.txt", b"");
         for label in [None, Some("utf-8"), Some("utf-16le"), Some("latin1")] {
             assert_eq!(
-                convert_encoding(&path, label, "utf-8").unwrap(),
+                convert_encoding(&path, label, "utf-8", None).unwrap(),
                 "",
                 "an empty file is not a failure, whatever it was said to be"
             );
@@ -423,7 +454,7 @@ mod tests {
     fn a_missing_file_is_an_error() {
         let dir = temp_dir();
         let missing = dir.path().join("not-here.txt");
-        let error = convert_encoding(&missing, None, "utf-8").expect_err("must fail");
+        let error = convert_encoding(&missing, None, "utf-8", None).expect_err("must fail");
         let message = format!("{error}");
         assert!(
             message.contains("cannot read") && message.contains("not-here.txt"),
@@ -434,7 +465,7 @@ mod tests {
     #[test]
     fn a_directory_is_an_error() {
         let dir = temp_dir();
-        let error = convert_encoding(dir.path(), None, "utf-8").expect_err("must fail");
+        let error = convert_encoding(dir.path(), None, "utf-8", None).expect_err("must fail");
         assert!(
             format!("{error}").contains("cannot read"),
             "a directory is not readable text: {error}"
@@ -446,7 +477,7 @@ mod tests {
         let dir = temp_dir();
         let bytes = [0u8, 1, 2, 3, 0, 0xFF];
         let path = write(&dir, "blob.bin", &bytes);
-        let error = convert_encoding(&path, None, "utf-8").expect_err("must fail");
+        let error = convert_encoding(&path, None, "utf-8", None).expect_err("must fail");
         assert_eq!(
             format!("{error}"),
             format!(
@@ -458,7 +489,7 @@ mod tests {
         // The same verdict when an encoding is named, because a NUL in the sample
         // of a byte-oriented encoding is the same evidence either way.
         for label in ["utf-8", "latin1"] {
-            let error = convert_encoding(&path, Some(label), "utf-8").expect_err("must fail");
+            let error = convert_encoding(&path, Some(label), "utf-8", None).expect_err("must fail");
             assert!(
                 format!("{error}").contains("looks like a binary file"),
                 "{label}: {error}"
@@ -471,7 +502,7 @@ mod tests {
         let dir = temp_dir();
         let path = write(&dir, "crlf.txt", b"one\r\ntwo\r\nthree");
         assert_eq!(
-            convert_encoding(&path, None, "utf-8").unwrap(),
+            convert_encoding(&path, None, "utf-8", None).unwrap(),
             "one\r\ntwo\r\nthree",
             "the CRs survive, and no final newline is invented"
         );
@@ -484,24 +515,30 @@ mod tests {
         let dir = temp_dir();
         let utf8 = write(&dir, "viet-utf8.txt", VIETNAMESE.as_bytes());
         assert_eq!(
-            convert_encoding(&utf8, Some("utf-8"), "utf-8").unwrap(),
+            convert_encoding(&utf8, Some("utf-8"), "utf-8", None).unwrap(),
             VIETNAMESE
         );
-        assert_eq!(convert_encoding(&utf8, None, "utf-8").unwrap(), VIETNAMESE);
+        assert_eq!(
+            convert_encoding(&utf8, None, "utf-8", None).unwrap(),
+            VIETNAMESE
+        );
 
         for order in [ByteOrder::Little, ByteOrder::Big] {
             for mark in [true, false] {
                 let name = format!("viet-{}-{mark}.txt", order.name());
                 let path = write(&dir, &name, &utf16_bytes(VIETNAMESE, order, mark));
                 assert_eq!(
-                    convert_encoding(&path, Some(order.name()), "utf-8").unwrap(),
+                    convert_encoding(&path, Some(order.name()), "utf-8", None).unwrap(),
                     VIETNAMESE,
                     "{} with mark = {mark}",
                     order.name()
                 );
                 // With the mark present, detection finds the same answer.
                 if mark {
-                    assert_eq!(convert_encoding(&path, None, "utf-8").unwrap(), VIETNAMESE);
+                    assert_eq!(
+                        convert_encoding(&path, None, "utf-8", None).unwrap(),
+                        VIETNAMESE
+                    );
                 }
             }
         }
@@ -513,7 +550,7 @@ mod tests {
         for order in [ByteOrder::Little, ByteOrder::Big] {
             let path = write(&dir, &format!("mark-{}.txt", order.name()), &order.mark());
             assert_eq!(
-                convert_encoding(&path, Some(order.name()), "utf-8").unwrap(),
+                convert_encoding(&path, Some(order.name()), "utf-8", None).unwrap(),
                 "",
                 "a mark and nothing else is an empty file that says what it is"
             );
@@ -526,7 +563,7 @@ mod tests {
         // Told to read big-endian, a little-endian mark is the code unit U+FFFE.
         let path = write(&dir, "mismarked.txt", &[0xFF, 0xFE, 0x00, 0x41]);
         assert_eq!(
-            convert_encoding(&path, Some("utf-16be"), "utf-8").unwrap(),
+            convert_encoding(&path, Some("utf-16be"), "utf-8", None).unwrap(),
             "\u{FFFE}A"
         );
     }
@@ -539,12 +576,12 @@ mod tests {
         let bytes = [b'c', b'a', b'f', 0xE9, b' ', 0x80, 0xFF, b'\n'];
         let path = write(&dir, "latin1.txt", &bytes);
         assert_eq!(
-            convert_encoding(&path, Some("latin1"), "utf-8").unwrap(),
+            convert_encoding(&path, Some("latin1"), "utf-8", None).unwrap(),
             "café \u{80}ÿ\n"
         );
         let wide = write(&dir, "latin1-wide.txt", &bytes[..7]);
         assert_eq!(
-            convert_encoding(&wide, Some("iso-8859-1"), "utf-8").unwrap(),
+            convert_encoding(&wide, Some("iso-8859-1"), "utf-8", None).unwrap(),
             "café \u{80}ÿ"
         );
     }
@@ -563,10 +600,10 @@ mod tests {
         let path = write(&dir, "long.txt", line.as_bytes());
 
         assert_eq!(
-            convert_encoding(&path, Some("utf-8"), "utf-8").unwrap(),
+            convert_encoding(&path, Some("utf-8"), "utf-8", None).unwrap(),
             line
         );
-        assert_eq!(convert_encoding(&path, None, "utf-8").unwrap(), line);
+        assert_eq!(convert_encoding(&path, None, "utf-8", None).unwrap(), line);
 
         let utf16 = write(
             &dir,
@@ -574,7 +611,7 @@ mod tests {
             &utf16_bytes(&line, ByteOrder::Little, true),
         );
         assert_eq!(
-            convert_encoding(&utf16, Some("utf-16le"), "utf-8").unwrap(),
+            convert_encoding(&utf16, Some("utf-16le"), "utf-8", None).unwrap(),
             line
         );
     }
@@ -586,7 +623,7 @@ mod tests {
         let dir = temp_dir();
         let path = write(&dir, "plain.txt", b"hello\n");
         for target in ["utf-16le", "latin1", "cp1252", "", "  ", "auto"] {
-            let error = convert_encoding(&path, None, target).expect_err("must fail");
+            let error = convert_encoding(&path, None, target, None).expect_err("must fail");
             let message = format!("{error}");
             assert!(
                 message.contains("unsupported target encoding") && message.contains("utf-8"),
@@ -595,7 +632,7 @@ mod tests {
         }
         for target in ["utf-8", "UTF8", " utf-8 "] {
             assert_eq!(
-                convert_encoding(&path, None, target).unwrap(),
+                convert_encoding(&path, None, target, None).unwrap(),
                 "hello\n",
                 "{target:?} is the supported target"
             );
@@ -607,7 +644,7 @@ mod tests {
         let dir = temp_dir();
         let path = write(&dir, "plain.txt", b"hello\n");
         for label in ["cp1252", "gbk", "auto", "none", "utf-7"] {
-            let error = convert_encoding(&path, Some(label), "utf-8").expect_err("must fail");
+            let error = convert_encoding(&path, Some(label), "utf-8", None).expect_err("must fail");
             let message = format!("{error}");
             assert!(
                 message.contains("unsupported source encoding") && message.contains(label),
@@ -626,14 +663,14 @@ mod tests {
     fn a_payload_that_is_not_utf8_is_reported_where_it_stops_being_utf8() {
         let dir = temp_dir();
         let path = write(&dir, "not-utf8.txt", b"good text caf\xE9 rest\n");
-        let error = convert_encoding(&path, Some("utf-8"), "utf-8").expect_err("must fail");
+        let error = convert_encoding(&path, Some("utf-8"), "utf-8", None).expect_err("must fail");
         assert_eq!(
             format!("{error}"),
             format!("invalid utf-8 in {} at byte 13", path.display())
         );
         // Detection repairs instead, and says so only in the text it returns.
         assert_eq!(
-            convert_encoding(&path, None, "utf-8").unwrap(),
+            convert_encoding(&path, None, "utf-8", None).unwrap(),
             "good text caf\u{FFFD} rest\n"
         );
     }
@@ -642,7 +679,8 @@ mod tests {
     fn a_half_code_unit_is_reported() {
         let dir = temp_dir();
         let path = write(&dir, "half.txt", &[0x61, 0x00, 0x62]);
-        let error = convert_encoding(&path, Some("utf-16le"), "utf-8").expect_err("must fail");
+        let error =
+            convert_encoding(&path, Some("utf-16le"), "utf-8", None).expect_err("must fail");
         assert!(
             format!("{error}").contains("half a code unit"),
             "got {error}"
@@ -656,20 +694,20 @@ mod tests {
         let lone_lead = write(&dir, "lead.txt", &[0x41, 0xD8]);
         assert!(format!(
             "{}",
-            convert_encoding(&lone_lead, Some("utf-16le"), "utf-8").unwrap_err()
+            convert_encoding(&lone_lead, Some("utf-16le"), "utf-8", None).unwrap_err()
         )
         .contains("nothing after it"));
         let lone_trail = write(&dir, "trail.txt", &[0x41, 0xDC]);
         assert!(format!(
             "{}",
-            convert_encoding(&lone_trail, Some("utf-16le"), "utf-8").unwrap_err()
+            convert_encoding(&lone_trail, Some("utf-16le"), "utf-8", None).unwrap_err()
         )
         .contains("nothing before it"));
         let mismatched = write(&dir, "mismatched.txt", &[0x00, 0xD8, 0x41, 0x00]);
         assert!(
             format!(
                 "{}",
-                convert_encoding(&mismatched, Some("utf-16le"), "utf-8").unwrap_err()
+                convert_encoding(&mismatched, Some("utf-16le"), "utf-8", None).unwrap_err()
             )
             .contains("followed by"),
             "a lead surrogate followed by a non-trail unit is reported"
@@ -687,12 +725,76 @@ mod tests {
             &utf16_bytes("a\0b", ByteOrder::Little, true),
         );
         assert_eq!(
-            convert_encoding(&path, Some("utf-16le"), "utf-8").unwrap(),
+            convert_encoding(&path, Some("utf-16le"), "utf-8", None).unwrap(),
             "a\0b"
         );
         // The same bytes read by detection are refused: without a claim, the byte
         // sample is all a reader has, and it says binary.
-        let error = convert_encoding(&path, None, "utf-8").expect_err("must fail");
+        let error = convert_encoding(&path, None, "utf-8", None).expect_err("must fail");
         assert!(format!("{error}").contains("looks like a binary file"));
+    }
+
+    // ---- the turn's cancel flag -----------------------------------------
+
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// A flag that is already set: the operation is asked to stop before it starts.
+    fn stopped_flag() -> AtomicBool {
+        AtomicBool::new(true)
+    }
+
+    /// A flag another thread sets a moment from now.
+    fn stop_soon() -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let flag = Arc::clone(&flag);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1));
+                flag.store(true, AtomicOrdering::Relaxed);
+            })
+        };
+        (flag, setter)
+    }
+
+    #[test]
+    fn a_stopped_conversion_answers_cancelled() {
+        let dir = temp_dir();
+        let path = write(&dir, "latin1.txt", b"caf\xe9 au lait\n");
+        let flag = stopped_flag();
+
+        assert_eq!(
+            convert_encoding(&path, None, "utf-8", Some(&flag))
+                .unwrap_err()
+                .to_string(),
+            "cancelled"
+        );
+
+        // Asked before the payload is read: a missing path answers `cancelled`
+        // rather than the read error.
+        let missing = dir.path().join("gone.txt");
+        assert_eq!(
+            convert_encoding(&missing, None, "utf-8", Some(&flag))
+                .unwrap_err()
+                .to_string(),
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn a_conversion_stops_when_the_flag_is_set_from_another_thread() {
+        let dir = temp_dir();
+        // Some five megabytes of UTF-16: the code units are the work, and the flag
+        // has to be noticed while they are walked.
+        let body = utf16_bytes(&"Một hai ba\n".repeat(200_000), ByteOrder::Little, false);
+        let path = write(&dir, "wide.txt", &body);
+
+        let (flag, setter) = stop_soon();
+        let error =
+            convert_encoding(&path, Some("utf-16le"), "utf-8", Some(&flag)).expect_err("must stop");
+        setter.join().expect("the setter");
+        assert_eq!(error.to_string(), "cancelled");
     }
 }
