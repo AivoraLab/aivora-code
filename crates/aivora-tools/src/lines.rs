@@ -1,23 +1,22 @@
 //! read_lines, read_start, read_end, read_numbered and count_file: the
 //! line-addressed read-only tools.
-//! Each takes the validated arguments and returns model-facing text;
-//! every result goes through the shared budget in `budget.rs`.
 //!
-//! All five share one line model, taken from `text.rs`: a final line
-//! without a trailing newline is a line, a trailing newline does not
-//! open an extra empty one, and a CRLF `\r` is stripped before a line
-//! is printed. Output is always LF, so a file read on Windows comes
-//! back the way the model expects to reason about it.
+//! `aivora-exec` does the reading: one verified cached read, one decoder, the
+//! byte windows of a file's two ends, the line ranges, the numbered formatter
+//! and the counters. What is left here is what the model sees of that — the
+//! `path` and range arguments, the `==> path:a-b (of n) <==` banners, the
+//! `N: text` numbers, the blank line between chunks, the `is empty` answer and
+//! the in-band account of what the shared budget in `budget.rs` had to cut.
 //!
 //! `read_lines` budgets the *content* it prints, not its decorated output:
-//! banners and separators are paid for out of the output budget but
-//! never charged against the lines and bytes it reports, so the
-//! in-band notice is an honest account of the file text the model
-//! actually received.
+//! banners and separators are paid for out of the output budget but never
+//! charged against the lines and bytes it reports, so the in-band notice is an
+//! honest account of the file text the model actually received.
 
 use crate::budget;
-use crate::text::{line_count, read_text, strip_cr};
+use crate::text::{read_text, refuse_binary, refuse_binary_bytes};
 use serde_json::Value;
+use std::path::Path;
 
 /// How many lines `read_start` / `read_end` print when the caller gives no count.
 const DEFAULT_LINES: usize = 10;
@@ -29,17 +28,6 @@ const READ_LINES_NOTICE_BYTES: usize = 400;
 /// Bytes reserved inside a single content line for the marker that
 /// says the line itself was cut.
 const READ_LINES_CUT_MARKER_BYTES: usize = 80;
-
-/// One requested range: 1-based and inclusive, with `end` optional.
-///
-/// `validate` already refuses `end < start` and `start < 1`; the
-/// clamping in `read_lines` repeats the guarantees so the tool never
-/// depends on a caller having gone through that door.
-#[derive(Debug, Clone, Copy)]
-struct Range {
-    start: usize,
-    end: Option<usize>,
-}
 
 /// Read the given 1-based, inclusive line ranges of a file.
 ///
@@ -56,18 +44,13 @@ struct Range {
 ///
 /// The banner always prints the range the rules computed, never the
 /// raw request: start is at least 1, end is clamped to the file's last
-/// line, and a reversed range has its end raised to start. Only the
-/// last of those is reachable through the public path — the repair is
-/// deliberate, because `lib.rs::validate` rejects `start < 1` and
-/// `end < start` before this function runs, and the clamping covers
-/// callers that reach it directly (the unit tests, and any future
-/// caller). Neither layer should be changed to match the other: the
-/// tool clamps so it cannot print a backwards range or panic, and
-/// validation still tells the model that its request was nonsense.
-/// When start is past the last line the banner is printed alone, with
-/// `, past EOF` inside the parenthetical — `{start: 9, end: 20}` on a
-/// 3-line file prints `==> f.txt:9-9 (of 3, past EOF) <==`, not
-/// `9-20`.
+/// line, and a reversed range has its end raised to start. `aivora-exec`
+/// resolves a range that way, and `lib.rs::validate` refuses `start < 1`
+/// and `end < start` before this function runs; neither layer should be
+/// changed to match the other. When start is past the last line the banner
+/// is printed alone, with `, past EOF` inside the parenthetical —
+/// `{start: 9, end: 20}` on a 3-line file prints `==> f.txt:9-9 (of 3, past
+/// EOF) <==`, not `9-20`.
 ///
 /// The budget is spent on content, not on the decorated output: every
 /// printed `N: text` line is charged against `budget::MAX_BYTES` /
@@ -83,13 +66,19 @@ struct Range {
 /// a banner or a separator as a line.
 pub(crate) fn read_lines(args: &Value) -> anyhow::Result<String> {
     let path = path_arg(args, "read_lines")?;
+    // The crate's text read answers both of the tool's questions: a failed read
+    // or a binary sample is the error, and a file with no text at all is the
+    // `is empty` courtesy.
     let text = read_text(path, "read_lines")?;
     if text.is_empty() {
         return Ok(empty(path));
     }
-    let total = line_count(&text);
-    let lines = split_lines(&text);
-    let ranges = ranges_arg(args)?;
+    let ranges: Vec<aivora_exec::RangeRequest> = ranges_items(args)?
+        .into_iter()
+        .map(|(start, end)| aivora_exec::RangeRequest { start, end })
+        .collect();
+    let chunks = aivora_exec::read_lines(Path::new(path), &ranges)
+        .map_err(|e| anyhow::anyhow!("read_lines: {e}"))?;
 
     // `out` is what the model reads; the counters below keep two
     // separate ledgers: every line of output (banners, separators,
@@ -106,15 +95,13 @@ pub(crate) fn read_lines(args: &Value) -> anyhow::Result<String> {
     let mut exhausted = false;
     let mut printed_chunks = 0usize;
 
-    for range in ranges {
-        // start = max(1, given); end = given or EOF, min end = total,
-        // then a reversed range becomes start..start.
-        let start = range.start.max(1);
-        let end = range.end.unwrap_or(total).min(total).max(start);
-        let past_eof = start > total;
+    for chunk in chunks {
         let banner = format!(
-            "==> {path}:{start}-{end} (of {total}{}) <==\n",
-            if past_eof { ", past EOF" } else { "" }
+            "==> {path}:{}-{} (of {}{}) <==\n",
+            chunk.start,
+            chunk.end,
+            chunk.total,
+            if chunk.past_eof { ", past EOF" } else { "" }
         );
 
         // A banner costs output but no content budget, so a request for
@@ -141,14 +128,12 @@ pub(crate) fn read_lines(args: &Value) -> anyhow::Result<String> {
             }
         }
 
-        if past_eof {
+        if chunk.past_eof {
             continue;
         }
 
-        for n in start..=end {
-            let Some(line) = lines.get(n - 1) else {
-                continue;
-            };
+        for (offset, line) in chunk.lines.iter().enumerate() {
+            let n = chunk.start + offset;
             let rendered_len = digits(n) + 2 + line.len() + 1;
             selected_lines += 1;
             selected_bytes += line.len();
@@ -216,13 +201,14 @@ pub(crate) fn read_lines(args: &Value) -> anyhow::Result<String> {
 /// comment, its first definitions — when the rest is not needed.
 pub(crate) fn read_start(args: &Value) -> anyhow::Result<String> {
     let path = path_arg(args, "read_start")?;
-    let text = read_text(path, "read_start")?;
-    if text.is_empty() {
+    let want = lines_arg(args, "read_start")?;
+    // One window answers both questions: an empty file has no first line
+    // either, and `lines: 0` on a file with content prints nothing.
+    let out = window_text(path, "read_start", want.max(1), Window::Start)?;
+    if out.is_empty() {
         return Ok(empty(path));
     }
-    let want = lines_arg(args, "read_start")?;
-    let lines = split_lines(&text);
-    let out = print_lines(&lines[..want.min(lines.len())]);
+    let out = if want == 0 { String::new() } else { out };
     Ok(budget::truncate_head(
         &out,
         "Ask for fewer lines, then use read_lines for a later part of the file.",
@@ -236,14 +222,14 @@ pub(crate) fn read_start(args: &Value) -> anyhow::Result<String> {
 /// a log, the most recent test failures — when only the end matters.
 pub(crate) fn read_end(args: &Value) -> anyhow::Result<String> {
     let path = path_arg(args, "read_end")?;
-    let text = read_text(path, "read_end")?;
-    if text.is_empty() {
+    let want = lines_arg(args, "read_end")?;
+    // One window answers both questions: an empty file has no first line
+    // either, and `lines: 0` on a file with content prints nothing.
+    let out = window_text(path, "read_end", want.max(1), Window::End)?;
+    if out.is_empty() {
         return Ok(empty(path));
     }
-    let want = lines_arg(args, "read_end")?;
-    let lines = split_lines(&text);
-    let from = lines.len().saturating_sub(want);
-    let out = print_lines(&lines[from..]);
+    let out = if want == 0 { String::new() } else { out };
     Ok(budget::truncate_head(
         &out,
         "Ask for fewer lines, then use read_lines for an earlier part of the file.",
@@ -262,10 +248,7 @@ pub(crate) fn read_numbered(args: &Value) -> anyhow::Result<String> {
     if text.is_empty() {
         return Ok(empty(path));
     }
-    let mut out = String::with_capacity(text.len() + text.len() / 4);
-    for (idx, line) in split_lines(&text).into_iter().enumerate() {
-        out.push_str(&format!("{:>6}\t{}\n", idx + 1, line));
-    }
+    let out = aivora_exec::read_numbered(&text, 6, "\t", 1, true);
     Ok(budget::truncate_head(
         &out,
         "Read only the range you need instead of numbering the whole file.",
@@ -275,9 +258,9 @@ pub(crate) fn read_numbered(args: &Value) -> anyhow::Result<String> {
 /// Count a file's lines, words and bytes.
 ///
 /// One line, no content: the cheap way to decide whether a file needs
-/// `read_lines` or `read`, and the answer to "how big is this file?"
-/// without copying any of it into the context. Bytes come from the
-/// UTF-8 length and chars from the scalar count, so a file with
+/// `read_lines` or `read_file`, and the answer to "how big is this file?"
+/// without copying any of it into the context. Bytes are the file's own,
+/// and chars are the scalars of its decoded text, so a file with
 /// diacritics (or any non-ASCII) has fewer chars than bytes — that is
 /// what tells the model a file is not the size its byte count
 /// suggests.
@@ -286,50 +269,61 @@ pub(crate) fn read_numbered(args: &Value) -> anyhow::Result<String> {
 /// courtesy the printing tools give: from a counting tool, `0 lines,
 /// 0 words, 0 bytes, 0 chars` is the answer, and a sentence about
 /// emptiness would cost the model a second call to learn nothing.
+///
+/// The crate counts the file's newlines, as `wc -l` does. This tool
+/// counts a final line with no terminator as well, the way every other
+/// reader here numbers it, so it prints the crate's count plus the one
+/// it reports for such a line.
 pub(crate) fn count_file(args: &Value) -> anyhow::Result<String> {
     let path = path_arg(args, "count_file")?;
-    let text = read_text(path, "count_file")?;
+    // Counting says nothing about binary, so the verdict is asked for first.
+    refuse_binary(path, "count_file")?;
+    let counts =
+        aivora_exec::count_file(Path::new(path)).map_err(|e| anyhow::anyhow!("count_file: {e}"))?;
+    let lines = counts.lines + usize::from(counts.bytes > 0 && !counts.ends_with_newline);
     Ok(format!(
-        "{path}: {} lines, {} words, {} bytes, {} chars",
-        line_count(&text),
-        text.split_whitespace().count(),
-        text.len(),
-        text.chars().count()
+        "{path}: {lines} lines, {} words, {} bytes, {} chars",
+        counts.words, counts.bytes, counts.chars
     ))
 }
 
 // ---------------------------------------------------------------------
 // Shared plumbing for the five tools.
 
-/// Split `text` into lines the way `line_count` counts them: a final
-/// unterminated line is a line, a trailing newline does not open an
-/// extra empty one, and every line comes back CR-stripped.
-fn split_lines(text: &str) -> Vec<&str> {
-    if text.is_empty() {
-        return Vec::new();
+/// Which end of the file a window is taken from.
+#[derive(Clone, Copy)]
+enum Window {
+    Start,
+    End,
+}
+
+/// One end of a file, printed the way these tools always have: the crate
+/// reads the byte window (no decoding, no newline normalisation) and the
+/// window is decoded and printed here as LF-terminated lines with their
+/// carriage returns dropped. A window always ends on a line boundary, so
+/// decoding it cannot halve a character. A window the crate's decoder calls
+/// binary is refused rather than printed.
+fn window_text(path: &str, tool: &str, want: usize, window: Window) -> anyhow::Result<String> {
+    let bytes = match window {
+        Window::Start => aivora_exec::read_start(Path::new(path), want),
+        Window::End => aivora_exec::read_end(Path::new(path), want),
     }
-    let mut lines: Vec<&str> = text.split('\n').map(strip_cr).collect();
-    if text.ends_with('\n') {
-        lines.pop();
+    .map_err(|e| anyhow::anyhow!("{tool}: {e}"))?;
+    refuse_binary_bytes(&bytes, path, tool)?;
+    let text = aivora_exec::decode(&bytes).text;
+    let mut out = String::new();
+    for line in text.lines() {
+        out.push_str(line.strip_suffix('\r').unwrap_or(line));
+        out.push('\n');
     }
-    lines
+    Ok(out)
 }
 
 /// The tool's answer for a file with no content, the same courtesy
-/// `read` gives: not an error, and not an empty string the model
+/// `read_file` gives: not an error, and not an empty string the model
 /// would have to interpret.
 fn empty(path: &str) -> String {
     format!("{path} is empty")
-}
-
-/// Join lines back into LF-terminated output, without numbers.
-fn print_lines(lines: &[&str]) -> String {
-    let mut out = String::new();
-    for line in lines {
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
 }
 
 /// Safe after `validate`: `path` is a non-empty string.
@@ -351,8 +345,9 @@ fn lines_arg(args: &Value, tool: &str) -> anyhow::Result<usize> {
     }
 }
 
-/// The `ranges` array of `read_lines`, in the order the caller gave it.
-fn ranges_arg(args: &Value) -> anyhow::Result<Vec<Range>> {
+/// The `ranges` array of `read_lines` as plain numbers, in the order the
+/// caller gave it: a one-based start and an optional inclusive end.
+fn ranges_items(args: &Value) -> anyhow::Result<Vec<(usize, Option<usize>)>> {
     let items = args
         .get("ranges")
         .and_then(|v| v.as_array())
@@ -375,12 +370,32 @@ fn ranges_arg(args: &Value) -> anyhow::Result<Vec<Range>> {
                 None => anyhow::bail!("read_lines: ranges[{i}].end must be a non-negative integer"),
             },
         };
-        ranges.push(Range {
-            start: to_usize(start),
-            end: end.map(to_usize),
-        });
+        ranges.push((to_usize(start), end.map(to_usize)));
     }
     Ok(ranges)
+}
+
+/// Split text into lines the way these tools used to, before the crate took
+/// the line kernels over: a final line without a trailing newline is a line,
+/// a trailing newline does not open an extra empty one, and every line comes
+/// back with its carriage return dropped.
+///
+/// `aivora_exec` splits lines with the same model, so the shipped tools no
+/// longer do it themselves; this exists for the unit test that pins the model
+/// and is compiled only for tests.
+#[cfg(test)]
+fn split_lines(text: &str) -> Vec<&str> {
+    fn strip_cr(line: &str) -> &str {
+        line.strip_suffix('\r').unwrap_or(line)
+    }
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<&str> = text.split('\n').map(strip_cr).collect();
+    if text.ends_with('\n') {
+        lines.pop();
+    }
+    lines
 }
 
 /// A line number as `usize`, saturating instead of wrapping on a
