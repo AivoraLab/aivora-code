@@ -334,13 +334,108 @@ fn the_summary_request_is_the_one_the_model_answers() {
     let requests = stub.requests.lock().unwrap();
     assert_eq!(requests.len(), 1, "one request, for the summary");
     let body = requests[0].to_string();
-    assert!(body.contains("summarize"), "{body}");
+    assert!(body.to_lowercase().contains("summarize"), "{body}");
     assert!(body.contains("earlier task 0"), "the conversation went in");
     assert!(
-        !body.contains("\"tools\""),
-        "a summariser is not offered tools"
+        body.contains("\"tools\""),
+        "the tool schema is part of the prompt the provider caches, so it goes out unchanged"
     );
     assert!(body.contains("max_tokens"), "and its answer is bounded");
+}
+
+/// The summary request is the turn's own request with a shorter tail: the model,
+/// the tool schema and every message it copies are byte-identical to the request
+/// the provider refused, so the provider's prompt cache serves that head instead
+/// of charging for the conversation a second time.
+#[test]
+fn the_summary_request_repeats_the_refused_requests_head() {
+    let stub = stub_scripted(vec![
+        (400, overflow_reply()),
+        (200, text_reply("the older work, summarised")),
+        (200, text_reply("the answer")),
+    ]);
+    let mut harness = Harness::new(&stub);
+    harness.prefill(3, 400);
+
+    harness.turn("now").expect("the retry succeeds");
+
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3, "refused request, summary, retry");
+    let refused = &requests[0];
+    let summary = &requests[1];
+    assert_eq!(
+        summary["model"], refused["model"],
+        "the same model answers the summary"
+    );
+    assert_eq!(
+        summary["tools"], refused["tools"],
+        "the tool schema is unchanged, or the cache would miss on it"
+    );
+    let refused_messages = refused["messages"].as_array().unwrap();
+    let summary_messages = summary["messages"].as_array().unwrap();
+    assert!(
+        summary_messages.len() > 2,
+        "the head was copied, not rebuilt as prose"
+    );
+    // Everything but the last message of the summary request is the refused
+    // request's message at the same index, unchanged.
+    for (index, message) in summary_messages[..summary_messages.len() - 1]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(message, &refused_messages[index], "message {index} differs");
+    }
+    let brief = summary_messages.last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(brief.contains("Summarize"), "{brief}");
+}
+
+/// A conversation that still does not fit after one compaction is compacted
+/// again, and then the bound stops it: the turn ends with the provider's own
+/// reason instead of spending more of the user's tokens on a loop.
+#[test]
+fn the_overflow_retry_stops_at_its_bound() {
+    let stub = stub_scripted(vec![
+        (400, overflow_reply()),
+        (200, text_reply("still far too long")),
+        (400, overflow_reply()),
+        (200, text_reply("still far too long")),
+        (400, overflow_reply()),
+    ]);
+    let mut harness = Harness::new(&stub);
+    // A small kept tail, so both recoveries have something safe to cut.
+    harness.agent.compaction = CompactionSettings {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 100,
+    };
+    harness.prefill(6, 400);
+
+    let error = harness.turn("now").expect_err("the bound ends the turn");
+    let text = format!("{error:#}");
+    assert!(text.contains("maximum context length"), "{text}");
+    assert!(text.contains("did not fix"), "the bound is named: {text}");
+    assert_eq!(
+        stub.requests.lock().unwrap().len(),
+        5,
+        "refused, summary, retry, summary, retry — then the bound"
+    );
+    assert_eq!(
+        harness
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(
+                event,
+                Event::Notice { text, .. } if text.contains("compacting and retrying")
+            ))
+            .count(),
+        2,
+        "two recoveries were announced"
+    );
+    assert_eq!(aivora_agent::compaction::MAX_OVERFLOW_RETRIES, 2);
 }
 
 /// An empty summary is refused instead of replacing the conversation with
@@ -399,7 +494,7 @@ fn a_threshold_compaction_runs_before_the_request() {
     let requests = stub.requests.lock().unwrap();
     assert_eq!(requests.len(), 2, "summary first, then the real request");
     assert!(
-        requests[0].to_string().contains("summarize"),
+        requests[0].to_string().to_lowercase().contains("summarize"),
         "the first request is the summary one"
     );
     assert!(
@@ -418,10 +513,10 @@ fn a_threshold_compaction_runs_before_the_request() {
         .any(|notice| notice.contains("compaction (threshold)")));
 }
 
-/// A provider that refuses the request as too long is not the end: one
-/// compaction, one retry, and the answer arrives.
+/// A provider that refuses the request as too long is not the end: the turn
+/// compacts, asks again, and the answer arrives.
 #[test]
-fn a_overflow_refusal_compacts_then_retries_once() {
+fn a_overflow_refusal_compacts_then_retries_within_its_bound() {
     let stub = stub_scripted(vec![
         (400, overflow_reply()),
         (200, text_reply("summary of the older work")),
@@ -439,14 +534,14 @@ fn a_overflow_refusal_compacts_then_retries_once() {
         3,
         "refused request, summary, one retry — no third attempt"
     );
-    assert!(requests[1].to_string().contains("summarize"));
+    assert!(requests[1].to_string().to_lowercase().contains("summarize"));
     assert!(requests[2]
         .to_string()
         .contains("Summary of earlier conversation"));
     assert!(harness
         .notices()
         .iter()
-        .any(|notice| notice.contains("compacting and retrying once")));
+        .any(|notice| notice.contains("compacting and retrying")));
 }
 
 /// A refusal that is not about context size is passed straight up: compacting
