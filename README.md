@@ -47,9 +47,10 @@ every tool call, and durable sessions you can resume.
   from global and project skill directories and indexed in the system
   prompt. JSON hook files can check, block, or annotate tool calls and
   results by running a command or returning a fixed decision.
-- **Local telemetry** — protocol events are also appended to
-  `.aivora/events.sqlite` inside the project, queryable with plain SQL.
-  Nothing is sent anywhere else.
+- **Local telemetry** — protocol events are also appended to a SQLite
+  database in Aivora's own state directory (`%USERPROFILE%\.aivora`,
+  `~/.aivora`, or `AIVORA_HOME`), queryable with plain SQL. Nothing
+  leaves the machine, and nothing is written into the project.
 
 ## Install / build
 
@@ -209,11 +210,18 @@ search pattern). Decisions are `allow`, `ask`, or `deny`. A
 
 Data locations:
 
-- Sessions and event log: `%USERPROFILE%\.aivora\sessions.db`
-  (`~/.aivora/sessions.db` elsewhere)
-- Project telemetry: `.aivora\events.sqlite` in the working directory.
-  It contains prompts and tool output — do not commit it. The agent
-  drops a `.aivora/.gitignore` guard when it creates the directory.
+- Sessions: `%USERPROFILE%\.aivora\sessions.db` (`~/.aivora/sessions.db`
+  elsewhere)
+- Per workspace, in the same state directory: the event database at
+  `workspaces/<key>/events.sqlite` and the audit log at
+  `workspaces/<key>/audit/decisions.jsonl`. `<key>` is the workspace's
+  directory name plus a hash of its path. The state directory is
+  `AIVORA_HOME` when it is set, so a container can move all of it.
+- A database an older build left at `.aivora\events.sqlite` inside a
+  project is moved into the state directory on the next run, and only
+  after the copy is verified; a move that fails leaves the file where
+  it is. The searching tools skip a `.aivora` directory inside a
+  workspace.
 - Skills: `%USERPROFILE%\.aivora\skills`, `~/.agents/skills`,
   `<cwd>/.aivora/skills`, `<cwd>/.agents/skills`
 - Hooks: `%USERPROFILE%\.aivora\hooks\*.json`,
