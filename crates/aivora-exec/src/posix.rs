@@ -3381,6 +3381,8 @@ fn is_program(path: &Path) -> bool {
     if !metadata.is_file() {
         return false;
     }
+    // The rest of the test is per platform: a Unix host wants an execute bit,
+    // a Windows host wants a runnable extension, and both first want a file.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
