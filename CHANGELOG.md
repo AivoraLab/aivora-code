@@ -13,6 +13,13 @@ has a queue for "after this turn" as well as "into this turn".
 
 ### Added
 
+- `--toolset full|core` and the `toolset` config key, for comparing a smaller
+  advertised surface against the whole one. `full` is the default and is exactly
+  today's surface; `core` advertises `read_file`, `read_lines`, `write_file`,
+  `edit_file`, `shell`, `search_text`, `find_files`, `list_dir`, `job_output`
+  and `job_list`, and refuses a call to anything else as `unknown tool`. The
+  argument and result pairing is kept, so a refused call does not break the next
+  request. `full` stays the default until there are numbers from `core`.
 - Compaction: a conversation near the model's window is replaced by a summary
   the model writes, keeping the system prompt, the last ~20000 tokens and the
   running turn. A refusal that reads as too long compacts and retries once; a
@@ -128,6 +135,28 @@ has a queue for "after this turn" as well as "into this turn".
 
 ### Changed
 
+- The context window is chosen in tiers instead of coming only from the provider
+  profile: `--context-window` / `AIVORA_CONTEXT_WINDOW`, then the config's
+  `context_window`, then a window the profile declares, then the endpoint's
+  `/models` listing, then a small table of known model families, then 128000
+  tokens with a `warning:` on stderr saying it was assumed. The compaction
+  threshold follows whatever was chosen. A user value always wins, even when it
+  disagrees with the listing, because a proxy can truncate below the window the
+  model advertises. `context_limit` on a profile is now `Option`: omitting it
+  means "ask the tiers" rather than silently meaning 131072.
+- The request that asks for a compaction summary repeats the previous request's
+  head — same model, same tool schema, same leading messages — so the provider's
+  prompt cache serves it instead of charging for the conversation again. An
+  overflow that is still an overflow after one compaction is compacted and asked
+  again, at most twice per turn.
+- A command's output is capped at birth: about 16 KiB of head and tail, the whole
+  of it spilled to a file under the state directory, and a size notice instead of
+  bytes when the output is not text.
+- `find_files` and `search_text` answer in bounded time: at most 500 paths or
+  results, at most 200000 entries walked, the turn's cancel flag honoured, and a
+  note whichever ceiling stopped the search. `list_dir` skips Aivora's own
+  `.aivora` directory inside a workspace, as the two searching tools do, whatever
+  `hidden` says.
 - A `shell` call that runs out of time reports a job instead of an error: a
   command that would have failed with "timed out after N ms and the command was
   killed" now returns normally, with the partial output and the job id. A line
@@ -138,8 +167,16 @@ has a queue for "after this turn" as well as "into this turn".
   (`aivora-tui::commands`), which now includes `/compact` and `/quit`; the
   banner wraps to the width it is given instead of clipping its tail. A test
   keeps every advertised command matched to a handler in both surfaces.
-- `context_limit` is what compaction measures against, and a value under 4096
-  is rejected when the config is loaded.
+- `context_limit` (and the new `context_window`) is what compaction measures
+  against, and a value under 4096 is rejected when the config is loaded.
+- Aivora's own state moved out of the workspace: the event database, the audit
+  log and the command-output spill files live under the state directory
+  (`AIVORA_HOME`, else `~/.aivora`), in a folder per workspace, while project
+  config, hooks and skills stay where they were. `aivora_home` follows
+  `AIVORA_HOME` like the tools already did. A database an older build left at
+  `.aivora/events.sqlite` inside a workspace is copied out, verified and only
+  then removed; a copy that fails deletes nothing and keeps writing where the
+  rows are, so a failed move never costs a session's history.
 
 ### Fixed
 
