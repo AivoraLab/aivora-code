@@ -1392,3 +1392,152 @@ fn calls_with_different_arguments_never_earn_the_repeat_hint() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A thinking-mode endpoint that requires its reasoning back gets it: the
+/// assistant turn that carried the tool calls keeps `reasoning_content` in the
+/// history, and the next request of the same turn sends it back unchanged, with
+/// the tool calls it belongs to.
+#[test]
+fn reasoning_content_rides_back_on_the_next_tool_round() {
+    let dir = temp_dir("reasoning");
+    let path = dir.to_string_lossy().to_string();
+    let thinking_tool_reply = sse(&[
+        json!({"choices": [{"delta": {"reasoning_content": "look before writing"}}]}),
+        json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "function": {"name": "list_dir", "arguments": json!({"path": path}).to_string()}}
+        ]}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    ]);
+    let stub = stub(vec![thinking_tool_reply, text_reply("nothing to do")]);
+    let mut h = Harness::new(&stub, Some(3));
+
+    let outcome = h.turn("what is here", &mut |_, _| Approval::Once);
+    assert_eq!(outcome.stats.tools_run, 1, "the call ran");
+
+    let echoed = h
+        .history
+        .iter()
+        .find(|message| message.role == "assistant" && message.tool_calls.is_some())
+        .expect("the tool-call turn is in the history");
+    assert_eq!(
+        echoed.reasoning_content.as_deref(),
+        Some("look before writing"),
+        "the thinking text stays on the assistant turn"
+    );
+    assert_eq!(echoed.content.as_deref(), None, "and stays out of the text");
+
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "one tool round, then the answer");
+    let sent = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| {
+            message["role"] == json!("assistant") && message.get("tool_calls").is_some()
+        })
+        .expect("the tool-call turn goes back to the provider");
+    assert_eq!(
+        sent["reasoning_content"],
+        json!("look before writing"),
+        "the provider asked for it back between tool rounds"
+    );
+    assert_eq!(sent["tool_calls"][0]["id"], json!("c1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reduced-surface run advertises exactly the core tools, and a call to a tool
+/// it does not advertise is refused as an unknown tool — the same refusal a name
+/// this build never had gets — with the result still paired to its call, so the
+/// next request stays valid.
+///
+/// The full surface is checked beside it: the default must be what it always was.
+#[test]
+fn a_reduced_tool_set_advertises_its_subset_and_refuses_the_rest() {
+    let dir = temp_dir("toolset");
+    let path = dir.to_string_lossy().to_string();
+    let stub = stub(vec![
+        // A core tool, called normally.
+        tool_reply("c1", "list_dir", json!({"path": path})),
+        // A real tool of this build that the reduced set does not advertise.
+        tool_reply(
+            "c2",
+            "hash_file",
+            json!({"path": path, "algorithm": "sha256"}),
+        ),
+        text_reply("done"),
+    ]);
+    let mut h = Harness::new(&stub, Some(5));
+    h.agent.tool_set = aivora_tools::ToolSet::Core;
+
+    let outcome = h.turn("look around", &mut |_, _| Approval::Once);
+    assert_eq!(outcome.stats.tools_run, 1, "only the core call ran");
+    assert_eq!(h.history.iter().filter(|m| m.role == "tool").count(), 2);
+
+    // The refusal reads like an unknown tool, and says which one.
+    let results = h.tool_results();
+    assert!(
+        results.iter().any(|r| r == "unknown tool: hash_file"),
+        "{results:?}"
+    );
+    let events = h.events.lock().unwrap();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::ToolResult { name, ok, .. } if name == "hash_file" && !ok
+        )),
+        "the refusal is reported as a failed result, not a dropped call"
+    );
+    drop(events);
+
+    // What the provider was offered: the subset, and nothing outside it.
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3, "two tool rounds, then the answer");
+    let offered: Vec<String> = requests[0]["tools"]
+        .as_array()
+        .expect("a tool schema is sent")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        offered,
+        aivora_tools::ToolSet::Core
+            .names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>(),
+        "the advertised list is the core set"
+    );
+    assert!(!offered.contains(&"hash_file".to_string()));
+    assert!(offered.contains(&"read_file".to_string()));
+    assert!(offered.contains(&"shell".to_string()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The default is the whole surface: a run that says nothing about tool sets is
+/// offered every tool this build has, which is what it did before the sets
+/// existed.
+#[test]
+fn the_full_tool_set_is_the_default_and_offers_every_tool() {
+    let stub = stub(vec![text_reply("ok")]);
+    let mut h = Harness::new(&stub, Some(2));
+    assert_eq!(h.agent.tool_set, aivora_tools::ToolSet::Full);
+
+    let _ = h.turn("hi", &mut |_, _| Approval::Deny);
+    let requests = stub.requests.lock().unwrap();
+    let offered: Vec<&str> = requests[0]["tools"]
+        .as_array()
+        .expect("a tool schema is sent")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert_eq!(offered.len(), aivora_tools::TOOL_NAMES.len());
+    for name in aivora_tools::TOOL_NAMES {
+        assert!(offered.contains(&name), "{name} must be offered");
+    }
+    // Everything the reduced set offers, plus the rest.
+    for name in aivora_tools::ToolSet::Core.names() {
+        assert!(offered.contains(name), "{name}");
+    }
+    assert!(offered.len() > aivora_tools::ToolSet::Core.names().len());
+}
