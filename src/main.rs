@@ -8,8 +8,9 @@ use aivora_agent::{Agent, PreToolVerdict, ToolExecutionMode};
 use aivora_backend::{AgentBackend, BackendError, TurnOutcome};
 use aivora_config::{
     agent_dir, config_candidates, config_path, discover_skills, format_skills_for_prompt,
-    hook_dirs, load_context_files, load_hooks, load_prompt_files, run_hooks_cancellable,
-    sessions_path, skill_dirs, AivoraConfig, Hook, HookEventKind, Skill,
+    hook_dirs, legacy_events_path, load_context_files, load_hooks, load_prompt_files,
+    run_hooks_cancellable, sessions_path, skill_dirs, workspace_state_dir, AivoraConfig, Hook,
+    HookEventKind, Skill,
 };
 use aivora_gate::{classify_tool, Gate, GrantSet, Mode as GateMode, ToolKind};
 use aivora_protocol::{
@@ -26,6 +27,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use std::str::FromStr;
 
@@ -194,6 +196,17 @@ struct Args {
     /// (full-access behaviour unless --permission-mode says otherwise).
     #[arg(long)]
     yes: bool,
+    /// The model's context window in tokens. Env: AIVORA_CONTEXT_WINDOW.
+    /// Wins over the endpoint's /models listing, the built-in table and the
+    /// assumed window; the config's `context_window` is the same value written
+    /// down instead of typed.
+    #[arg(long, value_name = "TOKENS", env = "AIVORA_CONTEXT_WINDOW")]
+    context_window: Option<u32>,
+    /// Which tools to advertise: `full` (default, every tool) or `core`
+    /// (reading, editing and searching only). A tool outside the chosen set is
+    /// refused as unknown.
+    #[arg(long, value_name = "SET")]
+    toolset: Option<String>,
     /// Print diagnostics (paths, profile, loaded files) to stderr.
     #[arg(long)]
     debug: bool,
@@ -228,6 +241,61 @@ enum SessionCommand {
     },
 }
 
+/// Wall-clock timings of the startup path, printed under `--debug`.
+///
+/// A run spends its first moments on work that is not the model's: parsing
+/// flags, reading the config, discovering skills, loading hooks and context
+/// files, opening the session store and the telemetry sink, building the
+/// provider. None of it is visible unless it is timed, and a change to it — a
+/// deferral, a reuse — cannot be justified without the numbers. One lap per
+/// step, printed as it happens, so a run that fails later still shows the whole
+/// table up to the point it reached.
+///
+/// The clock starts before the flags are parsed: `--debug` is one of those
+/// flags, so a trace that started later could not report its own parsing.
+struct StartupTrace {
+    /// The first line of `main`, before anything this process does.
+    start: Instant,
+    /// The lap before this one.
+    at: Instant,
+    /// Whether `--debug` asked for the table; until the flags are parsed,
+    /// false.
+    enabled: bool,
+}
+
+impl StartupTrace {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            start: now,
+            at: now,
+            enabled: false,
+        }
+    }
+
+    /// The line one lap prints: how long the step took, and how long the
+    /// process has been up.
+    ///
+    /// Split from [`Self::lap`] so the shape of the line can be tested without
+    /// a clock, an stderr or a flag.
+    fn line(&self, step: &str, now: Instant) -> String {
+        format!(
+            "debug: startup {:>7.2} ms (total {:>7.2} ms) {step}",
+            (now - self.at).as_secs_f64() * 1_000.0,
+            (now - self.start).as_secs_f64() * 1_000.0,
+        )
+    }
+
+    /// Report the step that just finished, when `--debug` asked for it.
+    fn lap(&mut self, step: &str) {
+        let now = Instant::now();
+        if self.enabled {
+            eprintln!("{}", self.line(step, now));
+        }
+        self.at = now;
+    }
+}
+
 /// An error that carries its own process exit code (2 for usage
 /// problems clap cannot see, 130 for a cancelled pick, ...).
 #[derive(Debug)]
@@ -254,7 +322,11 @@ fn exit_error(code: u8, message: impl Into<String>) -> anyhow::Error {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Started before the flags are parsed, because `--debug` is one of them.
+    let mut trace = StartupTrace::new();
     let args = Args::parse();
+    trace.enabled = args.debug;
+    trace.lap("flags parsed");
     // Print-mode contract for usage-class failures (bad config,
     // missing endpoint/model/key, ...): json/stream-json still get
     // exactly one result object on stdout (stop `error`,
@@ -265,7 +337,7 @@ async fn main() -> ExitCode {
     } else {
         None
     };
-    let outcome = run(args).await;
+    let outcome = run(args, &mut trace).await;
     // The run is over: nothing it started may outlive it. A command that
     // outlived its `shell` timeout is a whole process group, and the session
     // that started it is the only one who knows it is there. This runs on the
@@ -296,7 +368,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(args: Args) -> Result<u8> {
+async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
     if let Some(command) = &args.command {
         if args.print.is_some() || args.resume.is_some() || args.continue_ {
             return Err(exit_error(
@@ -309,6 +381,7 @@ async fn run(args: Args) -> Result<u8> {
 
     let cwd = resolve_cwd(&args)?;
     let cfg = AivoraConfig::load_from(&cwd).map_err(|e| exit_error(2, format!("{e:#}")))?;
+    trace.lap("config loaded");
     let profile = cfg
         .profile(args.provider.as_deref())
         .map_err(|e| exit_error(2, format!("{:#}", e)))?;
@@ -338,6 +411,7 @@ async fn run(args: Args) -> Result<u8> {
             .api_key_for(profile)
             .map_err(|e| exit_error(2, format!("{e:#}")))?,
     };
+    trace.lap("provider endpoint and key resolved");
     // No hardcoded model for arbitrary endpoints: the model comes
     // from --model / AIVORA_MODEL, the profile, or a resumed
     // session (resolved after session selection below). The one
@@ -378,14 +452,19 @@ async fn run(args: Args) -> Result<u8> {
         eprintln!("warning: {warning}");
     }
     let hooks = hook_load.hooks;
+    trace.lap("hooks loaded");
     let skills = discover_skills(&cwd);
+    trace.lap("skills discovered");
     let (system_prompt, context_paths) =
         build_system_prompt(&args, &cwd, &skills, mode, headless_prompt(&args));
+    trace.lap("system prompt built (context files read)");
 
     // Session selection: --continue, --resume [id-or-prefix], or a
     // fresh id, all through the runtime store.
     let store = SessionStore::open(&sessions_path())?;
+    trace.lap("session store opened");
     let (session, resuming, session_info) = select_session(&args, &cwd, interactive, &store)?;
+    trace.lap("session selected");
     match &session_info {
         Some(info) if resuming && info.last_turn_state == TurnState::Interrupted => {
             eprintln!(
@@ -416,15 +495,26 @@ async fn run(args: Args) -> Result<u8> {
     };
     store.create_session_with(&session, &cwd.to_string_lossy(), Some(&model), None)?;
     let seq = store.next_seq(&session)?;
-    let telemetry = match TelemetrySink::open(&cwd) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            if args.debug {
-                eprintln!("debug: telemetry disabled: {:#}", e);
+    // The events of this workspace live with the rest of Aivora's state, one
+    // folder per workspace, and never in the repository. A database an older
+    // build left inside the workspace is adopted once, and the notice says what
+    // moved; a copy that could not be made leaves the rows where they are.
+    let telemetry =
+        match TelemetrySink::open_in(&workspace_state_dir(&cwd), Some(&legacy_events_path(&cwd))) {
+            Ok((sink, adoption)) => {
+                if let Some(notice) = adoption.notice() {
+                    eprintln!("{notice}");
+                }
+                Some(sink)
             }
-            None
-        }
-    };
+            Err(e) => {
+                if args.debug {
+                    eprintln!("debug: telemetry disabled: {:#}", e);
+                }
+                None
+            }
+        };
+    trace.lap("telemetry sink opened");
 
     let mut history: Vec<Message> = Vec::new();
     if resuming {
@@ -444,6 +534,7 @@ async fn run(args: Args) -> Result<u8> {
     } else {
         history.insert(0, Message::system(&system_prompt));
     }
+    trace.lap("history loaded");
 
     if args.debug {
         eprintln!("debug: version {}", VERSION);
@@ -491,6 +582,7 @@ async fn run(args: Args) -> Result<u8> {
                 .map(|p| p.reasoning_effort.as_str())
                 .unwrap_or_default(),
         );
+    trace.lap("provider built");
     // `None` is a turn with no round cap, the way loop runs a turn.
     let mut agent = Agent::new(provider, cfg.max_rounds);
     // Tool calls of one message may run side by side, but only when the batch
@@ -501,16 +593,40 @@ async fn run(args: Args) -> Result<u8> {
     };
     // Wall clock for the whole turn, tools and approvals included.
     agent.run_budget = cfg.run_budget_ms.map(std::time::Duration::from_millis);
-    // The profile's window is what compaction measures the conversation
-    // against. No profile (flags or environment only) means no window, and an
-    // unknown window means no automatic compaction: guessing one is how a
-    // conversation gets summarised for no reason.
-    agent.context_window = profile.map(|p| p.context_limit).filter(|limit| *limit > 0);
+    // Which tools this run offers. The flag wins over the config key, and
+    // neither is allowed to be a word this build does not know: a typo that
+    // quietly advertised the full surface would make a comparison against the
+    // reduced one meaningless.
+    let tool_set = resolve_tool_set(args.toolset.as_deref(), cfg.toolset.as_deref())?;
+    agent.tool_set = tool_set;
+    // The window compaction measures the conversation against, in four tiers:
+    // what the user said, then what the endpoint reports for this model, then
+    // what this build knows, then the documented assumption — said out loud,
+    // because a number nobody chose must not look like a fact.
+    let (context_window, window_source) =
+        resolve_context_window(&args, &cfg, profile, &base_url, &api_key, &model).await;
+    if window_source.needs_warning() {
+        eprintln!(
+            "{}",
+            aivora_provider::assumed_window_warning(&model, context_window)
+        );
+    }
+    if args.debug {
+        eprintln!(
+            "debug: context window {context_window} ({})",
+            window_source.as_str()
+        );
+    }
+    // Its own lap: this tier asks the endpoint, so it is the one step of startup
+    // that waits on the network, and a table that folded it into a neighbour
+    // would hide exactly the figure worth seeing.
+    trace.lap("context window resolved");
+    agent.context_window = Some(context_window);
     agent.cwd = cwd.clone();
     agent.session_id = Some(session.clone());
     // Every gate decision is appended to the audit log; a write
     // failure refuses effectful calls fail-closed (see aivora-agent).
-    agent.set_audit_log_path(Some(audit_log_path()));
+    agent.set_audit_log_path(Some(audit_log_path(&cwd)));
     // Live chunks where a surface renders them (REPL, stream-json);
     // print text/json keep the assembled-final-text contract.
     agent.streaming = interactive || args.output_format == Some(OutputFormat::StreamJson);
@@ -526,6 +642,7 @@ async fn run(args: Args) -> Result<u8> {
             Err(e) => eprintln!("warning: ignoring stored permission grants: {e}"),
         }
     }
+    trace.lap("gate built");
 
     // One driver per session: take the lease before the recorder
     // exists (its Drop releases it on every exit path) and keep the
@@ -547,6 +664,7 @@ async fn run(args: Args) -> Result<u8> {
             ));
         }
     }
+    trace.lap("session lease acquired");
 
     let output_format = args.output_format.unwrap_or(OutputFormat::Text);
     let stats = Arc::new(Mutex::new(TurnStats::default()));
@@ -568,7 +686,16 @@ async fn run(args: Args) -> Result<u8> {
     // Everything a turn needs is handed to the backend, which owns the
     // agent, the transcript and the recorder from here on. Surfaces only
     // see the `AgentBackend` contract.
-    let header = header_info(&agent, &cwd, mode, &session);
+    // The header is for a screen: branch, worktree and PR for the banner.
+    // Asking for it spawns `git` four times and `gh` once, which a `--print`
+    // run — or a REPL reading a pipe, where the transcript is the only output
+    // — would pay and never draw (measured at ~180-360 ms of a ~700 ms
+    // startup on this machine). So it is asked for only when the full-screen
+    // surface is about to run, and nothing else changes: the same condition
+    // picks it and the branch that draws it.
+    let screen = interactive && std::io::stdout().is_terminal();
+    let header = screen.then(|| header_info(&agent, &cwd, mode, &session));
+    trace.lap("header for the screen");
     let store = Arc::new(Mutex::new(store));
     let recorder = Recorder::new(session.clone(), seq, store.clone(), telemetry);
     let backend = Arc::new(InProcessBackend::new(
@@ -581,6 +708,7 @@ async fn run(args: Args) -> Result<u8> {
         hooks.clone(),
         pending_hook_context.clone(),
     ));
+    trace.lap("backend ready (startup done)");
 
     if let Some(prompt) = args.print.clone() {
         let text = Arc::new(Mutex::new(String::new()));
@@ -663,7 +791,7 @@ async fn run(args: Args) -> Result<u8> {
         ));
     }
 
-    if interactive && std::io::stdout().is_terminal() {
+    if let Some(header) = header {
         return run_tui(
             backend.clone(),
             &stats,
@@ -709,7 +837,12 @@ fn run_subcommand(args: &Args, command: &Command) -> Result<u8> {
             );
             println!("agent dir: {}", agent_dir().display());
             println!("sessions: {}", sessions_path().display());
-            println!("audit log: {}", audit_log_path().display());
+            println!(
+                "state dir: {}",
+                aivora_config::workspace_state_dir(&cwd).display()
+            );
+            println!("events: {}", aivora_config::events_path(&cwd).display());
+            println!("audit log: {}", audit_log_path(&cwd).display());
             for dir in skill_dirs(&cwd) {
                 println!("skills: {}", dir.display());
             }
@@ -1115,10 +1248,65 @@ fn build_gate(
     Ok(gate)
 }
 
-/// Where gate decisions are appended as JSONL, one record per
-/// tool call, under the agent config dir.
-fn audit_log_path() -> PathBuf {
-    agent_dir().join("audit").join("decisions.jsonl")
+/// Where gate decisions are appended as JSONL, one record per tool call.
+///
+/// It sits beside this workspace's events, in the state directory and out of the
+/// repository: a decision record names the tool, its arguments and the reason, so
+/// it is Aivora's own account of the session rather than the project's content.
+/// `aivora_config` owns the rule; this function is only the call the binary makes.
+fn audit_log_path(cwd: &Path) -> PathBuf {
+    aivora_config::audit_log_path(cwd)
+}
+
+/// The tool set a run offers: the flag, else the config key, else the full
+/// surface.
+///
+/// A word neither of them may be is a usage error rather than a fallback: a run
+/// that asked for `core` and silently got `full` would produce numbers that look
+/// like a comparison and are not one.
+fn resolve_tool_set(flag: Option<&str>, config: Option<&str>) -> Result<aivora_tools::ToolSet> {
+    match flag.or(config) {
+        None => Ok(aivora_tools::ToolSet::Full),
+        Some(word) => aivora_tools::ToolSet::parse(word).ok_or_else(|| {
+            exit_error(
+                2,
+                format!(
+                    "unknown tool set {word:?}: use \"full\" (every tool, the default) or \
+                     \"core\" (reading, editing and searching only)"
+                ),
+            )
+        }),
+    }
+}
+
+/// The context window this run is sized against, and where it came from.
+///
+/// The tiers, in order: `--context-window` / `AIVORA_CONTEXT_WINDOW`, then the
+/// config's `context_window`, then a window the selected profile actually
+/// declares, then the endpoint's `/models` listing, then the built-in table, then
+/// the assumed window. The first three are the user speaking and all of them win;
+/// only when none of them says anything is the endpoint asked, which costs a
+/// request and a wait, so it is skipped when the answer is already known.
+async fn resolve_context_window(
+    args: &Args,
+    cfg: &AivoraConfig,
+    profile: Option<&aivora_config::ProviderProfile>,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> (u32, aivora_provider::WindowSource) {
+    let user = args
+        .context_window
+        .or(cfg.context_window)
+        .or(profile.and_then(|p| p.context_limit))
+        .filter(|window| *window > 0);
+    let reported = match user {
+        // The user's value wins over the listing, so the listing is not asked
+        // for: a request nobody needs is a request that can only go wrong.
+        Some(_) => None,
+        None => aivora_provider::model_context_window(base_url, api_key, model).await,
+    };
+    aivora_provider::resolve_context_window(model, user, reported)
 }
 
 /// The `tool_call` hooks as the agent's pre-tool hook: runs for
@@ -2143,6 +2331,32 @@ mod tests {
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
+    /// A lap names its step and both numbers, so two runs of the same command
+    /// can be compared line by line.
+    #[test]
+    fn a_startup_lap_names_its_step_and_both_numbers() {
+        // Given a trace that started a moment ago and a step that took 2 ms.
+        let mut trace = StartupTrace::new();
+        let started = trace.start;
+        let now = started + std::time::Duration::from_millis(2);
+
+        // When the lap is rendered.
+        let line = trace.line("skills discovered", now);
+
+        // Then it carries the step, the step's own time and the running total,
+        // in the same shape for every lap.
+        assert!(line.starts_with("debug: startup "), "{line}");
+        assert!(line.contains("2.00 ms"), "{line}");
+        assert!(line.contains("(total "), "{line}");
+        assert!(line.ends_with(" skills discovered"), "{line}");
+
+        // And a lap that is taken resets the step clock, so the next line
+        // measures only what came after this one.
+        trace.enabled = false;
+        trace.lap("quiet");
+        assert!(trace.at >= started);
+    }
+
     /// Every advertised command reaches the popup, and a skill carries the
     /// label of the directory it was found under.
     #[test]
@@ -2598,5 +2812,179 @@ mod tests {
         assert!(nudge.next_message(&quiet).is_none());
         assert_eq!(nudge.used(), 0);
         assert_eq!(nudge.reason(), "", "no stale reason survives a None");
+    }
+}
+
+/// The two options added for the harness comparison: the context window's tiers
+/// and the tool set. Both are decided here, once, from the flag and the config —
+/// so both are tested here, without a provider, a session or a turn.
+#[cfg(test)]
+mod window_and_tool_set {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn args_with(window: Option<u32>, toolset: Option<&str>) -> Args {
+        let mut args = Args::parse_from(["aivora"]);
+        args.context_window = window;
+        args.toolset = toolset.map(str::to_string);
+        args
+    }
+
+    fn profile_with(window: Option<u32>) -> aivora_config::ProviderProfile {
+        aivora_config::ProviderProfile {
+            id: "local".to_string(),
+            base_url: "http://127.0.0.1:1/v1".to_string(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            model: "m".to_string(),
+            context_limit: window,
+            referer: String::new(),
+            title: String::new(),
+            reasoning_effort: String::new(),
+        }
+    }
+
+    /// Resolve the window against `base_url`, on a runtime of this test's own.
+    fn window_for(
+        args: &Args,
+        cfg: &AivoraConfig,
+        profile: Option<&aivora_config::ProviderProfile>,
+        base_url: &str,
+        model: &str,
+    ) -> (u32, aivora_provider::WindowSource) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(resolve_context_window(
+                args, cfg, profile, base_url, "sk-test", model,
+            ))
+    }
+
+    /// A base URL nothing listens on: the `/models` probe answers "unknown"
+    /// immediately, which is what "the endpoint says nothing" looks like.
+    fn dead_end() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}/v1")
+    }
+
+    /// A value the user set wins, and the listing is not even asked for: a
+    /// request nobody needs is a request that can only go wrong or cost time.
+    #[test]
+    fn a_user_value_wins_and_the_listing_is_not_asked() {
+        // A listener that is never accepted from: if a request were made, it
+        // would be connected here.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!(
+            "http://127.0.0.1:{}/v1",
+            listener.local_addr().unwrap().port()
+        );
+        let args = args_with(Some(48_000), None);
+        let cfg = AivoraConfig::default();
+
+        let (window, source) = window_for(&args, &cfg, None, &base_url, "acme-1");
+
+        assert_eq!(window, 48_000);
+        assert_eq!(source, aivora_provider::WindowSource::User);
+        assert!(
+            listener.accept().is_err(),
+            "the probe must not run when the user already answered"
+        );
+    }
+
+    /// The config key and a window the profile declares are the same value
+    /// written down, so both beat the endpoint's own listing.
+    #[test]
+    fn the_config_key_and_a_declared_profile_window_are_the_users_value() {
+        let args = args_with(None, None);
+        let cfg = AivoraConfig {
+            context_window: Some(64_000),
+            ..AivoraConfig::default()
+        };
+        let (window, source) = window_for(&args, &cfg, None, &dead_end(), "gpt-4o");
+        assert_eq!(
+            (window, source),
+            (64_000, aivora_provider::WindowSource::User)
+        );
+
+        // The flag outranks the config key.
+        let args = args_with(Some(32_000), None);
+        let (window, source) = window_for(&args, &cfg, None, &dead_end(), "gpt-4o");
+        assert_eq!(
+            (window, source),
+            (32_000, aivora_provider::WindowSource::User)
+        );
+
+        // A profile that declares one is the user speaking too; the config key
+        // still outranks it.
+        let args = args_with(None, None);
+        let empty = AivoraConfig::default();
+        let profile = profile_with(Some(16_384));
+        let (window, source) = window_for(&args, &empty, Some(&profile), &dead_end(), "acme-1");
+        assert_eq!(
+            (window, source),
+            (16_384, aivora_provider::WindowSource::User)
+        );
+        let (window, _) = window_for(&args, &cfg, Some(&profile), &dead_end(), "acme-1");
+        assert_eq!(window, 64_000);
+    }
+
+    /// With nobody saying anything, a model this build knows is sized from the
+    /// table — and that is a different tier from an assumption, so the run says
+    /// nothing about it.
+    #[test]
+    fn a_known_model_is_sized_from_the_table() {
+        let args = args_with(None, None);
+        let cfg = AivoraConfig::default();
+        let (window, source) = window_for(&args, &cfg, None, &dead_end(), "claude-sonnet-4-5");
+        assert_eq!(window, 200_000);
+        assert_eq!(source, aivora_provider::WindowSource::Table);
+        assert!(!source.needs_warning(), "a known model is not a guess");
+    }
+
+    /// A model nobody knows, on an endpoint that reports no window, ends in the
+    /// documented assumption — the one case the run warns about.
+    #[test]
+    fn an_unknown_model_ends_in_the_assumed_window() {
+        let args = args_with(None, None);
+        let cfg = AivoraConfig::default();
+        let (window, source) = window_for(&args, &cfg, None, &dead_end(), "acme-1");
+        assert_eq!(window, aivora_provider::ASSUMED_CONTEXT_WINDOW);
+        assert_eq!(window, 128_000);
+        assert_eq!(source, aivora_provider::WindowSource::Assumed);
+        assert!(source.needs_warning());
+    }
+
+    /// The tool set comes from the flag, else the config, else today's full
+    /// surface, and a word neither of them may be is a usage error rather than a
+    /// silent fallback.
+    #[test]
+    fn the_tool_set_is_the_flag_then_the_config_then_full() {
+        assert_eq!(
+            resolve_tool_set(None, None).unwrap(),
+            aivora_tools::ToolSet::Full,
+            "the default is what it always was"
+        );
+        assert_eq!(
+            resolve_tool_set(None, Some("core")).unwrap(),
+            aivora_tools::ToolSet::Core
+        );
+        assert_eq!(
+            resolve_tool_set(Some("core"), Some("full")).unwrap(),
+            aivora_tools::ToolSet::Core,
+            "the flag wins"
+        );
+        assert_eq!(
+            resolve_tool_set(Some("full"), Some("core")).unwrap(),
+            aivora_tools::ToolSet::Full
+        );
+
+        let error = resolve_tool_set(Some("minimal"), None).expect_err("not a set");
+        let text = format!("{error:#}");
+        assert!(text.contains("minimal"), "{text}");
+        assert!(text.contains("full") && text.contains("core"), "{text}");
     }
 }
