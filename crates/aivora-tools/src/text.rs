@@ -14,6 +14,27 @@
 
 use std::path::Path;
 
+/// How much of a payload is looked at before deciding that it is not text.
+///
+/// Eight kibibytes is past the header of every format this crate meets: an
+/// archive, an image and an executable all show a NUL well inside it, and a text
+/// file of any length starts with eight kibibytes of text. The same window is used
+/// for a file on disk and for a command's output, so the crate has one answer to
+/// "is this text" rather than one per tool.
+pub(crate) const BINARY_WINDOW: usize = 8_192;
+
+/// Whether a sample is too far from text to show: a NUL inside
+/// [`BINARY_WINDOW`] bytes.
+///
+/// A NUL is the one byte a text file has no reason to hold, and the one every
+/// encoded payload has by its header; a payload that is text behind a UTF-16
+/// byte-order mark therefore reads as binary here, which is deliberate — the
+/// readers decode it before asking, and a command's output is judged from its raw
+/// bytes, before any decoding has happened.
+pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_WINDOW).any(|byte| *byte == 0)
+}
+
 /// Read `path` as text, naming `tool` in every error so the model knows which
 /// call failed.
 ///
