@@ -299,6 +299,10 @@ impl ToolKind {
             "make_dir" | "copy_path" | "stamp_path" | "write_many_files" => return ToolKind::Edit,
             "delete_path" => return ToolKind::Delete,
             "move_path" => return ToolKind::Move,
+            // Job control runs no command but acts on one that is running, so it
+            // is an execute on the wire. Whole names, because `job_list` would
+            // otherwise land in `Read` on its `list` token.
+            "job_output" | "job_list" | "job_stop" => return ToolKind::Execute,
             _ => {}
         }
         for token in name
