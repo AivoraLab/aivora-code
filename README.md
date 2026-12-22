@@ -15,7 +15,7 @@ every tool call, and durable sessions you can resume.
 - **Streaming replies** — text and reasoning/thinking deltas stream as
   they arrive; reasoning is kept separate from the visible reply.
   Replies cut off by the output limit are continued automatically.
-- **Thirty-five tools** — `read_file`, `write_file`, `edit_file`, `shell`,
+- **Thirty-eight tools** — `read_file`, `write_file`, `edit_file`, `shell`,
   `search_text`, `find_files`, `list_dir`, `update_todos`, and twenty-one
   more read-only tools: the six line readers (`read_lines`, `read_start`,
   `read_end`, `read_numbered`, `count_file`, `list_symbols`) that take part
@@ -26,8 +26,10 @@ every tool call, and durable sessions you can resume.
   `delete_path`, `copy_path`, `move_path`, `stamp_path`,
   `write_many_files`) change the filesystem and run alone, and `shell`
   answers a common command line in process instead of starting a shell.
-  Tool results are bounded to 50 KB / 2,000 lines with truncation announced
-  in-band; search respects hidden-file and `.gitignore` rules.
+  A command that outlives its timeout is not killed: it keeps running as a
+  background job, which `job_output`, `job_list` and `job_stop` read, list
+  and end. Tool results are bounded to 50 KB / 2,000 lines with truncation
+  announced in-band; search respects hidden-file and `.gitignore` rules.
 - **Permission gate** — every tool call passes one gate with five modes
   (`read-only`, `ask`, `accept-edits`, `full-access`, `plan`),
   pattern rules such as `bash(git status*)`, session grants
@@ -230,7 +232,7 @@ storage each live in exactly one crate, and dependencies point one way.
 | `aivora-backend` | The contract a surface drives: `AgentBackend`, `Host`, turn handles and outcomes, backend errors, and the cancellation token that wakes waiters. Depends on `aivora-protocol` only. |
 | `aivora-agent` | The turn loop: context, continuation on truncation, tool dispatch through the gate, event emission. No UI. |
 | `aivora-exec` | The in-process core behind the tools: file access with a verified cache, decoding, the line kernels, ranges, symbols, the day-3 filters, paths, hashing, comparison and query modules, the write operations (`make_dir`, `delete_path`, `copy_path`, `move_path`, `stamp_path`, `write_many_files`) and the command runner that answers a common command line without spawning a shell. |
-| `aivora-tools` | The thirty-five tools: definitions, argument validation, execution, shared output budget. |
+| `aivora-tools` | The thirty-eight tools: definitions, argument validation, execution, shared output budget — and the background jobs a `shell` timeout leaves running, in `jobs.rs`. |
 | `aivora-gate` | The single permission gate: modes, pattern/plain rules, blocklist, session grants, decision records. |
 | `aivora-runtime` | The host layer: owns the agent, transcript and recorder for a turn and publishes its events, plus durable SQLite sessions — event log, message history, list/resume, lease, export/import. |
 | `aivora-telemetry` | Project-local SQLite event sink with queryable projections and usage summaries. |
