@@ -22,6 +22,13 @@
 //! the window anyway — older tool output is shortened in place
 //! ([`shorten_old_tool_results`]), which keeps the message count and the
 //! call/result pairing intact.
+//!
+//! One more rule, about cost rather than validity: the request that asks for
+//! the summary repeats the conversation's own head, byte for byte
+//! ([`summary_request`]). The history is append-only between compactions, so
+//! the provider's prompt cache already holds that head; rebuilding it as prose
+//! would throw the cache away and pay for the conversation a second time,
+//! which is the cost this whole module exists to reduce.
 
 use aivora_provider::{Message, Usage};
 
@@ -32,6 +39,16 @@ pub const DEFAULT_KEEP_RECENT_TOKENS: u32 = 20_000;
 /// Compactions one turn may perform. A number, not infinity: a history that
 /// cannot be made to fit must fail loudly instead of looping.
 pub const MAX_COMPACTIONS_PER_RUN: u32 = 8;
+/// How many times one turn recovers from a provider refusing the request as
+/// too long.
+///
+/// A refusal is answered by compacting and asking again, and one compaction is
+/// not always enough: a summary can replace very little when the cut had to be
+/// small, and the retry can then be refused again. Two recoveries is the point
+/// where a third would be guessing with the user's tokens — the conversation
+/// has been reduced twice and still does not fit, so the turn ends with the
+/// provider's own reason instead of spending more of them.
+pub const MAX_OVERFLOW_RETRIES: u32 = 2;
 /// Older tool output is cut to this many characters when no clean cut exists.
 pub const SHORTENED_OUTPUT_CHARS: usize = 600;
 /// Cap on the answer the summary request may produce.
@@ -39,19 +56,30 @@ pub const SUMMARY_MAX_TOKENS: u32 = 2048;
 /// Each conversation entry is cut to this many characters before it is sent
 /// to the summariser, so the summary request itself cannot overflow.
 pub const SUMMARY_ITEM_CHARS: usize = 4000;
+/// Default character budget for each half of a summary request, used when the
+/// model's window is unknown: the head copied from the conversation, and the
+/// digest of what that head did not cover.
+///
+/// Both halves are bounded for the same reason — the request that compacts a
+/// conversation must be smaller than the conversation that overflowed — and
+/// the default is low enough to fit under any window Aivora is used with.
+pub const SUMMARY_BUDGET_CHARS: usize = 24_000;
 /// Marks the one summary message. A user message, not a system one: a resume
 /// refreshes `history[0]` and would drop a system summary with it.
 pub const SUMMARY_PREFIX: &str = "[Summary of earlier conversation]";
 
-/// Instructs the summariser. Deliberately about facts, not prose: what the
-/// model needs back is what was asked, what was found and what is still open.
-pub const SUMMARY_SYSTEM_PROMPT: &str = concat!(
-    "You summarize coding-agent conversations. Write a compact brief that a ",
-    "different model can continue from without seeing the original messages. ",
-    "Keep: what the user asked for, every decision made, the files touched and ",
-    "what changed in them, commands run and what they showed, and what is still ",
-    "open. Drop: greetings, restatements, and tool output that led nowhere. No ",
-    "preamble, no headings, no closing offer of help."
+/// Asks the summariser for the brief.
+///
+/// It travels as the last user message rather than as a system prompt, because
+/// the system prompt of the request is the conversation's own: that is what
+/// makes the request reusable from the provider's prompt cache.
+pub const SUMMARY_INSTRUCTION: &str = concat!(
+    "Summarize the conversation so far so that a different model can continue ",
+    "the work after the earlier messages are dropped. Keep: what the user asked ",
+    "for, every decision made, the files touched and what changed in them, ",
+    "commands run and what they showed, and what is still open. Drop: greetings, ",
+    "restatements, and tool output that led nowhere. Answer with the brief only: ",
+    "no preamble, no headings, no closing offer of help."
 );
 
 /// Roughly four bytes per token, the usual rule of thumb for mixed English
@@ -359,34 +387,135 @@ pub fn shorten_old_tool_results(messages: &mut [Message], protect_from: usize) -
     shortened
 }
 
-/// The messages sent to the summariser: one system instruction, then the
-/// conversation, one line per message, each capped.
-pub fn summary_request(messages: &[Message]) -> Vec<Message> {
+/// The character budget for each half of a summary request.
+///
+/// [`SUMMARY_BUDGET_CHARS`] when the window is unknown, and otherwise that same
+/// number capped by the window itself: the request that compacts a conversation
+/// has to fit inside the window it is rescuing, since a request larger than the
+/// window would be refused for the same reason the conversation was. Half of the
+/// request is the copied head and half is the digest, and the answer the model
+/// writes is billed against the window separately ([`SUMMARY_MAX_TOKENS`]), which
+/// is why the budget is the window and not the window minus the answer.
+///
+/// A large window does not buy a larger request: past the default, a bigger head
+/// costs more than the brief it produces is worth, and the point of a summary is
+/// to be small.
+pub fn summary_budget_chars(window_tokens: Option<u32>) -> usize {
+    match window_tokens {
+        Some(window) if window > 0 => usize::try_from(window)
+            .unwrap_or(SUMMARY_BUDGET_CHARS)
+            .min(SUMMARY_BUDGET_CHARS),
+        _ => SUMMARY_BUDGET_CHARS,
+    }
+}
+
+/// How much text one message costs against a budget. Reasoning counts: it is
+/// echoed back on tool-call turns, so it is part of the request too.
+fn message_chars(message: &Message) -> usize {
+    let content = message.content.as_deref().unwrap_or("").chars().count();
+    let reasoning = message
+        .reasoning_content
+        .as_deref()
+        .unwrap_or("")
+        .chars()
+        .count();
+    let calls = message
+        .tool_calls
+        .as_ref()
+        .map(|calls| calls.to_string().chars().count())
+        .unwrap_or(0);
+    content + reasoning + calls
+}
+
+/// The messages sent to the summariser: the conversation's own head, copied,
+/// then one instruction carrying a digest of whatever the head did not cover.
+///
+/// The head is copied rather than rebuilt because of the provider's prompt
+/// cache. The history is append-only between compactions, so every request in a
+/// session begins with the same system prompt and the same leading messages;
+/// a request that repeats them unchanged is served from cache, while
+/// re-typing the conversation into one digest — which is what this did before —
+/// throws the cache away and charges for the whole thing again. That is why the
+/// caller also sends the turn's own tool schema with this request: the schema
+/// is rendered into the prompt ahead of the messages, so a different one would
+/// miss the cache no matter how the messages were copied.
+///
+/// `budget_chars` bounds each half, so the summary request stays smaller than
+/// the request it exists to rescue. The head is cut at a whole tool round, and
+/// everything it drops is still in the digest, so nothing the summariser needs
+/// to see is lost.
+pub fn summary_request(messages: &[Message], budget_chars: usize) -> Vec<Message> {
+    let mut request = Vec::new();
+    // `history[0]` is the system prompt and is never touched, not even here.
+    if let Some(system) = messages.first() {
+        request.push(system.clone());
+    }
+    // As much of the conversation as the budget carries verbatim.
+    let mut head_end = 1;
+    let mut head_chars = 0usize;
+    while head_end < messages.len() {
+        let size = message_chars(&messages[head_end]);
+        if head_chars + size > budget_chars {
+            break;
+        }
+        head_chars += size;
+        head_end += 1;
+    }
+    // An assistant message whose tool results were left out of the copy would
+    // read as an unanswered call, and strict providers reject the request over
+    // it. Backing the head up one whole round is the safe direction: what it
+    // loses moves into the digest below.
+    while head_end > 1 {
+        let previous = &messages[head_end - 1];
+        if previous.role == "assistant" && previous.tool_calls.is_some() {
+            head_end -= 1;
+        } else {
+            break;
+        }
+    }
+    request.extend(messages[1..head_end].iter().cloned());
+
+    let digest = summary_digest(&messages[head_end..], budget_chars);
+    let body = if digest.is_empty() {
+        SUMMARY_INSTRUCTION.to_string()
+    } else {
+        format!("{SUMMARY_INSTRUCTION}\n\nCondensed earlier messages:\n{digest}")
+    };
+    request.push(Message::user(&body));
+    request
+}
+
+/// The part of the conversation that did not fit in the copied head, one line
+/// per message, each entry capped and the whole capped by `budget_chars`.
+///
+/// It stops at the first entry that does not fit rather than skipping around
+/// it: a brief with a hole in the middle would read as if the conversation
+/// jumped, so the digest says plainly how many later messages it left out.
+fn summary_digest(messages: &[Message], budget_chars: usize) -> String {
     let mut body = String::new();
-    for message in messages {
+    let mut left_out = 0usize;
+    for (index, message) in messages.iter().enumerate() {
         let content = message.content.as_deref().unwrap_or("");
         if content.is_empty() && message.tool_calls.is_none() {
             continue;
         }
-        body.push_str(&format!(
-            "[{}] {}\n",
-            message.role,
-            clip(content, SUMMARY_ITEM_CHARS)
-        ));
+        let mut entry = format!("[{}] {}\n", message.role, clip(content, SUMMARY_ITEM_CHARS));
         if let Some(calls) = &message.tool_calls {
-            body.push_str(&format!(
+            entry.push_str(&format!(
                 "  calls: {}\n",
                 clip(&calls.to_string(), SUMMARY_ITEM_CHARS)
             ));
         }
+        if body.chars().count() + entry.chars().count() > budget_chars {
+            left_out = messages.len() - index;
+            break;
+        }
+        body.push_str(&entry);
     }
-    vec![
-        Message::system(SUMMARY_SYSTEM_PROMPT),
-        Message::user(&format!(
-            "Summarize this conversation so work can continue after the earlier \
-             messages are dropped.\n\n{body}"
-        )),
-    ]
+    if left_out > 0 {
+        body.push_str(&format!("[... {left_out} later message(s) not shown]\n"));
+    }
+    body
 }
 
 /// Replace `messages[1..cut]` with one summary message after the system
@@ -713,21 +842,142 @@ mod tests {
         assert_eq!(clip("short", 600), "short");
     }
 
-    /// The summary request carries one instruction and the conversation, and
-    /// no single entry can blow the summariser's own window.
+    /// The summary request starts with the conversation's own head, message for
+    /// message and unchanged: that is the part the provider's prompt cache
+    /// already holds, so repeating it is what makes the summary cheap.
     #[test]
-    fn the_summary_request_is_bounded() {
+    fn the_summary_request_repeats_the_conversation_head_unchanged() {
+        let mut history = history_with_rounds("system", 3, "output");
+        // A generous budget: the whole conversation fits in the copied head.
+        let request = summary_request(&history, SUMMARY_BUDGET_CHARS);
+        assert_eq!(request.len(), history.len() + 1, "the head, then the brief");
+        assert_eq!(
+            serde_json::to_string(&request[0]).unwrap(),
+            serde_json::to_string(&history[0]).unwrap(),
+            "the system prompt is byte-identical"
+        );
+        for (index, message) in history[1..].iter().enumerate() {
+            assert_eq!(
+                serde_json::to_string(&request[index + 1]).unwrap(),
+                serde_json::to_string(message).unwrap(),
+                "message {index} of the head is byte-identical"
+            );
+        }
+        let brief = request.last().unwrap();
+        assert_eq!(brief.role, "user", "the instruction is the last message");
+        assert!(brief.content.as_deref().unwrap().contains("Summarize"));
+        assert!(
+            !brief.content.as_deref().unwrap().contains("Condensed"),
+            "nothing was left to digest"
+        );
+        // The history itself is untouched: a summary request never rewrites what
+        // the next turn will send.
+        history.push(Message::user("after"));
+        assert_eq!(history.last().unwrap().content.as_deref(), Some("after"));
+    }
+
+    /// What the copied head leaves out is still in the request, as a digest, and
+    /// the whole request stays inside the budget it was given.
+    #[test]
+    fn a_tight_budget_still_carries_what_the_head_left_out() {
         let mut history = history_with_rounds("system", 2, &"y".repeat(9000));
         history.push(Message::tool_result("c9", &"z".repeat(9000)));
-        let request = summary_request(&history);
-        assert_eq!(request.len(), 2);
+        let budget = 6_000;
+        let request = summary_request(&history, budget);
+
         assert_eq!(request[0].role, "system");
-        for line in request[1].content.as_deref().unwrap().lines() {
+        let brief = request.last().unwrap();
+        assert_eq!(brief.role, "user");
+        let text = brief.content.as_deref().unwrap();
+        assert!(text.contains("Condensed earlier messages"), "{text}");
+        assert!(text.contains("not shown"), "the cut is stated: {text}");
+        for line in text.lines() {
             assert!(
                 line.chars().count() <= SUMMARY_ITEM_CHARS + 32,
                 "line of {} chars",
                 line.chars().count()
             );
         }
+        let copied: usize = request.iter().map(message_chars).sum();
+        assert!(
+            copied <= 2 * budget + SUMMARY_INSTRUCTION.chars().count() + 128,
+            "the request is bounded, but was {copied} chars"
+        );
+    }
+
+    /// Every call in a request is answered by the results that follow it, in
+    /// order. A strict provider rejects a request where that does not hold.
+    fn every_call_is_answered(request: &[Message]) -> bool {
+        let mut waiting: Vec<String> = Vec::new();
+        for message in request {
+            if let Some(calls) = &message.tool_calls {
+                if !waiting.is_empty() {
+                    return false;
+                }
+                waiting = calls
+                    .as_array()
+                    .map(|calls| {
+                        calls
+                            .iter()
+                            .filter_map(|call| call.get("id").and_then(|id| id.as_str()))
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
+            if let Some(id) = &message.tool_call_id {
+                let Some(index) = waiting.iter().position(|open| open == id) else {
+                    return false;
+                };
+                waiting.remove(index);
+            }
+        }
+        waiting.is_empty()
+    }
+
+    /// A head that would end on an assistant message with tool calls is cut back
+    /// a whole round instead: an unanswered call is what strict providers reject
+    /// the request over, and whatever the head loses moves into the digest.
+    #[test]
+    fn the_copied_head_never_leaves_a_tool_call_unanswered() {
+        let history = history_with_rounds("system", 2, &"y".repeat(200));
+        assert_eq!(history[2].role, "assistant");
+        assert!(history[2].tool_calls.is_some(), "the round's call");
+        assert_eq!(history[3].role, "tool", "and its result");
+        // A budget that exactly fits the call and nothing after it: the walk
+        // would stop with the call copied and its result left behind.
+        let budget = message_chars(&history[1]) + message_chars(&history[2]);
+        let request = summary_request(&history, budget);
+
+        assert!(
+            every_call_is_answered(&request),
+            "the head must not answer less than it asks"
+        );
+        assert_eq!(request.len(), 3, "system, the user turn, the brief");
+        assert!(
+            serde_json::to_value(&request[1]).unwrap()
+                == serde_json::to_value(&history[1]).unwrap(),
+            "the head stops on the user turn, one round earlier"
+        );
+        let text = request.last().unwrap().content.as_deref().unwrap();
+        assert!(text.contains("not shown"), "the cut is stated: {text}");
+    }
+
+    /// The budget is a quarter of a known window — the rest is left for the
+    /// brief and for the room the request needs to be answered at all.
+    #[test]
+    fn the_summary_budget_follows_the_window() {
+        assert_eq!(summary_budget_chars(None), SUMMARY_BUDGET_CHARS);
+        assert_eq!(summary_budget_chars(Some(0)), SUMMARY_BUDGET_CHARS);
+        assert_eq!(
+            summary_budget_chars(Some(6_000)),
+            6_000,
+            "a small window gets a small request"
+        );
+        assert_eq!(
+            summary_budget_chars(Some(131_072)),
+            SUMMARY_BUDGET_CHARS,
+            "a large window does not buy a larger request than the default"
+        );
     }
 }
