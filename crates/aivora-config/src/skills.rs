@@ -48,6 +48,16 @@ pub fn discover_skills(cwd: &Path) -> Vec<Skill> {
 
 const MAX_DEPTH: usize = 8;
 
+/// Collect every `SKILL.md` under `dir`.
+///
+/// The walk is the slow part of startup — a skill root installed by a package
+/// manager holds thousands of files around a handful of skills — so it asks the
+/// filesystem for nothing it was not already handed: `read_dir` reports each
+/// entry's type, and only a link is resolved, because a link is the only way a
+/// directory can be reached twice and the only case where the type the
+/// enumeration reports is not the whole story. Asking `Path::is_dir` of every
+/// entry and canonicalizing every directory, which this did, costs a real
+/// system call each, on a tree where almost all of them are files nobody wants.
 fn collect_skill_files(
     dir: &Path,
     depth: usize,
@@ -57,19 +67,31 @@ fn collect_skill_files(
     if depth > MAX_DEPTH {
         return;
     }
-    // Guard against symlink cycles: each real directory once per root.
-    let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    if !visited.insert(key) {
-        return;
-    }
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
     };
-    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
+    let mut children: Vec<(PathBuf, std::fs::FileType)> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            Some((entry.path(), kind))
+        })
+        .collect();
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, kind) in children {
+        if kind.is_symlink() {
+            // Follow the link — that is how a skill pack kept outside the root
+            // is installed — but resolve it first: its target is its identity,
+            // so two links to one directory are walked once and a link back up
+            // the tree cannot loop.
+            let target = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if target.is_dir() && visited.insert(target.clone()) {
+                collect_skill_files(&target, depth + 1, visited, out);
+            }
+            continue;
+        }
+        if kind.is_dir() {
             collect_skill_files(&path, depth + 1, visited, out);
         } else if path.file_name().map(|n| n == "SKILL.md").unwrap_or(false) {
             out.push(path);
