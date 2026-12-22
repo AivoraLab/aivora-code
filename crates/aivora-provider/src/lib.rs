@@ -32,12 +32,23 @@
 //! The API key and base URL come from the caller (config or
 //! environment) only. They are never hardcoded and never logged;
 //! `Debug` output redacts the key.
+//!
+//! One call is not about a model turn: [`model_context_window`] reads a
+//! `/models` listing for the context window the endpoint reports, so a
+//! caller can size its own budget from the endpoint instead of guessing.
+//! It answers `None` for every way of not knowing, and never an error.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 mod dsml;
+mod window;
+
+pub use window::{
+    assumed_window_warning, known_context_window, resolve_context_window, WindowSource,
+    ASSUMED_CONTEXT_WINDOW,
+};
 
 use dsml::DsmlFilter;
 use std::fmt;
@@ -307,6 +318,117 @@ pub fn is_context_overflow_text(text: &str) -> bool {
         "string too long",
     ];
     OVERFLOW.iter().any(|pattern| lower.contains(pattern))
+}
+
+/// How long the `/models` probe may take. Short on purpose: it runs while a run
+/// is starting, and a context window that could not be read is a fallback, not a
+/// reason to make the user wait.
+pub const DEFAULT_MODELS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The context window a `GET {base_url}/models` endpoint reports for `model`,
+/// or `None` when it reports none.
+///
+/// Vendors agree on the endpoint and disagree on the field: the window is
+/// `context_length` at OpenRouter, `max_model_len` at vLLM, `context_window` and
+/// `max_context_tokens` elsewhere, sometimes on the model entry and sometimes
+/// inside a `metadata` object. This reads all four in both places and accepts a
+/// number or a numeric string.
+///
+/// Every other outcome is `None`, never an error: no answer within
+/// [`DEFAULT_MODELS_TIMEOUT`], a non-2xx status, a body that is not JSON, an
+/// endpoint that lists no such model, a window of zero. A probe runs while a
+/// session starts and its answer only picks a tier, so it must not be able to
+/// break the run it is trying to help — the caller falls back to its own
+/// knowledge instead. The API key goes out as a bearer token when set, and
+/// nothing here is logged.
+pub async fn model_context_window(base_url: &str, api_key: &str, model: &str) -> Option<u32> {
+    let base_url = base_url.trim_end_matches('/');
+    if base_url.is_empty() {
+        return None;
+    }
+    let mut request = reqwest::Client::new()
+        .get(format!("{base_url}/models"))
+        .header(reqwest::header::ACCEPT, "application/json");
+    if !api_key.is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    // The same timeout bounds the headers and the body: a listing endpoint
+    // answers in one response, and a body that trickles is no more useful than
+    // one that never arrives.
+    let body = tokio::time::timeout(DEFAULT_MODELS_TIMEOUT, async {
+        let response = request.send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.text().await.ok()
+    })
+    .await
+    .ok()??;
+    let listing: serde_json::Value = serde_json::from_str(&body).ok()?;
+    window_from_listing(&listing, model)
+}
+
+/// Field names a model listing has used for the context window, in the order
+/// tried. Ordered so the most specific name wins when a vendor sends two.
+const CONTEXT_WINDOW_FIELDS: [&str; 4] = [
+    "context_length",
+    "context_window",
+    "max_context_tokens",
+    "max_model_len",
+];
+
+/// The window reported for `model` in a `/models` body.
+///
+/// The listing shape is usually `{"data": [{"id": ...}]}`, and a bare array or a
+/// `models` key when it is not. The model is matched by id, then case
+/// insensitively, and a listing that holds exactly one model is taken to be that
+/// model: an endpoint serving one model cannot be reporting another's window.
+fn window_from_listing(listing: &serde_json::Value, model: &str) -> Option<u32> {
+    let entries: &[serde_json::Value] = match listing {
+        serde_json::Value::Array(entries) => entries,
+        _ => listing
+            .get("data")
+            .or_else(|| listing.get("models"))
+            .and_then(serde_json::Value::as_array)?,
+    };
+    let id_of = |entry: &serde_json::Value| {
+        entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    let entry = entries
+        .iter()
+        .find(|entry| id_of(entry).as_deref() == Some(model))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|entry| id_of(entry).is_some_and(|id| id.eq_ignore_ascii_case(model)))
+        })
+        .or_else(|| (entries.len() == 1).then(|| &entries[0]))?;
+    // The entry itself, then its `metadata` object: both are places vendors
+    // have put the same number.
+    let sources = [Some(entry), entry.get("metadata")];
+    for source in sources.into_iter().flatten() {
+        for field in CONTEXT_WINDOW_FIELDS {
+            if let Some(window) = source.get(field).and_then(window_value) {
+                return Some(window);
+            }
+        }
+    }
+    None
+}
+
+/// One reported window as a token count. A number or a numeric string, above
+/// zero, clamped to what `u32` can hold: no model has four billion tokens of
+/// context, and the callers' arithmetic is in `u32` all the way down.
+fn window_value(value: &serde_json::Value) -> Option<u32> {
+    let raw = match value {
+        serde_json::Value::Number(number) => number.as_u64()?,
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    (raw > 0).then(|| u32::try_from(raw).unwrap_or(u32::MAX))
 }
 
 /// One typed delta from a streaming model call.
