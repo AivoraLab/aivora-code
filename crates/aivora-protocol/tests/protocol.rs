@@ -499,6 +499,11 @@ fn tool_kind_from_name_is_token_based() {
         ("write_many_files", ToolKind::Edit),
         ("delete_path", ToolKind::Delete),
         ("move_path", ToolKind::Move),
+        // Job control acts on a running command, so it is an execute on the wire
+        // — matched as a whole name, or `job_list` would read as `list`.
+        ("job_output", ToolKind::Execute),
+        ("job_list", ToolKind::Execute),
+        ("job_stop", ToolKind::Execute),
         ("search_text", ToolKind::Search),
         ("grep", ToolKind::Search),
         ("find_files", ToolKind::Search),
