@@ -14,11 +14,18 @@
 //!
 //! A command that outruns its `shell` timeout is not killed: it becomes a job
 //! in `jobs.rs`, which `job_output`, `job_list` and `job_stop` read and end.
+//!
+//! [`ToolSet`] is how much of [`TOOL_NAMES`] one run is offered. `Full` is
+//! today's surface and the default; `Core` is the reading, editing and searching
+//! subset, there so the two can be compared on a real task instead of argued
+//! about.
 
 mod budget;
 mod jobs;
 mod lines;
+mod poll;
 mod search;
+mod state;
 mod symbols;
 mod text;
 mod walk;
@@ -29,6 +36,12 @@ mod walk;
 /// session that started it is the only one who knows it exists, so it ends them
 /// before it exits rather than leaving them orphaned.
 pub use jobs::stop_all_jobs;
+/// The directory this user's Aivora keeps its own files in, which is where a cut
+/// command output is spilled. Exported because it is the one place that spells the
+/// directory out: a caller that needs to point Aivora's state somewhere else — a
+/// test, a container, the state move that takes it out of the workspace — needs to
+/// see it.
+pub use state::state_home;
 
 use aivora_exec::{ColumnOptions, SortOptions, TranslateOptions, UniqueOptions};
 use anyhow::{Context, Result};
@@ -36,7 +49,7 @@ use serde_json::{json, Value};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// The names the model is offered, in the order they are sent.
@@ -112,6 +125,118 @@ const READ_ONLY_TOOLS: [&str; 27] = [
     "find_program",
     "hash_file",
 ];
+
+/// The names of the reduced set: reading, editing, searching, a shell, and the
+/// two job tools that follow a shell which outlived its timeout.
+///
+/// Every entry is a name [`TOOL_NAMES`] advertises, and none is an alias: the
+/// reduced set is a subset of the same surface, not a different spelling of it.
+/// A write that no core name covers is still a write the model can make with
+/// `write_file` or `shell`, which is the point of comparing the two sets on
+/// work of the same kind.
+const CORE_TOOL_NAMES: [&str; 10] = [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "shell",
+    "job_output",
+    "job_list",
+    "search_text",
+    "find_files",
+    "list_dir",
+    "read_lines",
+];
+
+/// How much of the tool surface one run advertises.
+///
+/// Two values, because the question is empirical: does a smaller advertised
+/// surface make a session better or worse on the same work? `Full` is today's
+/// surface and stays the default until there are numbers from `Core` on real
+/// tasks — a missing number is not evidence for a smaller set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolSet {
+    /// Every tool this build has: exactly the surface a run had before the sets
+    /// existed.
+    #[default]
+    Full,
+    /// The reading, editing and searching subset named by [`CORE_TOOL_NAMES`].
+    Core,
+}
+
+impl ToolSet {
+    /// The name a flag or config value uses for this set.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ToolSet::Full => "full",
+            ToolSet::Core => "core",
+        }
+    }
+
+    /// The set a flag or config value names, or `None` for anything else.
+    ///
+    /// Case-insensitive because a config file is typed by hand, and an unknown
+    /// word is `None` rather than a default: quietly advertising the full
+    /// surface when the user asked for `core` would make the comparison
+    /// meaningless.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "full" => Some(ToolSet::Full),
+            "core" => Some(ToolSet::Core),
+            _ => None,
+        }
+    }
+
+    /// Every name this set advertises, in the order they are sent.
+    pub fn names(&self) -> &'static [&'static str] {
+        match self {
+            ToolSet::Full => &TOOL_NAMES,
+            ToolSet::Core => &CORE_TOOL_NAMES,
+        }
+    }
+
+    /// Whether this set advertises `name`.
+    ///
+    /// The old spellings are advertised by neither set — the model is only ever
+    /// offered the current names — but a saved history that calls `grep` still
+    /// runs, so the answer is about the tool and not the string: an alias is the
+    /// tool it stands for.
+    pub fn contains(&self, name: &str) -> bool {
+        self.names().contains(&canonical(name))
+    }
+
+    /// The definitions sent to the provider: the full surface filtered down to
+    /// this set, in the same order.
+    ///
+    /// Filtering rather than restating the schemas keeps one copy of each
+    /// description: a core run advertises the identical `read_file` a full run
+    /// does, so the two differ in how many tools are offered and in nothing
+    /// else.
+    pub fn definitions(&self) -> Vec<Value> {
+        match self {
+            ToolSet::Full => definitions(),
+            ToolSet::Core => definitions()
+                .into_iter()
+                .filter(|definition| {
+                    definition
+                        .get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| self.contains(name))
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The one wording for a name that is not a tool this run has.
+///
+/// Shared with [`validate`] and with the agent's tool-set check, so a refusal
+/// reads the same whether the name never existed or exists but is not
+/// advertised here: the model's next move is the same in both cases, and a
+/// second wording would only teach it to guess at the difference.
+pub fn unknown_tool_message(name: &str) -> String {
+    format!("unknown tool: {name}")
+}
 
 /// The name this build answers to for `name`.
 ///
@@ -200,7 +325,7 @@ pub fn definitions() -> Vec<Value> {
                 "required":["path","oldText","newText"]}}}),
         json!({"type":"function","function":{
             "name":"shell",
-            "description":"Run a shell command (cmd on Windows, sh elsewhere) and return merged stdout+stderr plus the exit code. Use it only for what no dedicated tool does: reading a file, a line range, a file's start or end, its numbered lines, its size, a regex search or a directory listing all have their own tools. Output is capped (tail kept, full output spilled to a temp file named in the result). Default timeout 120s, max 600s via timeoutMs: a command that runs past it is not killed — it keeps running as a background job and the result names its id for job_output, job_list and job_stop. API-key, token and secret environment variables (*_API_KEY, *_TOKEN, *_SECRET) are not passed to the command.",
+            "description":"Run a shell command (cmd on Windows, sh elsewhere) and return merged stdout+stderr plus the exit code. Use it only for what no dedicated tool does: reading a file, a line range, a file's start or end, its numbered lines, its size, a regex search or a directory listing all have their own tools. Output is capped at about 16 KiB: the head and the tail are kept, the middle is dropped, and the whole output is saved to a file under Aivora's state directory, named in the result. An output that is not text is not shown at all: its size is reported and its bytes are only in that file. Default timeout 120s, max 600s via timeoutMs: a command that runs past it is not killed — it keeps running as a background job and the result names its id for job_output, job_list and job_stop. API-key, token and secret environment variables (*_API_KEY, *_TOKEN, *_SECRET) are not passed to the command.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "command":{"type":"string"},
@@ -240,7 +365,7 @@ pub fn definitions() -> Vec<Value> {
                 "required":["pattern"]}}}),
         json!({"type":"function","function":{
             "name":"find_files",
-            "description":"List paths matching a glob pattern, e.g. **/*.rs or src/*.ts. Use it instead of a shell find or a python walk. A pattern without / matches the file name at any depth; otherwise it matches the path relative to path. Skips hidden and gitignored paths unless hidden=true. Directories end with /.",
+            "description":"List paths matching a glob pattern, e.g. **/*.rs or src/*.ts. Use it instead of a shell find or a python walk. A pattern without / matches the file name at any depth; otherwise it matches the path relative to path. Skips hidden and gitignored paths unless hidden=true. Directories end with /. At most 500 paths are listed, and at most 200000 entries are walked to find them; the result says so when either ceiling stopped the search.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "pattern":{"type":"string"},
@@ -572,7 +697,7 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
         "move_path" => &["from", "to", "overwrite"],
         "stamp_path" => &["path", "create"],
         "write_many_files" => &["paths", "content", "append"],
-        _ => return Err(format!("unknown tool: {name}")),
+        _ => return Err(unknown_tool_message(name)),
     };
     for key in obj.keys() {
         if !known.contains(&key.as_str()) {
@@ -1031,6 +1156,7 @@ pub fn execute_in_cancel(
             args.get("hidden")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            cancel,
         ),
         "find_files" => search::glob(
             str_arg(args, "pattern"),
@@ -1038,6 +1164,7 @@ pub fn execute_in_cancel(
             args.get("hidden")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            cancel,
         ),
         "list_dir" => search::ls(args.get("path").and_then(|v| v.as_str()).unwrap_or(".")),
         "update_todos" => todo(args),
@@ -1253,7 +1380,7 @@ pub fn execute_in_cancel(
                 ),
             )
         }
-        _ => anyhow::bail!("unknown tool: {name}"),
+        _ => anyhow::bail!("{}", unknown_tool_message(name)),
     }
 }
 
@@ -1563,7 +1690,25 @@ fn todo(args: &Value) -> Result<String> {
 
 const BASH_DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const BASH_MAX_TIMEOUT_MS: u64 = 600_000;
-static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// How much of one command's output the model is shown: the head and the tail of
+/// it, sixteen kibibytes in all.
+///
+/// A build log or a listing of a whole tree is worth a few lines of the model's
+/// attention, not a hundred thousand tokens of it: the same call repeated in the
+/// next turn would send those tokens again. Both ends are kept because both carry
+/// something — the start says what ran and what it worked on, the end says how it
+/// went — and the middle, which is usually the repetitive part, is the part that
+/// is spilled to a file instead.
+const SHELL_OUTPUT_BUDGET: usize = 16 * 1024;
+
+/// Room inside that budget for the line that reports the cut, so the whole result
+/// stays within [`SHELL_OUTPUT_BUDGET`]. A spill path is about a hundred
+/// characters and the line around it another hundred, so this is a comfortable
+/// ceiling rather than a measured one; a state directory whose path is longer than
+/// the reserve lets a cut result pass the budget by the difference, which is the
+/// right way round — the model should learn where the rest of its output is.
+const SHELL_CUT_NOTICE: usize = 400;
 
 fn bash_cancel(
     command: &str,
@@ -1601,9 +1746,9 @@ fn bash_cancel(
             // the command's own exit status has nothing to do with it — a failed
             // line may still have touched something.
             aivora_exec::clear_cache();
-            let mut text = outcome.stdout;
-            text.push_str(&outcome.stderr);
-            let body = shell_body(&text, clamped, requested, 0);
+            let mut bytes = outcome.stdout.into_bytes();
+            bytes.extend_from_slice(outcome.stderr.as_bytes());
+            let body = shell_body(&bytes, clamped, requested, 0);
             return Ok(format!("{body}\n[exit {}]", outcome.code));
         }
         Some(Err(error)) => anyhow::bail!("shell: {error}"),
@@ -1687,10 +1832,17 @@ fn bash_cancel(
     let mut output: Vec<u8> = Vec::new();
     let mut dropped_bytes = 0usize;
     let mut status = None;
+    // The waits start at a millisecond and stretch towards the twenty the loop
+    // used to wait always; see `poll.rs` for why the fixed wait was the larger
+    // part of the time a quick external command took to answer.
+    let mut poll = poll::Poll::start();
     loop {
-        match rx.recv_timeout(Duration::from_millis(20)) {
+        match rx.recv_timeout(poll.interval()) {
             Ok(chunk) => {
                 output.extend_from_slice(&chunk);
+                // Output means the command is alive and near its end: look again
+                // in a millisecond rather than in twenty.
+                poll.heard();
                 // A command can spew unbounded output for the whole
                 // timeout; keep only the recent tail in memory.
                 const MAX_BUFFERED: usize = 16_000_000;
@@ -1704,11 +1856,12 @@ fn bash_cancel(
                 if status.is_some() {
                     break;
                 }
-                // Pipes closed but the process is still running:
-                // poll it without busy-spinning.
-                std::thread::sleep(Duration::from_millis(20));
+                // Pipes closed but the process is still running: poll it without
+                // busy-spinning, at the same stretching interval.
+                std::thread::sleep(poll.interval());
+                poll.quiet();
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => poll.quiet(),
         }
         if status.is_none() {
             match child.try_wait() {
@@ -1731,15 +1884,13 @@ fn bash_cancel(
             // Do not kill it. The command keeps running as a job, its output
             // keeps being collected, and the model is told how to read it.
             let id = jobs::adopt(command, child, confinement, rx, &output, dropped_bytes);
-            let text = String::from_utf8_lossy(&output).to_string();
-            let body = shell_body(&text, clamped, requested, dropped_bytes);
+            let body = shell_body(&output, clamped, requested, dropped_bytes);
             return Ok(shell_timed_out(&body, id, timeout.as_millis()));
         }
     }
 
-    let text = String::from_utf8_lossy(&output).to_string();
     let exit = status.and_then(|s| s.code()).unwrap_or(-1);
-    let body = shell_body(&text, clamped, requested, dropped_bytes);
+    let body = shell_body(&output, clamped, requested, dropped_bytes);
     Ok(format!("{body}\n[exit {exit}]"))
 }
 
@@ -1775,38 +1926,16 @@ fn shell_environment() -> std::collections::BTreeMap<String, String> {
 /// shared budget, the notice when it was cut, the spill file that keeps the whole
 /// of it, and the clamped-timeout note. The exit line is the caller's, because a
 /// run that timed out reports it inside its error instead.
-fn shell_body(text: &str, clamped: bool, requested: u64, dropped_bytes: usize) -> String {
-    // Reserve room for the notices so the whole result fits budget.
-    let (tail, truncated) =
-        budget::truncate_tail(text, budget::MAX_BYTES - 512, budget::MAX_LINES - 4);
-    let spill = if truncated || dropped_bytes > 0 {
-        spill_output(text)
+fn shell_body(output: &[u8], clamped: bool, requested: u64, dropped_bytes: usize) -> String {
+    // An output that is not text is not shown at all: its bytes would arrive as
+    // replacement characters that tell the model nothing, and can be thousands of
+    // them. The size and the reason are the answer, and the spill file keeps the
+    // bytes for whoever wants them.
+    let mut body = if text::looks_binary(output) {
+        binary_body(output, dropped_bytes)
     } else {
-        None
+        text_body(&String::from_utf8_lossy(output), output, dropped_bytes)
     };
-    let mut body = String::new();
-    if truncated || dropped_bytes > 0 {
-        body.push_str(&format!(
-            "[output truncated: showing the tail of {} bytes / {} lines{}{}; \
-             re-run with narrower output or inspect the saved file]\n",
-            text.len() + dropped_bytes,
-            text.lines().count(),
-            if dropped_bytes > 0 {
-                format!(" ({dropped_bytes} earliest bytes dropped to bound memory)")
-            } else {
-                String::new()
-            },
-            match &spill {
-                Some(p) => format!(", retained output saved to {p}"),
-                None => String::new(),
-            }
-        ));
-    }
-    if tail.trim().is_empty() {
-        body.push_str("(no output)");
-    } else {
-        body.push_str(tail.trim_end_matches('\n'));
-    }
     if clamped {
         body.push_str(&format!(
             "\n[timeoutMs {} exceeds the {} ms cap and was clamped]",
@@ -1814,6 +1943,82 @@ fn shell_body(text: &str, clamped: bool, requested: u64, dropped_bytes: usize) -
         ));
     }
     body
+}
+
+/// The text of a command's output, whole when it fits the shell budget and cut to
+/// its head and its tail when it does not.
+///
+/// The whole of a cut output is written to the state directory, and the line that
+/// reports the cut names that file, because a model that cannot see the middle
+/// needs a way to ask for it — `read_lines` over that path is that way.
+///
+/// `text` is the output decoded for reading and `raw` is the same output as the
+/// command wrote it. The file gets the bytes, not the decoding: an output that is
+/// mostly text with a few undecodable bytes in it would otherwise be saved with
+/// replacement characters where those bytes were, and the copy would no longer be
+/// the command's output.
+fn text_body(text: &str, raw: &[u8], dropped_bytes: usize) -> String {
+    // Half of what is left after the room the cut line needs, at each end.
+    let half = (SHELL_OUTPUT_BUDGET - SHELL_CUT_NOTICE) / 2;
+    let Some(halves) = budget::head_and_tail(text, half, half) else {
+        // It fits: the model reads exactly what the command wrote, and no file is
+        // written for it.
+        return if text.trim().is_empty() {
+            "(no output)".to_string()
+        } else {
+            text.trim_end_matches('\n').to_string()
+        };
+    };
+    let path = state::spill(raw)
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_else(|| String::from("(the middle was not saved)"));
+    let mut body = String::with_capacity(SHELL_OUTPUT_BUDGET + SHELL_CUT_NOTICE);
+    body.push_str(halves.head.trim_end_matches('\n'));
+    body.push('\n');
+    body.push_str(&format!(
+        "[output truncated: showing the first {} and the last {} bytes of {} bytes{}; \
+         {} bytes in {} lines cut from the middle; the whole output is saved to {path}]",
+        halves.head.len(),
+        halves.tail.len(),
+        text.len() + dropped_bytes,
+        memory_note(dropped_bytes),
+        halves.cut_bytes,
+        halves.cut_lines,
+    ));
+    body.push('\n');
+    body.push_str(&halves.tail);
+    body.trim_end_matches('\n').to_string()
+}
+
+/// What the model reads instead of an output that is not text: how big it was and
+/// where the bytes went, never the bytes themselves.
+fn binary_body(output: &[u8], dropped_bytes: usize) -> String {
+    let mut notice = format!(
+        "[output is not text: {} bytes{}, and a NUL among the first {} bytes says so; \
+         none of its bytes are shown",
+        output.len() + dropped_bytes,
+        memory_note(dropped_bytes),
+        text::BINARY_WINDOW,
+    );
+    if let Some(path) = state::spill(output) {
+        notice.push_str(&format!(
+            "; the whole output is saved to {}",
+            path.display()
+        ));
+    }
+    notice.push(']');
+    notice
+}
+
+/// The parenthetical a notice carries when the earliest bytes never reached the
+/// buffer. Without it the size in the notice looks like the command's whole output
+/// when it is only what one process held.
+fn memory_note(dropped_bytes: usize) -> String {
+    if dropped_bytes == 0 {
+        String::new()
+    } else {
+        format!(" ({dropped_bytes} earliest bytes were dropped to bound memory)")
+    }
 }
 
 fn spawn_reader<R: Read + Send + 'static>(mut pipe: R, tx: std::sync::mpsc::Sender<Vec<u8>>) {
@@ -1847,13 +2052,6 @@ fn drain_briefly(rx: &std::sync::mpsc::Receiver<Vec<u8>>, output: &mut Vec<u8>) 
     }
 }
 
-fn spill_output(text: &str) -> Option<String> {
-    let n = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("aivora-output-{}-{}.log", std::process::id(), n));
-    std::fs::write(&path, text).ok()?;
-    Some(path.to_string_lossy().to_string())
-}
-
 #[cfg(test)]
 mod cancel_gate {
     #[test]
@@ -1879,7 +2077,10 @@ mod cancel_gate {
 /// never released are refused instead of quietly running something else.
 #[cfg(test)]
 mod naming {
-    use super::{definitions, execute, execution_mode, validate, ExecutionMode, TOOL_NAMES};
+    use super::{
+        definitions, execute, execution_mode, unknown_tool_message, validate, ExecutionMode,
+        TOOL_NAMES,
+    };
     use serde_json::json;
 
     /// Exactly the fourteen new names, each once, in `TOOL_NAMES` order.
@@ -1962,7 +2163,7 @@ mod naming {
             "mystery_tool",
         ] {
             let err = validate(name, &json!({"path": "a.txt"})).unwrap_err();
-            assert_eq!(err, format!("unknown tool: {name}"));
+            assert_eq!(err, unknown_tool_message(name));
             assert!(execute(name, &json!({"path": "a.txt"})).is_err(), "{name}");
             assert_eq!(
                 execution_mode(name),
@@ -1970,5 +2171,154 @@ mod naming {
                 "{name} is unknown, so it runs alone"
             );
         }
+    }
+}
+
+/// The two tool sets: the full surface is exactly today's, the reduced one is a
+/// subset of it, and the difference between them is only how many tools are
+/// offered.
+#[cfg(test)]
+mod sets {
+    use super::{
+        definitions, unknown_tool_message, validate, ToolSet, CORE_TOOL_NAMES, TOOL_NAMES,
+    };
+
+    /// The default set is the full one, and the full one is unchanged: a run
+    /// that says nothing about sets advertises exactly what it always did.
+    #[test]
+    fn the_default_set_is_todays_whole_surface() {
+        assert_eq!(ToolSet::default(), ToolSet::Full);
+        assert_eq!(ToolSet::Full.as_str(), "full");
+        assert_eq!(ToolSet::Full.names(), &TOOL_NAMES);
+        assert_eq!(
+            ToolSet::Full.definitions().len(),
+            definitions().len(),
+            "the full set is not a filtered surface"
+        );
+        for name in TOOL_NAMES {
+            assert!(ToolSet::Full.contains(name), "{name}");
+        }
+    }
+
+    /// The reduced set is ten named tools, every one of them a name the full set
+    /// advertises, and it advertises nothing else — the definitions sent are the
+    /// same schemas, filtered.
+    #[test]
+    fn the_reduced_set_is_a_subset_of_the_same_surface() {
+        assert_eq!(ToolSet::Core.as_str(), "core");
+        assert_eq!(ToolSet::Core.names().len(), 10);
+        for name in CORE_TOOL_NAMES {
+            assert!(TOOL_NAMES.contains(&name), "{name} must be a real tool");
+            assert!(ToolSet::Core.contains(name), "{name}");
+        }
+        // The reduced set is a subsequence of the full one, so a run that
+        // switched sets did not reorder the tools it kept.
+        let mut full_order = TOOL_NAMES.iter();
+        for name in CORE_TOOL_NAMES {
+            assert!(
+                full_order.any(|offered| *offered == name),
+                "{name} is out of the full set's order"
+            );
+        }
+        // The ten the comment in the issue names, under the names this build
+        // actually advertises: `grep_files` is `search_text` here.
+        for name in [
+            "read_file",
+            "read_lines",
+            "edit_file",
+            "write_file",
+            "shell",
+            "search_text",
+            "find_files",
+            "list_dir",
+            "job_output",
+            "job_list",
+        ] {
+            assert!(ToolSet::Core.contains(name), "{name} is core");
+        }
+        for name in ["update_todos", "hash_file", "query_json", "dir_size", "sed"] {
+            assert!(!ToolSet::Core.contains(name), "{name} is not core");
+        }
+
+        let defs = ToolSet::Core.definitions();
+        assert_eq!(defs.len(), CORE_TOOL_NAMES.len());
+        let advertised: Vec<&str> = defs
+            .iter()
+            .filter_map(|definition| definition["function"]["name"].as_str())
+            .collect();
+        assert_eq!(advertised, CORE_TOOL_NAMES.to_vec());
+
+        // Byte-identical schemas: a core run offers the same `read_file` a full
+        // run does, so the two differ only in how many tools there are.
+        let full = definitions();
+        for (index, name) in CORE_TOOL_NAMES.iter().enumerate() {
+            let sibling = full
+                .iter()
+                .find(|definition| definition["function"]["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("{name} is in the full surface"));
+            assert_eq!(
+                defs[index], *sibling,
+                "{name}'s schema must not differ between the sets"
+            );
+        }
+    }
+
+    /// A set is read from a flag or config value, case-insensitively, and an
+    /// unknown word is refused rather than defaulted: advertising the full
+    /// surface to a run that asked for `core` would make the comparison
+    /// meaningless.
+    #[test]
+    fn a_set_is_named_by_a_word_and_nothing_else() {
+        assert_eq!(ToolSet::parse("full"), Some(ToolSet::Full));
+        assert_eq!(ToolSet::parse(" Core \n"), Some(ToolSet::Core));
+        assert_eq!(ToolSet::parse("CORE"), Some(ToolSet::Core));
+        for word in ["", "small", "minimal", "none", "core,full"] {
+            assert_eq!(ToolSet::parse(word), None, "{word:?} is not a set");
+        }
+    }
+
+    /// A tool outside the set is refused with the same wording an unknown name
+    /// gets, because the model's next move is the same in both cases.
+    #[test]
+    fn a_name_outside_the_set_is_refused_as_unknown() {
+        // The tool exists in this build: it validates, and the full set offers
+        // it.
+        let hash = serde_json::json!({"path": "a.txt", "algorithm": "sha256"});
+        assert!(validate("hash_file", &hash).is_ok());
+        assert!(ToolSet::Full.contains("hash_file"));
+        // But it is not a tool a core run has.
+        assert!(!ToolSet::Core.contains("hash_file"));
+        assert_eq!(unknown_tool_message("hash_file"), "unknown tool: hash_file");
+        // The same wording a name this build never had gets: one refusal, not
+        // two, so the model cannot learn to guess at the difference.
+        assert_eq!(
+            unknown_tool_message("hash_file"),
+            validate("sed", &serde_json::json!({}))
+                .unwrap_err()
+                .replace("sed", "hash_file")
+        );
+    }
+
+    /// A saved history may call a tool by its old spelling. The set decides
+    /// about the tool, so an alias of an offered tool is offered, and an alias
+    /// of one that is not is not.
+    #[test]
+    fn an_alias_is_judged_by_the_tool_it_names() {
+        for (alias, name, core) in [
+            ("read", "read_file", true),
+            ("grep", "search_text", true),
+            ("glob", "find_files", true),
+            ("ls", "list_dir", true),
+            ("bash", "shell", true),
+            ("todo", "update_todos", false),
+        ] {
+            assert_eq!(
+                ToolSet::Full.contains(alias),
+                ToolSet::Full.contains(name),
+                "{alias}"
+            );
+            assert_eq!(ToolSet::Core.contains(alias), core, "{alias}");
+        }
+        assert!(!ToolSet::Core.contains("mystery_tool"));
     }
 }
