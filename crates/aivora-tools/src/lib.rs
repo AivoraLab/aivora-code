@@ -83,7 +83,9 @@ pub const TOOL_NAMES: [&str; 38] = [
 
 /// Tools that only read. They may run beside each other, because none of them
 /// can see the others' effects.
-const READ_ONLY_TOOLS: [&str; 25] = [
+const READ_ONLY_TOOLS: [&str; 27] = [
+    "job_output",
+    "job_list",
     "read_file",
     "search_text",
     "find_files",
@@ -1928,6 +1930,11 @@ mod naming {
         assert_eq!(execution_mode("read_file"), Some(ExecutionMode::Parallel));
         assert_eq!(execution_mode("bash"), execution_mode("shell"));
         assert_eq!(execution_mode("shell"), Some(ExecutionMode::Sequential));
+        // Reading a job changes nothing, so two readers can run side by side;
+        // stopping one ends a process and runs alone.
+        assert_eq!(execution_mode("job_output"), Some(ExecutionMode::Parallel));
+        assert_eq!(execution_mode("job_list"), Some(ExecutionMode::Parallel));
+        assert_eq!(execution_mode("job_stop"), Some(ExecutionMode::Sequential));
 
         // And the old call actually runs the tool.
         let path = std::env::temp_dir().join(format!("aivora-alias-{}.txt", std::process::id()));

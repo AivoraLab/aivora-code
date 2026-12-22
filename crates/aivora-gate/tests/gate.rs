@@ -1186,52 +1186,76 @@ fn read_only_and_plan_modes_deny_every_write_tool() {
     }
 }
 
-/// Job control is bash-shaped — it acts on a process, not on a file — and the
-/// modes treat it as such: `read-only` and `plan` refuse it by name, because
-/// there is no command line for the read-only checker to inspect, and reading or
-/// ending a job only makes sense for a `shell` call those modes would refuse
-/// anyway.
+/// Reading a job is reading: `read-only` and `plan` let a reader see what a
+/// command that outlived its `shell` timeout said, because that is the only way
+/// to know whether to stop it. Stopping one ends a process, is `ToolKind::Bash`
+/// and is refused by name — there is no command line to inspect, and the job
+/// only exists because a `shell` call those modes would refuse was approved.
+///
+/// No job tool carries a subject, so no command rule can allow or deny one by
+/// accident.
 #[test]
-fn job_control_is_bash_and_the_cautious_modes_refuse_it() {
+fn job_readers_are_reads_and_stopping_one_is_bash() {
     use aivora_gate::ToolKind;
-    let calls = [
+    let readers = [
         ("job_output", serde_json::json!({"id": 1})),
         ("job_list", serde_json::json!({})),
-        ("job_stop", serde_json::json!({"id": 1})),
     ];
+    let stop = ("job_stop", serde_json::json!({"id": 1}));
+    let calls: Vec<(&str, serde_json::Value)> = readers
+        .iter()
+        .cloned()
+        .chain(std::iter::once(stop.clone()))
+        .collect();
+
     for (tool, args) in &calls {
-        assert_eq!(classify_tool(tool), ToolKind::Bash, "{tool}");
         assert!(aivora_gate::is_job_control(tool), "{tool}");
         // A job tool carries no subject: there is no command to rule on, so no
         // command rule can accidentally allow or deny it.
         let call = CallRequest::new(*tool).with_args(args.clone());
         assert_eq!(call.subject, None, "{tool}");
     }
+    for (tool, _) in &readers {
+        assert_eq!(classify_tool(tool), ToolKind::Read, "{tool}");
+        assert!(!aivora_gate::is_job_stop(tool), "{tool}");
+    }
+    assert_eq!(classify_tool(stop.0), ToolKind::Bash, "job_stop");
+    assert!(aivora_gate::is_job_stop(stop.0), "job_stop");
+
+    // The cautious modes read a job freely and refuse to end one.
     for mode in [Mode::ReadOnly, Mode::Plan] {
         let mut g = gate_with(mode, vec![]);
-        for (tool, args) in &calls {
-            let v = g.decide(&CallRequest::new(*tool).with_args(args.clone()));
-            assert_eq!(v.decision, Decision::Deny, "{mode:?}/{tool}");
-            assert_eq!(v.layer, Layer::Mode, "{mode:?}/{tool}");
-            assert!(
-                v.reason.contains("job control"),
-                "{mode:?}/{tool}: {}",
-                v.reason
-            );
-        }
-    }
-    // Ask mode asks, accept-edits asks, and full access runs them: the class is
-    // not denied outright, only the modes that see no approval to inherit.
-    for mode in [Mode::Ask, Mode::AcceptEdits] {
-        let mut g = gate_with(mode, vec![]);
-        for (tool, args) in &calls {
+        for (tool, args) in &readers {
             assert_eq!(
                 g.decide(&CallRequest::new(*tool).with_args(args.clone()))
                     .decision,
-                Decision::Ask,
+                Decision::Allow,
                 "{mode:?}/{tool}"
             );
         }
+        let v = g.decide(&CallRequest::new(stop.0).with_args(stop.1.clone()));
+        assert_eq!(v.decision, Decision::Deny, "{mode:?}/job_stop");
+        assert_eq!(v.layer, Layer::Mode, "{mode:?}/job_stop");
+        assert!(v.reason.contains("stopping a job"), "{}", v.reason);
+    }
+    // Ask and accept-edits ask about the stopper, and read freely too; full
+    // access does whatever it is told.
+    for mode in [Mode::Ask, Mode::AcceptEdits] {
+        let mut g = gate_with(mode, vec![]);
+        for (tool, args) in &readers {
+            assert_eq!(
+                g.decide(&CallRequest::new(*tool).with_args(args.clone()))
+                    .decision,
+                Decision::Allow,
+                "{mode:?}/{tool}"
+            );
+        }
+        assert_eq!(
+            g.decide(&CallRequest::new(stop.0).with_args(stop.1.clone()))
+                .decision,
+            Decision::Ask,
+            "{mode:?}/job_stop"
+        );
     }
     let mut g = gate_with(Mode::FullAccess, vec![]);
     for (tool, args) in &calls {

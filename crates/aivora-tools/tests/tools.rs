@@ -587,6 +587,9 @@ fn every_tool_declares_an_execution_mode() {
                 | "dir_size"
                 | "find_program"
                 | "hash_file"
+                // Reading a job changes nothing; stopping one ends a process.
+                | "job_output"
+                | "job_list"
         );
         assert_eq!(
             mode,
