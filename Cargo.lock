@@ -61,6 +61,7 @@ dependencies = [
  "aivora-provider",
  "aivora-runtime",
  "aivora-telemetry",
+ "aivora-tools",
  "aivora-tui",
  "anyhow",
  "clap",
