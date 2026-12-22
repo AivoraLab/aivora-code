@@ -1310,10 +1310,12 @@ impl Page {
             let open = calls <= 1 || self.open_steps.contains(&first);
             rows.push(PreviewRow::Steps { first, count, open });
             if open {
-                for index in first..at {
+                // The lines themselves, not their indices: each keeps the kind
+                // it was stored with, so a step's answer still reads as one.
+                for line in &preview.lines[first..at] {
                     rows.push(PreviewRow::Line {
-                        kind: Kind::Tool,
-                        text: preview.lines[index].text.clone(),
+                        kind: line.kind,
+                        text: line.text.clone(),
                     });
                 }
             }
