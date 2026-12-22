@@ -477,19 +477,38 @@ fn shell_cwd_argument() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The id of the job a timed-out `shell` call reported: the notice names it.
+fn job_id(shell_result: &str) -> u64 {
+    let rest = shell_result
+        .split("still running as job ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no job in: {shell_result}"));
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits
+        .parse()
+        .unwrap_or_else(|_| panic!("no id in: {shell_result}"))
+}
+
+/// A command that outlives its timeout is not killed any more: it keeps running
+/// as a job, and the result says so, quickly, instead of waiting it out.
 #[test]
-fn shell_timeout_kills_and_reports() {
+fn shell_timeout_leaves_the_command_running_as_a_job() {
     #[cfg(windows)]
     let cmd = "ping -n 6 127.0.0.1 >nul";
     #[cfg(not(windows))]
-    let cmd = "sleep 5";
+    let cmd = "sh -c 'sleep 5'";
     let started = std::time::Instant::now();
-    let err = run_err("shell", json!({"command": cmd, "timeoutMs": 150}));
-    assert!(err.contains("timed out"), "{err}");
+    let out = run("shell", json!({"command": cmd, "timeoutMs": 150}));
+    assert!(out.contains("still running as job"), "{out}");
+    assert!(!out.contains("[exit"), "nothing exited: {out}");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(4),
         "must not wait it out"
     );
+    // And it is a job the session can end, so the test leaves nothing running.
+    let id = job_id(&out);
+    let stopped = run("job_stop", json!({"id": id}));
+    assert!(stopped.contains("stopped"), "{stopped}");
 }
 
 #[test]
@@ -658,11 +677,14 @@ fn an_unknown_tool_fails_safe_to_sequential() {
 /// spellings among them.
 #[test]
 fn the_advertised_set_is_exactly_the_registered_names() {
-    const NEW: [&str; 35] = [
+    const NEW: [&str; 38] = [
         "read_file",
         "write_file",
         "edit_file",
         "shell",
+        "job_output",
+        "job_list",
+        "job_stop",
         "search_text",
         "find_files",
         "list_dir",
