@@ -44,31 +44,64 @@ pub fn truncate_head(text: &str, hint: &str) -> String {
     kept
 }
 
-/// Keep the tail of `text` within budget (used by `shell`, where the
-/// interesting part is usually at the end). Returns the kept text
-/// plus whether anything was dropped, so the caller can spill the
-/// full output to a file and name it in the notice.
-pub fn truncate_tail(text: &str, max_bytes: usize, max_lines: usize) -> (String, bool) {
-    if text.len() <= max_bytes && count_lines(text) <= max_lines {
-        return (text.to_string(), false);
+/// A text too long for the budget, cut into the two parts of it a caller keeps.
+///
+/// Both parts are cut on a line boundary where one falls inside the budget, so
+/// neither starts nor ends mid-line: a head that stopped half-way through a line
+/// would read as a line the command never printed, and a tail that started
+/// half-way through one reads the same way.
+pub(crate) struct HeadAndTail {
+    /// The beginning of the text, at most the head budget.
+    pub head: String,
+    /// The end of the text, at most the tail budget.
+    pub tail: String,
+    /// Bytes removed between the two, which no longer reach the model.
+    pub cut_bytes: usize,
+    /// Lines removed between the two, for the notice.
+    pub cut_lines: usize,
+}
+
+/// Split `text` into a head of at most `head_max` bytes and a tail of at most
+/// `tail_max`, or answer `None` when the whole of it fits in both halves.
+///
+/// This is the shape `shell` uses: a command's answer is usually at its end — the
+/// error, the count, the summary — but the start says what ran and what the
+/// command was working on, so both ends are kept and the middle is what gets
+/// spilled. The caller keeps its own byte budget for the line that reports the
+/// cut, which is why the two maxima are passed in rather than being one number.
+pub(crate) fn head_and_tail(text: &str, head_max: usize, tail_max: usize) -> Option<HeadAndTail> {
+    if text.len() <= head_max + tail_max {
+        return None;
     }
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let mut start = lines.len();
-    let mut bytes = 0usize;
-    while start > 0 {
-        let line = lines[start - 1];
-        if lines.len() - (start - 1) > max_lines || bytes + line.len() > max_bytes {
-            break;
-        }
-        bytes += line.len();
-        start -= 1;
+    let head = head_at_line(text, head_max);
+    let tail = tail_at_line(text, tail_max);
+    let middle = &text[head.len()..text.len() - tail.len()];
+    Some(HeadAndTail {
+        head: head.to_string(),
+        tail: tail.to_string(),
+        cut_bytes: middle.len(),
+        cut_lines: middle.bytes().filter(|byte| *byte == b'\n').count(),
+    })
+}
+
+/// The longest prefix of `text` within `max` bytes that ends at a line ending,
+/// or a plain byte cut when the window holds no line ending at all.
+fn head_at_line(text: &str, max: usize) -> &str {
+    let cut = cut_bytes(text, max);
+    match cut.rfind('\n') {
+        Some(end) => &cut[..=end],
+        None => cut,
     }
-    if start == lines.len() {
-        // Last line alone exceeds the budget: keep its final bytes.
-        let tail = cut_bytes_tail(text, max_bytes);
-        return (tail.to_string(), true);
+}
+
+/// The longest suffix of `text` within `max` bytes that starts at a line
+/// beginning, or a plain byte cut when the window holds no line beginning.
+fn tail_at_line(text: &str, max: usize) -> &str {
+    let cut = cut_bytes_tail(text, max);
+    match cut.find('\n') {
+        Some(start) => &cut[start + 1..],
+        None => cut,
     }
-    (lines[start..].concat(), true)
 }
 
 fn fits(text: &str) -> bool {
