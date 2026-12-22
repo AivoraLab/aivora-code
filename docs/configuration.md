@@ -171,11 +171,18 @@ A tool also declares its own mode, and that declaration settles the
 batch: `read_file`, `search_text`, `find_files`, `list_dir`, the six
 file readers (`read_lines`, `read_start`, `read_end`, `read_numbered`,
 `count_file`, `list_symbols`) and the fifteen day-3 readers say they may
-run beside another call, while `write_file`, `edit_file`, `shell`,
-`update_todos` and the six write tools (`make_dir`, `delete_path`,
+run beside another call, while `write_file`, `edit_file`, `shell`, its
+three job tools (`job_output`, `job_list`, `job_stop`), `update_todos`
+and the six write tools (`make_dir`, `delete_path`,
 `copy_path`, `move_path`, `stamp_path`, `write_many_files`) say they may
 not, and a tool this build does not know is treated as effectful. The
 declaration can never widen what the permission gate allows.
+
+`job_output`, `job_list` and `job_stop` are `ToolKind::Bash` in the gate,
+because they act on a process rather than on a file, and they change
+nothing on disk. They carry no command for the read-only checker to
+inspect, so `read-only` and `plan` refuse them by name; `ask` and
+`accept-edits` ask, and `full-access` allows them.
 
 ## Run budget
 
