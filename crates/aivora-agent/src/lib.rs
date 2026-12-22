@@ -33,6 +33,13 @@
 //! `message_started` / `message_ended`, one message id per provider
 //! call. Surfaces that only want the final text turn it off and get
 //! the plain assembled response instead.
+//!
+//! Repetition: a tool called again with identical arguments on the 3rd,
+//! 5th and 8th consecutive time has a short hint appended to *that*
+//! call's result (see [`repeat`]). The call still runs and its real
+//! output stays first — the note asks for a different approach, it never
+//! refuses or blocks. Poll-style tools, whose work *is* asking again, are
+//! skipped, and an earlier result is never rewritten.
 
 use aivora_backend::{BackendFuture, CancellationToken, Host, TurnOutcome};
 use aivora_gate::{
@@ -47,6 +54,7 @@ use aivora_tools as tools;
 use anyhow::Result;
 
 pub mod compaction;
+pub mod repeat;
 
 pub use compaction::{
     CompactionError, CompactionReport, CompactionSettings, CompactionState, CompactionTrigger,
@@ -310,6 +318,8 @@ pub struct Agent {
     pub cancel: CancellationToken,
     turn: u64,
     message_seq: u64,
+    /// Identical calls in a row within the current turn; see [`repeat`].
+    repeat: repeat::RepeatCounter,
 }
 
 impl Agent {
@@ -339,6 +349,7 @@ impl Agent {
             cancel: CancellationToken::new(),
             turn: 0,
             message_seq: 0,
+            repeat: repeat::RepeatCounter::new(),
         }
     }
 
@@ -556,6 +567,9 @@ impl Agent {
     ) -> Result<TurnReport> {
         self.turn += 1;
         let turn = self.turn;
+        // A repeat is a repeat within this run: the previous turn's last call
+        // may have been identical without anything looping.
+        self.repeat.reset();
         emit(Event::TurnStarted { turn });
         emit(Event::UserMessage {
             text: user_input.to_string(),
@@ -1150,6 +1164,11 @@ impl Agent {
         // Steering queued for a turn that is ending belongs to no one: drop it
         // here so it cannot surface in the next turn instead.
         self.steering.clear();
+        // A cancel ends the work this session started, and a background job is
+        // work: its process group goes with the turn, or it would outlive the
+        // reason it was started. A `shell` still waiting on a job-free command
+        // stops through its own flag; this is the other half.
+        tools::stop_all_jobs();
         emit(Event::TurnEnded {
             turn,
             stop: "cancelled".to_string(),
@@ -1345,6 +1364,14 @@ impl Agent {
                     }
                 });
             }
+            // Notes are attached in call order, not in the order the tasks
+            // happened to finish, so a batch reads the same however its calls
+            // were scheduled.
+            for index in to_run.iter().copied() {
+                if let Some(outcome) = outcomes[index].as_mut() {
+                    self.note_repeat(&calls[index], outcome);
+                }
+            }
         } else {
             for call in calls {
                 if self.cancel.is_cancelled() {
@@ -1368,7 +1395,7 @@ impl Agent {
                     }
                     Prepared::Allowed => {
                         tools_run += 1;
-                        match execute_guarded_in(
+                        let mut outcome = match execute_guarded_in(
                             &call.name,
                             &call.arguments,
                             &self.cwd,
@@ -1381,7 +1408,11 @@ impl Agent {
                                 tool_errors += 1;
                                 outcome_of(&call.id, &call.name, false, format!("tool error: {e}"))
                             }
-                        }
+                        };
+                        // A repeat that keeps failing is exactly the loop the
+                        // note is for, so a failed call counts like any other.
+                        self.note_repeat(call, &mut outcome);
+                        outcome
                     }
                 };
                 self.report(&mut outcome, history, emit);
@@ -1418,6 +1449,20 @@ impl Agent {
             tool_errors,
             cancelled,
         })
+    }
+
+    /// Note one executed call for the repetition counter and, on the 3rd, 5th
+    /// or 8th identical call in a row, append the hint to *this* call's result.
+    ///
+    /// The note is appended, never substituted and never a refusal: the call
+    /// already ran through the gate, so its real output stays first and the
+    /// hint only follows it. Only calls that actually executed are noted — a
+    /// denied or malformed call produced nothing to repeat.
+    fn note_repeat(&mut self, call: &ToolCall, outcome: &mut ToolCallOutcome) {
+        if let Some(hint) = self.repeat.note(&call.name, &call.arguments) {
+            outcome.output.push_str("\n\n");
+            outcome.output.push_str(&hint);
+        }
     }
 
     /// Emit one call's result and record it, after the after-tool hook has had
