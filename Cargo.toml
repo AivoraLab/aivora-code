@@ -61,6 +61,10 @@ aivora-runtime = { path = "crates/aivora-runtime" }
 aivora-telemetry = { path = "crates/aivora-telemetry" }
 aivora-config = { path = "crates/aivora-config" }
 aivora-gate = { path = "crates/aivora-gate" }
+# Direct, not only through aivora-agent: the run ending has to end the
+# background jobs the session started, and `main` is the only place that knows
+# the run is over.
+aivora-tools = { path = "crates/aivora-tools" }
 aivora-tui = { path = "crates/aivora-tui" }
 tokio.workspace = true
 anyhow.workspace = true
