@@ -11,13 +11,24 @@
 //! eight tools that predate this naming still answer to their old
 //! spelling, for saved session history; `canonical` maps those, and it is
 //! the only place in the crate that knows an alias exists.
+//!
+//! A command that outruns its `shell` timeout is not killed: it becomes a job
+//! in `jobs.rs`, which `job_output`, `job_list` and `job_stop` read and end.
 
 mod budget;
+mod jobs;
 mod lines;
 mod search;
 mod symbols;
 mod text;
 mod walk;
+
+/// Stop every background job a run left behind, and wait for them to be gone.
+///
+/// A command that outlived its `shell` timeout is a whole process group; the
+/// session that started it is the only one who knows it exists, so it ends them
+/// before it exits rather than leaving them orphaned.
+pub use jobs::stop_all_jobs;
 
 use aivora_exec::{ColumnOptions, SortOptions, TranslateOptions, UniqueOptions};
 use anyhow::{Context, Result};
@@ -29,11 +40,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The names the model is offered, in the order they are sent.
-pub const TOOL_NAMES: [&str; 35] = [
+pub const TOOL_NAMES: [&str; 38] = [
     "read_file",
     "write_file",
     "edit_file",
     "shell",
+    "job_output",
+    "job_list",
+    "job_stop",
     "search_text",
     "find_files",
     "list_dir",
@@ -184,13 +198,32 @@ pub fn definitions() -> Vec<Value> {
                 "required":["path","oldText","newText"]}}}),
         json!({"type":"function","function":{
             "name":"shell",
-            "description":"Run a shell command (cmd on Windows, sh elsewhere) and return merged stdout+stderr plus the exit code. Use it only for what no dedicated tool does: reading a file, a line range, a file's start or end, its numbered lines, its size, a regex search or a directory listing all have their own tools. Output is capped (tail kept, full output spilled to a temp file named in the result). Default timeout 120s, max 600s via timeoutMs. API-key, token and secret environment variables (*_API_KEY, *_TOKEN, *_SECRET) are not passed to the command.",
+            "description":"Run a shell command (cmd on Windows, sh elsewhere) and return merged stdout+stderr plus the exit code. Use it only for what no dedicated tool does: reading a file, a line range, a file's start or end, its numbered lines, its size, a regex search or a directory listing all have their own tools. Output is capped (tail kept, full output spilled to a temp file named in the result). Default timeout 120s, max 600s via timeoutMs: a command that runs past it is not killed — it keeps running as a background job and the result names its id for job_output, job_list and job_stop. API-key, token and secret environment variables (*_API_KEY, *_TOKEN, *_SECRET) are not passed to the command.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "command":{"type":"string"},
                     "cwd":{"type":"string","description":"Working directory for the command (default: current directory)"},
                     "timeoutMs":{"type":"integer","minimum":1,"maximum":600000,"description":"Timeout in milliseconds (default 120000, max 600000)"}},
                 "required":["command"]}}}),
+        json!({"type":"function","function":{
+            "name":"job_output",
+            "description":"Read what a background job has written so far — a shell command that outlived its timeout — plus its status and pid. The result covers one budget-sized byte range and names the sinceByte to read on from, so a long-running command can be followed without reading the same output twice.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "id":{"type":"integer","minimum":1,"description":"Job id, as the shell timeout reported it"},
+                    "sinceByte":{"type":"integer","minimum":0,"description":"Byte offset to read from (default 0); the previous result names the next one"}},
+                "required":["id"]}}}),
+        json!({"type":"function","function":{
+            "name":"job_list",
+            "description":"List the background jobs of this run, newest first: id, status, how long it has run, its pid and the command it runs. Use it to see what is still running after a shell timeout, and which id to read or stop.",
+            "parameters":{"type":"object","additionalProperties":false,"properties":{}}}}),
+        json!({"type":"function","function":{
+            "name":"job_stop",
+            "description":"Stop a background job — its whole process group, so its children go too — and wait until it is gone. Stopping a job that already finished is reported, not an error.",
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "id":{"type":"integer","minimum":1,"description":"Job id, from a shell timeout or job_list"}},
+                "required":["id"]}}}),
         json!({"type":"function","function":{
             "name":"search_text",
             "description":"Search file contents with a regular expression, one line at a time. Use it instead of a shell grep or a python regex script. Skips binary files, hidden files and gitignored files unless hidden=true. Caps: 500 results, 2000 chars per line. Content mode prints path:line:text.",
@@ -482,6 +515,9 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
         // old_text/new_text accepted as aliases for older histories.
         "edit_file" => &["path", "oldText", "newText", "old_text", "new_text"],
         "shell" => &["command", "cwd", "timeoutMs"],
+        "job_output" => &["id", "sinceByte"],
+        "job_list" => &[],
+        "job_stop" => &["id"],
         "search_text" => &[
             "pattern",
             "path",
@@ -578,6 +614,14 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
             }
             Ok(())
         })()),
+        // A job id names one record and is never zero: ids start at 1, so a 0
+        // is a model guessing rather than a job that ended.
+        "job_output" => check((|| {
+            req_id(args)?;
+            opt_uint(args, "sinceByte")
+        })()),
+        "job_list" => Ok(()),
+        "job_stop" => check(req_id(args)),
         "search_text" => check((|| {
             req_str(args, "pattern", true)?;
             opt_str(args, "path")?;
@@ -803,6 +847,19 @@ fn opt_uint(args: &Value, key: &str) -> std::result::Result<(), String> {
     }
 }
 
+/// The `id` a job tool is called with: present, and at least 1, because job ids
+/// start there and a 0 can only be a guess.
+fn req_id(args: &Value) -> std::result::Result<(), String> {
+    match args.get("id") {
+        None => Err("missing required argument \"id\"".to_string()),
+        Some(v) => match v.as_u64() {
+            Some(0) => Err("\"id\" must be at least 1".to_string()),
+            Some(_) => Ok(()),
+            None => Err("\"id\" must be a positive integer".to_string()),
+        },
+    }
+}
+
 /// `ranges` is a non-empty array of `{start, end}`: 1-based, `end`
 /// optional and never before `start`. Out-of-order or overlapping
 /// ranges are the caller's business; nonsense is not.
@@ -953,6 +1010,12 @@ pub fn execute_in_cancel(
                 .unwrap_or(120_000),
             cancel,
         ),
+        "job_output" => jobs::output(
+            uint_arg(args, "id").unwrap_or(0) as u64,
+            uint_arg(args, "sinceByte").map(|since| since as u64),
+        ),
+        "job_list" => jobs::list(),
+        "job_stop" => jobs::stop(uint_arg(args, "id").unwrap_or(0) as u64),
         "search_text" => search::grep(
             str_arg(args, "pattern"),
             args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
@@ -1595,14 +1658,19 @@ fn bash_cancel(
         cmd.creation_flags(CREATE_SUSPENDED);
     }
     let mut child = cmd.spawn().context("shell: failed to start shell")?;
+    // A job outlives this call, so what confines its group has to outlive it
+    // too: on Windows that is the job object, handed to the job in `jobs.rs`
+    // below; on Unix the group is the child's own group id and needs nothing.
     #[cfg(windows)]
-    let _job = match confine_to_job(&child) {
-        Ok(job) => job,
+    let confinement = match jobs::confine(&child) {
+        Ok(confinement) => confinement,
         Err(e) => {
             let _ = child.kill();
             return Err(e);
         }
     };
+    #[cfg(not(windows))]
+    let confinement = jobs::Confinement;
     // Merge stdout+stderr in arrival order via reader threads.
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     if let Some(pipe) = child.stdout.take() {
@@ -1617,7 +1685,6 @@ fn bash_cancel(
     let mut output: Vec<u8> = Vec::new();
     let mut dropped_bytes = 0usize;
     let mut status = None;
-    let mut timed_out = false;
     loop {
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(chunk) => {
@@ -1655,34 +1722,35 @@ fn bash_cancel(
             break;
         }
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-            kill_tree(&mut child);
+            jobs::kill_tree(&mut child);
             anyhow::bail!("shell cancelled");
         }
         if started.elapsed() >= timeout {
-            timed_out = true;
-            kill_tree(&mut child);
-            status = child.wait().ok();
-            drain_briefly(&rx, &mut output);
-            break;
+            // Do not kill it. The command keeps running as a job, its output
+            // keeps being collected, and the model is told how to read it.
+            let id = jobs::adopt(command, child, confinement, rx, &output, dropped_bytes);
+            let text = String::from_utf8_lossy(&output).to_string();
+            let body = shell_body(&text, clamped, requested, dropped_bytes);
+            return Ok(shell_timed_out(&body, id, timeout.as_millis()));
         }
     }
 
     let text = String::from_utf8_lossy(&output).to_string();
     let exit = status.and_then(|s| s.code()).unwrap_or(-1);
     let body = shell_body(&text, clamped, requested, dropped_bytes);
-
-    if timed_out {
-        anyhow::bail!(
-            "shell timed out after {} ms and the command was killed. \
-             Retry with a larger timeoutMs (max {}), split the command into smaller steps, \
-             or make it print progress. Partial output:\n{}\n[exit {}]",
-            timeout.as_millis(),
-            BASH_MAX_TIMEOUT_MS,
-            body,
-            exit
-        );
-    }
     Ok(format!("{body}\n[exit {exit}]"))
+}
+
+/// The result of a `shell` call whose timeout ran out: the notice first, because
+/// it is the news, then the output the command had written by then.
+fn shell_timed_out(body: &str, id: u64, after_ms: u128) -> String {
+    format!(
+        "[timeout after {after_ms} ms: the command is still running as job {id}; it was not \
+         killed]\n\
+         Read what it writes with job_output (id {id}); pass sinceByte to read on where this \
+         output ends. job_list lists every job; job_stop (id {id}) ends the command and the rest \
+         of its process group.\n\n{body}"
+    )
 }
 
 /// The environment a command may see: everything except the names that carry a
@@ -1782,131 +1850,6 @@ fn spill_output(text: &str) -> Option<String> {
     let path = std::env::temp_dir().join(format!("aivora-output-{}-{}.log", std::process::id(), n));
     std::fs::write(&path, text).ok()?;
     Some(path.to_string_lossy().to_string())
-}
-
-/// Kill the whole process tree, not just the shell: process group
-/// on Unix; on Windows the Job Object (KILL_ON_JOB_CLOSE) reaps
-/// children when its handle drops, and TerminateJobObject via
-/// child.kill() covers the shell itself.
-fn kill_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    unsafe {
-        libc_kill(-(child.id() as i32), 9);
-    }
-    let _ = child.kill();
-}
-
-#[cfg(unix)]
-unsafe fn libc_kill(pid: i32, sig: i32) {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    unsafe { kill(pid, sig) };
-}
-
-/// Put a suspended child in a Job Object with
-/// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so grandchildren (npm, cargo, ...)
-/// cannot outlive the shell, then resume it.
-///
-/// Failing to set the limits or to assign the job is reported: the command
-/// still runs, but its descendants may survive a cancel, and silently
-/// pretending otherwise is how orphan processes get shipped.
-#[cfg(windows)]
-fn confine_to_job(child: &std::process::Child) -> anyhow::Result<Option<JobHandle>> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
-    let job = unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job.is_null() {
-            eprintln!("warning: shell: could not create a job object; descendants may outlive it");
-            resume_suspended(child)?;
-            return Ok(None);
-        }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let set = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        );
-        if set == 0 {
-            eprintln!(
-                "warning: shell: could not set kill-on-close on the job object ({});                  descendants may outlive a cancel",
-                std::io::Error::last_os_error()
-            );
-        }
-        if AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
-            eprintln!(
-                "warning: shell: could not put the shell in a job object ({});                  descendants may outlive a cancel",
-                std::io::Error::last_os_error()
-            );
-            windows_sys::Win32::Foundation::CloseHandle(job);
-            resume_suspended(child)?;
-            return Ok(None);
-        }
-        job
-    };
-    resume_suspended(child)?;
-    Ok(Some(JobHandle(job)))
-}
-
-/// Resume the one thread a `CREATE_SUSPENDED` child starts with. The
-/// standard library does not hand out the thread handle, so find it by
-/// owner pid and resume it.
-#[cfg(windows)]
-fn resume_suspended(child: &std::process::Child) -> anyhow::Result<()> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
-    };
-    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
-    let pid = child.id();
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
-            anyhow::bail!("shell: could not enumerate threads to resume the shell");
-        }
-        let mut entry: THREADENTRY32 = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-        let mut resumed = false;
-        if Thread32First(snapshot, &mut entry) != 0 {
-            loop {
-                if entry.th32OwnerProcessID == pid {
-                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
-                    if !thread.is_null() {
-                        resumed = ResumeThread(thread) != u32::MAX;
-                        CloseHandle(thread);
-                    }
-                    break;
-                }
-                if Thread32Next(snapshot, &mut entry) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snapshot);
-        if !resumed {
-            anyhow::bail!("shell: could not resume the suspended shell");
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-impl Drop for JobHandle {
-    fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
 }
 
 #[cfg(test)]
