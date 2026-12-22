@@ -1325,3 +1325,70 @@ fn the_tool_declaration_agrees_with_the_gate_classification() {
         );
     }
 }
+
+/// The same call three times in a row is a loop: its third result carries a
+/// short note asking for a different approach, the fourth does not, and no call
+/// is ever refused or has its real output replaced by the note.
+#[test]
+fn a_third_identical_call_gets_a_repeat_hint_and_the_fourth_does_not() {
+    let dir = temp_dir("repeat-hint");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "banana").unwrap();
+    let read = tool_reply("c1", "read_file", json!({"path": file.to_string_lossy()}));
+    let stub = stub(vec![
+        read.clone(),
+        read.clone(),
+        read.clone(),
+        read,
+        text_reply("done"),
+    ]);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("read it again", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.stats.tools_run, 4, "the repeated call still runs");
+    assert_eq!(outcome.stats.tool_errors, 0, "a note is not an error");
+    let results = h.tool_results();
+    assert_eq!(results.len(), 4);
+    assert!(!results[0].contains("repeat hint"), "1st: {}", results[0]);
+    assert!(!results[1].contains("repeat hint"), "2nd: {}", results[1]);
+    assert!(results[2].contains("repeat hint"), "3rd: {}", results[2]);
+    assert!(
+        results[2].contains("read_file") && results[2].contains("3rd"),
+        "the note says what is repeating: {}",
+        results[2]
+    );
+    assert!(!results[3].contains("repeat hint"), "4th: {}", results[3]);
+    // The note follows the real output; it never stands in for it.
+    assert!(results[2].starts_with("banana"), "{}", results[2]);
+    assert!(results[3].starts_with("banana"), "{}", results[3]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model that changes the arguments is working, not looping, so those calls
+/// never collect the note however many rounds the turn runs.
+#[test]
+fn calls_with_different_arguments_never_earn_the_repeat_hint() {
+    let dir = temp_dir("no-repeat-hint");
+    let mut bodies = Vec::new();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        let path = dir.join(name);
+        std::fs::write(&path, name).unwrap();
+        bodies.push(tool_reply(
+            "c1",
+            "read_file",
+            json!({"path": path.to_string_lossy()}),
+        ));
+    }
+    bodies.push(text_reply("read four files"));
+    let stub = stub(bodies);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("read them all", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.stats.tools_run, 4);
+    for result in h.tool_results() {
+        assert!(!result.contains("repeat hint"), "{result}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
