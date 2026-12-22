@@ -6,6 +6,7 @@ use crate::budget;
 use crate::walk;
 use anyhow::{Context, Result};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 /// search_text stops after this many results (match lines, files, or
 /// per-file count lines, depending on output mode).
@@ -13,6 +14,47 @@ const MAX_RESULTS: usize = 500;
 /// A single matched line is cut at this many characters.
 const MAX_LINE_CHARS: usize = 2_000;
 
+/// The most paths one `find_files` call returns.
+///
+/// Five hundred paths is far more than a model can act on in one turn and far
+/// fewer than a glob over a home directory or a build output folder matches, so
+/// the ceiling is what keeps the answer useful instead of merely long. It is also
+/// the number `search_text` stops at, and the number of ordinary-length paths that
+/// still fit the crate's shared result budget: a ceiling the byte budget would cut
+/// first would be a promise the tool cannot keep.
+const MAX_FIND_RESULTS: usize = 500;
+
+/// The most entries one `find_files` call walks while filling that list.
+///
+/// This bounds the work, not only the answer: the walk stops at the ceiling, so a
+/// matching path deeper in a huge tree can be missed. That is why the result says
+/// the walk stopped — a short list that did not say so would read as "there is
+/// nothing else". Two hundred thousand entries is a second or so of directory
+/// reads, which is as long as one read-only tool may hold a turn.
+const MAX_FIND_ENTRIES: usize = 200_000;
+
+/// The two ceilings of one `find_files` call.
+///
+/// They are a parameter rather than constants read inside the search so a test can
+/// hand over ceilings it can actually build a tree for, and assert what happens
+/// when they are reached, without writing two hundred thousand files first.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    results: usize,
+    entries: usize,
+}
+
+impl Limits {
+    /// The ceilings a real call runs under.
+    fn shipped() -> Self {
+        Self {
+            results: MAX_FIND_RESULTS,
+            entries: MAX_FIND_ENTRIES,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn grep(
     pattern: &str,
     path: &str,
@@ -20,6 +62,7 @@ pub fn grep(
     ignore_case: bool,
     output_mode: &str,
     hidden: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<String> {
     let regex = regex::RegexBuilder::new(pattern)
         .case_insensitive(ignore_case)
@@ -29,10 +72,20 @@ pub fn grep(
     let root = Path::new(path);
     // (display path, file path) pairs to search.
     let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    // The same walk and the same ceiling `find_files` uses: a text search over a
+    // home directory or a build output folder has to answer in bounded time too,
+    // and a turn that was cancelled must not keep walking. The ceiling counts
+    // entries walked rather than matches, because what it bounds is the work.
+    let mut walked_out = false;
     if root.is_file() {
         files.push((display_join(path, ""), root.to_path_buf()));
     } else if root.is_dir() {
-        for entry in walk::walk(root, hidden) {
+        let (entries, cut) = walk::walk_limited(root, hidden, MAX_FIND_ENTRIES, cancel);
+        if cut == Some(walk::Cut::Cancelled) {
+            anyhow::bail!("search_text: cancelled");
+        }
+        walked_out = cut == Some(walk::Cut::Entries);
+        for entry in entries {
             if entry.is_dir {
                 continue;
             }
@@ -58,7 +111,7 @@ pub fn grep(
         let binary = {
             use std::io::BufRead;
             match reader.fill_buf() {
-                Ok(buf) => is_binary(buf),
+                Ok(buf) => crate::text::looks_binary(buf),
                 Err(_) => continue,
             }
         };
@@ -98,11 +151,24 @@ pub fn grep(
         }
     }
 
-    if lines.is_empty() && !capped {
+    if lines.is_empty() && !capped && !walked_out {
         return Ok(format!(
             "no matches for /{pattern}/ under {path} (hidden and gitignored files are skipped unless hidden=true)"));
     }
     let mut out = lines.join("\n");
+    // A short answer that did not say why it was short would read as "the tree
+    // holds nothing else", so the walk ceiling is named in the same terms
+    // `find_files` names it.
+    if walked_out {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "[the walk stopped after {MAX_FIND_ENTRIES} entries: the tree is larger than one \
+             call reads, so a match deeper in it was not seen; point path at a subdirectory, or \
+             narrow the glob]"
+        ));
+    }
     if capped {
         out.push_str(&format!(
             "\n[stopped at {} results; narrow with a more specific pattern, path, or glob]",
@@ -121,14 +187,41 @@ pub fn grep(
     ))
 }
 
-pub fn glob(pattern: &str, path: &str, hidden: bool) -> Result<String> {
+pub fn glob(
+    pattern: &str,
+    path: &str,
+    hidden: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
+    glob_with(pattern, path, hidden, Limits::shipped(), cancel)
+}
+
+/// The search itself, with the ceilings handed in.
+fn glob_with(
+    pattern: &str,
+    path: &str,
+    hidden: bool,
+    limits: Limits,
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
     let root = Path::new(path);
     if !root.is_dir() {
         anyhow::bail!("find_files: path is not a directory: {path}");
     }
     let pattern = pattern.trim_end_matches('/');
+    let (entries, cut) = walk::walk_limited(root, hidden, limits.entries, cancel);
+    // A stopped turn answers nothing rather than a list the model would read as
+    // complete; the wording is the crate's own for every stopped read.
+    if cut == Some(walk::Cut::Cancelled) {
+        anyhow::bail!("find_files: cancelled");
+    }
     let mut hits: Vec<String> = Vec::new();
-    for entry in walk::walk(root, hidden) {
+    let mut stopped_at_results = false;
+    for entry in entries {
+        if hits.len() >= limits.results {
+            stopped_at_results = true;
+            break;
+        }
         if walk::glob_filter_match(pattern, &entry.rel) {
             let mut display = display_join(path, &entry.rel);
             if entry.is_dir {
@@ -137,21 +230,40 @@ pub fn glob(pattern: &str, path: &str, hidden: bool) -> Result<String> {
             hits.push(display);
         }
     }
-    hits.sort();
-    if hits.is_empty() {
+    let cut_entries = cut == Some(walk::Cut::Entries);
+    if hits.is_empty() && !cut_entries {
         return Ok(format!(
             "no paths match {:?} under {} (hidden and gitignored paths are skipped unless hidden=true; \
              a pattern without / matches the file name at any depth, otherwise it matches the path relative to {})",
             pattern, path, path
         ));
     }
+    hits.sort();
     let total = hits.len();
     let mut out = hits.join("\n");
-    out.push_str(&format!("\n[{total} paths]"));
-    Ok(budget::truncate_head(
-        &out,
-        "Narrow the pattern or point path at a subdirectory.",
-    ))
+    if !hits.is_empty() {
+        out.push_str(&format!("\n[{total} paths]"));
+    }
+    // Say which ceiling stopped the call, in the terms the model needs to ask a
+    // smaller question: a shorter list that does not say why it is short is worse
+    // than no list at all.
+    if stopped_at_results {
+        out.push_str(&format!(
+            "\n[stopped at {} paths: more than one call returns; narrow the pattern, or point \
+             path at a subdirectory]",
+            limits.results
+        ));
+    }
+    if cut_entries {
+        out.push_str(&format!(
+            "\n[the walk stopped after {} entries: the tree is larger than one call reads, so a \
+             matching path deeper in it was not seen; point path at a subdirectory, or narrow the \
+             pattern]",
+            limits.entries
+        ));
+    }
+    let hint = "Narrow the pattern or point path at a subdirectory.";
+    Ok(budget::truncate_head(out.trim_start_matches('\n'), hint))
 }
 
 pub fn ls(path: &str) -> Result<String> {
@@ -166,8 +278,18 @@ pub fn ls(path: &str) -> Result<String> {
     let read = std::fs::read_dir(root).with_context(|| format!("list_dir: cannot read {path}"))?;
     let mut dirs: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
+    let mut hidden_state = 0usize;
     for entry in read.filter_map(Result::ok) {
         let name = entry.file_name().to_string_lossy().to_string();
+        // Aivora's own directory inside the workspace is state, not project
+        // content, so a listing does not offer it — the walker behind
+        // `find_files` and `search_text` skips it the same way, and `hidden`
+        // does not change either answer. `read_file` still reads a file in it by
+        // name, which is how a project's own config is meant to be reached.
+        if crate::state::is_workspace_state_dir(&name) {
+            hidden_state += 1;
+            continue;
+        }
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
         if is_dir {
             dirs.push(format!("{name}/"));
@@ -180,7 +302,16 @@ pub fn ls(path: &str) -> Result<String> {
     files.sort();
     let total = dirs.len() + files.len();
     if total == 0 {
-        return Ok(format!("{path} is empty"));
+        // A directory holding only Aivora's own folder is not empty, and saying
+        // so would read as a directory the user never populated.
+        return Ok(if hidden_state > 0 {
+            format!(
+                "{path} holds only Aivora's own {} directory, which listings skip",
+                crate::state::WORKSPACE_STATE_DIR
+            )
+        } else {
+            format!("{path} is empty")
+        });
     }
     let mut lines = dirs;
     lines.extend(files);
@@ -208,14 +339,116 @@ fn display_join(root: &str, rel: &str) -> String {
     }
 }
 
-fn is_binary(bytes: &[u8]) -> bool {
-    bytes.iter().take(8_192).any(|b| *b == 0)
-}
-
 fn cut_line(line: &str) -> String {
     if line.chars().count() <= MAX_LINE_CHARS {
         return line.to_string();
     }
     let cut: String = line.chars().take(MAX_LINE_CHARS).collect();
     format!("{cut}...[line truncated]")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory of `files` empty files, under a directory of the test's own.
+    fn tree(tag: &str, files: usize) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("aivora-search-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for n in 0..files {
+            std::fs::write(root.join(format!("note-{n:04}.txt")), "").unwrap();
+        }
+        root
+    }
+
+    /// The result ceiling is what the answer holds, no more, and the answer says
+    /// the search stopped there.
+    #[test]
+    fn the_result_ceiling_is_the_number_of_paths_returned() {
+        // Given a tree of five files and a ceiling of two results.
+        let root = tree("results", 5);
+        let path = root.to_string_lossy().to_string();
+
+        // When the tree holds more matches than the ceiling allows.
+        let out = glob_with(
+            "*.txt",
+            &path,
+            false,
+            Limits {
+                results: 2,
+                entries: 100,
+            },
+            None,
+        )
+        .expect("the search runs");
+
+        // Then exactly two paths come back, and the note says why.
+        let listed = out.lines().filter(|line| line.ends_with(".txt")).count();
+        assert_eq!(listed, 2, "{out}");
+        assert!(out.contains("[2 paths]"), "{out}");
+        assert!(out.contains("[stopped at 2 paths"), "{out}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A listing does not offer Aivora's own directory, and a directory holding
+    /// nothing else says so instead of reading as empty.
+    #[test]
+    fn a_listing_skips_aivoras_own_directory() {
+        // Given a directory whose only entry is Aivora's leftover state.
+        let root = tree("ls-state", 1);
+        let state = root.join(crate::state::WORKSPACE_STATE_DIR);
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("events.sqlite"), "rows").unwrap();
+        let path = root.to_string_lossy().to_string();
+
+        // When it is listed.
+        let out = ls(&path).expect("the listing runs");
+
+        // Then the project's file is listed and Aivora's directory is not.
+        assert!(out.contains("note-0000.txt"), "{out}");
+        assert!(!out.contains(".aivora"), "{out}");
+
+        // And a directory holding only Aivora's own folder is not "empty".
+        let only_state =
+            std::env::temp_dir().join(format!("aivora-ls-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&only_state);
+        std::fs::create_dir_all(only_state.join(".aivora")).unwrap();
+        let out = ls(&only_state.to_string_lossy()).expect("the listing runs");
+        assert!(out.contains("only"), "{out}");
+        assert!(!out.contains("is empty"), "{out}");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&only_state);
+    }
+
+    /// A walk ceiling reached before the results are found is reported too: a short
+    /// list must say whether the tree or the ceiling made it short.
+    #[test]
+    fn a_walk_that_reaches_its_ceiling_is_reported_as_a_short_list() {
+        // Given a tree of six files and a walk ceiling of two entries.
+        let root = tree("entries", 6);
+        let path = root.to_string_lossy().to_string();
+
+        // When it is searched.
+        let out = glob_with(
+            "*.txt",
+            &path,
+            false,
+            Limits {
+                results: 100,
+                entries: 2,
+            },
+            None,
+        )
+        .expect("the search runs");
+
+        // Then the answer says the walk stopped, and it is shorter than the tree.
+        assert!(out.contains("[the walk stopped after 2 entries"), "{out}");
+        let listed = out.lines().filter(|line| line.ends_with(".txt")).count();
+        assert!(listed < 6, "the walk stopped early: {out}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
