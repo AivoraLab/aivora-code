@@ -1186,6 +1186,64 @@ fn read_only_and_plan_modes_deny_every_write_tool() {
     }
 }
 
+/// Job control is bash-shaped — it acts on a process, not on a file — and the
+/// modes treat it as such: `read-only` and `plan` refuse it by name, because
+/// there is no command line for the read-only checker to inspect, and reading or
+/// ending a job only makes sense for a `shell` call those modes would refuse
+/// anyway.
+#[test]
+fn job_control_is_bash_and_the_cautious_modes_refuse_it() {
+    use aivora_gate::ToolKind;
+    let calls = [
+        ("job_output", serde_json::json!({"id": 1})),
+        ("job_list", serde_json::json!({})),
+        ("job_stop", serde_json::json!({"id": 1})),
+    ];
+    for (tool, args) in &calls {
+        assert_eq!(classify_tool(tool), ToolKind::Bash, "{tool}");
+        assert!(aivora_gate::is_job_control(tool), "{tool}");
+        // A job tool carries no subject: there is no command to rule on, so no
+        // command rule can accidentally allow or deny it.
+        let call = CallRequest::new(*tool).with_args(args.clone());
+        assert_eq!(call.subject, None, "{tool}");
+    }
+    for mode in [Mode::ReadOnly, Mode::Plan] {
+        let mut g = gate_with(mode, vec![]);
+        for (tool, args) in &calls {
+            let v = g.decide(&CallRequest::new(*tool).with_args(args.clone()));
+            assert_eq!(v.decision, Decision::Deny, "{mode:?}/{tool}");
+            assert_eq!(v.layer, Layer::Mode, "{mode:?}/{tool}");
+            assert!(
+                v.reason.contains("job control"),
+                "{mode:?}/{tool}: {}",
+                v.reason
+            );
+        }
+    }
+    // Ask mode asks, accept-edits asks, and full access runs them: the class is
+    // not denied outright, only the modes that see no approval to inherit.
+    for mode in [Mode::Ask, Mode::AcceptEdits] {
+        let mut g = gate_with(mode, vec![]);
+        for (tool, args) in &calls {
+            assert_eq!(
+                g.decide(&CallRequest::new(*tool).with_args(args.clone()))
+                    .decision,
+                Decision::Ask,
+                "{mode:?}/{tool}"
+            );
+        }
+    }
+    let mut g = gate_with(Mode::FullAccess, vec![]);
+    for (tool, args) in &calls {
+        assert_eq!(
+            g.decide(&CallRequest::new(*tool).with_args(args.clone()))
+                .decision,
+            Decision::Allow,
+            "{tool}"
+        );
+    }
+}
+
 /// Every path a write carries is a subject: the source, the destination and each
 /// tee target. A deny or an ask that names any one of them decides the call, the
 /// same way it would on a single-path tool.
