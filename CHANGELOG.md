@@ -107,8 +107,32 @@ has a queue for "after this turn" as well as "into this turn".
   the request names, later blocks counted rather than decoded. Every byte is
   still read, because the banner's line count has to be exact; what the stream
   saves is the decoded text.
+- A command that outlives its `shell` timeout is no longer killed. It keeps
+  running as a background job and `shell` answers at once with the output it has
+  written so far, the job's id and how to read more, so a long build, test run or
+  server does not have to fit in one call. Jobs live in `crates/aivora-tools/src/jobs.rs`: a process-wide
+  registry that starts the child in its own process group (a Job Object on
+  Windows, created while the shell is still suspended, resumed after) and keeps a
+  monitor thread as the only thing that kills or reaps it. Three tools read and
+  end them — `job_output{id, sinceByte?}` (what it has written, its status and
+  pid, and the offset to read on from), `job_list{}` (live and finished jobs,
+  newest first) and `job_stop{id}` (ends the whole group and waits until it is
+  gone, so nothing is orphaned). Each is `ToolKind::Bash` — it acts on a process,
+  not on a file — and `ExecutionMode::Sequential`; since a job call carries no
+  command for the read-only checker to inspect, `read-only` and `plan` refuse
+  them by name while `ask` and `accept-edits` ask. A job keeps the last 64 KiB of
+  its output and announces what it dropped, so a command that writes without end
+  cannot grow the process; one read stays inside the shared 50,000-byte budget
+  and names the `sinceByte` that continues it. Cancelling the turn, and the end
+  of the run, stop every job the session started.
 
 ### Changed
+
+- A `shell` call that runs out of time reports a job instead of an error: a
+  command that would have failed with "timed out after N ms and the command was
+  killed" now returns normally, with the partial output and the job id. A line
+  the in-process runner answers itself has no child process to keep, so its
+  timeout still fails with the old error.
 
 - The banner, the TUI `/help` and the REPL `/help` read one command list
   (`aivora-tui::commands`), which now includes `/compact` and `/quit`; the
