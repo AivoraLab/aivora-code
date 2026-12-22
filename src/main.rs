@@ -11,7 +11,7 @@ use aivora_config::{
     hook_dirs, load_context_files, load_hooks, load_prompt_files, run_hooks_cancellable,
     sessions_path, skill_dirs, AivoraConfig, Hook, HookEventKind, Skill,
 };
-use aivora_gate::{Gate, GrantSet, Mode as GateMode};
+use aivora_gate::{classify_tool, Gate, GrantSet, Mode as GateMode, ToolKind};
 use aivora_protocol::{
     ApprovalOutcome, Envelope, Event, PrintResult, PromptRequest, ResultUsage, StopReason,
 };
@@ -34,6 +34,55 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_SYSTEM_PROMPT: &str = "You are Aivora Code, a coding agent running in the \
     user's project directory. Use the tools to read and edit files instead of guessing. \
     Keep changes small and verify them. Answer in the user's language.";
+
+/// Rules a run needs when nobody can answer back: `--print`, and a REPL reading
+/// a pipe. Appended to the base prompt for those runs only, so the interactive
+/// prompt is exactly what it was.
+///
+/// Every line exists because a headless run has no second chance: a question
+/// typed to the user hangs until a timeout, `impossible` without the attempts
+/// behind it is unverifiable, and "tests pass" without the command's own output
+/// is a claim the reader cannot check.
+const HEADLESS_SYSTEM_PROMPT: &str = "\
+This run is headless: nobody is at the keyboard, so nothing you write is answered and \
+no one is asked to choose. Work as if the answer is already decided and keep going.
+
+- Do not ask the user anything. No questions, no offering options, no \"let me know \
+which you prefer\", no waiting for confirmation: choose the reasonable reading, say in \
+one line which one you took, and continue.
+- Satisfy what the task states first. Constraints stated in the request — files named, \
+commands named, output shape, scope — are met first; optimising or tidying comes after, \
+and never at their expense.
+- Report something as impossible only after every reasonable approach has been tried, \
+and say what you tried and what each attempt produced. \"Cannot be done\" with no list \
+of attempts is never the answer.
+- Never claim a check passed unless you ran it and saw its output. Quote the command and \
+the line that shows the result, or say plainly that it was not run.
+- After two identical failures, change the approach instead of running the same call \
+again: different arguments, a different tool, or a different plan.
+- Prefer edit_file for changes to an existing file; do not write files through a shell \
+heredoc.
+- When the task names an output file, write a draft into it as soon as something runs, \
+then improve it. Before you stop, check that every required file exists and say where \
+it is; a finished answer with a missing file is a failed run.";
+
+/// One-word markers of a turn that left work with the user, matched against the
+/// lowercased final text. A headless run has nobody to answer them, so the turn
+/// is continued instead of ending.
+const ASK_OR_GIVE_UP_MARKERS: [&str; 12] = [
+    "would you like me to",
+    "should i ",
+    "shall i ",
+    "let me know",
+    "please confirm",
+    "please clarify",
+    "need more information",
+    "need more detail",
+    "i cannot proceed",
+    "i can't proceed",
+    "unable to proceed",
+    "i cannot continue",
+];
 
 /// Left after a turn that stopped on the round cap. The model never got to
 /// finish, so the partial answer must not read like the whole one.
@@ -216,7 +265,14 @@ async fn main() -> ExitCode {
     } else {
         None
     };
-    match run(args).await {
+    let outcome = run(args).await;
+    // The run is over: nothing it started may outlive it. A command that
+    // outlived its `shell` timeout is a whole process group, and the session
+    // that started it is the only one who knows it is there. This runs on the
+    // way out of every surface — print, repl, tui, a subcommand — and before the
+    // exit code is reported, so a wedged job cannot hold the process open.
+    aivora_tools::stop_all_jobs();
+    match outcome {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             if let Some(x) = e.downcast_ref::<ExitError>() {
@@ -323,7 +379,8 @@ async fn run(args: Args) -> Result<u8> {
     }
     let hooks = hook_load.hooks;
     let skills = discover_skills(&cwd);
-    let (system_prompt, context_paths) = build_system_prompt(&args, &cwd, &skills, mode);
+    let (system_prompt, context_paths) =
+        build_system_prompt(&args, &cwd, &skills, mode, headless_prompt(&args));
 
     // Session selection: --continue, --resume [id-or-prefix], or a
     // fresh id, all through the runtime store.
@@ -527,40 +584,75 @@ async fn run(args: Args) -> Result<u8> {
 
     if let Some(prompt) = args.print.clone() {
         let text = Arc::new(Mutex::new(String::new()));
-        let text_emit = text.clone();
         let stats_emit = stats.clone();
         let stream_json = output_format == OutputFormat::StreamJson;
-        let outcome = drive_turn(
-            backend.clone(),
-            &session,
-            prompt,
-            args.yes,
-            Arc::new(|_, _| ApprovalOutcome::Deny),
-            move |envelope| {
-                match &envelope.event {
-                    Event::Usage { usage } => {
-                        let mut s = stats_emit.lock().unwrap();
-                        s.input_tokens += usage.input_tokens;
-                        s.output_tokens += usage.output_tokens;
+        let ask: Approver = Arc::new(|_, _| ApprovalOutcome::Deny);
+        // Headless only: nobody can answer a question typed to the user, so a
+        // turn that stopped short gets one more turn instead of hanging the
+        // script. Capped at two per run.
+        let mut nudge = ContinueNudge::new();
+        let mut content = prompt;
+        let outcome = loop {
+            // This turn's own answer and calls; the run's tallies live on in
+            // `stats`, but the nudge judges one turn at a time.
+            text.lock().unwrap().clear();
+            let signals = Arc::new(Mutex::new(TurnSignals::default()));
+            let observe_signals = signals.clone();
+            let text_emit = text.clone();
+            let stats_emit = stats_emit.clone();
+            let outcome = drive_turn(
+                backend.clone(),
+                &session,
+                content,
+                args.yes,
+                ask.clone(),
+                move |envelope| {
+                    match &envelope.event {
+                        Event::Usage { usage } => {
+                            let mut s = stats_emit.lock().unwrap();
+                            s.input_tokens += usage.input_tokens;
+                            s.output_tokens += usage.output_tokens;
+                        }
+                        Event::MessageChunk { text, .. } if !text.is_empty() => {
+                            stats_emit.lock().unwrap().streamed_text = true;
+                        }
+                        Event::ToolResult { .. } => {
+                            stats_emit.lock().unwrap().tool_results += 1;
+                        }
+                        Event::AssistantMessage { text } => {
+                            *text_emit.lock().unwrap() = text.clone();
+                        }
+                        _ => {}
                     }
-                    Event::MessageChunk { text, .. } if !text.is_empty() => {
-                        stats_emit.lock().unwrap().streamed_text = true;
+                    observe_signals.lock().unwrap().observe(&envelope.event);
+                    if stream_json {
+                        println!("{}", envelope.to_json());
+                        let _ = std::io::stdout().flush();
                     }
-                    Event::ToolResult { .. } => {
-                        stats_emit.lock().unwrap().tool_results += 1;
-                    }
-                    Event::AssistantMessage { text } => {
-                        *text_emit.lock().unwrap() = text.clone();
-                    }
-                    _ => {}
+                },
+            )
+            .await;
+            let turn_signals = signals.lock().unwrap().clone();
+            // A turn that failed, was cancelled, or lost its outcome is not
+            // continued: only a completed turn left work that can be picked up.
+            let next = if matches!(outcome, Ok(TurnOutcome::Completed(_))) {
+                nudge.next_message(&turn_signals)
+            } else {
+                None
+            };
+            match next {
+                Some(message) => {
+                    eprintln!(
+                        "notice: continuing the run ({}/{}): {}",
+                        nudge.used(),
+                        MAX_CONTINUE_NUDGES,
+                        nudge.reason()
+                    );
+                    content = message.to_string();
                 }
-                if stream_json {
-                    println!("{}", envelope.to_json());
-                    let _ = std::io::stdout().flush();
-                }
-            },
-        )
-        .await;
+                None => break outcome,
+            }
+        };
         let text = text.lock().unwrap().clone();
         return Ok(print_result(
             output_format,
@@ -860,16 +952,32 @@ fn spawn_lease_heartbeat(session: String) {
 // System prompt assembly
 // ---------------------------------------------------------------------
 
+/// Whether this run gets the headless rules: `--print`, or a REPL whose stdin
+/// is not a terminal (a pipe, a file, a script driving it).
+///
+/// A REPL driven from a pipe is not a batch mode but it is just as deaf, so it
+/// gets the same rules; the interactive prompt itself is unchanged.
+fn headless_prompt(args: &Args) -> bool {
+    is_headless(args.print.as_deref(), std::io::stdin().is_terminal())
+}
+
+/// The decision behind [`headless_prompt`], with the terminal fact passed in so
+/// a test can exercise both sides without a real terminal.
+fn is_headless(print: Option<&str>, stdin_is_terminal: bool) -> bool {
+    print.is_some() || !stdin_is_terminal
+}
+
 /// Replace channel first (`--system-prompt` > SYSTEM.md > built-in),
-/// then where the session stands, context files (unless `-c`), the
-/// skill index, APPEND_SYSTEM.md files, `--append-system-prompt`, and
-/// the plan-mode note last.
+/// then the headless rules (batch and piped runs only), where the session
+/// stands, context files (unless `-c`), the skill index, APPEND_SYSTEM.md
+/// files, `--append-system-prompt`, and the plan-mode note last.
 /// Returns the prompt plus the context paths used (for `--debug`).
 fn build_system_prompt(
     args: &Args,
     cwd: &Path,
     skills: &[Skill],
     mode: PermissionMode,
+    headless: bool,
 ) -> (String, Vec<PathBuf>) {
     let prompt_files = load_prompt_files(cwd);
     let mut parts: Vec<String> = Vec::new();
@@ -880,6 +988,11 @@ fn build_system_prompt(
         .or_else(|| prompt_files.replace.as_ref().map(|f| f.content.clone()))
         .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
     parts.push(base.trim().to_string());
+    // Right after the base prompt: it is part of the rules, not something
+    // appended to the project's own instructions.
+    if headless {
+        parts.push(HEADLESS_SYSTEM_PROMPT.to_string());
+    }
     parts.push(working_directory_section(cwd));
 
     let mut context_paths = Vec::new();
@@ -1082,6 +1195,130 @@ fn stdin_approver() -> Approver {
 // ---------------------------------------------------------------------
 // Turn running, event recording, print-mode contract
 // ---------------------------------------------------------------------
+
+/// How many times one headless run is nudged on. Two: enough to pick up a turn
+/// that stopped to ask and the one after it that stopped without checking, not
+/// enough to keep a model in a loop it cannot leave.
+const MAX_CONTINUE_NUDGES: usize = 2;
+
+/// What a nudged turn is started with: one user message, in the run's own
+/// language, saying what a turn that stopped short forgot.
+const CONTINUE_NUDGE: &str =
+    "Continue: this run is headless, so nothing you write will be answered. \
+    Take the open decision yourself, keep going, and finish the task. If you changed files, run \
+    the command that proves they work and report what it actually printed. Stop only when the \
+    task is done or every reasonable approach has been tried, and say what you tried.";
+
+/// What one turn left behind, as far as the continue nudge cares: its final
+/// text and the tool calls it made, in call order.
+#[derive(Debug, Default, Clone)]
+struct TurnSignals {
+    text: String,
+    calls: Vec<String>,
+}
+
+impl TurnSignals {
+    /// Note one protocol event of the turn being driven.
+    fn observe(&mut self, event: &Event) {
+        match event {
+            Event::AssistantMessage { text } => self.text = text.clone(),
+            Event::ToolCall { name, .. } => self.calls.push(name.clone()),
+            _ => {}
+        }
+    }
+
+    /// Whether the final text leaves a decision with the user: a question, or
+    /// the claim that it cannot go on. Headless, nobody answers either one.
+    fn asks_or_gives_up(&self) -> bool {
+        let text = self.text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        if text.ends_with('?') {
+            return true;
+        }
+        let lowered = text.to_lowercase();
+        ASK_OR_GIVE_UP_MARKERS
+            .iter()
+            .any(|marker| lowered.contains(marker))
+    }
+
+    /// Whether the turn changed something on disk and then ran nothing that
+    /// could show the change works: no command after the last write.
+    fn wrote_without_verifying(&self) -> bool {
+        let Some(last_write) = self.calls.iter().rposition(|name| is_write_tool(name)) else {
+            return false;
+        };
+        match self
+            .calls
+            .iter()
+            .rposition(|name| is_verification_call(name))
+        {
+            Some(last_check) => last_check < last_write,
+            None => true,
+        }
+    }
+}
+
+/// Whether a call changes something on disk. The gate's classification is used
+/// rather than a list here, so an alias or a tool added later is judged the
+/// same way the gate judges it.
+fn is_write_tool(name: &str) -> bool {
+    matches!(
+        classify_tool(name),
+        ToolKind::Write | ToolKind::Delete | ToolKind::Move
+    )
+}
+
+/// Whether a call can show that a change works. `shell` is the only tool that
+/// runs a command, so it is the only verification a headless run has.
+fn is_verification_call(name: &str) -> bool {
+    matches!(classify_tool(name), ToolKind::Bash)
+}
+
+/// Whether a finished headless turn gets one more turn, and the cap on that.
+#[derive(Debug, Default)]
+struct ContinueNudge {
+    used: usize,
+    reason: Option<&'static str>,
+}
+
+impl ContinueNudge {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// The message for the next turn, or `None` when this run is done.
+    ///
+    /// Only a completed turn is worth continuing; the caller checks that before
+    /// asking, so a failure or a cancel never spends a nudge.
+    fn next_message(&mut self, signals: &TurnSignals) -> Option<&'static str> {
+        self.reason = None;
+        if self.used >= MAX_CONTINUE_NUDGES {
+            return None;
+        }
+        let reason = if signals.asks_or_gives_up() {
+            "the turn asked the user something, and nobody is there to answer"
+        } else if signals.wrote_without_verifying() {
+            "the turn changed files and ran no check afterwards"
+        } else {
+            return None;
+        };
+        self.used += 1;
+        self.reason = Some(reason);
+        Some(CONTINUE_NUDGE)
+    }
+
+    /// Why the run is continuing, for the notice on stderr.
+    fn reason(&self) -> &'static str {
+        self.reason.unwrap_or("")
+    }
+
+    /// How many nudges this run has spent.
+    fn used(&self) -> usize {
+        self.used
+    }
+}
 
 /// Per-turn tallies gathered from protocol events, for the print-mode
 /// result object and the empty-response rule.
@@ -2025,7 +2262,13 @@ mod tests {
 
     fn prompt_at(cwd: &Path) -> String {
         let args = Args::parse_from(["aivora", "--no-context-files"]);
-        build_system_prompt(&args, cwd, &[], PermissionMode::Ask).0
+        build_system_prompt(&args, cwd, &[], PermissionMode::Ask, false).0
+    }
+
+    /// The same prompt for a run nobody can answer, and for a batch run's own
+    /// arguments: the rules only appear when the caller asks for them.
+    fn headless_prompt_at(cwd: &Path, args: &Args) -> String {
+        build_system_prompt(args, cwd, &[], PermissionMode::Ask, true).0
     }
 
     /// The model is told the directory it stands in, and the git root
@@ -2135,5 +2378,225 @@ mod tests {
             rx.try_recv().is_err(),
             "only max_rounds earns a note, and {rx:?} says otherwise"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // Headless prompt (issue #15, item 1)
+    // -----------------------------------------------------------------
+
+    /// `--print` gets the headless rules, whatever the terminal says; a REPL on
+    /// a terminal does not; a REPL reading a pipe does.
+    #[test]
+    fn only_a_deaf_run_is_headless() {
+        let print = Args::parse_from(["aivora", "--print", "go"]);
+        assert!(
+            is_headless(print.print.as_deref(), true),
+            "--print has nobody to answer it, terminal or not"
+        );
+        let repl = Args::parse_from(["aivora"]);
+        assert!(
+            !is_headless(repl.print.as_deref(), true),
+            "a REPL on a terminal is interactive"
+        );
+        assert!(
+            is_headless(repl.print.as_deref(), false),
+            "a REPL reading a pipe is as deaf as --print"
+        );
+    }
+
+    /// The rules reach a `--print` run's system prompt and leave the interactive
+    /// prompt exactly as it was — byte for byte, not just in spirit.
+    #[test]
+    fn a_print_run_gets_the_headless_rules_and_the_repl_does_not() {
+        // The tag must not spell the marker: the prompt names its directory.
+        let dir = TempDir::new("batch");
+        let print = Args::parse_from(["aivora", "--no-context-files", "--print", "go"]);
+        let repl = Args::parse_from(["aivora", "--no-context-files"]);
+
+        let interactive = prompt_at(&dir.0);
+        let headless = headless_prompt_at(&dir.0, &print);
+
+        assert!(
+            !interactive.contains("Do not ask the user"),
+            "the interactive prompt says nothing it did not before: {interactive}"
+        );
+        assert!(
+            !interactive.contains(HEADLESS_SYSTEM_PROMPT),
+            "not one line of the rules reaches a REPL: {interactive}"
+        );
+        assert!(
+            headless.contains(HEADLESS_SYSTEM_PROMPT),
+            "the rules are in the prompt: {headless}"
+        );
+        // The rules are the only difference: drop them and the two prompts are
+        // the same string, so nothing else shifted around them.
+        let stripped = headless.replace(&format!("\n\n{HEADLESS_SYSTEM_PROMPT}"), "");
+        assert_eq!(
+            stripped, interactive,
+            "the headless prompt is the interactive one plus the rules"
+        );
+        // The REPL's own arguments get no rules even when the helper is told
+        // this is a headless run: the decision is the caller's, and the REPL
+        // asks for `false`.
+        assert!(
+            !build_system_prompt(&repl, &dir.0, &[], PermissionMode::Ask, false)
+                .0
+                .contains(HEADLESS_SYSTEM_PROMPT)
+        );
+    }
+
+    /// Every rule a headless run needs is in there, including the early draft
+    /// and the final file check (issue #15, item 3).
+    #[test]
+    fn the_headless_rules_say_what_a_deaf_run_needs() {
+        let required = [
+            // Nobody answers.
+            "Do not ask the user anything",
+            // Constraints before polish.
+            "Satisfy what the task states first",
+            // Impossible is a last resort, with the attempts named.
+            "Report something as impossible only after",
+            // A check is only a check when it ran.
+            "Never claim a check passed unless you ran it",
+            // Two identical failures means change approach.
+            "After two identical failures",
+            // No heredocs.
+            "Prefer edit_file",
+            // A draft as soon as something runs.
+            "write a draft into it as soon as something runs",
+            // Every required file exists before stopping.
+            "check that every required file exists",
+        ];
+        for phrase in required {
+            assert!(
+                HEADLESS_SYSTEM_PROMPT.contains(phrase),
+                "the headless rules must say {phrase:?}"
+            );
+        }
+    }
+
+    /// The wording is only useful if the prompt it lands in keeps the model from
+    /// stopping to ask, so the block says how a finished run reports a check it
+    /// did not run.
+    #[test]
+    fn the_headless_rules_say_how_to_report_a_skipped_check() {
+        assert!(HEADLESS_SYSTEM_PROMPT.contains("not run"));
+        assert!(HEADLESS_SYSTEM_PROMPT.contains("heredoc"));
+    }
+
+    // -----------------------------------------------------------------
+    // Continue nudge (issue #15, item 2)
+    // -----------------------------------------------------------------
+
+    /// The signals a turn leaves behind, built from the events it emitted.
+    fn signals_of(text: &str, calls: &[&str]) -> TurnSignals {
+        let mut signals = TurnSignals::default();
+        for name in calls {
+            signals.observe(&Event::ToolCall {
+                id: "c1".to_string(),
+                name: (*name).to_string(),
+                arguments: serde_json::json!({}),
+            });
+        }
+        signals.observe(&Event::AssistantMessage {
+            text: text.to_string(),
+        });
+        signals
+    }
+
+    /// Trigger (a): the turn asked the user something, or said it cannot go on.
+    #[test]
+    fn a_turn_that_asks_or_gives_up_is_nudged_on() {
+        let mut nudge = ContinueNudge::new();
+        let asked = signals_of(
+            "Which crate should I change, and shall I update the docs?",
+            &[],
+        );
+        assert_eq!(nudge.next_message(&asked), Some(CONTINUE_NUDGE));
+        assert!(
+            nudge.reason().contains("asked the user"),
+            "{}",
+            nudge.reason()
+        );
+
+        let mut nudge = ContinueNudge::new();
+        let gave_up = signals_of("I cannot proceed without the schema dump.", &[]);
+        assert_eq!(nudge.next_message(&gave_up), Some(CONTINUE_NUDGE));
+    }
+
+    /// A question mark inside a fence is prose, not a question to the user: only
+    /// the end of the answer counts, plus the plain give-up phrasings.
+    #[test]
+    fn a_question_mark_mid_answer_is_not_a_question_to_the_user() {
+        let finished = signals_of(
+            "Renamed `is_ok?` to `is_ok` and the tests pass.",
+            &["shell"],
+        );
+        assert!(
+            ContinueNudge::new().next_message(&finished).is_none(),
+            "nothing was asked and nothing was changed without a check"
+        );
+    }
+
+    /// Trigger (b): a write with no `shell` after it. A check after the write is
+    /// what the nudge is asking for, so it is not repeated.
+    #[test]
+    fn a_write_with_no_check_after_it_is_nudged_on() {
+        let mut nudge = ContinueNudge::new();
+        let unchecked = signals_of(
+            "Done: the file now has the new section.",
+            &["read_file", "edit_file"],
+        );
+        assert_eq!(nudge.next_message(&unchecked), Some(CONTINUE_NUDGE));
+        assert!(nudge.reason().contains("no check"), "{}", nudge.reason());
+
+        // Verified: a command after the last write.
+        let verified = signals_of(
+            "Done, and `cargo test -p aivora-agent` passed.",
+            &["edit_file", "shell"],
+        );
+        assert!(ContinueNudge::new().next_message(&verified).is_none());
+
+        // A write *after* the check is unverified again: the check was about the
+        // older version of the file.
+        let checked_then_edited = signals_of("Fixed it.", &["edit_file", "shell", "edit_file"]);
+        assert!(ContinueNudge::new()
+            .next_message(&checked_then_edited)
+            .is_some());
+
+        // Nothing written, nothing to check.
+        let read_only = signals_of("The file already does what you asked.", &["read_file"]);
+        assert!(ContinueNudge::new().next_message(&read_only).is_none());
+    }
+
+    /// The cap: two nudges per run, and the third turn is left alone however it
+    /// ends.
+    #[test]
+    fn the_continue_nudge_is_capped_at_two_per_run() {
+        let mut nudge = ContinueNudge::new();
+        let asking = signals_of("Should I run the full suite?", &[]);
+        assert!(nudge.next_message(&asking).is_some(), "1st");
+        assert_eq!(nudge.used(), 1);
+        assert!(nudge.next_message(&asking).is_some(), "2nd");
+        assert_eq!(nudge.used(), 2);
+        assert!(
+            nudge.next_message(&asking).is_none(),
+            "a third nudge is one too many"
+        );
+        assert_eq!(nudge.used(), MAX_CONTINUE_NUDGES);
+        // The cap holds for the other trigger too: one counter, one run.
+        let unchecked = signals_of("Done.", &["edit_file"]);
+        assert!(nudge.next_message(&unchecked).is_none());
+    }
+
+    /// A turn that failed or was cancelled is never continued, and a run that
+    /// needs nothing is never nudged.
+    #[test]
+    fn a_nudge_is_never_spent_on_a_plain_finish() {
+        let mut nudge = ContinueNudge::new();
+        let quiet = signals_of("All done: `cargo fmt --check` prints nothing.", &["shell"]);
+        assert!(nudge.next_message(&quiet).is_none());
+        assert_eq!(nudge.used(), 0);
+        assert_eq!(nudge.reason(), "", "no stale reason survives a None");
     }
 }
