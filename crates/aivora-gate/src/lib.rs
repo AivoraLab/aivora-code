@@ -368,10 +368,28 @@ pub fn classify_tool(tool: &str) -> ToolKind {
         "delete" | "delete_file" | "remove" | "delete_path" | "rm" => ToolKind::Delete,
         "move" | "rename" | "move_path" => ToolKind::Move,
         "bash" | "shell" | "exec" | "run" | "run_command" | "terminal" => ToolKind::Bash,
+        // Job control acts on a process, not on a file: it reads, lists and ends
+        // a command that outlived its `shell` timeout, so it takes the class of
+        // what it acts on. A job tool carries no `command` to inspect, which is
+        // why `read-only` and `plan` refuse it by name (see `mode_decision`).
+        "job_output" | "job_list" | "job_stop" => ToolKind::Bash,
         "web" | "web_fetch" | "web_search" | "fetch" | "fetch_url" | "http" | "http_get"
         | "browse" => ToolKind::Web,
         _ => ToolKind::Unknown,
     }
+}
+
+/// Whether `tool` reads, lists or ends a background job.
+///
+/// These are `ToolKind::Bash` — they act on a process — but they carry no
+/// command line, so the read-only checker has nothing to inspect and a job can
+/// only exist because a `shell` call was approved earlier. `read-only` and
+/// `plan` therefore refuse them by name rather than through that checker.
+pub fn is_job_control(tool: &str) -> bool {
+    matches!(
+        tool.to_lowercase().as_str(),
+        "job_output" | "job_list" | "job_stop"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1564,6 +1582,21 @@ impl Gate {
             ),
             Mode::ReadOnly | Mode::Plan => {
                 let mode = self.mode.as_str();
+                // Job control is `ToolKind::Bash` because it acts on a process,
+                // but it has no command line for the read-only checker to
+                // inspect: reading a job is reading, and stopping one ends a
+                // process the mode never saw approved. Both are refused by name
+                // so the reason says what happened instead of "no command".
+                if is_job_control(&req.tool) {
+                    return (
+                        Decision::Deny,
+                        format!(
+                            "{mode} mode denies job control: `{}` acts on a running process, \
+                             not on a file",
+                            req.tool
+                        ),
+                    );
+                }
                 match kind {
                     ToolKind::Read | ToolKind::Search | ToolKind::List | ToolKind::Todo => (
                         Decision::Allow,
