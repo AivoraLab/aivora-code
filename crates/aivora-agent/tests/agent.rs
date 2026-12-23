@@ -575,10 +575,20 @@ fn max_rounds_cap_then_final_tool_less_call() {
 #[test]
 fn no_cap_runs_every_round_the_model_asks_for() {
     let dir = temp_dir("uncapped");
-    let file = dir.join("note.txt");
-    std::fs::write(&file, "x").unwrap();
-    let read = tool_reply("c1", "read_file", json!({"path": file.to_string_lossy()}));
-    let mut bodies = vec![read; 5];
+    // Five different files, because five identical reads would be one call
+    // repeated and the repeat rule would end the turn before the fifth round:
+    // what is under test here is the cap, not the repeat guard.
+    let mut bodies = (0..5)
+        .map(|round| {
+            let file = dir.join(format!("note{round}.txt"));
+            std::fs::write(&file, format!("note {round}\n")).unwrap();
+            tool_reply(
+                &format!("c{round}"),
+                "read_file",
+                json!({"path": file.to_string_lossy()}),
+            )
+        })
+        .collect::<Vec<String>>();
     bodies.push(text_reply("done reading"));
     let stub = stub(bodies);
     let mut h = Harness::new(&stub, None);
@@ -1540,4 +1550,137 @@ fn the_full_tool_set_is_the_default_and_offers_every_tool() {
         assert!(offered.contains(name), "{name}");
     }
     assert!(offered.len() > aivora_tools::ToolSet::Core.names().len());
+}
+
+// ------------------------------------------------------------------ repeat loop
+
+/// The hard stop, end to end: a model that insists on one call runs it four
+/// times, has the next three refused without running, and ends the turn on the
+/// eighth — with a stop reason a log and a surface can both name.
+#[test]
+fn twelve_identical_calls_run_four_times_and_end_the_turn() {
+    let dir = temp_dir("repeat");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "the same line every time\n").unwrap();
+    let path = file.to_string_lossy().to_string();
+    let mut bodies: Vec<String> = (0..12)
+        .map(|round| tool_reply(&format!("c{round}"), "read_file", json!({ "path": path })))
+        .collect();
+    bodies.push(text_reply("done"));
+    let stub = stub(bodies);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("read it twelve times", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.stop().as_str(), "repeat_loop");
+    assert_eq!(
+        outcome.stats.tools_run, 4,
+        "the call really runs four times, no more"
+    );
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 8, "eight rounds, and the eighth ends it");
+
+    // The third result carries the hint, the next three carry the refusal, and
+    // none of them pretends the call ran.
+    let results = h.tool_results();
+    assert!(results[2].contains("repeat hint"), "third: {}", results[2]);
+    for (offset, result) in results.iter().enumerate().take(7).skip(4) {
+        assert!(
+            result.contains("repeat block"),
+            "result {offset} is a refusal: {result}"
+        );
+    }
+
+    // Every call is answered, in order, so the next request would still be
+    // valid: no tool_call is left without its tool_result.
+    let mut waiting: Vec<String> = Vec::new();
+    for message in &h.history {
+        if let Some(calls) = &message.tool_calls {
+            assert!(
+                waiting.is_empty(),
+                "a call was left unanswered: {waiting:?}"
+            );
+            waiting = calls
+                .as_array()
+                .map(|calls| {
+                    calls
+                        .iter()
+                        .filter_map(|call| call.get("id").and_then(|id| id.as_str()))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        if let Some(id) = &message.tool_call_id {
+            let Some(at) = waiting.iter().position(|open| open == id) else {
+                panic!("orphan tool result {id}");
+            };
+            waiting.remove(at);
+        }
+    }
+    assert!(waiting.is_empty(), "every call is answered");
+    assert_eq!(
+        h.history
+            .iter()
+            .filter(|message| message.role == "tool")
+            .count(),
+        8,
+        "one answer per attempt, refused ones included"
+    );
+    drop(requests);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same call with a different answer is the reason it was called again: a
+/// check re-run after the file changes is not a loop, and a successful write
+/// clears the streak outright.
+#[test]
+fn a_write_between_reads_clears_the_streak() {
+    let dir = temp_dir("repeat-write");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "first\n").unwrap();
+    let path = file.to_string_lossy().to_string();
+    let mut bodies: Vec<String> = Vec::new();
+    // Four reads of the same file, then a write, then three more: without the
+    // reset the first read after the write would be the fifth attempt of one
+    // streak, and it would be refused instead of run.
+    for round in 0..4 {
+        bodies.push(tool_reply(
+            &format!("r{round}"),
+            "read_file",
+            json!({ "path": path }),
+        ));
+    }
+    bodies.push(tool_reply(
+        "w1",
+        "write_file",
+        json!({ "path": path, "content": "second\n" }),
+    ));
+    for round in 0..3 {
+        bodies.push(tool_reply(
+            &format!("s{round}"),
+            "read_file",
+            json!({ "path": path }),
+        ));
+    }
+    bodies.push(text_reply("done"));
+    let stub = stub(bodies);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("read, write, read again", &mut |_, _| Approval::Once);
+
+    assert_eq!(
+        outcome.stop().as_str(),
+        "end_turn",
+        "the write cleared the streak, so no turn ended on a repeat"
+    );
+    assert_eq!(
+        outcome.stats.tools_run, 8,
+        "four reads, a write, and three reads that were not refused"
+    );
+    assert!(h
+        .tool_results()
+        .iter()
+        .all(|result| !result.contains("repeat block")));
+    let _ = std::fs::remove_dir_all(&dir);
 }
