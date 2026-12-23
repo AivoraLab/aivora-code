@@ -803,3 +803,265 @@ fn an_overflow_with_nothing_to_compact_explains_both_halves() {
         "and says the context could not be shrunk: {text}"
     );
 }
+
+// ----------------------------------------------------------------- one long turn
+//
+// One `--print` request that calls tools twenty-four times is the shape the old
+// compaction gave up on: every message in the history belongs either to the
+// system prompt or to the turn that is running, so the cut had no legal place,
+// `NothingToCompact` was reported once, and the turn was locked out of
+// compacting for the rest of its life. What is asserted below is not a byte
+// count but the shape: the request stops growing, old output is pulled down in
+// place, no call is orphaned, and an overflow is still recovered from.
+
+/// An answer that calls one tool, over the wire.
+fn tool_reply(id: &str, name: &str, arguments: Value) -> String {
+    sse(&[
+        json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": id, "function": {"name": name, "arguments": arguments.to_string()}}
+        ]}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    ])
+}
+
+/// A plain answer from a provider that reports no usage at all, so every
+/// decision below is made on the local estimate.
+fn text_reply_without_usage(text: &str) -> String {
+    sse(&[json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]})])
+}
+
+/// Every `tool` message answers a call the assistant made just before it, and
+/// every call is answered: the one shape a strict provider accepts.
+fn every_call_is_answered(history: &[Message]) -> bool {
+    let mut waiting: Vec<String> = Vec::new();
+    for message in history {
+        if let Some(calls) = &message.tool_calls {
+            if !waiting.is_empty() {
+                return false;
+            }
+            waiting = calls
+                .as_array()
+                .map(|calls| {
+                    calls
+                        .iter()
+                        .filter_map(|call| call.get("id").and_then(|id| id.as_str()))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        if let Some(id) = &message.tool_call_id {
+            let Some(index) = waiting.iter().position(|open| open == id) else {
+                return false;
+            };
+            waiting.remove(index);
+        }
+    }
+    waiting.is_empty()
+}
+
+/// A directory of `count` files of about 20 KB each, and their paths. Fresh per
+/// test, cleaned up by the caller.
+fn twenty_kilobyte_files(count: usize, tag: &str) -> (std::path::PathBuf, Vec<String>) {
+    let dir = std::env::temp_dir().join(format!("aivora-long-turn-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut paths = Vec::new();
+    for index in 0..count {
+        let path = dir.join(format!("file{index}.txt"));
+        let mut body = String::with_capacity(20_500);
+        for line in 0..400 {
+            body.push_str(&format!(
+                "file {index} line {line} of a fixture: {}\n",
+                "x".repeat(20)
+            ));
+        }
+        std::fs::write(&path, body).unwrap();
+        paths.push(path.to_string_lossy().to_string());
+    }
+    (dir, paths)
+}
+
+/// The characters one recorded request body carries, as the provider saw it.
+fn body_chars(body: &Value) -> usize {
+    body.to_string().chars().count()
+}
+
+/// One answer per round, each calling `read_file` on its own fixture.
+fn reading_rounds(paths: &[String]) -> Vec<(u16, String)> {
+    paths
+        .iter()
+        .enumerate()
+        .map(|(round, path)| {
+            (
+                200,
+                tool_reply(
+                    &format!("call{round}"),
+                    "read_file",
+                    json!({ "path": path }),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Twenty-four rounds of 20 KB output inside a single user turn, from a provider
+/// that reports no usage. The request must stay bounded, the older output must be
+/// pulled down in place, and the call/result pairs must survive all of it.
+#[test]
+fn a_single_turn_of_twenty_four_rounds_stays_bounded_without_usage() {
+    const ROUNDS: usize = 24;
+    let (dir, paths) = twenty_kilobyte_files(ROUNDS, "bounded");
+    let mut answers = reading_rounds(&paths);
+    answers.push((200, text_reply_without_usage("read everything")));
+    let stub = stub_scripted(answers);
+
+    let mut harness = Harness::new(&stub);
+    // A window a few rounds wide: 32 000 tokens, of which the reserve takes the
+    // quarter the code allows it — 8 000 — so trimming starts at 24 000
+    // estimated tokens, about 96 KB of text.
+    harness.agent.context_window = Some(32_000);
+    harness.agent.compaction = CompactionSettings {
+        enabled: true,
+        reserve_tokens: 16_384,
+        keep_recent_tokens: 1_000,
+    };
+
+    let report = harness
+        .turn("read the whole directory")
+        .expect("the turn ends");
+
+    assert_eq!(report.text, "read everything");
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        ROUNDS + 1,
+        "one request per round and one for the answer, with no summary request"
+    );
+
+    // The request stops growing. Twenty-four rounds at 20 KB each is 480 KB of
+    // text; nothing the model was sent comes close.
+    let biggest = requests.iter().map(body_chars).max().unwrap();
+    assert!(
+        biggest < 200_000,
+        "the request stayed bounded: {biggest} characters"
+    );
+
+    // And the older output was pulled down in place rather than summarised: the
+    // newest request carries the marker, the first one cannot.
+    assert!(
+        requests.last().unwrap().to_string().contains("[shortened]"),
+        "older tool output was shortened in place"
+    );
+    assert!(
+        !requests[0].to_string().contains("[shortened]"),
+        "the first request had nothing old to shorten"
+    );
+    assert!(
+        !harness
+            .notices()
+            .iter()
+            .any(|notice| notice.contains("compaction (threshold)")),
+        "the cheap pass was enough: {:?}",
+        harness.notices()
+    );
+
+    // No message was removed, so no call lost its result.
+    assert!(
+        every_call_is_answered(&harness.history),
+        "every tool call still has its result"
+    );
+    assert_eq!(
+        harness
+            .history
+            .iter()
+            .filter(|message| message.role == "tool")
+            .count(),
+        ROUNDS,
+        "shortening keeps the message count"
+    );
+    drop(requests);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same single-turn shape, but the provider refuses the request as too long.
+/// The recovery has to cut inside the turn — there is nothing before it — and the
+/// request the turn is answering has to survive that cut.
+#[test]
+fn an_overflow_inside_a_single_turn_recovers_by_cutting_the_turn() {
+    const ROUNDS: usize = 6;
+    let (dir, paths) = twenty_kilobyte_files(ROUNDS, "overflow");
+    let mut answers = reading_rounds(&paths);
+    answers.push((400, overflow_reply()));
+    answers.push((200, text_reply_without_usage("what the turn had read")));
+    answers.push((200, text_reply_without_usage("recovered after compacting")));
+    let stub = stub_scripted(answers);
+
+    let mut harness = Harness::new(&stub);
+    // No window configured, so nothing compacts before the request: the refusal
+    // is the only thing that starts the recovery, which is the path under test.
+    harness.agent.context_window = None;
+    harness.agent.compaction = CompactionSettings {
+        enabled: true,
+        reserve_tokens: 16_384,
+        keep_recent_tokens: 20_000,
+    };
+
+    let report = harness
+        .turn("read the whole directory")
+        .expect("the recovery answers");
+
+    assert_eq!(report.text, "recovered after compacting");
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        ROUNDS + 3,
+        "six rounds, the refusal, the summary, the answer"
+    );
+    assert!(
+        requests[ROUNDS + 1]
+            .to_string()
+            .to_lowercase()
+            .contains("summarize"),
+        "the request after the refusal is the summary one"
+    );
+
+    // The cut landed inside the turn, and the turn is still answering the same
+    // request: the summary and the request sit in front of what is left.
+    let after = requests.last().unwrap().to_string();
+    assert!(
+        after.contains("Summary of earlier conversation"),
+        "the retry carries the summary: {after}"
+    );
+    assert!(
+        after.contains("read the whole directory"),
+        "and the request it is answering: {after}"
+    );
+
+    assert!(
+        harness
+            .notices()
+            .iter()
+            .any(|notice| notice.contains("compacting and retrying")),
+        "the recovery is reported: {:?}",
+        harness.notices()
+    );
+    assert!(
+        every_call_is_answered(&harness.history),
+        "the cut left no call without its result"
+    );
+    assert_eq!(
+        harness
+            .history
+            .iter()
+            .filter(|message| message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.starts_with("[Summary of earlier conversation]")))
+            .count(),
+        1,
+        "exactly one summary"
+    );
+    drop(requests);
+    let _ = std::fs::remove_dir_all(&dir);
+}
