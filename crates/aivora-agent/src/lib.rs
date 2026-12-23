@@ -786,6 +786,20 @@ impl Agent {
                     continuations,
                 ));
             }
+            // A call ended the batch on its own: the turn stops with the reason
+            // that call named, and the model is not asked again.
+            if let Some((stop, notice)) = batch.stop {
+                return Ok(self.finish_stopped(
+                    emit,
+                    turn,
+                    stop,
+                    notice,
+                    tools_run,
+                    tools_denied,
+                    tool_errors,
+                    continuations,
+                ));
+            }
             // Every call in the batch asked for the turn to stop: do not ask
             // the model again. loop reports this as an ordinary turn end.
             if should_terminate_tool_batch(&batch.outcomes) {
@@ -1339,6 +1353,9 @@ struct BatchReport {
     tools_denied: usize,
     tool_errors: usize,
     cancelled: bool,
+    /// Set when a call stopped the batch: the turn ends with this reason and
+    /// this notice instead of asking the model again.
+    stop: Option<(StopReason, String)>,
 }
 
 /// What the preflight decided for one call.
@@ -1351,6 +1368,12 @@ enum Prepared {
     },
     /// The gate allowed it, so it still has to run.
     Allowed,
+    /// Answered *and* the turn ends here: the model has repeated this one call
+    /// past the point where another attempt could tell it anything new.
+    Stopped {
+        outcome: ToolCallOutcome,
+        notice: String,
+    },
 }
 
 /// One call's outcome, before any after-tool hook patches it.
@@ -1401,6 +1424,8 @@ impl Agent {
         let mut cancelled = false;
         // How many leading calls have already been reported, in order.
         let mut reported = 0usize;
+        // Set when a call asks for the turn to end; the batch runs nothing more.
+        let mut stop: Option<(StopReason, String)> = None;
 
         // Parallel only when the mode allows it, every call is read-only and
         // no tool in the batch declares itself sequential: one effectful or
@@ -1436,7 +1461,18 @@ impl Agent {
                         outcomes[index] = Some(outcome);
                     }
                     Prepared::Allowed => to_run.push(index),
+                    Prepared::Stopped { outcome, notice } => {
+                        tool_errors += 1;
+                        outcomes[index] = Some(outcome);
+                        stop = Some((repeat::stop_reason(), notice));
+                        break;
+                    }
                 }
+            }
+            // A stopped batch runs nothing else: the turn is over, and the
+            // calls that were allowed are answered below.
+            if stop.is_some() {
+                to_run.clear();
             }
 
             let mut set = tokio::task::JoinSet::new();
@@ -1495,6 +1531,17 @@ impl Agent {
                         tool_errors += usize::from(error);
                         outcome
                     }
+                    Prepared::Stopped {
+                        mut outcome,
+                        notice,
+                    } => {
+                        tool_errors += 1;
+                        stop = Some((repeat::stop_reason(), notice));
+                        self.report(&mut outcome, history, emit);
+                        ordered.push(outcome);
+                        reported += 1;
+                        break;
+                    }
                     Prepared::Allowed => {
                         tools_run += 1;
                         let mut outcome = match execute_guarded_in(
@@ -1523,17 +1570,19 @@ impl Agent {
             }
         }
 
-        // Calls the cancel cut off are still answered, one by one, in order.
+        // Calls the cancel or the stop cut off are still answered, one by one,
+        // in order: an unanswered call would leave the pairing broken.
         for (call, slot) in calls.iter().zip(outcomes.iter_mut()).skip(reported) {
             if slot.is_none() {
                 tool_errors += 1;
-                cancelled = true;
-                *slot = Some(outcome_of(
-                    &call.id,
-                    &call.name,
-                    false,
-                    "cancelled before this call could run".to_string(),
-                ));
+                let why = match &stop {
+                    Some(_) => "not run: the turn ended at this call".to_string(),
+                    None => {
+                        cancelled = true;
+                        "cancelled before this call could run".to_string()
+                    }
+                };
+                *slot = Some(outcome_of(&call.id, &call.name, false, why));
             }
         }
         for slot in outcomes.iter_mut().skip(reported) {
@@ -1550,18 +1599,23 @@ impl Agent {
             tools_denied,
             tool_errors,
             cancelled,
+            stop,
         })
     }
 
-    /// Note one executed call for the repetition counter and, on the 3rd, 5th
-    /// or 8th identical call in a row, append the hint to *this* call's result.
+    /// Note one executed call and the answer it gave, and append the hint when
+    /// this is the third identical answer in a row.
     ///
     /// The note is appended, never substituted and never a refusal: the call
     /// already ran through the gate, so its real output stays first and the
-    /// hint only follows it. Only calls that actually executed are noted — a
-    /// denied or malformed call produced nothing to repeat.
+    /// hint only follows it. Only calls that actually executed are noted, which
+    /// is also why a call that never runs cannot pull its model towards the hard
+    /// block: a denied or malformed call produced nothing to repeat.
     fn note_repeat(&mut self, call: &ToolCall, outcome: &mut ToolCallOutcome) {
-        if let Some(hint) = self.repeat.note(&call.name, &call.arguments) {
+        if let Some(hint) =
+            self.repeat
+                .note_result(&call.name, &call.arguments, outcome.ok, &outcome.output)
+        {
             outcome.output.push_str("\n\n");
             outcome.output.push_str(&hint);
         }
@@ -1616,6 +1670,26 @@ impl Agent {
                 denied: false,
                 error: true,
             };
+        }
+        // A call the model has already made four times, with the same answer
+        // every time, is refused before it runs; the eighth ends the turn. This
+        // sits ahead of everything else so no path can execute a call the
+        // counter has already answered.
+        match self.repeat.before(&call.name, &call.arguments) {
+            repeat::Repeat::Run => {}
+            repeat::Repeat::Blocked(reason) => {
+                return Prepared::Answered {
+                    outcome: outcome_of(&call.id, &call.name, false, reason),
+                    denied: false,
+                    error: true,
+                };
+            }
+            repeat::Repeat::Stop(reason) => {
+                return Prepared::Stopped {
+                    outcome: outcome_of(&call.id, &call.name, false, reason.clone()),
+                    notice: reason,
+                };
+            }
         }
         // Malformed calls bounce straight back to the model; the user is
         // never asked to approve one.
@@ -1768,16 +1842,40 @@ impl Agent {
         tool_errors: usize,
         continuations: usize,
     ) -> TurnReport {
-        emit(Event::notice(
+        self.finish_stopped(
+            emit,
+            turn,
+            StopReason::EndTurn,
             "every tool call in the batch asked to stop; ending the turn here".to_string(),
-        ));
+            tools_run,
+            tools_denied,
+            tool_errors,
+            continuations,
+        )
+    }
+
+    /// End a turn the batch stopped, with the reason it gave. The notice says
+    /// why in the same words the model was told, so a surface and a log agree.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_stopped(
+        &mut self,
+        emit: &mut (dyn FnMut(Event) + Send),
+        turn: u64,
+        stop: StopReason,
+        notice: String,
+        tools_run: usize,
+        tools_denied: usize,
+        tool_errors: usize,
+        continuations: usize,
+    ) -> TurnReport {
+        emit(Event::notice(notice));
         self.steering.clear();
         emit(Event::TurnEnded {
             turn,
-            stop: "end_turn".to_string(),
+            stop: stop.as_str().to_string(),
         });
         let report = TurnReport {
-            outcome: TurnOutcome::Completed(StopReason::EndTurn),
+            outcome: TurnOutcome::Completed(stop),
             text: String::new(),
             stats: TurnStats {
                 tools_run,
