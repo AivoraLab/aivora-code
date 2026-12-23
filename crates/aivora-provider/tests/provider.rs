@@ -11,6 +11,9 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// One scripted response: status, content type, body, extra headers.
+type Responses = Vec<(u16, &'static str, String, Vec<(&'static str, String)>)>;
+
 struct Stub {
     base_url: String,
     requests: Arc<Mutex<Vec<String>>>,
@@ -20,6 +23,17 @@ struct Stub {
 /// connection; the last response repeats if more requests arrive.
 /// Bodies are written in small pieces to exercise incremental decoding.
 fn stub(responses: Vec<(u16, &'static str, String)>) -> Stub {
+    stub_with_headers(
+        responses
+            .into_iter()
+            .map(|(status, ctype, body)| (status, ctype, body, Vec::new()))
+            .collect(),
+    )
+}
+
+/// [`stub`] with extra response headers per entry, for things like
+/// `Retry-After`.
+fn stub_with_headers(responses: Responses) -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -33,11 +47,15 @@ fn stub(responses: Vec<(u16, &'static str, String)>) -> Stub {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
             let request = read_request(&mut stream);
             seen.lock().unwrap().push(request);
-            let (status, ctype, body) = &responses[i.min(responses.len() - 1)];
-            let head = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            let (status, ctype, body, extra) = &responses[i.min(responses.len() - 1)];
+            let mut head = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n",
                 body.len()
             );
+            for (name, value) in extra {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            head.push_str("\r\n");
             let _ = stream.write_all(head.as_bytes());
             for piece in body.as_bytes().chunks(7) {
                 if stream.write_all(piece).is_err() {
@@ -161,6 +179,7 @@ fn request_shape_stream_options_tools_and_auth() {
     let options = ChatOptions {
         max_tokens: Some(99),
         temperature: Some(0.5),
+        ..ChatOptions::default()
     };
     let mut events = Vec::new();
     block_on(async {
@@ -187,6 +206,34 @@ fn request_shape_stream_options_tools_and_auth() {
     assert_eq!(body["max_tokens"], json!(99));
     assert_eq!(body["temperature"], json!(0.5));
     assert_eq!(body["messages"][0]["content"], json!("hi"));
+}
+
+/// Endpoints that only reason when asked (Agnes) get the switch when the
+/// profile sets one, and the plain body when it does not.
+#[test]
+fn reasoning_effort_is_sent_only_when_asked_for() {
+    let body = sse(&[json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]})]);
+    let stub = stub(vec![(200, "text/event-stream", body)]);
+
+    let asked = OpenAiCompatibleProvider::new(&stub.base_url, "sk-test-key-123", "test-model")
+        .with_reasoning_effort(" HIGH ");
+    block_on(async { asked.chat(&[Message::user("hi")], &[]).await }).unwrap();
+
+    let blank = OpenAiCompatibleProvider::new(&stub.base_url, "sk-test-key-123", "test-model")
+        .with_reasoning_effort("  ");
+    block_on(async { blank.chat(&[Message::user("hi")], &[]).await }).unwrap();
+
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let sent = |request: &str| -> Value {
+        serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    assert_eq!(sent(&requests[0])["reasoning_effort"], json!("high"));
+    assert!(
+        sent(&requests[1]).get("reasoning_effort").is_none(),
+        "an unset profile must send no switch: {}",
+        sent(&requests[1])
+    );
 }
 
 #[test]
@@ -359,6 +406,103 @@ fn refusal_text_kept_apart() {
 }
 
 // ------------------------------------------------------------- tool calls
+
+/// Some endpoints leak the tool call as markup in `content` instead of
+/// sending a `tool_calls` array. The provider has to recover it and never
+/// show the markup, on both separator spellings.
+#[test]
+fn leaked_call_markup_becomes_a_tool_call() {
+    for sigil in [
+        "|DSML|",
+        "\u{FF5C}DSML\u{FF5C}",
+        "\u{FF5C}\u{FF5C}DSML\u{FF5C}\u{FF5C}",
+    ] {
+        let open = format!("<{sigil}function_calls>");
+        let close = format!("</{sigil}function_calls>");
+        let invoke = format!(
+            "<{sigil}invoke name=\"bash\">\
+             <{sigil}parameter name=\"command\" string=\"true\">ls -la</{sigil}parameter>\
+             </{sigil}invoke>"
+        );
+        let body = sse(&[
+            delta(json!({"content": "hello "})),
+            delta(json!({"content": format!("{open}{invoke}{close}")})),
+            delta(json!({"content": " bye"})),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ]);
+        let stub = stub(vec![(200, "text/event-stream", body)]);
+        let (resp, events) = chat(&stub);
+
+        assert_eq!(resp.content.as_deref(), Some("hello  bye"), "{sigil}");
+        assert_eq!(resp.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "bash");
+        assert_eq!(resp.tool_calls[0].arguments, json!({"command": "ls -la"}));
+        assert!(
+            resp.tool_calls[0].id.starts_with("dsml_call_"),
+            "{}",
+            resp.tool_calls[0].id
+        );
+        // Echo-ready for the assistant turn.
+        let raw = resp.raw_tool_calls.expect("raw array");
+        assert_eq!(raw[0]["type"], json!("function"));
+        assert_eq!(raw[0]["function"]["name"], json!("bash"));
+        // No fragment ever carried the markup to a surface.
+        let shown: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, "hello  bye");
+        assert!(!shown.contains("DSML"), "{shown}");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::ToolCallDelta { name: Some(name), .. } if name == "bash"
+        )));
+    }
+}
+
+/// The same leak also arrives as `<|DSML| calls>`, with a space after the
+/// separator and a shorter block name. One live session showed it in the
+/// transcript as raw text, so the whole path is covered here: no text delta
+/// may carry the markup and the call has to come back real.
+#[test]
+fn spaced_leak_spelling_becomes_a_tool_call() {
+    for sigil in [
+        "|DSML|",
+        "\u{FF5C}DSML\u{FF5C}",
+        "\u{FF5C}\u{FF5C}DSML\u{FF5C}\u{FF5C}",
+    ] {
+        let body = sse(&[
+            delta(json!({"content": "checking "})),
+            delta(json!({"content": format!("<{sigil} calls>\n")})),
+            delta(json!({"content": format!("<{sigil} invoke name=\"bash\">\n")})),
+            delta(json!({"content": format!(
+                "<{sigil} parameter name=\"command\" string=\"true\">dir /b</{sigil} parameter>\n"
+            )})),
+            delta(json!({"content": format!("</{sigil} invoke>\n</{sigil} calls>")})),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ]);
+        let stub = stub(vec![(200, "text/event-stream", body)]);
+        let (resp, events) = chat(&stub);
+
+        assert_eq!(resp.content.as_deref(), Some("checking "), "{sigil}");
+        assert_eq!(resp.finish_reason, FinishReason::ToolCalls, "{sigil}");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "bash");
+        assert_eq!(resp.tool_calls[0].arguments, json!({"command": "dir /b"}));
+        let shown: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, "checking ", "no markup reached a surface");
+    }
+}
 
 #[test]
 fn tool_call_fragments_accumulate_across_interleaving() {
@@ -588,4 +732,465 @@ fn chat_response_emptiness_and_truncation_flags() {
         ..base
     };
     assert!(!with_text.is_empty());
+}
+
+// ---------------------------------------------------------------- retrying
+
+fn retrying(stub: &Stub) -> OpenAiCompatibleProvider {
+    provider(stub).with_retry(3, Duration::from_millis(1))
+}
+
+fn ok_stream() -> String {
+    sse(&[json!({
+        "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]
+    })])
+}
+
+/// A transport hiccup or an overloaded endpoint is retried; the caller
+/// sees one clean response, not a failure and not a duplicate error.
+#[test]
+fn transient_failures_are_retried() {
+    let stub = stub(vec![
+        (
+            503,
+            "application/json",
+            "{\"error\":\"overloaded\"}".to_string(),
+        ),
+        (200, "text/event-stream", ok_stream()),
+    ]);
+    let p = retrying(&stub);
+    let mut events = Vec::new();
+    let resp = block_on(async {
+        p.chat_stream(&[Message::user("hi")], &[], &mut |e| events.push(e))
+            .await
+    })
+    .expect("retry recovers");
+    assert_eq!(resp.content.as_deref(), Some("ok"));
+    assert_eq!(stub.requests.lock().unwrap().len(), 2, "exactly one retry");
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Error { .. })),
+        "a retried attempt reports nothing to the surface"
+    );
+}
+
+/// A rejected request is deterministic: retrying only wastes the turn.
+#[test]
+fn rejected_requests_are_never_retried() {
+    for status in [400u16, 401, 404, 422] {
+        let stub = stub(vec![(
+            status,
+            "application/json",
+            "{\"error\":\"nope\"}".to_string(),
+        )]);
+        let p = retrying(&stub);
+        let err = block_on(async { p.chat(&[Message::user("hi")], &[]).await })
+            .expect_err("client error must fail");
+        assert!(format!("{err:#}").contains(&status.to_string()), "{err:#}");
+        assert_eq!(
+            stub.requests.lock().unwrap().len(),
+            1,
+            "{status} must not be retried"
+        );
+    }
+}
+
+#[test]
+fn retry_gives_up_after_the_attempt_budget() {
+    let stub = stub(vec![(
+        500,
+        "application/json",
+        "upstream fell over".to_string(),
+    )]);
+    let p = retrying(&stub);
+    let err = block_on(async { p.chat(&[Message::user("hi")], &[]).await })
+        .expect_err("a 500 that never recovers fails");
+    assert!(format!("{err:#}").contains("500"), "{err:#}");
+    assert_eq!(stub.requests.lock().unwrap().len(), 3, "3 attempts total");
+}
+
+/// A server hint wins over the computed backoff, bounded so no hint can
+/// park a turn.
+#[test]
+fn retry_after_header_sets_the_wait() {
+    let stub = stub_with_headers(vec![
+        (
+            429,
+            "application/json",
+            "{\"error\":\"slow down\"}".to_string(),
+            vec![("retry-after", "0.05".to_string())],
+        ),
+        (200, "text/event-stream", ok_stream(), vec![]),
+    ]);
+    // Base delay far larger than the hint, so only the hint can pass.
+    let p = provider(&stub).with_retry(2, Duration::from_secs(10));
+    let start = std::time::Instant::now();
+    let resp = block_on(async { p.chat(&[Message::user("hi")], &[]).await }).expect("recovers");
+    assert_eq!(resp.content.as_deref(), Some("ok"));
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_millis(45), "waited {waited:?}");
+    assert!(waited < Duration::from_secs(5), "hint beaten by base delay");
+}
+
+/// `stream_options` is optional in the spec; a proxy that rejects the
+/// request over it gets one narrower resend instead of a failed turn.
+#[test]
+fn rejected_stream_options_is_retried_without_it() {
+    let stub = stub(vec![
+        (
+            400,
+            "application/json",
+            "{\"error\":{\"message\":\"Unrecognized request argument supplied: stream_options\"}}"
+                .to_string(),
+        ),
+        (200, "text/event-stream", ok_stream()),
+    ]);
+    let p = retrying(&stub);
+    let resp =
+        block_on(async { p.chat(&[Message::user("hi")], &[]).await }).expect("fallback works");
+    assert_eq!(resp.content.as_deref(), Some("ok"));
+
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let body_of = |req: &str| -> Value {
+        serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    let first = body_of(&requests[0]);
+    let second = body_of(&requests[1]);
+    assert_eq!(first["stream_options"]["include_usage"], json!(true));
+    assert!(
+        second.get("stream_options").is_none(),
+        "dropped on the resend: {second}"
+    );
+    assert_eq!(second["stream"], json!(true), "still streaming");
+}
+
+// --------------------------------------------------------- provider extras
+
+/// Gemini's OpenAI-compatible port signs every call and rejects the next
+/// request when the signature is dropped. It has to survive the echo.
+#[test]
+fn gemini_thought_signature_survives_the_echo() {
+    let signature = json!({"google": {"thought_signature": "sig-abc"}});
+    let body = sse(&[
+        delta(json!({"tool_calls": [{
+            "index": 0, "id": "c1", "type": "function",
+            "function": {"name": "read", "arguments": ""},
+            "extra_content": signature,
+        }]})),
+        delta(json!({"tool_calls": [
+            {"index": 0, "function": {"arguments": "{\"path\":\"a.rs\"}"}}
+        ]})),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    ]);
+    let stub1 = stub(vec![(200, "text/event-stream", body)]);
+    let (resp, _) = chat(&stub1);
+
+    assert_eq!(resp.tool_calls[0].arguments, json!({"path": "a.rs"}));
+    let extra = resp.tool_calls[0].extra.as_ref().expect("signature kept");
+    assert_eq!(
+        extra["extra_content"]["google"]["thought_signature"],
+        json!("sig-abc")
+    );
+    // The echo array carries it where it arrived, and the assistant
+    // message serializes back to the same shape.
+    let raw = resp.raw_tool_calls.clone().expect("raw array");
+    assert_eq!(
+        raw[0]["extra_content"]["google"]["thought_signature"],
+        json!("sig-abc")
+    );
+    let echoed = serde_json::to_value(Message::assistant_tool_calls(None, raw)).unwrap();
+    assert_eq!(
+        echoed["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+        json!("sig-abc")
+    );
+
+    // Same for a plain JSON body.
+    let body = json!({
+        "choices": [{
+            "message": {"content": null, "tool_calls": [{
+                "id": "c2", "type": "function",
+                "function": {"name": "bash", "arguments": "{}"},
+                "extra_content": {"google": {"thought_signature": "sig-def"}},
+            }]},
+            "finish_reason": "tool_calls",
+        }],
+    })
+    .to_string();
+    let stub2 = stub(vec![(200, "application/json", body)]);
+    let (resp, _) = chat(&stub2);
+    let raw = resp.raw_tool_calls.expect("raw array");
+    assert_eq!(
+        raw[0]["extra_content"]["google"]["thought_signature"],
+        json!("sig-def")
+    );
+}
+
+#[test]
+fn app_headers_are_sent_when_configured() {
+    let stub = stub(vec![(200, "text/event-stream", ok_stream())]);
+    let p = provider(&stub).with_app_headers("https://aivora.example", "Aivora Code");
+    block_on(async { p.chat(&[Message::user("hi")], &[]).await }).expect("call succeeds");
+    let requests = stub.requests.lock().unwrap();
+    let lowered = requests[0].to_ascii_lowercase();
+    assert!(
+        lowered.contains("http-referer: https://aivora.example"),
+        "{}",
+        requests[0]
+    );
+    assert!(lowered.contains("x-title: aivora code"), "{}", requests[0]);
+}
+
+// ------------------------------------------------------------ cancellation
+
+/// Cancelling drops the future; the connection has to go with it rather
+/// than sitting out the provider's next byte.
+#[test]
+fn dropping_the_stream_closes_the_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let closed = Arc::new(Mutex::new(false));
+    let observed = closed.clone();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = read_request(&mut stream);
+        let head = "HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        let _ = stream.write_all(head.as_bytes());
+        // One delta, then silence: the body ends only when the client
+        // goes away.
+        let first = format!("data: {}\n\n", delta(json!({"content": "x"})));
+        let _ = stream.write_all(first.as_bytes());
+        let _ = stream.flush();
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf);
+        *observed.lock().unwrap() = true;
+    });
+
+    let p = OpenAiCompatibleProvider::new(&format!("http://127.0.0.1:{port}/v1"), "k", "m");
+    let messages = [Message::user("hi")];
+    let mut deltas = 0usize;
+    let mut on_event = |e: StreamEvent| {
+        if matches!(e, StreamEvent::TextDelta { .. }) {
+            deltas += 1;
+        }
+    };
+    let start = std::time::Instant::now();
+    block_on(async {
+        tokio::select! {
+            r = p.chat_stream(&messages, &[], &mut on_event) => {
+                panic!("stream must not finish: {:?}", r.map(|r| r.content))
+            }
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    });
+    assert_eq!(deltas, 1, "the delta before the cancel arrived");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "the cancel did not wait for the provider"
+    );
+    for _ in 0..200 {
+        if *closed.lock().unwrap() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        *closed.lock().unwrap(),
+        "the socket must close when the future is dropped"
+    );
+}
+
+/// A context overflow reads differently at every vendor, and each one is what
+/// triggers a compaction in the agent.
+#[test]
+fn context_overflows_are_recognised_across_vendors() {
+    let overflows = [
+        // OpenAI and Azure OpenAI
+        "This model's maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens.",
+        "Error code: 400 - {'error': {'code': 'context_length_exceeded'}}",
+        "invalid_request_error: model_context_window_exceeded",
+        // DeepSeek / vLLM
+        "This model's maximum context length is 65536 tokens",
+        "The input length exceeds the context window of this model",
+        // llama.cpp
+        "the prompt is too long for this model",
+        "input is too long (8000 tokens, max 4096)",
+        // Ollama
+        "string too long: input length exceeds the available context size",
+        // Anthropic-compatible gateways
+        "prompt is too long: 210000 tokens > 200000 maximum",
+        // vLLM / TGI style
+        "reduce the length of the messages and try again",
+    ];
+    for text in overflows {
+        assert!(is_context_overflow_text(text), "{text}");
+    }
+}
+
+/// A quota, a timeout or an auth failure says "tokens" and "long" too, and
+/// compacting the conversation would fix none of them.
+#[test]
+fn quota_timeout_and_auth_errors_are_not_context_overflows() {
+    let others = [
+        "Rate limit reached for requests: too many tokens per minute",
+        "tokens per minute limit exceeded",
+        "requests per minute exceeded; reduce the length of your requests",
+        "request timed out after 60s waiting for maximum context length",
+        "Unauthorized: invalid api key",
+        "error code: 400 - invalid temperature: only 1 is allowed for this model",
+    ];
+    for text in others {
+        assert!(!is_context_overflow_text(text), "{text}");
+    }
+    assert!(!is_context_overflow_text(""));
+}
+
+// --------------------------------------------------------- model listings
+
+/// Run the window probe against `stub` for `model`.
+fn window_of(stub: &Stub, model: &str) -> Option<u32> {
+    block_on(model_context_window(
+        &stub.base_url,
+        "sk-test-key-123",
+        model,
+    ))
+}
+
+/// A model listing that reports the window is read, whichever of the four field
+/// names the vendor chose and whether the number sits on the entry or in its
+/// metadata. The probe asks `GET {base}/models`, so what it reads is the listing
+/// the endpoint actually serves.
+#[test]
+fn a_model_listing_reports_the_context_window() {
+    let cases = [
+        // OpenRouter and friends: the field sits on the entry.
+        (
+            json!({"data": [{"id": "big-model", "context_length": 131072}]}),
+            Some(131_072),
+        ),
+        // vLLM: its own name for the same number.
+        (
+            json!({"data": [{"id": "big-model", "max_model_len": 32768}]}),
+            Some(32_768),
+        ),
+        // The same number one level down.
+        (
+            json!({"data": [{"id": "big-model", "metadata": {"context_window": 200000}}]}),
+            Some(200_000),
+        ),
+        // A numeric string is as good as a number.
+        (
+            json!({"data": [{"id": "big-model", "max_context_tokens": "65536"}]}),
+            Some(65_536),
+        ),
+        // A listing without the usual envelope.
+        (
+            json!([{"id": "big-model", "context_length": 8192}]),
+            Some(8192),
+        ),
+    ];
+    for (listing, expected) in cases {
+        let stub = stub(vec![(200, "application/json", listing.to_string())]);
+        assert_eq!(window_of(&stub, "big-model"), expected, "{listing}");
+        let requests = stub.requests.lock().unwrap();
+        assert!(
+            requests[0].starts_with("GET /v1/models HTTP/1.1"),
+            "the probe asks the listing endpoint: {}",
+            requests[0]
+        );
+    }
+}
+
+/// A listing holding several models is read for the one asked about, by id; a
+/// model the endpoint does not list is not given another model's window.
+#[test]
+fn a_listing_is_read_for_the_model_asked_about() {
+    let listing = json!({"data": [
+        {"id": "small-model", "context_length": 8192},
+        {"id": "big-model", "context_length": 131072}
+    ]});
+    let many = stub(vec![(200, "application/json", listing.to_string())]);
+    assert_eq!(window_of(&many, "big-model"), Some(131_072));
+    assert_eq!(
+        window_of(&many, "BIG-MODEL"),
+        Some(131_072),
+        "ids are case-insensitive"
+    );
+    assert_eq!(window_of(&many, "unknown-model"), None);
+
+    // An endpoint serving exactly one model cannot be reporting another's
+    // window, so a mismatched id still answers.
+    let single = json!({"data": [{"id": "served-model", "context_length": 4096}]});
+    let only_one = stub(vec![(200, "application/json", single.to_string())]);
+    assert_eq!(window_of(&only_one, "some-alias"), Some(4096));
+}
+
+/// A listing that carries no window field answers `None`: a model listing is
+/// allowed to be just a list of ids, and guessing a number would be worse than
+/// falling back to the caller's own table.
+#[test]
+fn a_listing_without_a_window_field_is_no_window() {
+    for listing in [
+        json!({"data": [{"id": "big-model", "object": "model"}]}),
+        json!({"data": [{"id": "big-model", "context_length": 0}]}),
+        json!({"data": [{"id": "big-model", "context_length": null}]}),
+        json!({"object": "list"}),
+        json!({"data": []}),
+    ] {
+        let stub = stub(vec![(200, "application/json", listing.to_string())]);
+        assert_eq!(window_of(&stub, "big-model"), None, "{listing}");
+    }
+}
+
+/// A rejected listing is no window and no error: a key the listing endpoint does
+/// not accept must not stop a run that could have started without it.
+#[test]
+fn a_rejected_model_listing_is_no_window() {
+    let stub = stub(vec![(
+        500,
+        "application/json",
+        json!({"error": {"message": "internal error"}}).to_string(),
+    )]);
+    assert_eq!(window_of(&stub, "big-model"), None);
+}
+
+/// A body that is not JSON is no window either — a proxy's HTML error page or a
+/// truncated response must read as "unknown", not as a failure.
+#[test]
+fn a_garbage_model_listing_is_no_window() {
+    for body in [
+        "<html><body>gateway error</body></html>".to_string(),
+        "{\"data\": [{\"id\": \"big-model\", \"context_length\": ".to_string(),
+        String::new(),
+    ] {
+        let stub = stub(vec![(200, "application/json", body)]);
+        assert_eq!(window_of(&stub, "big-model"), None);
+    }
+}
+
+/// An endpoint that is not listening is no window and no panic.
+#[test]
+fn an_unreachable_model_listing_is_no_window() {
+    // A port that was bound and released: nothing answers on it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let base_url = format!("http://127.0.0.1:{port}/v1");
+    assert_eq!(
+        block_on(model_context_window(
+            &base_url,
+            "sk-test-key-123",
+            "big-model"
+        )),
+        None
+    );
+    assert_eq!(
+        block_on(model_context_window("", "sk-test-key-123", "big-model")),
+        None,
+        "an empty base URL is not a request"
+    );
 }

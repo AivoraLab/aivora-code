@@ -1,0 +1,28 @@
+---
+source: crates/aivora-tui/src/lib.rs
+expression: page
+---
+       ▄▀▀          AIVORA CODE v
+   ▄▄▀▀▀▀▀▄▄   ▄▀   Chào cậu. Kaiyo Shark đang trông chừng p
+ ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  /help · /model · /sessions · /skills
+  ▀▀▀▀▀▀▀▀▀▀▀▀   ▀
+    ▀▀▀▀▀▀▀
+/compact · /quit
+> bảng đi
+────────────────────────────────────────────────────────────
+
+┌──────────┬───────────────────────────────────────────────┐
+│ Mục      │ Chi tiết                                      │
+├──────────┼───────────────────────────────────────────────┤
+│ Sự kiện  │ events.sqlite giữ mọi envelope, truy vấn      │
+│          │ được bằng SQL thường                          │
+│ Phiên    │ sessions.db nằm trong thư mục agent, có       │
+│          │ lease chống hai tiến trình                    │
+│ Cấu hình │ aivora.toml hoặc config.toml trong thư mục    │
+│          │ agent                                         │
+└──────────┴───────────────────────────────────────────────┘
+
+╭──────────────────────────────────────────────────────────╮
+│  ❯                                                       │
+╰──────────────────────────────────────────────────────────╯
+                                       · mode  · tokens 0.0k

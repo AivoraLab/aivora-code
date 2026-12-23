@@ -1,0 +1,28 @@
+---
+source: crates/aivora-tui/src/lib.rs
+expression: "top.join(\"\\n\")"
+---
+       ▄▀▀          AIVORA CODE v                                              ▐
+   ▄▄▀▀▀▀▀▄▄   ▄▀   Chào cậu. Kaiyo Shark đang trông chừng phiên này.          ▐
+ ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  /help · /model · /sessions · /skills · /compact · /quit    ▐
+  ▀▀▀▀▀▀▀▀▀▀▀▀   ▀                                                             ▐
+    ▀▀▀▀▀▀▀                                                                    ▐
+                                                                               ▐
+> nghĩ kỹ rồi làm                                                              │
+───────────────────────────────────────────────────────────────────────────────│
+                                                                               │
+▾ Suy nghĩ                                                                     │
+│ dòng suy nghĩ số 1                                                           │
+│ dòng suy nghĩ số 2                                                           │
+│ dòng suy nghĩ số 3                                                           │
+│ dòng suy nghĩ số 4                                                           │
+│ dòng suy nghĩ số 5                                                           │
+│ dòng suy nghĩ số 6                                                           │
+│ dòng suy nghĩ số 7                                                           │
+│ dòng suy nghĩ số 8                                                           │
+│ dòng suy nghĩ số 9                                                           │
+  ↑ đang cuộn · End về cuối
+╭──────────────────────────────────────────────────────────────────────────────╮
+│  ❯                                                                           │
+╰──────────────────────────────────────────────────────────────────────────────╯
+                                                           · mode  · tokens 0.0k

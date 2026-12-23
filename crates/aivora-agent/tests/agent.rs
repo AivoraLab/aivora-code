@@ -5,16 +5,14 @@
 //! per request. Assertions cover the outcome, the emitted protocol
 //! events, the history, and what the model is told next.
 
-use aivora_agent::{Agent, Approval};
+use aivora_agent::{Agent, Approval, PreToolVerdict};
 use aivora_gate::{Decision, Gate, Mode};
-use aivora_protocol::Event;
+use aivora_protocol::{Event, StopReason};
 use aivora_provider::{Message, OpenAiCompatibleProvider};
 use serde_json::{json, Value};
-use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -108,30 +106,91 @@ fn tool_reply(id: &str, name: &str, arguments: Value) -> String {
     ])
 }
 
+/// One assistant message calling several tools, in the model's own order.
+fn tool_reply_many(calls: &[(&str, &str, Value)]) -> String {
+    let deltas: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name, arguments))| {
+            json!({
+                "index": index,
+                "id": id,
+                "function": {"name": name, "arguments": arguments.to_string()},
+            })
+        })
+        .collect();
+    sse(&[
+        json!({"choices": [{"delta": {"tool_calls": deltas}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    ])
+}
+
+/// [`stub`] that waits `delay` before answering the first request, so a run
+/// budget can expire while the model call is in flight.
+fn stub_delayed(bodies: Vec<String>, delay: Duration) -> Stub {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    std::thread::spawn(move || {
+        for (i, stream) in listener.incoming().enumerate() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let request = read_request(&mut stream);
+            if let Some(body) = request.split("\r\n\r\n").nth(1) {
+                if let Ok(v) = serde_json::from_str::<Value>(body) {
+                    seen.lock().unwrap().push(v);
+                }
+            }
+            if i == 0 {
+                std::thread::sleep(delay);
+            }
+            let body = &bodies[i.min(bodies.len() - 1)];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
+    Stub {
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        requests,
+    }
+}
+
 struct Harness {
     agent: Agent,
     history: Vec<Message>,
-    events: Rc<RefCell<Vec<Event>>>,
+    events: Arc<Mutex<Vec<Event>>>,
 }
 impl Harness {
-    fn new(stub: &Stub, max_rounds: usize) -> Self {
-        let provider = OpenAiCompatibleProvider::new(&stub.base_url, "sk-test", "test-model");
+    fn new(stub: &Stub, max_rounds: Option<usize>) -> Self {
+        Self::with_base_url(&stub.base_url, max_rounds)
+    }
+    fn with_base_url(base_url: &str, max_rounds: Option<usize>) -> Self {
+        let provider = OpenAiCompatibleProvider::new(base_url, "sk-test", "test-model");
         let mut agent = Agent::new(provider, max_rounds);
         agent.streaming = false;
         agent.session_id = Some("test-session".to_string());
         Self {
             agent,
             history: vec![Message::system("you are a test agent")],
-            events: Rc::new(RefCell::new(Vec::new())),
+            events: Arc::new(Mutex::new(Vec::new())),
         }
     }
     fn turn(
         &mut self,
         input: &str,
         approve: &mut dyn FnMut(&str, &Value) -> Approval,
-    ) -> aivora_agent::TurnOutcome {
+    ) -> aivora_agent::TurnReport {
         let events = self.events.clone();
-        let mut emit = move |e: Event| events.borrow_mut().push(e);
+        let mut emit = move |e: Event| events.lock().unwrap().push(e);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -142,6 +201,30 @@ impl Harness {
             )
             .expect("turn succeeds")
     }
+    /// A turn that keeps streaming and hands every emitted event to `watch`,
+    /// so a test can act while the turn is still running.
+    fn turn_watching(
+        &mut self,
+        input: &str,
+        approve: &mut dyn FnMut(&str, &Value) -> Approval,
+        watch: &mut (dyn FnMut(&Event) + Send),
+    ) -> aivora_agent::TurnReport {
+        let events = self.events.clone();
+        let mut emit = move |e: Event| {
+            watch(&e);
+            events.lock().unwrap().push(e);
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(
+                self.agent
+                    .run_turn_detailed(&mut self.history, input, &mut emit, approve),
+            )
+            .expect("turn succeeds")
+    }
+
     fn tool_results(&self) -> Vec<String> {
         self.history
             .iter()
@@ -162,14 +245,14 @@ fn temp_dir(tag: &str) -> PathBuf {
 #[test]
 fn plain_text_turn_outcome_events_and_history() {
     let stub = stub(vec![text_reply("hello there")]);
-    let mut h = Harness::new(&stub, 3);
+    let mut h = Harness::new(&stub, Some(3));
     let outcome = h.turn("hi", &mut |_, _| Approval::Deny);
     assert_eq!(outcome.text, "hello there");
-    assert_eq!(outcome.stop_reason, "end_turn");
-    assert!(!outcome.empty_final);
-    assert_eq!(outcome.tools_run, 0);
+    assert_eq!(outcome.stop().as_str(), "end_turn");
+    assert!(!outcome.stats.empty_final);
+    assert_eq!(outcome.stats.tools_run, 0);
     assert_eq!(h.agent.last_outcome.as_ref().unwrap().text, "hello there");
-    let events = h.events.borrow();
+    let events = h.events.lock().unwrap();
     let tags: Vec<&str> = events.iter().map(|e| e.type_tag()).collect();
     assert_eq!(tags.first(), Some(&"turn_started"));
     assert!(tags.contains(&"user_message"));
@@ -187,14 +270,18 @@ fn gate_deny_reaches_model_as_error_text() {
     let dir = temp_dir("deny");
     let target = dir.join("x.txt").to_string_lossy().to_string();
     let stub = stub(vec![
-        tool_reply("c1", "write", json!({"path": target, "content": "data"})),
+        tool_reply(
+            "c1",
+            "write_file",
+            json!({"path": target, "content": "data"}),
+        ),
         text_reply("understood, not writing"),
     ]);
-    let mut h = Harness::new(&stub, 3);
+    let mut h = Harness::new(&stub, Some(3));
     // Ask mode: write asks, approver says no.
     let outcome = h.turn("write it", &mut |_, _| Approval::Deny);
-    assert_eq!(outcome.tools_run, 0);
-    assert_eq!(outcome.tools_denied, 1);
+    assert_eq!(outcome.stats.tools_run, 0);
+    assert_eq!(outcome.stats.tools_denied, 1);
     assert!(!dir.join("x.txt").exists(), "denied tool must not run");
     let results = h.tool_results();
     assert_eq!(results.len(), 1);
@@ -213,7 +300,7 @@ fn gate_deny_reaches_model_as_error_text() {
         "paired by id: {second}"
     );
     // Gate event + failed tool result were emitted.
-    let events = h.events.borrow();
+    let events = h.events.lock().unwrap();
     assert!(events.iter().any(|e| matches!(
         e,
         Event::ToolGate { decision, .. } if decision == "deny"
@@ -227,17 +314,17 @@ fn gate_deny_reaches_model_as_error_text() {
 #[test]
 fn no_approver_deny_reason_reaches_model() {
     let stub = stub(vec![
-        tool_reply("c1", "bash", json!({"command": "cargo test"})),
+        tool_reply("c1", "shell", json!({"command": "cargo test"})),
         text_reply("ok"),
     ]);
-    let mut h = Harness::new(&stub, 3);
+    let mut h = Harness::new(&stub, Some(3));
     h.agent.gate.set_approver_available(false);
     let mut approve_calls = 0;
     let outcome = h.turn("run tests", &mut |_, _| {
         approve_calls += 1;
         Approval::Once
     });
-    assert_eq!(outcome.tools_denied, 1);
+    assert_eq!(outcome.stats.tools_denied, 1);
     assert_eq!(approve_calls, 0, "nobody to ask: callback not consulted");
     let results = h.tool_results();
     assert!(results[0].contains("no approver"), "{}", results[0]);
@@ -250,35 +337,181 @@ fn no_approver_deny_reason_reaches_model() {
 
 #[test]
 fn allowed_read_tool_executes_and_result_returns() {
-    let dir = temp_dir("read");
+    let dir = temp_dir("read_file");
     let file = dir.join("note.txt");
     std::fs::write(&file, "the secret word is banana").unwrap();
     let stub = stub(vec![
-        tool_reply("c1", "read", json!({"path": file.to_string_lossy()})),
+        tool_reply("c1", "read_file", json!({"path": file.to_string_lossy()})),
         text_reply("it says banana"),
     ]);
-    let mut h = Harness::new(&stub, 3);
+    let mut h = Harness::new(&stub, Some(3));
     let outcome = h.turn("read the note", &mut |_, _| Approval::Deny);
-    assert_eq!(outcome.tools_run, 1);
-    assert_eq!(outcome.tools_denied, 0);
+    assert_eq!(outcome.stats.tools_run, 1);
+    assert_eq!(outcome.stats.tools_denied, 0);
     assert!(h.tool_results()[0].contains("banana"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model that asks for `read_lines` instead of a shell one-liner gets the same
+/// treatment `read_file` gets: the gate allows it in read-only mode without
+/// prompting, the call runs, the marker from the middle of a 3000-line file
+/// reaches the transcript, and no tool call is left without a result.
+#[test]
+fn read_lines_tool_runs_in_read_only_mode_and_leaves_no_orphan_call() {
+    let dir = temp_dir("read_lines-tool");
+    let file = dir.join("big.txt");
+    let body: String = (1..=3000)
+        .map(|i| match i {
+            2505 => "the marker word is papaya\n".to_string(),
+            _ => format!("line {i}\n"),
+        })
+        .collect();
+    std::fs::write(&file, &body).unwrap();
+    let stub = stub(vec![
+        tool_reply(
+            "c1",
+            "read_lines",
+            json!({"path": file.to_string_lossy(), "ranges": [{"start": 2500, "end": 2510}]}),
+        ),
+        text_reply("it says papaya"),
+    ]);
+    let mut h = Harness::new(&stub, Some(3));
+    h.agent.gate = Gate::default().with_mode(Mode::ReadOnly);
+    let mut approve_calls = 0;
+    let outcome = h.turn("find the marker", &mut |_, _| {
+        approve_calls += 1;
+        Approval::Once
+    });
+    assert_eq!(
+        outcome.stats.tools_run, 1,
+        "read-only mode allows read_lines"
+    );
+    assert_eq!(outcome.stats.tools_denied, 0);
+    assert_eq!(approve_calls, 0, "a read-only tool never asks");
+    assert_eq!(h.agent.gate.log().last().unwrap().tool, "read_lines");
+    assert_eq!(h.agent.gate.log().last().unwrap().decision, Decision::Allow);
+    // The middle of the file is what the model sees on the next request.
+    let results = h.tool_results();
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0].contains("2505: the marker word is papaya"),
+        "{}",
+        results[0]
+    );
+    let second = stub.requests.lock().unwrap()[1].to_string();
+    assert!(second.contains("the marker word is papaya"), "{second}");
+    // Every tool call the turn announced was answered: a strict provider would
+    // reject the next request otherwise.
+    {
+        let events = h.events.lock().unwrap();
+        let called: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolCall { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let answered: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolResult { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(called, vec!["c1"]);
+        assert_eq!(called, answered, "no orphan tool call");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stored session history calls the tools by their old names, so a model that
+/// replays such a turn must still get a verdict, a run and a result paired to
+/// its tool_call: an alias is not a broken call.
+#[test]
+fn a_tool_call_by_its_old_name_still_runs_and_is_answered() {
+    let dir = temp_dir("alias-turn");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "the old name still works").unwrap();
+    let stub = stub(vec![
+        tool_reply_many(&[
+            ("c1", "read", json!({"path": file.to_string_lossy()})),
+            ("c2", "ls", json!({"path": dir.to_string_lossy()})),
+        ]),
+        text_reply("read through the alias"),
+    ]);
+    let mut h = Harness::new(&stub, Some(3));
+    let mut approve_calls = 0;
+
+    let outcome = h.turn("read the old way", &mut |_, _| {
+        approve_calls += 1;
+        Approval::Once
+    });
+
+    assert_eq!(outcome.stats.tools_run, 2, "both aliases ran");
+    assert_eq!(outcome.stats.tools_denied, 0);
+    assert_eq!(outcome.stats.tool_errors, 0, "an alias is not a bad call");
+    assert_eq!(approve_calls, 0, "a read never asks");
+    // The gate decided them under the spelling the model used, and allowed both:
+    // an alias is classified, not filed as an unknown tool.
+    let log = h.agent.gate.log();
+    let decided: Vec<(&str, Decision)> = log
+        .iter()
+        .map(|record| (record.tool.as_str(), record.decision))
+        .collect();
+    assert_eq!(
+        decided,
+        vec![("read", Decision::Allow), ("ls", Decision::Allow)],
+        "the audit keeps the name the call was made with"
+    );
+    // Each call got its own result, and the old name's arguments reached the tool.
+    let results = h.tool_results();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results[0].contains("the old name still works"),
+        "{:?}",
+        results[0]
+    );
+    assert!(results[1].contains("note.txt"), "{:?}", results[1]);
+    let ids: Vec<&str> = h
+        .history
+        .iter()
+        .filter_map(|message| message.tool_call_id.as_deref())
+        .collect();
+    assert_eq!(ids, vec!["c1", "c2"], "every call is answered, in order");
+    let events = h.events.lock().unwrap();
+    let called: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolCall { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let answered: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolResult { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(called, vec!["c1", "c2"]);
+    assert_eq!(called, answered, "no orphan tool call");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn malformed_tool_call_bounces_without_asking() {
     let stub = stub(vec![
-        tool_reply("c1", "read", json!({})), // missing path
+        tool_reply("c1", "read_file", json!({})), // missing path
         text_reply("sorry"),
     ]);
-    let mut h = Harness::new(&stub, 3);
+    let mut h = Harness::new(&stub, Some(3));
     let mut approve_calls = 0;
     let outcome = h.turn("read something", &mut |_, _| {
         approve_calls += 1;
         Approval::Once
     });
-    assert_eq!(outcome.tools_run, 0);
-    assert_eq!(outcome.tool_errors, 1);
+    assert_eq!(outcome.stats.tools_run, 0);
+    assert_eq!(outcome.stats.tool_errors, 1);
     assert_eq!(
         approve_calls, 0,
         "user is never asked to approve a malformed call"
@@ -296,17 +529,17 @@ fn always_approval_grants_the_group_for_the_session() {
     let a = dir.join("a.txt").to_string_lossy().to_string();
     let b = dir.join("b.txt").to_string_lossy().to_string();
     let stub = stub(vec![
-        tool_reply("c1", "write", json!({"path": a, "content": "1"})),
-        tool_reply("c2", "write", json!({"path": b, "content": "2"})),
+        tool_reply("c1", "write_file", json!({"path": a, "content": "1"})),
+        tool_reply("c2", "write_file", json!({"path": b, "content": "2"})),
         text_reply("both written"),
     ]);
-    let mut h = Harness::new(&stub, 5);
+    let mut h = Harness::new(&stub, Some(5));
     let mut approve_calls = 0;
     let outcome = h.turn("write both", &mut |_, _| {
         approve_calls += 1;
         Approval::Always
     });
-    assert_eq!(outcome.tools_run, 2);
+    assert_eq!(outcome.stats.tools_run, 2);
     assert_eq!(
         approve_calls, 1,
         "second write covered by the session grant"
@@ -320,13 +553,13 @@ fn max_rounds_cap_then_final_tool_less_call() {
     let dir = temp_dir("rounds");
     let file = dir.join("note.txt");
     std::fs::write(&file, "x").unwrap();
-    let read = tool_reply("c1", "read", json!({"path": file.to_string_lossy()}));
+    let read = tool_reply("c1", "read_file", json!({"path": file.to_string_lossy()}));
     let stub = stub(vec![read.clone(), read, text_reply("summary of findings")]);
-    let mut h = Harness::new(&stub, 2);
+    let mut h = Harness::new(&stub, Some(2));
     let outcome = h.turn("keep reading", &mut |_, _| Approval::Once);
-    assert_eq!(outcome.stop_reason, "max_rounds");
+    assert_eq!(outcome.stop().as_str(), "max_turn_requests");
     assert_eq!(outcome.text, "summary of findings");
-    assert_eq!(outcome.tools_run, 2);
+    assert_eq!(outcome.stats.tools_run, 2);
     let requests = stub.requests.lock().unwrap();
     assert_eq!(requests.len(), 3, "2 tool rounds + 1 final call");
     assert!(requests[0].get("tools").is_some());
@@ -337,16 +570,489 @@ fn max_rounds_cap_then_final_tool_less_call() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With no cap the turn runs every round the model asks for, and the stop is
+/// whatever the model's last message says — loop has no per-turn cap either.
+#[test]
+fn no_cap_runs_every_round_the_model_asks_for() {
+    let dir = temp_dir("uncapped");
+    // Five different files, because five identical reads would be one call
+    // repeated and the repeat rule would end the turn before the fifth round:
+    // what is under test here is the cap, not the repeat guard.
+    let mut bodies = (0..5)
+        .map(|round| {
+            let file = dir.join(format!("note{round}.txt"));
+            std::fs::write(&file, format!("note {round}\n")).unwrap();
+            tool_reply(
+                &format!("c{round}"),
+                "read_file",
+                json!({"path": file.to_string_lossy()}),
+            )
+        })
+        .collect::<Vec<String>>();
+    bodies.push(text_reply("done reading"));
+    let stub = stub(bodies);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("keep reading", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.stats.tools_run, 5, "all five rounds ran");
+    assert_eq!(
+        outcome.stop().as_str(),
+        "end_turn",
+        "no cap, so the stop is the model's own"
+    );
+    assert_eq!(outcome.text, "done reading");
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6, "five tool rounds plus the answer");
+    for request in requests.iter().take(5) {
+        assert!(request.get("tools").is_some(), "tool rounds offer tools");
+    }
+    assert!(
+        requests[5].get("tools").is_some(),
+        "the answering round was not forced tool-less"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One round is a real cap, not a floor: set it and the turn stops there.
+#[test]
+fn a_cap_of_one_round_stops_after_one_tool_round() {
+    let dir = temp_dir("one-round");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "x").unwrap();
+    let read = tool_reply("c1", "read_file", json!({"path": file.to_string_lossy()}));
+    let stub = stub(vec![read, text_reply("wrapped up")]);
+    let mut h = Harness::new(&stub, Some(1));
+
+    let outcome = h.turn("read once", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.stats.tools_run, 1);
+    assert_eq!(outcome.stop().as_str(), "max_turn_requests");
+    assert_eq!(outcome.text, "wrapped up");
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "one tool round + the final call");
+    assert!(requests[1].get("tools").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A batch of read-only calls is preflighted in order, then runs together:
+/// every call is announced before any result, and the results still come back
+/// in the order the model asked for.
+#[test]
+fn a_read_only_batch_runs_together_and_keeps_its_order() {
+    let dir = temp_dir("parallel");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, "alpha").unwrap();
+    std::fs::write(&b, "beta").unwrap();
+    let stub = stub(vec![
+        tool_reply_many(&[
+            ("c1", "read_file", json!({"path": a.to_string_lossy()})),
+            ("c2", "read_file", json!({"path": b.to_string_lossy()})),
+        ]),
+        text_reply("both read"),
+    ]);
+    let mut h = Harness::new(&stub, Some(3));
+
+    let outcome = h.turn("read both", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.stats.tools_run, 2);
+    let events = h.events.lock().unwrap();
+    let tags: Vec<&str> = events.iter().map(|e| e.type_tag()).collect();
+    let first_result = tags
+        .iter()
+        .position(|tag| *tag == "tool_result")
+        .expect("a result was reported");
+    let announced = tags[..first_result]
+        .iter()
+        .filter(|tag| **tag == "tool_call")
+        .count();
+    assert_eq!(
+        announced, 2,
+        "both calls are preflighted before either runs: {tags:?}"
+    );
+    drop(events);
+    // Order is the model's, not the completion order.
+    let ids: Vec<&str> = h
+        .history
+        .iter()
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
+    assert_eq!(ids, vec!["c1", "c2"]);
+    let results = h.tool_results();
+    assert!(results[0].contains("alpha"), "{:?}", results[0]);
+    assert!(results[1].contains("beta"), "{:?}", results[1]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A batch holding one effectful call runs sequentially, whatever the mode
+/// says: a later call may read what an earlier one wrote.
+#[test]
+fn a_batch_with_an_effectful_call_runs_sequentially() {
+    let dir = temp_dir("mixed-batch");
+    let a = dir.join("a.txt");
+    std::fs::write(&a, "alpha").unwrap();
+    let stub = stub(vec![
+        tool_reply_many(&[
+            (
+                "c1",
+                "write_file",
+                json!({"path": a.to_string_lossy(), "content": "new"}),
+            ),
+            ("c2", "read_file", json!({"path": a.to_string_lossy()})),
+        ]),
+        text_reply("done"),
+    ]);
+    let mut h = Harness::new(&stub, Some(3));
+
+    h.turn("write then read", &mut |_, _| Approval::Once);
+
+    let events = h.events.lock().unwrap();
+    let tags: Vec<&str> = events.iter().map(|e| e.type_tag()).collect();
+    let first_call = tags.iter().position(|t| *t == "tool_call").unwrap();
+    let first_result = tags.iter().position(|t| *t == "tool_result").unwrap();
+    let second_call = tags
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| **t == "tool_call")
+        .nth(1)
+        .map(|(i, _)| i)
+        .expect("two calls");
+    assert!(
+        first_call < first_result && first_result < second_call,
+        "call, result, then the next call: {tags:?}"
+    );
+    drop(events);
+    assert!(
+        h.tool_results()[1].contains("new"),
+        "the read saw the write"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cancel in the middle of a batch still answers every call, so the history
+/// keeps a tool_result for each tool_call and the next request is valid.
+#[test]
+fn a_cancel_mid_batch_answers_every_call() {
+    let dir = temp_dir("cancel-batch");
+    let stub = stub(vec![tool_reply_many(&[
+        (
+            "c1",
+            "write_file",
+            json!({"path": dir.join("a.txt").to_string_lossy(), "content": "1"}),
+        ),
+        (
+            "c2",
+            "write_file",
+            json!({"path": dir.join("b.txt").to_string_lossy(), "content": "2"}),
+        ),
+        (
+            "c3",
+            "write_file",
+            json!({"path": dir.join("c.txt").to_string_lossy(), "content": "3"}),
+        ),
+    ])]);
+    let mut h = Harness::new(&stub, Some(5));
+    let cancel = h.agent.cancel.clone();
+
+    let outcome = h.turn("write three", &mut |_, _| {
+        // The user answers the first prompt by cancelling the turn.
+        cancel.cancel();
+        Approval::Deny
+    });
+
+    assert_eq!(outcome.stop().as_str(), "cancelled");
+    let ids: Vec<&str> = h
+        .history
+        .iter()
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
+    assert_eq!(ids, vec!["c1", "c2", "c3"], "every call is answered");
+    let results = h.tool_results();
+    assert!(results[0].contains("denied"), "{:?}", results[0]);
+    for result in &results[1..] {
+        assert!(
+            result.contains("cancelled before this call could run"),
+            "{result:?}"
+        );
+    }
+    assert!(
+        !dir.join("b.txt").exists() && !dir.join("c.txt").exists(),
+        "the cancelled calls never ran"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The run budget is wall clock: when it expires the turn stops, says so, and
+/// reports the failure instead of hanging on the model.
+#[test]
+fn a_run_budget_that_expires_ends_the_turn() {
+    let stub = stub_delayed(vec![text_reply("too late")], Duration::from_millis(500));
+    let mut h = Harness::new(&stub, Some(1));
+    h.agent.run_budget = Some(Duration::from_millis(50));
+
+    let outcome = h.turn("hi", &mut |_, _| Approval::Deny);
+
+    assert_eq!(outcome.stop().as_str(), "error");
+    match &outcome.outcome {
+        aivora_backend::TurnOutcome::Failed(info) => {
+            assert!(
+                info.message.contains("run_budget timeout after 50ms"),
+                "{}",
+                info.message
+            );
+        }
+        other => panic!("expected a failed turn, got {other:?}"),
+    }
+    let events = h.events.lock().unwrap();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::Notice { text, .. } if text.contains("run_budget timeout after 50ms")
+        )),
+        "the budget is reported"
+    );
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::TurnEnded { stop, .. } if stop == "error")));
+}
+
+/// A batch that unanimously asks to stop ends the turn: the model is not asked
+/// again.
+#[test]
+fn a_batch_that_all_agrees_to_stop_ends_the_turn() {
+    let dir = temp_dir("terminate");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, "alpha").unwrap();
+    std::fs::write(&b, "beta").unwrap();
+    let stub = stub(vec![
+        tool_reply_many(&[
+            ("c1", "read_file", json!({"path": a.to_string_lossy()})),
+            ("c2", "read_file", json!({"path": b.to_string_lossy()})),
+        ]),
+        text_reply("the model should never be asked this"),
+    ]);
+    let mut h = Harness::new(&stub, Some(3));
+    h.agent.after_tool_call = Some(Box::new(|outcome| outcome.terminate = Some(true)));
+
+    let outcome = h.turn("read both", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.stop().as_str(), "end_turn");
+    assert_eq!(outcome.stats.tools_run, 2);
+    assert_eq!(
+        stub.requests.lock().unwrap().len(),
+        1,
+        "no further model request after a terminating batch"
+    );
+    assert_eq!(h.tool_results().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One call asking to stop is not enough: the rule is all-agree, so the turn
+/// asks the model again.
+#[test]
+fn a_single_vote_to_stop_keeps_the_turn_going() {
+    let dir = temp_dir("terminate-one");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, "alpha").unwrap();
+    std::fs::write(&b, "beta").unwrap();
+    let stub = stub(vec![
+        tool_reply_many(&[
+            ("c1", "read_file", json!({"path": a.to_string_lossy()})),
+            ("c2", "read_file", json!({"path": b.to_string_lossy()})),
+        ]),
+        text_reply("carried on"),
+    ]);
+    let mut h = Harness::new(&stub, Some(3));
+    h.agent.after_tool_call = Some(Box::new(|outcome| {
+        if outcome.id == "c1" {
+            outcome.terminate = Some(true);
+        }
+    }));
+
+    let outcome = h.turn("read both", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.text, "carried on");
+    assert_eq!(
+        stub.requests.lock().unwrap().len(),
+        2,
+        "the model is asked again"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A message steered in while a tool batch runs is in the conversation before
+/// the next model request, not after the turn.
+#[test]
+fn steering_lands_before_the_next_model_request() {
+    let dir = temp_dir("steer-round");
+    let a = dir.join("a.txt");
+    std::fs::write(&a, "alpha").unwrap();
+    let stub = stub(vec![
+        tool_reply("c1", "read_file", json!({"path": a.to_string_lossy()})),
+        text_reply("took it into account"),
+    ]);
+    let mut h = Harness::new(&stub, None);
+    let queue = h.agent.steering.clone();
+    h.agent.after_tool_call = Some(Box::new(move |_| {
+        // The user types while the tool result is being reported.
+        queue.push("also look at b.txt");
+    }));
+
+    let outcome = h.turn("read a", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.text, "took it into account");
+    let history: Vec<(String, String)> = h
+        .history
+        .iter()
+        .map(|m| (m.role.clone(), m.content.clone().unwrap_or_default()))
+        .collect();
+    let steered = history
+        .iter()
+        .position(|(role, text)| role == "user" && text == "also look at b.txt")
+        .expect("the steering message is in the conversation");
+    let tool_result = history
+        .iter()
+        .position(|(role, _)| role == "tool")
+        .expect("the tool was answered");
+    assert!(
+        tool_result < steered,
+        "steering comes after the result it followed: {history:?}"
+    );
+    let requests = stub.requests.lock().unwrap();
+    let second = requests[1]["messages"]
+        .as_array()
+        .expect("messages are an array");
+    assert!(
+        second
+            .iter()
+            .any(|m| m["role"] == json!("user") && m["content"] == json!("also look at b.txt")),
+        "the next request carries it: {}",
+        serde_json::to_string(&second).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Steering that arrives while the model is answering keeps the turn alive:
+/// the model would have stopped, but there is something new to answer.
+#[test]
+fn steering_keeps_a_turn_alive_that_the_model_would_end() {
+    let stub = stub(vec![
+        text_reply("first answer"),
+        text_reply("second answer"),
+    ]);
+    let mut h = Harness::new(&stub, None);
+    h.agent.streaming = true;
+    let queue = h.agent.steering.clone();
+
+    let mut pushed = false;
+    let outcome = h.turn_watching("hi", &mut |_, _| Approval::Once, &mut |event| {
+        if !pushed && matches!(event, Event::MessageStarted { .. }) {
+            queue.push("one more thing");
+            pushed = true;
+        }
+    });
+
+    assert_eq!(outcome.text, "second answer");
+    assert_eq!(
+        stub.requests.lock().unwrap().len(),
+        2,
+        "the turn asked the model again instead of ending"
+    );
+    assert!(h
+        .history
+        .iter()
+        .any(|m| m.role == "user" && m.content.as_deref() == Some("one more thing")));
+}
+
+/// One message per round, in arrival order.
+#[test]
+fn queue_mode_one_at_a_time_hands_over_one_message_per_round() {
+    let dir = temp_dir("steer-one");
+    let a = dir.join("a.txt");
+    std::fs::write(&a, "alpha").unwrap();
+    let stub = stub(vec![
+        tool_reply("c1", "read_file", json!({"path": a.to_string_lossy()})),
+        text_reply("second"),
+        text_reply("third"),
+    ]);
+    let mut h = Harness::new(&stub, None);
+    let queue = h.agent.steering.clone();
+    h.agent.after_tool_call = Some(Box::new(move |_| {
+        queue.push("first steering");
+        queue.push("second steering");
+    }));
+
+    let outcome = h.turn("read a", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.text, "third");
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        3,
+        "one message per round needs a round each"
+    );
+    let carried = |index: usize, text: &str| {
+        requests[index]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == json!("user") && m["content"] == json!(text))
+    };
+    assert!(carried(1, "first steering"), "round two gets one message");
+    assert!(!carried(1, "second steering"), "and not the other one yet");
+    assert!(carried(2, "first steering"));
+    assert!(carried(2, "second steering"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Everything queued goes in together.
+#[test]
+fn queue_mode_all_hands_over_every_message_at_once() {
+    let dir = temp_dir("steer-all");
+    let a = dir.join("a.txt");
+    std::fs::write(&a, "alpha").unwrap();
+    let stub = stub(vec![
+        tool_reply("c1", "read_file", json!({"path": a.to_string_lossy()})),
+        text_reply("answered both"),
+    ]);
+    let mut h = Harness::new(&stub, None);
+    h.agent.queue_mode = aivora_agent::QueueMode::All;
+    let queue = h.agent.steering.clone();
+    h.agent.after_tool_call = Some(Box::new(move |_| {
+        queue.push("first steering");
+        queue.push("second steering");
+    }));
+
+    let outcome = h.turn("read a", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.text, "answered both");
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "both messages fit in one round");
+    let second = requests[1]["messages"].as_array().unwrap();
+    for text in ["first steering", "second steering"] {
+        assert!(
+            second
+                .iter()
+                .any(|m| m["role"] == json!("user") && m["content"] == json!(text)),
+            "{text} reached the request"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn empty_final_is_flagged() {
     let stub = stub(vec![text_reply("")]);
-    let mut h = Harness::new(&stub, 3);
+    let mut h = Harness::new(&stub, Some(3));
     let outcome = h.turn("say nothing", &mut |_, _| Approval::Once);
-    assert!(outcome.empty_final);
-    assert_eq!(outcome.stop_reason, "end_turn");
-    assert_eq!(outcome.tools_run, 0);
+    assert!(outcome.stats.empty_final);
+    assert_eq!(outcome.stop().as_str(), "end_turn");
+    assert_eq!(outcome.stats.tools_run, 0);
     // A notice explains the empty final to the surface.
-    assert!(h.events.borrow().iter().any(|e| matches!(
+    assert!(h.events.lock().unwrap().iter().any(|e| matches!(
         e,
         Event::Notice { text, .. } if text.contains("empty final")
     )));
@@ -359,11 +1065,11 @@ fn refusal_text_surfaces_as_final() {
         json!({"choices": [{"delta": {}, "finish_reason": "refusal"}]}),
     ]);
     let stub = stub(vec![body]);
-    let mut h = Harness::new(&stub, 3);
+    let mut h = Harness::new(&stub, Some(3));
     let outcome = h.turn("do the thing", &mut |_, _| Approval::Once);
     assert_eq!(outcome.text, "I cannot do that.");
-    assert_eq!(outcome.stop_reason, "refusal");
-    assert!(!outcome.empty_final);
+    assert_eq!(outcome.stop().as_str(), "refusal");
+    assert!(!outcome.stats.empty_final);
 }
 
 #[test]
@@ -372,11 +1078,11 @@ fn truncated_reply_auto_continues() {
         json!({"choices": [{"delta": {"content": "first half "}, "finish_reason": "length"}]}),
     ]);
     let stub = stub(vec![truncated, text_reply("second half")]);
-    let mut h = Harness::new(&stub, 3);
+    let mut h = Harness::new(&stub, Some(3));
     let outcome = h.turn("write a lot", &mut |_, _| Approval::Once);
     assert_eq!(outcome.text, "first half second half");
-    assert_eq!(outcome.continuations, 1);
-    assert_eq!(outcome.stop_reason, "end_turn");
+    assert_eq!(outcome.stats.continuations, 1);
+    assert_eq!(outcome.stop().as_str(), "end_turn");
     // The continuation prompt is scratch-only, never persisted.
     assert!(!h.history.iter().any(|m| {
         m.content
@@ -394,11 +1100,11 @@ fn streaming_emits_chunks_between_started_and_ended() {
         json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
     ]);
     let stub = stub(vec![body]);
-    let mut h = Harness::new(&stub, 3);
+    let mut h = Harness::new(&stub, Some(3));
     h.agent.streaming = true;
     let outcome = h.turn("hi", &mut |_, _| Approval::Once);
     assert_eq!(outcome.text, "visible");
-    let events = h.events.borrow();
+    let events = h.events.lock().unwrap();
     let tags: Vec<&str> = events.iter().map(|e| e.type_tag()).collect();
     let started = tags.iter().position(|t| *t == "message_started").unwrap();
     let thought = tags.iter().position(|t| *t == "thought_chunk").unwrap();
@@ -415,22 +1121,566 @@ fn read_only_gate_blocks_write_without_approver_prompt() {
     let dir = temp_dir("readonly");
     let target = dir.join("x.txt").to_string_lossy().to_string();
     let stub = stub(vec![
-        tool_reply("c1", "write", json!({"path": target, "content": "data"})),
+        tool_reply(
+            "c1",
+            "write_file",
+            json!({"path": target, "content": "data"}),
+        ),
         text_reply("cannot write in this mode"),
     ]);
-    let mut h = Harness::new(&stub, 3);
+    let mut h = Harness::new(&stub, Some(3));
     h.agent.gate = Gate::default().with_mode(Mode::ReadOnly);
     let mut approve_calls = 0;
     let outcome = h.turn("write it", &mut |_, _| {
         approve_calls += 1;
         Approval::Once
     });
-    assert_eq!(outcome.tools_denied, 1);
+    assert_eq!(outcome.stats.tools_denied, 1);
     assert_eq!(
         approve_calls, 0,
         "a deny verdict never reaches the approver"
     );
     assert!(!dir.join("x.txt").exists());
     assert_eq!(h.agent.gate.log().last().unwrap().decision, Decision::Deny);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cancel between tool calls must end the turn cleanly: no orphan
+/// tool call in the transcript (a strict provider would 400 on the
+/// next request), a `turn_ended` event, and a `Cancelled` report — the
+/// turn future is never dropped mid-flight.
+#[test]
+fn cancelled_turn_closes_the_transcript_and_reports_cancelled() {
+    let dir = temp_dir("cancel-turn");
+    let first = dir.join("a.txt");
+    let second = dir.join("b.txt");
+    std::fs::write(&first, "a").unwrap();
+    std::fs::write(&second, "b").unwrap();
+    let body = sse(&[
+        json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_a", "function": {"name": "read_file", "arguments": json!({"path": first.to_string_lossy()}).to_string()}}
+        ]}}]}),
+        json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 1, "id": "call_b", "function": {"name": "read_file", "arguments": json!({"path": second.to_string_lossy()}).to_string()}}
+        ]}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    ]);
+    let stub = stub(vec![body, text_reply("must not be reached")]);
+    let mut h = Harness::new(&stub, Some(3));
+
+    // Cancel while the first call is being decided, so the second one is
+    // still pending when the loop notices.
+    let token = h.agent.begin_turn();
+    let hook_token = token.clone();
+    h.agent.set_pre_tool_hook(move |_, _, _| {
+        hook_token.cancel();
+        PreToolVerdict::Allow
+    });
+
+    let report = h.turn("read both files", &mut |_, _| Approval::Once);
+
+    assert_eq!(report.stop(), StopReason::Cancelled);
+    assert!(report.text.is_empty());
+    assert_eq!(report.stats.tools_run, 1, "the first call still ran");
+    assert_eq!(report.stats.tool_errors, 1, "the second was answered");
+
+    // The turn said how it ended.
+    let events = h.events.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::TurnEnded { stop, .. } if stop == "cancelled")),
+        "turn_ended must carry the cancelled stop"
+    );
+    let answered: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answered, vec!["call_a", "call_b"], "no orphan tool call");
+    drop(events);
+
+    // Every call has a result message in the transcript, and the turn did
+    // not ask the model for another round.
+    let results = h.tool_results();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results
+            .iter()
+            .any(|r| r.contains("cancelled before this call could run")),
+        "{results:?}"
+    );
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cancel while the provider request is in flight drops the
+/// connection and ends the turn: the agent does not sit waiting for an
+/// endpoint that already owes it an answer.
+#[test]
+fn cancel_mid_request_ends_the_turn_immediately() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = read_request(&mut stream);
+        let head =
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        let _ = stream.write_all(head.as_bytes());
+        let first = format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"content": "x"}}]})
+        );
+        let _ = stream.write_all(first.as_bytes());
+        let _ = stream.flush();
+        // Silence: the body ends only when the client goes away.
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf);
+    });
+
+    let mut h = Harness::with_base_url(&format!("http://127.0.0.1:{port}/v1"), Some(3));
+    let token = h.agent.begin_turn();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        token.cancel();
+    });
+
+    let start = std::time::Instant::now();
+    let report = h.turn("hello", &mut |_, _| Approval::Deny);
+    let took = start.elapsed();
+
+    assert_eq!(report.stop(), StopReason::Cancelled);
+    assert!(report.text.is_empty(), "no partial reply is recorded");
+    assert!(took < Duration::from_secs(2), "turn waited {took:?}");
+    let events = h.events.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::TurnEnded { stop, .. } if stop == "cancelled")),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AssistantMessage { .. })),
+        "the abandoned reply is not announced"
+    );
+}
+
+/// `tool_execution = "sequential"` settles even a read-only batch: each call is
+/// prepared and reported before the next one is asked about, so a reader
+/// answering a prompt sees what the previous call did.
+#[test]
+fn a_sequential_mode_reports_each_read_before_the_next() {
+    use aivora_agent::ToolExecutionMode;
+
+    let dir = temp_dir("forced-sequential");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, "alpha").unwrap();
+    std::fs::write(&b, "beta").unwrap();
+    let stub = stub(vec![
+        tool_reply_many(&[
+            ("c1", "read_file", json!({"path": a.to_string_lossy()})),
+            ("c2", "read_file", json!({"path": b.to_string_lossy()})),
+        ]),
+        text_reply("both read"),
+    ]);
+    let mut h = Harness::new(&stub, Some(3));
+    h.agent.tool_execution = ToolExecutionMode::Sequential;
+
+    h.turn("read both", &mut |_, _| Approval::Once);
+
+    let events = h.events.lock().unwrap();
+    let tags: Vec<&str> = events.iter().map(|e| e.type_tag()).collect();
+    let first_result = tags.iter().position(|t| *t == "tool_result").unwrap();
+    let second_call = tags
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| **t == "tool_call")
+        .nth(1)
+        .map(|(i, _)| i)
+        .expect("two calls");
+    assert!(
+        first_result < second_call,
+        "the first result is reported before the second call is asked about: {tags:?}"
+    );
+    drop(events);
+    assert_eq!(h.tool_results().len(), 2, "both calls still ran");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tool's own declaration and the gate's classification must agree on which
+/// calls have no side effects: two sources of "read-only" that disagreed would
+/// let one of them run a write beside a read.
+#[test]
+fn the_tool_declaration_agrees_with_the_gate_classification() {
+    use aivora_gate::{classify_tool, ToolKind};
+    use aivora_tools::{execution_mode, ExecutionMode, TOOL_NAMES};
+
+    for name in TOOL_NAMES {
+        let gate_says_read_only = matches!(
+            classify_tool(name),
+            ToolKind::Read | ToolKind::Search | ToolKind::List
+        );
+        let tool_says_parallel = execution_mode(name) == Some(ExecutionMode::Parallel);
+        assert_eq!(
+            gate_says_read_only, tool_says_parallel,
+            "{name}: the gate and the tool disagree about running beside another call"
+        );
+    }
+}
+
+/// The same call three times in a row is a loop: its third result carries a
+/// short note asking for a different approach, the fourth does not, and no call
+/// is ever refused or has its real output replaced by the note.
+#[test]
+fn a_third_identical_call_gets_a_repeat_hint_and_the_fourth_does_not() {
+    let dir = temp_dir("repeat-hint");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "banana").unwrap();
+    let read = tool_reply("c1", "read_file", json!({"path": file.to_string_lossy()}));
+    let stub = stub(vec![
+        read.clone(),
+        read.clone(),
+        read.clone(),
+        read,
+        text_reply("done"),
+    ]);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("read it again", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.stats.tools_run, 4, "the repeated call still runs");
+    assert_eq!(outcome.stats.tool_errors, 0, "a note is not an error");
+    let results = h.tool_results();
+    assert_eq!(results.len(), 4);
+    assert!(!results[0].contains("repeat hint"), "1st: {}", results[0]);
+    assert!(!results[1].contains("repeat hint"), "2nd: {}", results[1]);
+    assert!(results[2].contains("repeat hint"), "3rd: {}", results[2]);
+    assert!(
+        results[2].contains("read_file") && results[2].contains("3rd"),
+        "the note says what is repeating: {}",
+        results[2]
+    );
+    assert!(!results[3].contains("repeat hint"), "4th: {}", results[3]);
+    // The note follows the real output; it never stands in for it.
+    assert!(results[2].starts_with("banana"), "{}", results[2]);
+    assert!(results[3].starts_with("banana"), "{}", results[3]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model that changes the arguments is working, not looping, so those calls
+/// never collect the note however many rounds the turn runs.
+#[test]
+fn calls_with_different_arguments_never_earn_the_repeat_hint() {
+    let dir = temp_dir("no-repeat-hint");
+    let mut bodies = Vec::new();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        let path = dir.join(name);
+        std::fs::write(&path, name).unwrap();
+        bodies.push(tool_reply(
+            "c1",
+            "read_file",
+            json!({"path": path.to_string_lossy()}),
+        ));
+    }
+    bodies.push(text_reply("read four files"));
+    let stub = stub(bodies);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("read them all", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.stats.tools_run, 4);
+    for result in h.tool_results() {
+        assert!(!result.contains("repeat hint"), "{result}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A thinking-mode endpoint that requires its reasoning back gets it: the
+/// assistant turn that carried the tool calls keeps `reasoning_content` in the
+/// history, and the next request of the same turn sends it back unchanged, with
+/// the tool calls it belongs to.
+#[test]
+fn reasoning_content_rides_back_on_the_next_tool_round() {
+    let dir = temp_dir("reasoning");
+    let path = dir.to_string_lossy().to_string();
+    let thinking_tool_reply = sse(&[
+        json!({"choices": [{"delta": {"reasoning_content": "look before writing"}}]}),
+        json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "function": {"name": "list_dir", "arguments": json!({"path": path}).to_string()}}
+        ]}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    ]);
+    let stub = stub(vec![thinking_tool_reply, text_reply("nothing to do")]);
+    let mut h = Harness::new(&stub, Some(3));
+
+    let outcome = h.turn("what is here", &mut |_, _| Approval::Once);
+    assert_eq!(outcome.stats.tools_run, 1, "the call ran");
+
+    let echoed = h
+        .history
+        .iter()
+        .find(|message| message.role == "assistant" && message.tool_calls.is_some())
+        .expect("the tool-call turn is in the history");
+    assert_eq!(
+        echoed.reasoning_content.as_deref(),
+        Some("look before writing"),
+        "the thinking text stays on the assistant turn"
+    );
+    assert_eq!(echoed.content.as_deref(), None, "and stays out of the text");
+
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "one tool round, then the answer");
+    let sent = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| {
+            message["role"] == json!("assistant") && message.get("tool_calls").is_some()
+        })
+        .expect("the tool-call turn goes back to the provider");
+    assert_eq!(
+        sent["reasoning_content"],
+        json!("look before writing"),
+        "the provider asked for it back between tool rounds"
+    );
+    assert_eq!(sent["tool_calls"][0]["id"], json!("c1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reduced-surface run advertises exactly the core tools, and a call to a tool
+/// it does not advertise is refused as an unknown tool — the same refusal a name
+/// this build never had gets — with the result still paired to its call, so the
+/// next request stays valid.
+///
+/// The full surface is checked beside it: the default must be what it always was.
+#[test]
+fn a_reduced_tool_set_advertises_its_subset_and_refuses_the_rest() {
+    let dir = temp_dir("toolset");
+    let path = dir.to_string_lossy().to_string();
+    let stub = stub(vec![
+        // A core tool, called normally.
+        tool_reply("c1", "list_dir", json!({"path": path})),
+        // A real tool of this build that the reduced set does not advertise.
+        tool_reply(
+            "c2",
+            "hash_file",
+            json!({"path": path, "algorithm": "sha256"}),
+        ),
+        text_reply("done"),
+    ]);
+    let mut h = Harness::new(&stub, Some(5));
+    h.agent.tool_set = aivora_tools::ToolSet::Core;
+
+    let outcome = h.turn("look around", &mut |_, _| Approval::Once);
+    assert_eq!(outcome.stats.tools_run, 1, "only the core call ran");
+    assert_eq!(h.history.iter().filter(|m| m.role == "tool").count(), 2);
+
+    // The refusal reads like an unknown tool, and says which one.
+    let results = h.tool_results();
+    assert!(
+        results.iter().any(|r| r == "unknown tool: hash_file"),
+        "{results:?}"
+    );
+    let events = h.events.lock().unwrap();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::ToolResult { name, ok, .. } if name == "hash_file" && !ok
+        )),
+        "the refusal is reported as a failed result, not a dropped call"
+    );
+    drop(events);
+
+    // What the provider was offered: the subset, and nothing outside it.
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3, "two tool rounds, then the answer");
+    let offered: Vec<String> = requests[0]["tools"]
+        .as_array()
+        .expect("a tool schema is sent")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        offered,
+        aivora_tools::ToolSet::Core
+            .names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>(),
+        "the advertised list is the core set"
+    );
+    assert!(!offered.contains(&"hash_file".to_string()));
+    assert!(offered.contains(&"read_file".to_string()));
+    assert!(offered.contains(&"shell".to_string()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The default is the whole surface: a run that says nothing about tool sets is
+/// offered every tool this build has, which is what it did before the sets
+/// existed.
+#[test]
+fn the_full_tool_set_is_the_default_and_offers_every_tool() {
+    let stub = stub(vec![text_reply("ok")]);
+    let mut h = Harness::new(&stub, Some(2));
+    assert_eq!(h.agent.tool_set, aivora_tools::ToolSet::Full);
+
+    let _ = h.turn("hi", &mut |_, _| Approval::Deny);
+    let requests = stub.requests.lock().unwrap();
+    let offered: Vec<&str> = requests[0]["tools"]
+        .as_array()
+        .expect("a tool schema is sent")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert_eq!(offered.len(), aivora_tools::TOOL_NAMES.len());
+    for name in aivora_tools::TOOL_NAMES {
+        assert!(offered.contains(&name), "{name} must be offered");
+    }
+    // Everything the reduced set offers, plus the rest.
+    for name in aivora_tools::ToolSet::Core.names() {
+        assert!(offered.contains(name), "{name}");
+    }
+    assert!(offered.len() > aivora_tools::ToolSet::Core.names().len());
+}
+
+// ------------------------------------------------------------------ repeat loop
+
+/// The hard stop, end to end: a model that insists on one call runs it four
+/// times, has the next three refused without running, and ends the turn on the
+/// eighth — with a stop reason a log and a surface can both name.
+#[test]
+fn twelve_identical_calls_run_four_times_and_end_the_turn() {
+    let dir = temp_dir("repeat");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "the same line every time\n").unwrap();
+    let path = file.to_string_lossy().to_string();
+    let mut bodies: Vec<String> = (0..12)
+        .map(|round| tool_reply(&format!("c{round}"), "read_file", json!({ "path": path })))
+        .collect();
+    bodies.push(text_reply("done"));
+    let stub = stub(bodies);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("read it twelve times", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.stop().as_str(), "repeat_loop");
+    assert_eq!(
+        outcome.stats.tools_run, 4,
+        "the call really runs four times, no more"
+    );
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 8, "eight rounds, and the eighth ends it");
+
+    // The third result carries the hint, the next three carry the refusal, and
+    // none of them pretends the call ran.
+    let results = h.tool_results();
+    assert!(results[2].contains("repeat hint"), "third: {}", results[2]);
+    for (offset, result) in results.iter().enumerate().take(7).skip(4) {
+        assert!(
+            result.contains("repeat block"),
+            "result {offset} is a refusal: {result}"
+        );
+    }
+
+    // Every call is answered, in order, so the next request would still be
+    // valid: no tool_call is left without its tool_result.
+    let mut waiting: Vec<String> = Vec::new();
+    for message in &h.history {
+        if let Some(calls) = &message.tool_calls {
+            assert!(
+                waiting.is_empty(),
+                "a call was left unanswered: {waiting:?}"
+            );
+            waiting = calls
+                .as_array()
+                .map(|calls| {
+                    calls
+                        .iter()
+                        .filter_map(|call| call.get("id").and_then(|id| id.as_str()))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        if let Some(id) = &message.tool_call_id {
+            let Some(at) = waiting.iter().position(|open| open == id) else {
+                panic!("orphan tool result {id}");
+            };
+            waiting.remove(at);
+        }
+    }
+    assert!(waiting.is_empty(), "every call is answered");
+    assert_eq!(
+        h.history
+            .iter()
+            .filter(|message| message.role == "tool")
+            .count(),
+        8,
+        "one answer per attempt, refused ones included"
+    );
+    drop(requests);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same call with a different answer is the reason it was called again: a
+/// check re-run after the file changes is not a loop, and a successful write
+/// clears the streak outright.
+#[test]
+fn a_write_between_reads_clears_the_streak() {
+    let dir = temp_dir("repeat-write");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "first\n").unwrap();
+    let path = file.to_string_lossy().to_string();
+    let mut bodies: Vec<String> = Vec::new();
+    // Four reads of the same file, then a write, then three more: without the
+    // reset the first read after the write would be the fifth attempt of one
+    // streak, and it would be refused instead of run.
+    for round in 0..4 {
+        bodies.push(tool_reply(
+            &format!("r{round}"),
+            "read_file",
+            json!({ "path": path }),
+        ));
+    }
+    bodies.push(tool_reply(
+        "w1",
+        "write_file",
+        json!({ "path": path, "content": "second\n" }),
+    ));
+    for round in 0..3 {
+        bodies.push(tool_reply(
+            &format!("s{round}"),
+            "read_file",
+            json!({ "path": path }),
+        ));
+    }
+    bodies.push(text_reply("done"));
+    let stub = stub(bodies);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("read, write, read again", &mut |_, _| Approval::Once);
+
+    assert_eq!(
+        outcome.stop().as_str(),
+        "end_turn",
+        "the write cleared the streak, so no turn ended on a repeat"
+    );
+    assert_eq!(
+        outcome.stats.tools_run, 8,
+        "four reads, a write, and three reads that were not refused"
+    );
+    assert!(h
+        .tool_results()
+        .iter()
+        .all(|result| !result.contains("repeat block")));
     let _ = std::fs::remove_dir_all(&dir);
 }

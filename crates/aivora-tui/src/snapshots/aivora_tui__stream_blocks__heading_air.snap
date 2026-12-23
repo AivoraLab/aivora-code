@@ -1,0 +1,28 @@
+---
+source: crates/aivora-tui/src/lib.rs
+expression: "rows.join(\"\\n\")"
+---
+       ▄▀▀          AIVORA CODE v
+   ▄▄▀▀▀▀▀▄▄   ▄▀   Chào cậu. Kaiyo Shark đang trông chừng p
+ ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  /help · /model · /sessions · /skills
+  ▀▀▀▀▀▀▀▀▀▀▀▀   ▀
+    ▀▀▀▀▀▀▀
+/compact · /quit
+> giải thích đi
+────────────────────────────────────────────────────────────
+
+Mở đầu.
+
+Phần hai
+
+Nội dung.
+
+
+
+
+
+
+╭──────────────────────────────────────────────────────────╮
+│  ❯                                                       │
+╰──────────────────────────────────────────────────────────╯
+                                       · mode  · tokens 0.0k

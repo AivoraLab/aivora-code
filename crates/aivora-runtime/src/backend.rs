@@ -1,0 +1,607 @@
+//! In-process backend: owns the turn state (agent, history, recorder,
+//! hooks) and drives `Agent::run_turn_host` for every surface.
+//!
+//! Surfaces never touch the agent. They call `prompt`, read the update
+//! stream from `subscribe`, answer approvals through
+//! `resolve_interaction`, and stop a turn through `cancel`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use aivora_agent::Agent;
+use aivora_backend::{
+    AgentBackend, BackendError, BackendFuture, CancellationToken, ErrorInfo, Host, TurnHandle,
+    TurnOutcome,
+};
+use aivora_config::{run_hooks_cancellable, Hook, HookEventKind};
+use aivora_protocol::{ApprovalOutcome, Envelope, Event, Origin, PromptRequest};
+use aivora_provider::Message;
+use aivora_telemetry::TelemetrySink;
+use tokio::sync::{broadcast, oneshot};
+
+use crate::SessionStore;
+
+/// Events kept per subscriber before it lags. Wide enough that a fast
+/// streaming turn does not drop frames for a surface rendering them.
+const UPDATE_BUFFER: usize = 1024;
+
+/// Records one session: assigns sequence numbers, stores each envelope,
+/// mirrors it to telemetry, and holds the session lease.
+pub struct Recorder {
+    session: String,
+    seq: u64,
+    store: Arc<Mutex<SessionStore>>,
+    telemetry: Option<TelemetrySink>,
+    /// Turn the current events belong to, tracked from
+    /// turn_started/turn_ended so envelopes carry it.
+    turn: Option<u64>,
+    /// This process holds the session lease; Drop releases it.
+    lease_held: bool,
+    last_heartbeat: std::time::Instant,
+    /// The streamed text gathered so far, waiting for the next durable
+    /// boundary; see [`Recorder::gather_frame`].
+    pending_frame: Option<Envelope>,
+}
+
+impl Recorder {
+    pub fn new(
+        session: String,
+        seq: u64,
+        store: Arc<Mutex<SessionStore>>,
+        telemetry: Option<TelemetrySink>,
+    ) -> Self {
+        Self {
+            session,
+            seq,
+            store,
+            telemetry,
+            turn: None,
+            lease_held: true,
+            last_heartbeat: std::time::Instant::now(),
+            pending_frame: None,
+        }
+    }
+
+    /// Assign an envelope to `event`, persist it, and hand it back so the
+    /// caller broadcasts exactly what was stored.
+    pub fn record(&mut self, event: Event) -> Envelope {
+        if let Event::TurnStarted { turn } = &event {
+            self.turn = Some(*turn);
+        }
+        let turn_ended = matches!(event, Event::TurnEnded { .. });
+        let mut envelope = Envelope::new(&self.session, self.seq, event).with_origin(Origin::Live);
+        if let Some(turn) = self.turn {
+            envelope = envelope.with_turn(turn);
+        }
+        if turn_ended {
+            self.turn = None;
+        }
+        self.seq += 1;
+        let json = envelope.to_json();
+        {
+            let store = self.store.lock().unwrap();
+            // A lost event is not fatal mid-turn, but it must not be
+            // silent: a session that cannot record cannot be replayed.
+            if let Err(error) = store.append_event(&self.session, envelope.seq, &json) {
+                eprintln!(
+                    "warning: session {}: could not record event {}: {error:#}",
+                    self.session, envelope.seq
+                );
+            }
+            // Belt and braces next to the heartbeat task: event flow
+            // (streaming chunks included) also refreshes the lease.
+            if self.lease_held && self.last_heartbeat.elapsed().as_secs() >= 20 {
+                if let Err(error) = store.heartbeat_lease(&self.session, std::process::id()) {
+                    eprintln!(
+                        "warning: session {}: could not refresh the lease: {error:#}",
+                        self.session
+                    );
+                }
+                self.last_heartbeat = std::time::Instant::now();
+            }
+        }
+        // Nothing gathers when there is no trail to write: a run without a sink
+        // would otherwise copy every frame of every reply for nothing.
+        if self.telemetry.is_some() {
+            // A streaming frame is gathered for the trail; every other event is a
+            // durable boundary, so whatever has gathered is handed over first.
+            match &envelope.event {
+                Event::MessageChunk { .. } | Event::ThoughtChunk { .. } => {
+                    self.gather_frame(envelope.clone())
+                }
+                _ => {
+                    self.flush_frames();
+                    self.record_telemetry(&envelope);
+                }
+            }
+        }
+        envelope
+    }
+
+    /// Hand `frame` to telemetry, printing rather than failing: the turn runs on
+    /// whether or not the trail was written.
+    fn record_telemetry(&self, envelope: &Envelope) {
+        if let Some(t) = &self.telemetry {
+            if let Err(error) = t.record(envelope) {
+                eprintln!(
+                    "warning: session {}: telemetry could not record event {}: {error:#}",
+                    self.session, envelope.seq
+                );
+            }
+        }
+    }
+
+    /// Take in one streaming frame for the telemetry trail.
+    ///
+    /// A reply arrives one frame per token, and the sink used to write a row —
+    /// and a commit — for each of them. The durable store keeps every frame; the
+    /// trail only needs to say what was said, so the frames of one message are
+    /// folded into the envelope of the first and handed over at the next
+    /// boundary. Keeping the first envelope rather than minting a new one is what
+    /// keeps the trail's sequence numbers consistent with the store's: the folded
+    /// record stands in the slot of the first frame it swallowed, and the frames
+    /// after it leave no slot to collide with.
+    fn gather_frame(&mut self, frame: Envelope) {
+        match self.pending_frame.take() {
+            None => self.pending_frame = Some(frame),
+            Some(mut carried) => {
+                if fold_frame(&mut carried.event, &frame.event) {
+                    self.pending_frame = Some(carried);
+                } else {
+                    // A different message, or a thought after a reply: the run
+                    // that was gathering ends here.
+                    self.record_telemetry(&carried);
+                    self.pending_frame = Some(frame);
+                }
+            }
+        }
+    }
+
+    /// Hand over the gathered frames, if any. Called at every durable boundary
+    /// and once more when the recorder goes away, so no text is left behind.
+    fn flush_frames(&mut self) {
+        if let Some(carried) = self.pending_frame.take() {
+            self.record_telemetry(&carried);
+        }
+    }
+
+    /// Replace the stored transcript with `history`.
+    pub fn save_history(&self, history: &[Message]) {
+        let lines: Vec<String> = history
+            .iter()
+            .filter_map(|m| serde_json::to_string(m).ok())
+            .collect();
+        let store = self.store.lock().unwrap();
+        if let Err(error) = store.replace_messages(&self.session, &lines) {
+            eprintln!(
+                "warning: session {}: could not save the transcript: {error:#}",
+                self.session
+            );
+        }
+    }
+
+    /// Persist the gate's session grants so a resumed session keeps its
+    /// "always" answers. The blob is opaque to the store.
+    pub fn persist_grants(&self, agent: &Agent) {
+        if let Ok(json) = serde_json::to_string(&agent.gate.grants()) {
+            let store = self.store.lock().unwrap();
+            if let Err(error) = store.set_permission_grants(&self.session, Some(&json)) {
+                eprintln!(
+                    "warning: session {}: could not save permission grants: {error:#}",
+                    self.session
+                );
+            }
+        }
+    }
+}
+
+/// Fold `frame`'s text onto `carried` when both belong to the same streamed
+/// message, and answer whether it did.
+///
+/// Two frames belong together only when they speak about the same message and
+/// the same stream: a reply's visible text and its reasoning are kept apart on
+/// the wire, so a run of one cannot swallow a run of the other.
+fn fold_frame(carried: &mut Event, frame: &Event) -> bool {
+    match (carried, frame) {
+        (
+            Event::MessageChunk {
+                message_id, text, ..
+            },
+            Event::MessageChunk {
+                message_id: other,
+                text: more,
+                ..
+            },
+        ) if message_id == other => {
+            text.push_str(more);
+            true
+        }
+        (
+            Event::ThoughtChunk { message_id, text },
+            Event::ThoughtChunk {
+                message_id: other,
+                text: more,
+            },
+        ) if message_id == other => {
+            text.push_str(more);
+            true
+        }
+        _ => false,
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        // Anything still gathered is text the trail has not seen.
+        self.flush_frames();
+        if self.lease_held {
+            let store = self.store.lock().unwrap();
+            if let Err(error) = store.release_lease(&self.session, std::process::id()) {
+                eprintln!(
+                    "warning: session {}: could not release the lease: {error:#}",
+                    self.session
+                );
+            }
+        }
+    }
+}
+
+/// Everything one running turn needs; `None` in [`Shared::state`] means
+/// a turn is in flight.
+struct State {
+    agent: Agent,
+    history: Vec<Message>,
+    recorder: Recorder,
+}
+
+struct Shared {
+    session: String,
+    cwd: PathBuf,
+    store: Arc<Mutex<SessionStore>>,
+    updates: broadcast::Sender<Envelope>,
+    pending: Mutex<HashMap<String, oneshot::Sender<ApprovalOutcome>>>,
+    state: Mutex<Option<State>>,
+    cancel: Mutex<Option<CancellationToken>>,
+    /// The running turn's steering queue: a message accepted here is folded
+    /// into the conversation at the turn's next round.
+    steering: aivora_agent::SteeringQueue,
+    /// The queue a follow-up lands in: it starts the next turn, once the
+    /// running one has ended.
+    follow_up: aivora_agent::SteeringQueue,
+    hooks: Vec<Hook>,
+    pending_hook_context: Arc<Mutex<Vec<String>>>,
+}
+
+/// The in-process backend shared by the CLI surfaces today and the M4
+/// daemon tomorrow.
+pub struct InProcessBackend {
+    shared: Arc<Shared>,
+}
+
+impl InProcessBackend {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        session: String,
+        cwd: PathBuf,
+        store: Arc<Mutex<SessionStore>>,
+        agent: Agent,
+        history: Vec<Message>,
+        recorder: Recorder,
+        hooks: Vec<Hook>,
+        pending_hook_context: Arc<Mutex<Vec<String>>>,
+    ) -> Self {
+        let (updates, _) = broadcast::channel(UPDATE_BUFFER);
+        // The turn owns the agent; the queues are the handles a surface
+        // reaches it through.
+        let steering = agent.steering.clone();
+        let follow_up = agent.follow_up.clone();
+        Self {
+            shared: Arc::new(Shared {
+                session,
+                cwd,
+                store,
+                updates,
+                pending: Mutex::new(HashMap::new()),
+                state: Mutex::new(Some(State {
+                    agent,
+                    history,
+                    recorder,
+                })),
+                cancel: Mutex::new(None),
+                steering,
+                follow_up,
+                hooks,
+                pending_hook_context,
+            }),
+        }
+    }
+
+    pub fn session(&self) -> &str {
+        &self.shared.session
+    }
+
+    /// The session store, shared with the recorder.
+    pub fn store(&self) -> Arc<Mutex<SessionStore>> {
+        self.shared.store.clone()
+    }
+
+    /// The model the next turn will use, when no turn is running.
+    pub fn model(&self) -> Option<String> {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|state| state.agent.provider.model.clone())
+    }
+
+    /// Point the agent and the stored session at `model`. Returns false
+    /// while a turn is running, since the agent is out of the lock.
+    pub fn set_model(&self, model: &str) -> bool {
+        let mut guard = self.shared.state.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        state.agent.provider.model = model.to_string();
+        let store = self.shared.store.lock().unwrap();
+        let _ = store.set_model(&self.shared.session, Some(model));
+        true
+    }
+
+    /// The context window the next turn will compact against, in tokens.
+    pub fn context_window(&self) -> Option<u32> {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|state| state.agent.context_window)
+    }
+
+    /// Compact the stored conversation now: what `/compact` asks for.
+    ///
+    /// The same path an automatic compaction takes, so the summary and the
+    /// stored transcript agree whichever way it was triggered. Refused while
+    /// a turn runs — the agent belongs to that turn, and rewriting history
+    /// underneath it would lose whatever it is in the middle of.
+    ///
+    /// Returns the one line to show the reader; an error carries the reason
+    /// as plain text, since the two expected ones ("nothing to compact",
+    /// "still too large") are not failures of the session.
+    pub async fn compact_now(&self) -> Result<String, String> {
+        let mut state = {
+            let mut guard = self.shared.state.lock().unwrap();
+            guard
+                .take()
+                .ok_or_else(|| "a turn is running; compact when it ends".to_string())?
+        };
+        let result = {
+            let State {
+                agent,
+                history,
+                recorder,
+            } = &mut state;
+            let updates = self.shared.updates.clone();
+            // The closure borrows the recorder, so the compaction runs inside
+            // its own block and the borrow ends before the transcript is saved.
+            let result = {
+                let mut emit = |event: Event| {
+                    let envelope = recorder.record(event);
+                    let _ = updates.send(envelope);
+                };
+                agent.compact_now(history, &mut emit).await
+            };
+            recorder.save_history(history);
+            result
+        };
+        *self.shared.state.lock().unwrap() = Some(state);
+        match result {
+            Ok(report) => Ok(report.describe()),
+            Err(error) => Err(format!("{error:#}")),
+        }
+    }
+}
+
+/// Bridges the core's `Host::interact` to whoever answers the
+/// `InteractionRequested` event published for the same id.
+struct SharedHost {
+    shared: Arc<Shared>,
+}
+
+impl Host for SharedHost {
+    fn interact<'a>(
+        &'a self,
+        id: &'a str,
+        _tool: &'a str,
+        _arguments: &'a serde_json::Value,
+    ) -> BackendFuture<'a, ApprovalOutcome> {
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            self.shared
+                .pending
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), tx);
+            // A dropped sender means the surface went away; refusing is
+            // the only safe answer.
+            rx.await.unwrap_or(ApprovalOutcome::Deny)
+        })
+    }
+}
+
+/// Run one turn to completion, restoring the state afterwards. The turn
+/// owns the agent for its whole duration, which is why `prompt` takes it
+/// out of the lock rather than holding a guard across an await.
+async fn execute_turn(shared: Arc<Shared>, state: State, content: String) -> (State, TurnOutcome) {
+    let State {
+        mut agent,
+        mut history,
+        mut recorder,
+    } = state;
+
+    let token = agent.begin_turn();
+    *shared.cancel.lock().unwrap() = Some(token.clone());
+
+    let result = {
+        let updates = shared.updates.clone();
+        let hooks = shared.hooks.clone();
+        let pending_context = shared.pending_hook_context.clone();
+        let session_id = shared.session.clone();
+        let cwd = shared.cwd.clone();
+        let recorder_ref = &mut recorder;
+        let hook_cancel = token.clone();
+        let mut emit = move |event: Event| {
+            if let Event::ToolResult {
+                name, ok, output, ..
+            } = &event
+            {
+                if !hooks.is_empty() {
+                    let hook_event = serde_json::json!({
+                        "event": "tool_result",
+                        "tool": name,
+                        "ok": ok,
+                        "output": output,
+                        "session_id": session_id,
+                        "project_dir": cwd.to_string_lossy(),
+                    });
+                    let outcome = run_hooks_cancellable(
+                        &hooks,
+                        HookEventKind::ToolResult,
+                        &hook_event,
+                        &session_id,
+                        &cwd,
+                        Some(hook_cancel.as_atomic()),
+                    );
+                    for warning in &outcome.warnings {
+                        eprintln!("warning: {warning}");
+                    }
+                    for context in outcome.append_context {
+                        eprintln!("hook context: {context}");
+                        pending_context.lock().unwrap().push(context);
+                    }
+                    if let Some(reason) = outcome.blocked {
+                        // The tool already ran; a block here can only be
+                        // reported, not enforced.
+                        eprintln!("hook: tool_result for {name} flagged: {reason}");
+                    }
+                }
+            }
+            let envelope = recorder_ref.record(event);
+            let _ = updates.send(envelope);
+        };
+
+        let host = SharedHost {
+            shared: shared.clone(),
+        };
+        agent
+            .run_turn_host(&mut history, &content, &mut emit, &host)
+            .await
+    };
+
+    *shared.cancel.lock().unwrap() = None;
+
+    let outcome = match &result {
+        Ok(report) => report.outcome.clone(),
+        Err(error) => TurnOutcome::Failed(ErrorInfo {
+            code: "internal".to_string(),
+            message: format!("{error:#}"),
+        }),
+    };
+
+    recorder.save_history(&history);
+    recorder.persist_grants(&agent);
+
+    (
+        State {
+            agent,
+            history,
+            recorder,
+        },
+        outcome,
+    )
+}
+
+impl AgentBackend for InProcessBackend {
+    fn subscribe(&self) -> broadcast::Receiver<Envelope> {
+        self.shared.updates.subscribe()
+    }
+
+    fn prompt<'a>(
+        &'a self,
+        request: PromptRequest,
+    ) -> BackendFuture<'a, Result<TurnHandle, BackendError>> {
+        Box::pin(async move {
+            let state = {
+                let mut guard = self.shared.state.lock().unwrap();
+                match guard.take() {
+                    Some(state) => state,
+                    None => return Err(BackendError::Busy(self.shared.session.clone())),
+                }
+            };
+            let (completion, handle) = TurnHandle::channel();
+            let shared = self.shared.clone();
+            let content = request.content;
+            tokio::spawn(async move {
+                let (state, outcome) = execute_turn(shared.clone(), state, content).await;
+                *shared.state.lock().unwrap() = Some(state);
+                completion.complete(outcome);
+            });
+            Ok(handle)
+        })
+    }
+
+    /// Fold a message into the running turn.
+    ///
+    /// Delivery is at the turn's next round — a request already sent cannot be
+    /// changed — so this returns as soon as the message is queued. With no turn
+    /// running it is refused rather than queued for later: a message that
+    /// silently waited would look sent and then arrive out of nowhere.
+    fn steer(&self, session: &str, content: String) -> Result<(), BackendError> {
+        if session != self.shared.session {
+            return Err(BackendError::NoSession(session.to_string()));
+        }
+        if !self.is_busy(session) {
+            return Err(BackendError::Idle(self.shared.session.clone()));
+        }
+        self.shared.steering.push(content);
+        Ok(())
+    }
+
+    /// Start a turn from `content` once the running one has ended.
+    ///
+    /// Refused when nothing is running: a follow-up has nothing to follow, and
+    /// queueing it behind the user's back would deliver it later, out of
+    /// nowhere.
+    fn follow_up(&self, session: &str, content: String) -> Result<(), BackendError> {
+        if session != self.shared.session {
+            return Err(BackendError::NoSession(session.to_string()));
+        }
+        if !self.is_busy(session) {
+            return Err(BackendError::Idle(self.shared.session.clone()));
+        }
+        self.shared.follow_up.push(content);
+        Ok(())
+    }
+
+    fn cancel(&self, _session: &str) {
+        if let Some(token) = self.shared.cancel.lock().unwrap().as_ref() {
+            token.cancel();
+        }
+    }
+
+    fn resolve_interaction(&self, id: &str, outcome: ApprovalOutcome) {
+        if let Some(tx) = self.shared.pending.lock().unwrap().remove(id) {
+            let _ = tx.send(outcome);
+        }
+    }
+
+    fn is_busy(&self, _session: &str) -> bool {
+        self.shared.state.lock().unwrap().is_none()
+    }
+
+    fn shutdown<'a>(&'a self) -> BackendFuture<'a, ()> {
+        self.cancel(&self.shared.session);
+        Box::pin(async {})
+    }
+}

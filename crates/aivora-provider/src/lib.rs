@@ -15,23 +15,57 @@
 //! into the visible text.
 //!
 //! Cancellation: no background task is spawned. Dropping the
-//! returned future drops the HTTP connection with it. Waiting for
-//! response headers is bounded by a configurable timeout
+//! returned future drops the HTTP connection with it, which is how a
+//! cancel cuts an in-flight request — the caller races the future
+//! against its own token (`tokio::select!`), as `aivora-agent` does.
+//! Waiting for response headers is bounded by a configurable timeout
 //! (default [`DEFAULT_HEADER_TIMEOUT`]); a stream that has
 //! started is bounded only by the caller dropping the future.
+//!
+//! Retry: a request is re-sent with exponential backoff and jitter
+//! only when the failure is transient — a transport error, or HTTP
+//! `429` / `500` / `502` / `503` / `504` — honoring `Retry-After`.
+//! `400` / `401` / `403` / `404` / `422` are never retried, and
+//! neither is a header timeout. Retrying stops at the first delta, so
+//! a stream that already reached the caller is never replayed.
 //!
 //! The API key and base URL come from the caller (config or
 //! environment) only. They are never hardcoded and never logged;
 //! `Debug` output redacts the key.
+//!
+//! One call is not about a model turn: [`model_context_window`] reads a
+//! `/models` listing for the context window the endpoint reports, so a
+//! caller can size its own budget from the endpoint instead of guessing.
+//! It answers `None` for every way of not knowing, and never an error.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+mod dsml;
+mod window;
+
+pub use window::{
+    assumed_window_warning, known_context_window, resolve_context_window, WindowSource,
+    ASSUMED_CONTEXT_WINDOW,
+};
+
+use dsml::DsmlFilter;
 use std::fmt;
 use std::time::Duration;
 
 /// Default bound on waiting for response headers.
 pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default attempts per call, the first try included.
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+
+/// Default first backoff delay; doubles per attempt.
+pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+
+/// Ceiling on a single backoff wait, including a server's
+/// `Retry-After`, so no hint can park a turn indefinitely.
+pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -116,6 +150,13 @@ pub struct ToolCall {
     /// Argument text exactly as accumulated from the provider.
     #[serde(default)]
     pub arguments_raw: String,
+    /// Provider-specific fields carried on the call, kept so the
+    /// assistant turn can echo them back verbatim. Gemini's
+    /// OpenAI-compatible port signs every call with
+    /// `extra_content.google.thought_signature` and rejects the next
+    /// request with HTTP 400 when the signature is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +274,163 @@ impl ChatResponse {
     }
 }
 
+/// Whether a provider error message says the request did not fit the
+/// model's context window.
+///
+/// Every vendor words this differently, and the distinction matters: a
+/// rate-limit or quota error must never trigger a compaction (the
+/// conversation is fine, the account is not), and a context overflow must
+/// not be retried blindly. The patterns below cover OpenAI, Azure,
+/// DeepSeek, vLLM, llama.cpp, Ollama and Anthropic's compatible gateways;
+/// the exclusions run first because a quota message often says "tokens"
+/// and "too long" in the same sentence.
+///
+/// Pure text in, bool out: the caller decides whether to compact.
+pub fn is_context_overflow_text(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    // Not a context problem: the account, the clock or the credentials.
+    const NOT_OVERFLOW: [&str; 8] = [
+        "rate limit",
+        "tokens per minute",
+        "requests per minute",
+        "tpm",
+        "rpm",
+        "timed out",
+        "timeout",
+        "unauthorized",
+    ];
+    if NOT_OVERFLOW.iter().any(|pattern| lower.contains(pattern)) {
+        return false;
+    }
+    const OVERFLOW: [&str; 13] = [
+        "maximum context length",
+        "context length",
+        "context_length_exceeded",
+        "model_context_window_exceeded",
+        "context window",
+        "prompt is too long",
+        "input is too long",
+        "too long for this model",
+        "reduce the length of the messages",
+        "exceeds the available context",
+        "maximum number of tokens",
+        "too many tokens",
+        "string too long",
+    ];
+    OVERFLOW.iter().any(|pattern| lower.contains(pattern))
+}
+
+/// How long the `/models` probe may take. Short on purpose: it runs while a run
+/// is starting, and a context window that could not be read is a fallback, not a
+/// reason to make the user wait.
+pub const DEFAULT_MODELS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The context window a `GET {base_url}/models` endpoint reports for `model`,
+/// or `None` when it reports none.
+///
+/// Vendors agree on the endpoint and disagree on the field: the window is
+/// `context_length` at OpenRouter, `max_model_len` at vLLM, `context_window` and
+/// `max_context_tokens` elsewhere, sometimes on the model entry and sometimes
+/// inside a `metadata` object. This reads all four in both places and accepts a
+/// number or a numeric string.
+///
+/// Every other outcome is `None`, never an error: no answer within
+/// [`DEFAULT_MODELS_TIMEOUT`], a non-2xx status, a body that is not JSON, an
+/// endpoint that lists no such model, a window of zero. A probe runs while a
+/// session starts and its answer only picks a tier, so it must not be able to
+/// break the run it is trying to help — the caller falls back to its own
+/// knowledge instead. The API key goes out as a bearer token when set, and
+/// nothing here is logged.
+pub async fn model_context_window(base_url: &str, api_key: &str, model: &str) -> Option<u32> {
+    let base_url = base_url.trim_end_matches('/');
+    if base_url.is_empty() {
+        return None;
+    }
+    let mut request = reqwest::Client::new()
+        .get(format!("{base_url}/models"))
+        .header(reqwest::header::ACCEPT, "application/json");
+    if !api_key.is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    // The same timeout bounds the headers and the body: a listing endpoint
+    // answers in one response, and a body that trickles is no more useful than
+    // one that never arrives.
+    let body = tokio::time::timeout(DEFAULT_MODELS_TIMEOUT, async {
+        let response = request.send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.text().await.ok()
+    })
+    .await
+    .ok()??;
+    let listing: serde_json::Value = serde_json::from_str(&body).ok()?;
+    window_from_listing(&listing, model)
+}
+
+/// Field names a model listing has used for the context window, in the order
+/// tried. Ordered so the most specific name wins when a vendor sends two.
+const CONTEXT_WINDOW_FIELDS: [&str; 4] = [
+    "context_length",
+    "context_window",
+    "max_context_tokens",
+    "max_model_len",
+];
+
+/// The window reported for `model` in a `/models` body.
+///
+/// The listing shape is usually `{"data": [{"id": ...}]}`, and a bare array or a
+/// `models` key when it is not. The model is matched by id, then case
+/// insensitively, and a listing that holds exactly one model is taken to be that
+/// model: an endpoint serving one model cannot be reporting another's window.
+fn window_from_listing(listing: &serde_json::Value, model: &str) -> Option<u32> {
+    let entries: &[serde_json::Value] = match listing {
+        serde_json::Value::Array(entries) => entries,
+        _ => listing
+            .get("data")
+            .or_else(|| listing.get("models"))
+            .and_then(serde_json::Value::as_array)?,
+    };
+    let id_of = |entry: &serde_json::Value| {
+        entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    let entry = entries
+        .iter()
+        .find(|entry| id_of(entry).as_deref() == Some(model))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|entry| id_of(entry).is_some_and(|id| id.eq_ignore_ascii_case(model)))
+        })
+        .or_else(|| (entries.len() == 1).then(|| &entries[0]))?;
+    // The entry itself, then its `metadata` object: both are places vendors
+    // have put the same number.
+    let sources = [Some(entry), entry.get("metadata")];
+    for source in sources.into_iter().flatten() {
+        for field in CONTEXT_WINDOW_FIELDS {
+            if let Some(window) = source.get(field).and_then(window_value) {
+                return Some(window);
+            }
+        }
+    }
+    None
+}
+
+/// One reported window as a token count. A number or a numeric string, above
+/// zero, clamped to what `u32` can hold: no model has four billion tokens of
+/// context, and the callers' arithmetic is in `u32` all the way down.
+fn window_value(value: &serde_json::Value) -> Option<u32> {
+    let raw = match value {
+        serde_json::Value::Number(number) => number.as_u64()?,
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    (raw > 0).then(|| u32::try_from(raw).unwrap_or(u32::MAX))
+}
+
 /// One typed delta from a streaming model call.
 ///
 /// Ordering: any number of text / thinking / refusal / tool-call
@@ -275,6 +473,11 @@ pub enum StreamEvent {
 pub struct ChatOptions {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
+    /// Override the provider's `reasoning_effort` for this one call.
+    /// `Some(None)` sends no effort at all — a summariser does not
+    /// need thinking — `Some(Some(effort))` sets one, and `None`
+    /// keeps whatever the provider was configured with.
+    pub reasoning_effort: Option<Option<String>>,
 }
 
 /// Caller-supplied provider configuration.
@@ -286,6 +489,23 @@ pub struct ProviderConfig {
     /// Bound on waiting for response headers. Does not bound a
     /// stream that has already started.
     pub header_timeout: Duration,
+    /// Attempts for one call, the first try included. `1` disables
+    /// retry.
+    pub max_attempts: u32,
+    /// First backoff delay; doubles per attempt and is capped at
+    /// [`MAX_RETRY_DELAY`].
+    pub retry_base_delay: Duration,
+    /// Sent as `HTTP-Referer` when set. OpenRouter uses it for
+    /// attribution; other endpoints ignore it.
+    pub referer: Option<String>,
+    /// Sent as `X-Title` when set, alongside `referer`.
+    pub title: Option<String>,
+    /// Sent as `reasoning_effort` when set (`low`, `medium`, `high`).
+    /// Endpoints that reason on request — Agnes only reasons when asked
+    /// — stay silent without it; endpoints that always reason ignore
+    /// it. `None` sends nothing, so a profile that never sets it gets
+    /// exactly the request it got before.
+    pub reasoning_effort: Option<String>,
 }
 
 impl ProviderConfig {
@@ -295,11 +515,37 @@ impl ProviderConfig {
             api_key: api_key.to_string(),
             model: model.to_string(),
             header_timeout: DEFAULT_HEADER_TIMEOUT,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            referer: None,
+            title: None,
+            reasoning_effort: None,
         }
     }
 
     pub fn with_header_timeout(mut self, header_timeout: Duration) -> Self {
         self.header_timeout = header_timeout;
+        self
+    }
+
+    pub fn with_retry(mut self, max_attempts: u32, retry_base_delay: Duration) -> Self {
+        self.max_attempts = max_attempts.max(1);
+        self.retry_base_delay = retry_base_delay;
+        self
+    }
+
+    /// Attribution headers for proxies that want them (OpenRouter).
+    /// Empty strings are treated as unset.
+    pub fn with_app_headers(mut self, referer: &str, title: &str) -> Self {
+        self.referer = non_empty(referer.trim().to_string());
+        self.title = non_empty(title.trim().to_string());
+        self
+    }
+
+    /// Ask a reasoning-capable endpoint for its thinking. Empty means
+    /// "send nothing": the endpoint's own default then decides.
+    pub fn with_reasoning_effort(mut self, effort: &str) -> Self {
+        self.reasoning_effort = non_empty(effort.trim().to_ascii_lowercase());
         self
     }
 }
@@ -311,6 +557,11 @@ impl fmt::Debug for ProviderConfig {
             .field("api_key", &"***")
             .field("model", &self.model)
             .field("header_timeout", &self.header_timeout)
+            .field("max_attempts", &self.max_attempts)
+            .field("retry_base_delay", &self.retry_base_delay)
+            .field("referer", &self.referer)
+            .field("title", &self.title)
+            .field("reasoning_effort", &self.reasoning_effort)
             .finish()
     }
 }
@@ -324,6 +575,11 @@ pub struct OpenAiCompatibleProvider {
     pub api_key: String,
     pub model: String,
     header_timeout: Duration,
+    max_attempts: u32,
+    retry_base_delay: Duration,
+    referer: Option<String>,
+    title: Option<String>,
+    reasoning_effort: Option<String>,
     client: reqwest::Client,
 }
 
@@ -334,6 +590,11 @@ impl fmt::Debug for OpenAiCompatibleProvider {
             .field("api_key", &"***")
             .field("model", &self.model)
             .field("header_timeout", &self.header_timeout)
+            .field("max_attempts", &self.max_attempts)
+            .field("retry_base_delay", &self.retry_base_delay)
+            .field("referer", &self.referer)
+            .field("title", &self.title)
+            .field("reasoning_effort", &self.reasoning_effort)
             .finish_non_exhaustive()
     }
 }
@@ -349,6 +610,11 @@ impl OpenAiCompatibleProvider {
             api_key: config.api_key,
             model: config.model,
             header_timeout: config.header_timeout,
+            max_attempts: config.max_attempts.max(1),
+            retry_base_delay: config.retry_base_delay,
+            referer: config.referer,
+            title: config.title,
+            reasoning_effort: config.reasoning_effort,
             client: reqwest::Client::new(),
         }
     }
@@ -380,6 +646,27 @@ impl OpenAiCompatibleProvider {
         self.header_timeout
     }
 
+    pub fn with_retry(mut self, max_attempts: u32, retry_base_delay: Duration) -> Self {
+        self.max_attempts = max_attempts.max(1);
+        self.retry_base_delay = retry_base_delay;
+        self
+    }
+
+    /// Attribution headers for proxies that want them (OpenRouter).
+    /// Empty strings are treated as unset.
+    pub fn with_app_headers(mut self, referer: &str, title: &str) -> Self {
+        self.referer = non_empty(referer.trim().to_string());
+        self.title = non_empty(title.trim().to_string());
+        self
+    }
+
+    /// Ask a reasoning-capable endpoint for its thinking. Empty means
+    /// "send nothing": the endpoint's own default then decides.
+    pub fn with_reasoning_effort(mut self, effort: &str) -> Self {
+        self.reasoning_effort = non_empty(effort.trim().to_ascii_lowercase());
+        self
+    }
+
     /// One model call, deltas discarded. Runs on the streaming
     /// path, so the endpoint must support SSE streaming.
     pub async fn chat(
@@ -409,7 +696,7 @@ impl OpenAiCompatibleProvider {
         &self,
         messages: &[Message],
         tools: &[serde_json::Value],
-        on_event: &mut dyn FnMut(StreamEvent),
+        on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<ChatResponse> {
         self.chat_stream_with_options(messages, tools, &ChatOptions::default(), on_event)
             .await
@@ -420,7 +707,7 @@ impl OpenAiCompatibleProvider {
         messages: &[Message],
         tools: &[serde_json::Value],
         options: &ChatOptions,
-        on_event: &mut dyn FnMut(StreamEvent),
+        on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<ChatResponse> {
         match self
             .chat_stream_inner(messages, tools, options, &mut *on_event)
@@ -447,57 +734,41 @@ impl OpenAiCompatibleProvider {
         messages: &[Message],
         tools: &[serde_json::Value],
         options: &ChatOptions,
-        on_event: &mut dyn FnMut(StreamEvent),
+        on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<ChatResponse> {
         let url = format!("{}/chat/completions", self.base_url);
-        let mut body = serde_json::json!({
-            "model": self.model,
-            "messages": messages,
-            "stream": true,
-            "stream_options": { "include_usage": true },
-        });
-        if !tools.is_empty() {
-            body["tools"] = serde_json::json!(tools);
-        }
-        if let Some(max_tokens) = options.max_tokens {
-            body["max_tokens"] = serde_json::json!(max_tokens);
-        }
-        if let Some(temperature) = options.temperature {
-            body["temperature"] = serde_json::json!(temperature);
-        }
-
-        let mut request = self
-            .client
-            .post(&url)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(&body);
-        // Local endpoints often need no key; an empty bearer token
-        // makes some of them reject the request.
-        if !self.api_key.is_empty() {
-            request = request.bearer_auth(&self.api_key);
-        }
-
-        // Header timeout only: once headers arrive, the stream is
-        // bounded by the caller dropping this future.
-        let mut resp = tokio::time::timeout(self.header_timeout, request.send())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "provider response headers timed out after {:?}",
-                    self.header_timeout
-                )
-            })?
-            .context("provider request failed")?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "provider {}: {}",
-                status,
-                self.redact(&truncate(&text, 2000))
-            );
-        }
+        // `stream_options` is optional in the spec, so a proxy that
+        // rejects the whole request over it is worth one narrower
+        // resend instead of a failed turn.
+        let mut include_usage = true;
+        let mut attempt = 0u32;
+        let mut resp = loop {
+            attempt += 1;
+            let body = self.request_body(messages, tools, options, include_usage);
+            match self.send(&url, &body).await {
+                SendOutcome::Ready(resp) => break resp,
+                SendOutcome::StreamOptionsRejected if include_usage => {
+                    include_usage = false;
+                    // Not a failed attempt: the request was refused on
+                    // shape, so the retry budget is untouched.
+                    attempt -= 1;
+                }
+                SendOutcome::StreamOptionsRejected => anyhow::bail!(
+                    "provider rejected stream_options even when omitted; \
+                     its request shape is not OpenAI-compatible"
+                ),
+                SendOutcome::Failed {
+                    error,
+                    retry_after,
+                    retryable,
+                } => {
+                    if !retryable || attempt >= self.max_attempts {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(self.backoff(attempt, retry_after)).await;
+                }
+            }
+        };
 
         // A few endpoints ignore `stream: true` and answer with a
         // plain JSON body. Parse that shape too instead of
@@ -549,6 +820,170 @@ impl OpenAiCompatibleProvider {
             text.replace(&self.api_key, "***")
         }
     }
+
+    /// Request body for one attempt. `include_usage` is cleared after
+    /// a proxy rejects `stream_options`.
+    fn request_body(
+        &self,
+        messages: &[Message],
+        tools: &[serde_json::Value],
+        options: &ChatOptions,
+        include_usage: bool,
+    ) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "model": self.model,
+            "messages": messages,
+            "stream": true,
+        });
+        if include_usage {
+            body["stream_options"] = serde_json::json!({ "include_usage": true });
+        }
+        if !tools.is_empty() {
+            body["tools"] = serde_json::json!(tools);
+        }
+        if let Some(max_tokens) = options.max_tokens {
+            body["max_tokens"] = serde_json::json!(max_tokens);
+        }
+        if let Some(temperature) = options.temperature {
+            body["temperature"] = serde_json::json!(temperature);
+        }
+        let effort = match &options.reasoning_effort {
+            Some(override_effort) => override_effort.as_deref(),
+            None => self.reasoning_effort.as_deref(),
+        };
+        if let Some(effort) = effort {
+            body["reasoning_effort"] = serde_json::json!(effort);
+        }
+        body
+    }
+
+    /// One HTTP attempt: classification only, never a wait, so the
+    /// caller owns the retry policy.
+    async fn send(&self, url: &str, body: &serde_json::Value) -> SendOutcome {
+        let mut request = self
+            .client
+            .post(url)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .json(body);
+        if let Some(referer) = &self.referer {
+            request = request.header("HTTP-Referer", referer);
+        }
+        if let Some(title) = &self.title {
+            request = request.header("X-Title", title);
+        }
+        // Local endpoints often need no key; an empty bearer token
+        // makes some of them reject the request.
+        if !self.api_key.is_empty() {
+            request = request.bearer_auth(&self.api_key);
+        }
+
+        // Header timeout only: once headers arrive, the stream is
+        // bounded by the caller dropping this future. A timeout is
+        // never retried — the caller already spent the full budget on
+        // an endpoint that is not answering.
+        let resp = match tokio::time::timeout(self.header_timeout, request.send()).await {
+            Err(_) => {
+                return SendOutcome::Failed {
+                    error: anyhow::anyhow!(
+                        "provider response headers timed out after {:?}",
+                        self.header_timeout
+                    ),
+                    retry_after: None,
+                    retryable: false,
+                }
+            }
+            Ok(Err(e)) => {
+                return SendOutcome::Failed {
+                    error: anyhow::anyhow!(
+                        "provider request failed: {}",
+                        self.redact(&format!("{e:#}"))
+                    ),
+                    retry_after: None,
+                    retryable: true,
+                }
+            }
+            Ok(Ok(resp)) => resp,
+        };
+
+        let status = resp.status();
+        if status.is_success() {
+            return SendOutcome::Ready(resp);
+        }
+        let retry_after = retry_after(&resp);
+        let text = resp.text().await.unwrap_or_default();
+        let detail = self.redact(&truncate(&text, 2000));
+        if status == reqwest::StatusCode::BAD_REQUEST && mentions_stream_options(&detail) {
+            return SendOutcome::StreamOptionsRejected;
+        }
+        SendOutcome::Failed {
+            error: anyhow::anyhow!("provider {status}: {detail}"),
+            retry_after,
+            retryable: is_retryable_status(status),
+        }
+    }
+
+    /// Exponential backoff for the given (1-based) failed attempt,
+    /// jittered and capped at [`MAX_RETRY_DELAY`]. A server
+    /// `Retry-After` wins over the computed delay.
+    fn backoff(&self, attempt: u32, retry_after: Option<Duration>) -> Duration {
+        if let Some(hint) = retry_after {
+            return hint.min(MAX_RETRY_DELAY);
+        }
+        let factor = 1u32 << attempt.saturating_sub(1).min(8);
+        let base = self
+            .retry_base_delay
+            .saturating_mul(factor)
+            .min(MAX_RETRY_DELAY);
+        // Jitter spreads bursts from concurrent sessions. The clock
+        // supplies spread only; it never decides the delay itself.
+        let span = (base.as_millis() / 4).max(1) as u64;
+        let jitter = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::from(d.subsec_nanos()) % span)
+            .unwrap_or(0);
+        (base + Duration::from_millis(jitter)).min(MAX_RETRY_DELAY)
+    }
+}
+
+/// Outcome of one HTTP attempt.
+enum SendOutcome {
+    Ready(reqwest::Response),
+    /// `400` naming `stream_options`: resend once without it.
+    StreamOptionsRejected,
+    Failed {
+        error: anyhow::Error,
+        retry_after: Option<Duration>,
+        retryable: bool,
+    },
+}
+
+/// `Retry-After` in seconds, when the server sent a parseable one.
+/// The HTTP-date form is ignored: the computed backoff substitutes,
+/// and parsing dates would pull in a clock library.
+fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
+    let raw = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    raw.parse::<f64>()
+        .ok()
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .map(Duration::from_secs_f64)
+}
+
+/// Only transient failures are retried. A rejected request — bad
+/// schema, bad key, unknown model — is deterministic, so retrying it
+/// just burns the user's time.
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+}
+
+/// A proxy that does not implement `stream_options` rejects the whole
+/// request and names the field; that is recoverable by dropping it.
+fn mentions_stream_options(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("stream_options")
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -623,6 +1058,8 @@ struct ToolCallBuilder {
     id: String,
     name: String,
     arguments: String,
+    /// Provider-specific fields to echo back (see [`ToolCall::extra`]).
+    extra: Option<serde_json::Value>,
 }
 
 /// Assembles deltas into a [`ChatResponse`] while forwarding each
@@ -636,13 +1073,15 @@ struct StreamAccumulator {
     usage: Option<Usage>,
     finish_reason_raw: Option<String>,
     saw_done: bool,
+    /// Removes leaked tool-call markup from `content`, see [`dsml`].
+    dsml: DsmlFilter,
 }
 
 impl StreamAccumulator {
     fn apply_payload(
         &mut self,
         payload: &str,
-        on_event: &mut dyn FnMut(StreamEvent),
+        on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<()> {
         let payload = payload.trim();
         if payload.is_empty() {
@@ -663,7 +1102,7 @@ impl StreamAccumulator {
     fn apply_chunk(
         &mut self,
         v: &serde_json::Value,
-        on_event: &mut dyn FnMut(StreamEvent),
+        on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<()> {
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             let message = err["message"]
@@ -699,8 +1138,12 @@ impl StreamAccumulator {
             }
         }
         if let Some(text) = extract_text(&delta["content"]).filter(|t| !t.is_empty()) {
-            self.text.push_str(&text);
-            on_event(StreamEvent::TextDelta { text });
+            // Some endpoints leak tool calls as markup in `content`; the
+            // filter shows the text and turns complete blocks into calls.
+            for visible in self.dsml.push(&text) {
+                self.text.push_str(&visible);
+                on_event(StreamEvent::TextDelta { text: visible });
+            }
         }
         if let Some(refusal) = extract_text(&delta["refusal"]).filter(|t| !t.is_empty()) {
             self.refusal.push_str(&refusal);
@@ -738,6 +1181,12 @@ impl StreamAccumulator {
                     }
                 }
                 builder.arguments.push_str(&arguments_delta);
+                // A call may carry provider-specific fields (Gemini's
+                // `extra_content.google.thought_signature`); they must
+                // ride back out on the next request or it is rejected.
+                if let Some(extra) = extra_fields(call) {
+                    merge_extra(&mut builder.extra, extra);
+                }
                 on_event(StreamEvent::ToolCallDelta {
                     index,
                     id,
@@ -754,7 +1203,7 @@ impl StreamAccumulator {
     fn apply_non_streaming(
         &mut self,
         v: &serde_json::Value,
-        on_event: &mut dyn FnMut(StreamEvent),
+        on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<()> {
         let choice = &v["choices"][0];
         let message = &choice["message"];
@@ -776,7 +1225,36 @@ impl StreamAccumulator {
         Ok(())
     }
 
-    fn finish(self, on_event: &mut dyn FnMut(StreamEvent)) -> ChatResponse {
+    fn finish(mut self, on_event: &mut (dyn FnMut(StreamEvent) + Send)) -> ChatResponse {
+        // Flush the markup filter before the response is assembled: any call
+        // it recovered still has to reach `finish_reason` and the echo array.
+        let (visible, recovered) = self.dsml.finish();
+        for text in visible {
+            self.text.push_str(&text);
+            on_event(StreamEvent::TextDelta { text });
+        }
+        let next_index = self
+            .tool_calls
+            .keys()
+            .next_back()
+            .map(|last| last + 1)
+            .unwrap_or(0);
+        for (offset, call) in recovered.into_iter().enumerate() {
+            let index = next_index + offset;
+            let id = format!("dsml_call_{}", index + 1);
+            let arguments = call.arguments.clone();
+            let builder = self.tool_calls.entry(index).or_default();
+            builder.id = id.clone();
+            builder.name = call.name.clone();
+            builder.arguments = arguments.clone();
+            on_event(StreamEvent::ToolCallDelta {
+                index,
+                id: Some(id),
+                name: Some(call.name),
+                arguments_delta: arguments,
+            });
+        }
+
         let mut tool_calls = Vec::new();
         let mut raw = Vec::new();
         for (index, builder) in &self.tool_calls {
@@ -789,19 +1267,31 @@ impl StreamAccumulator {
             };
             let arguments: serde_json::Value =
                 serde_json::from_str(&builder.arguments).unwrap_or_else(|_| serde_json::json!({}));
-            raw.push(serde_json::json!({
+            let mut element = serde_json::json!({
                 "id": id,
                 "type": "function",
                 "function": {
                     "name": builder.name,
                     "arguments": builder.arguments,
                 },
-            }));
+            });
+            // Echo provider-specific fields at the top level of the
+            // element, exactly where they arrived.
+            if let (Some(obj), Some(extra)) = (
+                element.as_object_mut(),
+                builder.extra.as_ref().and_then(|e| e.as_object()),
+            ) {
+                for (key, value) in extra {
+                    obj.insert(key.clone(), value.clone());
+                }
+            }
+            raw.push(element);
             tool_calls.push(ToolCall {
                 id,
                 name: builder.name.clone(),
                 arguments,
                 arguments_raw: builder.arguments.clone(),
+                extra: builder.extra.clone(),
             });
         }
         let finish_reason =
@@ -834,6 +1324,50 @@ fn non_empty(s: String) -> Option<String> {
         None
     } else {
         Some(s)
+    }
+}
+
+/// Provider-specific fields carried on a tool-call element that have to
+/// be echoed back verbatim on the assistant turn. Gemini's
+/// OpenAI-compatible port signs every call with
+/// `extra_content.google.thought_signature` and answers the next request
+/// with HTTP 400 (`Function call is missing a thought_signature`) when
+/// the field is dropped.
+fn extra_fields(call: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut out = serde_json::Map::new();
+    for key in ["extra_content", "thought_signature"] {
+        if !call[key].is_null() {
+            out.insert(key.to_string(), call[key].clone());
+        }
+    }
+    // Some ports nest the signature under `function` instead.
+    if !out.contains_key("extra_content") && !call["function"]["extra_content"].is_null() {
+        out.insert(
+            "extra_content".to_string(),
+            call["function"]["extra_content"].clone(),
+        );
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(out))
+    }
+}
+
+/// Merge a fragment's extra fields into the accumulated set. Later
+/// fragments win key by key, so a signature arriving whole in one
+/// fragment after a partial one still ends up complete.
+fn merge_extra(slot: &mut Option<serde_json::Value>, extra: serde_json::Value) {
+    let serde_json::Value::Object(incoming) = extra else {
+        return;
+    };
+    match slot {
+        Some(serde_json::Value::Object(existing)) => {
+            for (key, value) in incoming {
+                existing.insert(key, value);
+            }
+        }
+        _ => *slot = Some(serde_json::Value::Object(incoming)),
     }
 }
 

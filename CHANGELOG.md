@@ -7,6 +7,448 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+A long session stops dying: the conversation is compacted when it approaches
+the window or when the endpoint refuses it, and a message typed mid-turn now
+has a queue for "after this turn" as well as "into this turn".
+
+### Added
+
+- `--toolset full|core` and the `toolset` config key, for comparing a smaller
+  advertised surface against the whole one. `full` is the default and is exactly
+  today's surface; `core` advertises `read_file`, `read_lines`, `write_file`,
+  `edit_file`, `shell`, `search_text`, `find_files`, `list_dir`, `job_output`
+  and `job_list`, and refuses a call to anything else as `unknown tool`. The
+  argument and result pairing is kept, so a refused call does not break the next
+  request. `full` stays the default until there are numbers from `core`.
+- Compaction: a conversation near the model's window is replaced by a summary
+  the model writes, keeping the system prompt, the last ~20000 tokens and the
+  running turn. A refusal that reads as too long compacts and retries once; a
+  turn may compact at most 8 times before failing with the real reason.
+- `/compact` in the REPL and the TUI, on the same path, reporting how many
+  messages went or why there was nothing to cut. The summary is stored with
+  the transcript, so a resume continues from it.
+- `StopReason::RepeatLoop` (`repeat_loop` on the wire): the turn ended because
+  the model kept making one identical tool call. It exits a print-mode run with
+  code 1, like every other stop that is not a normal finish.
+- `ClientCommand::FollowUp` and `AgentBackend::follow_up`: a message that
+  becomes its own turn once the running one has ended, with its own
+  `turn_started`. A cancelled, failed or budget-ended turn drops the queue and
+  says so.
+- Every tool declares an `ExecutionMode`: one `Sequential` call anywhere in a
+  batch settles it, and an unknown tool counts as effectful.
+- The tools now carry the names the model is offered: `read` is `read_file`,
+  `write` is `write_file`, `edit` is `edit_file`, `bash` is `shell`, `grep`
+  is `search_text`, `glob` is `find_files`, `ls` is `list_dir` and `todo` is
+  `update_todos`. The eight old spellings still resolve as aliases, so a
+  stored session or an old transcript replays unchanged: an alias reaches the
+  same tool, and the gate classifies it the same way as the name it stands
+  for. An alias is never advertised to the model.
+- Six read-only readers, so part of a file no longer needs a shell command or
+  a one-off script. `read_lines` takes one or more `{start, end}` ranges and
+  prints `==> path:118-200 (of 300) <==` then `118: text`; an omitted `end`
+  runs to the end of the file, an end past EOF is clamped, a start past EOF
+  says `past EOF` and prints no body, and one blank line separates
+  consecutive chunks. `read_start` and `read_end` take an optional `lines`
+  (default 10, `0` allowed) and print plain text without numbers.
+  `read_numbered` prefixes every line with `{:>6}	`, so the ranges
+  `read_lines` wants can be read off the file. `count_file` prints one line,
+  `path: N lines, N words, N bytes, N chars`, characters counted as Unicode
+  scalars. `list_symbols` prints a source file's definitions as
+  `path:LINE: source line` with the source's own indentation, from a
+  per-extension table for Rust, Python, JS/TS, Go, C/C++, Lua and a column-0
+  fallback, cutting at `maxLines` (default 200, `0` for all).
+- All six are `ExecutionMode::Parallel` and read-only to the gate
+  (`ToolKind::Read`), so `read-only` and `plan` modes allow them and one runs
+  beside another read-only call; their output still passes the shared budget
+  of 50,000 bytes or 2,000 lines with truncation announced in-band, and a
+  missing file, a non-UTF-8 file, bad arguments or a file that reads as
+  binary — a NUL byte in the first 8 KiB, the same heuristic `read_file` uses
+  — come back as an error instead of a panic.
+- None of the six has a write path: each opens a file, reads it and returns
+  text, and the filesystem is otherwise never touched.
+- The six read-only tools, and fifteen more, now run on an in-process core in
+  `crates/aivora-exec` that this project implements itself: the file access
+  with a verified cache, the decoding rules, the line kernels, the ranges, the
+  symbol tables and the day-3 filters, paths, hashing, comparison and query
+  modules live there, and `aivora-tools` is only the tool-facing wrapper over
+  them. Nothing the model sees changes for the six: they keep their refusals,
+  a file that is not valid UTF-8 and one that reads as binary, while the
+  reading, decoding, windowing, counting and symbol rules come from the core.
+- Fifteen more read-only tools, all served by that core: `file_info` (a path's
+  kind, size and timestamps), `compare_files` (the lines that differ, with
+  unchanged lines kept as context), `sort_lines` (sorted, reversed,
+  de-duplicated, numeric or case-insensitive, or `check` for whether the file
+  is already in order), `unique_lines` (repeats collapsed, optionally counted,
+  ignoring case or keeping only the repeated ones), `select_columns` (chosen
+  fields, split on a delimiter or white space), `translate_chars` (characters
+  mapped or deleted line by line), `query_json` (one filter over a JSON
+  document), `process_fields` (a small field program over each line),
+  `convert_encoding` (read as one encoding, printed as another: utf-8,
+  utf-16le, utf-16be, latin1), `path_file_name` (basename), `path_dir_name`
+  (dirname), `resolve_path` (absolute, normalised), `dir_size` (bytes a tree
+  holds), `find_program` (where a command name would run from, nothing
+  executed) and `hash_file` (md5, sha1, sha256, sha384, sha512).
+- `query_json` and `process_fields` implement documented subsets and refuse
+  the rest: a filter or field construct outside the subset comes back as an
+  error that names it, never as an answer guessed at.
+- Six write tools, so the filesystem changes without a shell: `make_dir` (one
+  `mkdir: created directory 'P'` per directory, shallowest first),
+  `delete_path` (`rm: removed 'P'`, an empty directory without `recursive`),
+  `copy_path` (`cp: 'FROM' -> 'TO'`) and `move_path` (`mv: renamed` when a
+  rename did it, `mv: 'FROM' -> 'TO'` when the bytes were copied), both
+  refusing an existing destination unless `overwrite` is set, `stamp_path`
+  (`touch 'P'`) and `write_many_files` (one payload, its content reported once
+  however many files took it). All six change the filesystem, are classified
+  Write, Delete or Move, run `ExecutionMode::Sequential`, are refused outright
+  by `read-only` and `plan` modes, and otherwise pass the gate like every other
+  call.
+- `shell` runs a common command line in process instead of starting a shell:
+  the builtins, `;`, `&&`, `||` and pipelines, the four redirections, and the
+  file commands answered by the kernels the read tools use — `cat`, `head`,
+  `tail`, `wc`, `nl`, `sort`, `uniq`, `cut`, `tr`, `grep`, `ls`, `find`, `du`,
+  `which`, `realpath`, `basename`, `dirname`, `awk`, `jq`, `iconv`, `stat`,
+  `diff`, the checksum names, and the write kernel behind `mkdir`, `rm`, `cp`,
+  `mv` and `touch`. Anything else — an external program, a construct outside
+  the subset, a flag or a pattern it does not model, a pipe where a path is
+  needed — is handed back and still goes the old way, behind the same gate and
+  blocklist, with secret-looking variables filtered on both paths.
+- `read_lines` on a file too large for the cache no longer holds it whole: it
+  reads a block at a time and the decoder runs only as far as the highest line
+  the request names, later blocks counted rather than decoded. Every byte is
+  still read, because the banner's line count has to be exact; what the stream
+  saves is the decoded text.
+- A command that outlives its `shell` timeout is no longer killed. It keeps
+  running as a background job and `shell` answers at once with the output it has
+  written so far, the job's id and how to read more, so a long build, test run or
+  server does not have to fit in one call. Jobs live in `crates/aivora-tools/src/jobs.rs`: a process-wide
+  registry that starts the child in its own process group (a Job Object on
+  Windows, created while the shell is still suspended, resumed after) and keeps a
+  monitor thread as the only thing that kills or reaps it. Three tools read and
+  end them — `job_output{id, sinceByte?}` (what it has written, its status and
+  pid, and the offset to read on from), `job_list{}` (live and finished jobs,
+  newest first) and `job_stop{id}` (ends the whole group and waits until it is
+  gone, so nothing is orphaned). Each is `ToolKind::Bash` — it acts on a process,
+  not on a file — and `ExecutionMode::Sequential`; since a job call carries no
+  command for the read-only checker to inspect, `read-only` and `plan` refuse
+  them by name while `ask` and `accept-edits` ask. A job keeps the last 64 KiB of
+  its output and announces what it dropped, so a command that writes without end
+  cannot grow the process; one read stays inside the shared 50,000-byte budget
+  and names the `sinceByte` that continues it. Cancelling the turn, and the end
+  of the run, stop every job the session started.
+
+### Changed
+
+- The context window is chosen in tiers instead of coming only from the provider
+  profile: `--context-window` / `AIVORA_CONTEXT_WINDOW`, then the config's
+  `context_window`, then a window the profile declares, then the endpoint's
+  `/models` listing, then a small table of known model families, then 128000
+  tokens with a `warning:` on stderr saying it was assumed. The compaction
+  threshold follows whatever was chosen. A user value always wins, even when it
+  disagrees with the listing, because a proxy can truncate below the window the
+  model advertises. `context_limit` on a profile is now `Option`: omitting it
+  means "ask the tiers" rather than silently meaning 131072.
+- The request that asks for a compaction summary repeats the previous request's
+  head — same model, same tool schema, same leading messages — so the provider's
+  prompt cache serves it instead of charging for the conversation again. An
+  overflow that is still an overflow after one compaction is compacted and asked
+  again, at most twice per turn.
+- A command's output is capped at birth: about 16 KiB of head and tail, the whole
+  of it spilled to a file under the state directory, and a size notice instead of
+  bytes when the output is not text.
+- `find_files` and `search_text` answer in bounded time: at most 500 paths or
+  results, at most 200000 entries walked, the turn's cancel flag honoured, and a
+  note whichever ceiling stopped the search. `list_dir` skips Aivora's own
+  `.aivora` directory inside a workspace, as the two searching tools do, whatever
+  `hidden` says.
+- A `shell` call that runs out of time reports a job instead of an error: a
+  command that would have failed with "timed out after N ms and the command was
+  killed" now returns normally, with the partial output and the job id. A line
+  that runs out of time while the in-process runner is still working hands back
+  to the shell instead of failing, so a host slow enough to spend the budget
+  before reaching a command still gets the job.
+- `read_file` previews a file of 256 KiB or more instead of cutting it: the
+  answer is under 4 KiB, holding the path, the size on disk, the line count, the
+  first 40 and last 18 lines each cut to a short line, the number of lines not
+  shown, and how to read them with `read_lines` or find them with `search_text`.
+  Nothing is copied into the state directory on that path — the original is
+  already on disk, and a duplicate would be two I/O passes for nothing.
+- Every reading tool answers within 16 KiB, the same budget `shell` has, instead
+  of 50 000 bytes: `read_file`, the line readers, `list_symbols`, the discovery
+  tools and the job output. What did not fit is written to a file under the state
+  directory and the notice names it, next to the instruction to read a range of it
+  with `read_lines`. A line longer than 2000 characters is clipped, so a minified
+  file cannot spend the whole budget on one line.
+- `--print` offers the reduced tool set by default: with neither `--toolset` nor
+  the config key set, a headless run advertises `core` and an interactive one
+  keeps `full`. Both flags still override, in either direction.
+- One tool call repeated with the same arguments and the same answer is stopped
+  rather than repeated: the third answer carries a hint, the fifth attempt is
+  refused without running, and the eighth ends the turn. A successful write, a
+  different call in between, a new turn or a different answer clears the count.
+
+- The banner, the TUI `/help` and the REPL `/help` read one command list
+  (`aivora-tui::commands`), which now includes `/compact` and `/quit`; the
+  banner wraps to the width it is given instead of clipping its tail. A test
+  keeps every advertised command matched to a handler in both surfaces.
+- `context_limit` (and the new `context_window`) is what compaction measures
+  against, and a value under 4096 is rejected when the config is loaded.
+- Aivora's own state moved out of the workspace: the event database, the audit
+  log and the command-output spill files live under the state directory
+  (`AIVORA_HOME`, else `~/.aivora`), in a folder per workspace, while project
+  config, hooks and skills stay where they were. `aivora_home` follows
+  `AIVORA_HOME` like the tools already did. A database an older build left at
+  `.aivora/events.sqlite` inside a workspace is copied out, verified and only
+  then removed; a copy that fails deletes nothing and keeps writing where the
+  rows are, so a failed move never costs a session's history.
+
+### Fixed
+
+- Steering documentation claimed the feature was unimplemented in three places
+  (`aivora-backend`, `aivora-protocol`, the `aivora-agent` module docs) while
+  the runtime had been folding messages into running turns for a release.
+- A provider failure or cancel mid-turn can no longer leave an assistant
+  message whose tool calls have no results: the history is repaired before the
+  turn reports the error.
+
+### Build
+
+- CI runs `fmt`, `clippy`, `check` and `test` with `--workspace`, so a crate
+  member's tests run on both operating systems instead of only the root
+  package's.
+
+## [Unreleased]
+
+### Added
+
+- A slash in an empty composer opens an autocomplete palette above the input,
+  and the prompt marker becomes `/` while it is there. It lists every command
+  from `aivora_tui::commands` — the list `/help` and the handlers are tested
+  against — then every skill discovery found, each skill labelled `project` or
+  `user` with its own description. Typing filters by name and summary, prefix
+  matches first; `Up`/`Down` (and `Ctrl+P`/`Ctrl+N`) move the highlight, `Tab`
+  types the entry, `Enter` runs a no-argument or fully typed command and types
+  anything else, `Esc` closes the popup without touching the input or a running
+  turn, and `Backspace` past the slash returns the composer to a prompt. The
+  window scrolls with a thumb on its edge, and the popup is drawn over the
+  bottom of the page so opening it never reflows the transcript.
+
+## [0.2.4] - 2026-12-19
+
+A reading pass: a turn folds to what it did, code is boxed instead of washed,
+tables hold their columns, and a heading no longer prints its own markup.
+
+### Added
+
+- GFM tables render as a thin frame: `┌─┬─┐`, `│ … │`, `├─┼─┤`, `└─┴─┘`, full
+  width, header row bold. Column widths come from the rendered cell text, so
+  `**bold**` and a code span are measured without their markers; when the table
+  does not fit, the widest column gives way first instead of the last one being
+  crushed, and a long cell wraps inside its own column.
+- Two test layers, documented in `docs/testing.md`: rendering tests read a
+  `TestBackend` frame back cell by cell with `insta` baselines, and surface
+  smoke tests in `tests/tui_pty.rs` drive the real binary through a ConPTY —
+  it starts and paints, it serves `/help` and still answers after a resize, and
+  it leaves on `/exit`.
+
+### Changed
+
+- A turn arrives folded: `▸ Đã chạy 1 lệnh, đã suy nghĩ · 7s` and nothing else
+  until the reader clicks the summary. Its items stay folded inside it.
+- A fenced block is a thin transparent frame. The background wash is gone, so
+  the page shows through, and the language tags the top rule (`┌─ rust ─────┐`).
+- A heading is bold and takes the palette's cyan, with a row of air above and
+  below it, instead of an underline.
+
+### Fixed
+
+- A heading printed its own markup: a title that carried a code span showed the
+  backticks around it, because the heading branch wrapped the raw string.
+- `/help` said `q/Esc thoát` although `q` only leaves the splash; it now lists
+  `Esc`, which is what the page does.
+
+## [0.2.3] - 2026-12-18
+
+A rebuilt terminal layout, and a provider fix for the tool-call markup that kept
+leaking into it.
+
+### Added
+
+- The frame is four tiers: the transcript (with the banner inside it, so it
+  scrolls away and a thin scrollbar appears only when the page overflows), a
+  one-line status row above the composer, a composer that grows with what is
+  typed up to 40% of the height, and a single footer line — cwd and branch on
+  the left, model, mode and tokens on the right, session id at the edge. Keys
+  moved into `/help`, where a reader looks for them.
+- A turn renders as a tree. `▾ Đã chạy 2 lệnh, đã suy nghĩ` opens onto
+  `│ ▾ Suy nghĩ`, `│ ▾ edit …` and `│ ▾ bash ls /nope`, each hanging its output
+  under `│ │` / `│ └`, with `✗` on the first line of a failure. The group and
+  every item fold on their own — by click or `Ctrl+E`.
+- Drag a selection over the transcript and it is copied on release, through the
+  platform's clipboard helper or OSC 52 when there is none. The selection is
+  painted by the app because the app reports the mouse; `Shift+drag` still
+  selects with the terminal's own highlight.
+- Transient provider failures are retried: a transport error, or HTTP `429` /
+  `500` / `502` / `503` / `504`, is re-sent with exponential backoff and jitter,
+  honoring `Retry-After`. `400` / `401` / `403` / `404` / `422` are never
+  retried, and neither is a header timeout.
+- `referer` and `title` in a provider profile send `HTTP-Referer` and `X-Title`,
+  for proxies that ask for attribution (OpenRouter).
+- Provider-specific fields on a tool call survive the turn: Gemini's
+  `extra_content.google.thought_signature` is kept on the call and echoed back
+  on the assistant message instead of the next request failing with
+  `400 Function call is missing a thought_signature`.
+
+### Changed
+
+- The composer border carries no path: the cwd and branch live in the footer, so
+  the box is just a box.
+- An approval request takes the composer's slot instead of a popup over the
+  middle of the transcript.
+
+### Fixed
+
+- Tool-call markup is recovered whatever the endpoint calls it: `|DSML|` with
+  one bar, `｜｜DSML｜｜` with the bar doubled and a space, or plain XML
+  (`<tool_call><function=read><parameter=path>` with the value on its own line).
+  A block that cannot be parsed is swallowed rather than printed.
+- Cancelling a turn drops the in-flight provider request instead of waiting for
+  the endpoint to answer, so Ctrl+C returns immediately even on a stream that
+  has gone quiet.
+- A proxy that rejects `stream_options` is asked again without it, instead of the
+  turn failing on a field the spec calls optional.
+- Runs of blank lines collapse to one, so a turn no longer opens holes between
+  its parts, and the mouse asks for SGR reports on Windows, where crossterm's
+  capture only sets the console mode.
+
+## [0.2.2] - 2026-12-18
+
+A display pass over the terminal UI, and one provider fix found while using it.
+
+### Added
+
+- Transcript scrollback: the mouse wheel (three lines a notch), PgUp/PgDn,
+  Ctrl+U/Ctrl+D, Shift+Up/Down (or plain Up/Down while the input is empty),
+  Home for the top and End for the tail. The view follows new output until
+  the reader scrolls away, then holds its place, and the status line says
+  which it is doing.
+- Minimal Markdown in assistant replies: headings, `**bold**`, inline code,
+  fenced blocks with a left bar, and lists. The markers are rendered rather
+  than printed.
+
+### Changed
+
+- The transcript is a semantic model rendered at draw time and wrapped to
+  the real terminal width, instead of pre-built lines that were cut off at
+  the right edge. Continuations line up under their marker, the wrapped line
+  count is what the scroll keys use, and a blank line separates each user
+  turn from the reply that follows.
+- Tool lines read as one line of intent: the argument that matters (command,
+  pattern or path) instead of the raw JSON object. The result is indented
+  under the call, keeps its first two lines and says `… (+N dòng)` for the
+  rest, cut at a word boundary.
+- One ocean palette across the transcript: bright user turns, ice-white
+  replies, cyan tool names, muted reasoning, soft green and red results.
+
+### Fixed
+
+- Tool calls that a provider leaks as markup in `content` instead of a
+  `tool_calls` array are recovered by `aivora-provider`, for streaming and
+  non-streaming responses. Both separator spellings are accepted (the
+  full-width bar and ASCII bars). Each `invoke` becomes a real call with a
+  synthesized id and arguments built from its `parameter` children —
+  `string="true"` stays a string, anything else is parsed as JSON — and
+  `finish_reason` reports `tool_calls`, so the turn runs the tool loop as
+  usual. The markup never reaches a surface; a truncated block salvages the
+  invokes that did complete and is otherwise dropped.
+- Tabs in streamed text pushed it past the measured width and broke the
+  column alignment; they are expanded before wrapping.
+- The tool marker ran into its tool name on terminals that draw the gear two
+  columns wide.
+
+## [0.2.1] - 2026-12-18
+
+Streaming fixes for the terminal UI, found while using 0.2.0.
+
+### Added
+
+- Transcript scrollback: PgUp/PgDn move through the session, End returns
+  to the live tail, and the status line shows how far back you are.
+
+### Fixed
+
+- Reasoning streamed as one line per fragment, so a thought arrived cut
+  into a stack of short lines instead of one block. Reply and reasoning
+  now share the same rule: consecutive deltas append to the block already
+  open, and switching between them starts a new one.
+- Reasoning deltas were trimmed one by one, which welded neighbouring
+  words together once the fragments were joined.
+
+## [0.2.0] - 2026-12-18
+
+Closes the M3.5 protocol and async-backend gate: surfaces now drive the
+core through one contract, a turn is one settled outcome, and cancelling
+it no longer means dropping a future. Process, hook and storage handling
+was hardened in the same pass. This is not M3: there is no OS-level
+sandbox yet, so the milestone mapping in `BUILD-PLAN.md` still stands.
+
+### Added
+
+- Full-screen terminal UI (`aivora-tui`): live transcript with streamed
+  text and reasoning, tool cards, a usage footer, a splash, slash
+  commands, and an approval popup. Ctrl+C cancels a running turn and only
+  leaves the app when idle; a second Ctrl+C always leaves.
+- `aivora-backend`: the contract every surface drives — `prompt`,
+  `subscribe`, `cancel`, `resolve_interaction`, `is_busy`, `steer`,
+  `shutdown` — plus `Host`, turn handles and outcomes, and a cancellation
+  token that wakes waiters instead of being polled. It depends on
+  `aivora-protocol` only, so a daemon client can link it without the
+  agent, the store or a UI.
+- A provider profile can carry its own `api_key`, so several providers
+  work with no environment variable at all. An env var named by
+  `api_key_env` still wins when it is set and non-empty.
+- `ClientCommand` and `ApprovalOutcome` serialize as internally tagged
+  JSON, and `PromptRequest` carries the prompt payload, so the in-process
+  path and a future wire client speak the same shapes.
+
+### Changed
+
+- Every surface — print, REPL and TUI — drives the core through
+  `AgentBackend`. `aivora-runtime` owns the agent, transcript, recorder
+  and hooks for a turn and publishes its events on a broadcast stream;
+  no surface calls the agent directly any more.
+- Approvals are asynchronous: the core emits `InteractionRequested`, the
+  surface answers through `resolve_interaction`, and the turn keeps
+  running (and cancellable) while the prompt is on screen.
+- Stop reasons are typed. A turn that hits the tool-round cap now reports
+  `max_turn_requests` instead of `max_rounds`, the protocol's canonical
+  spelling; `max_rounds` is still accepted on read.
+- Windows: a shell command starts suspended, is placed in a job object
+  with `KILL_ON_JOB_CLOSE` before it runs an instruction, and is then
+  resumed. A failure at any of those steps is reported rather than
+  swallowed.
+- Command hooks keep at most 64 KB per stream and drain the rest, run in
+  their own process group or job object, are killed as a tree on timeout
+  and on cancel, and no longer hold a Tokio worker while they run.
+- The gate resolves paths against the session's cwd instead of the process
+  cwd, including workspace-root discovery and the shell's
+  cwd-shadowing check.
+- A second event row for the same `(session, seq)` is now a conflict
+  rather than a silent overwrite, and every failed store, telemetry or
+  lease write is reported instead of dropped.
+- Streaming reply deltas append to the block already on screen instead
+  of opening one `●` line per fragment.
+
+### Fixed
+
+- Ctrl+C while an approval prompt was open did not cancel the turn.
+- A cancelled turn could leave an assistant message whose tool calls had
+  no results, which a strict provider rejects on the next request.
+- `interaction_resolved` was emitted for tool calls that were never asked
+  about, so request/response counting drifted.
+- A hook command that printed without end could hang the CLI.
+- A `bash` grandchild could escape the job and outlive a cancel on
+  Windows.
+
 ## [0.1.0] - 2026-12-17
 
 First release.
@@ -40,5 +482,10 @@ First release.
 - Windows-first build; CI runs format, clippy, check, and tests on
   Windows and Ubuntu for every push.
 
-[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/AivoraLab/aivora-code/compare/v0.2.3...v0.2.4
+[0.2.3]: https://github.com/AivoraLab/aivora-code/compare/v0.2.2...v0.2.3
+[0.2.2]: https://github.com/AivoraLab/aivora-code/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/AivoraLab/aivora-code/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/AivoraLab/aivora-code/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/AivoraLab/aivora-code/releases/tag/v0.1.0

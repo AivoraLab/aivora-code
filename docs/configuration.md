@@ -20,29 +20,249 @@ Run `aivora config` to see the paths the binary resolved, and add
 
 The matching flags `--base-url`, `--api-key`, and `--model` override
 the environment. For anything beyond a single endpoint, prefer
-provider profiles so keys stay in the environment.
+provider profiles: each one carries its own endpoint, model and key, so
+they cannot drift apart.
 
 ## Provider profiles
 
 ```toml
-[providers.example]
-base_url = "https://api.example.com/v1"
-api_key_env = "AIVORA_API_KEY"   # env var holding the key; "" = no key needed
-model = "<model-id>"
+[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key = "sk-..."               # the key itself, kept with the profile
+model = "deepseek-chat"
+
+[providers.local]
+base_url = "http://localhost:1234/v1"
+api_key_env = ""                 # "" = the endpoint needs no key
+model = "local-model"
 ```
 
-Select a profile with `--provider <id>`. The key itself is never
-stored in the config file; the profile only names the environment
-variable that holds it.
+Select a profile with `--provider <id>`. Because a profile can carry its
+own `api_key`, several providers work without any environment variable.
+
+The key is resolved in this order:
+
+1. the env var named by `api_key_env`, when it is set and non-empty —
+   this wins so a temporary override does not need editing the file;
+2. `api_key` in the profile;
+3. otherwise the run fails, and the error names all three ways to fix
+   it: set the env var, write `api_key` in the profile, or pass
+   `--api-key`.
+
+With `api_key_env = ""` the endpoint needs no key: the profile's
+`api_key` is used when present, otherwise the key is empty.
+
+`api_key_env` holds the *name* of a variable, never the key itself. A
+value that cannot be a name — a pasted `sk-…`, anything with a hyphen,
+a dot or a space, or something far longer than a name — is refused when
+the config is loaded, and the error describes only its shape: the value
+is not repeated, because a secret that has just been written into a file
+does not need printing into a terminal, a log and a transcript as well.
+If that is what happened, rotate the key.
+
+`api_key` is stored in plain text. Keep a config that carries keys at
+`%USERPROFILE%\.aivora\config.toml` (or `~/.aivora/config.toml`) and do
+not commit it: a project-level `aivora.toml` holding a key is one
+`git add` away from leaking.
+
+### Attribution headers
+
+Two optional keys send attribution headers, which proxies such as
+OpenRouter display in their dashboards. Both are omitted unless set:
+
+```toml
+[providers.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+model = "<model-id>"
+referer = "https://github.com/you/aivora-code"   # -> HTTP-Referer
+title = "Aivora Code"                             # -> X-Title
+```
+
+### Retries
+
+A request is re-sent with exponential backoff and jitter only for a
+transient failure: a transport error, or HTTP `429`, `500`, `502`,
+`503`, `504`. A `Retry-After` header wins over the computed delay,
+capped at 30 seconds. `400`, `401`, `403`, `404` and `422` are never
+retried, and neither is a header timeout. Retrying stops once streaming
+has begun, so a reply is never replayed or duplicated. A proxy that
+rejects `stream_options` with a `400` is asked again without it.
+
+## Context window and compaction
+
+The window a turn is sized against is chosen in tiers, and the first one
+that answers wins:
+
+1. **What you said** — `--context-window <TOKENS>`, `AIVORA_CONTEXT_WINDOW`,
+   the project's `context_window` key, or `context_limit` on the profile in
+   use. It always wins, even when it disagrees with the endpoint: a proxy can
+   truncate below the window the model advertises, and only you know that.
+2. **What the endpoint reports** — `GET {base_url}/models`, read for this
+   model's `context_length` / `context_window` / `max_context_tokens` /
+   `max_model_len`, on the entry or in its `metadata`. The request is skipped
+   when tier 1 already answered, so a run that states a window pays nothing
+   for this.
+3. **What this build knows** — a short table of the model families Aivora
+   meets (Claude, GPT, Gemini, DeepSeek, Qwen, Llama, Mistral and others),
+   matched on a substring of the id so a dated or versioned id reads the same.
+4. **128000 tokens, said out loud** — with a `warning:` on stderr naming the
+   model, the number and every way to replace it. An assumption is the only
+   tier that warns: the other three are facts.
+
+```toml
+# The same value written down instead of typed. Applies to every profile.
+context_window = 64000
+
+[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+model = "deepseek-chat"
+context_limit = 131072          # this profile's window, when you want to pin it
+```
+
+Both keys are numbers of tokens. A value of `0`, or one under 4096, is
+rejected when the config is loaded: such a window cannot hold a system
+prompt, the tool definitions and one exchange, so it is a typo rather
+than a setting. Omit both to let the tiers decide.
+
+With a window chosen, a turn compacts on its own:
+
+- before a model request, when the estimated context plus a 16384-token
+  reserve reaches the window (the notice says how many tokens it
+  thinks the context holds);
+- after a request the endpoint refused as too long: the conversation is
+  compacted and the request is asked again, at most twice per turn —
+  a summary can replace very little when the cut had to be narrow, and
+  a third attempt would be guessing with your tokens.
+
+Compaction replaces the older part of the conversation with one summary
+the model writes, keeping the system prompt, the last ~20000 tokens and
+the turn that is running. It never cuts between an assistant message
+carrying tool calls and the results answering it, so the pairing a
+strict endpoint requires survives. A turn may compact at most 8 times;
+past that it fails with the provider's reason instead of looping.
+
+The request that asks for the summary repeats the conversation's own
+head — the same system prompt, the same tool schema, the same leading
+messages — so the endpoint's prompt cache serves it instead of charging
+for the conversation a second time. That is why a summary costs a
+fraction of the conversation it replaces.
+
+`/compact` runs the same path on demand, from the REPL or the TUI, and
+reports what it did. The summary is stored with the transcript, so a
+resumed session continues from it and only the system prompt is
+refreshed.
 
 ## Turn limits
 
 ```toml
-max_rounds = 3
+max_rounds = 8   # optional; omit this key for a turn with no cap
 ```
 
-`max_rounds` caps how many tool rounds one user turn may take before
-the agent stops and reports back. The default is 3.
+A user turn keeps going as long as the model calls tools, then ends
+when the model answers with no tool call — no round cap by default.
+This is the shape of a reference turn loop, which counts rounds only to
+number spans, never to stop.
+
+Set `max_rounds` to opt into a bound: that many tool rounds run and
+then one final call is made with no tools offered, so the model can
+summarize instead of being cut off mid-task. A turn stopped that way
+reports `max_rounds` (wire name `max_turn_requests`) and the surfaces
+say so.
+
+`max_rounds = 0` is rejected when the config is loaded: `0` is not a
+cap, and omitting the key is how "no cap" is spelled.
+
+## Tool execution
+
+```toml
+tool_execution = "parallel"   # or "sequential"; parallel is the default
+```
+
+The calls in one assistant message are always *prepared* one at a time
+and in the model's order: validation, the gate, a hook block, the
+approval prompt, the audit record and the session grant all happen in
+that order. Two approvals are never in flight at once — a surface shows
+one box, and the gate's grants are recorded one call at a time.
+
+Only execution can overlap, and only for calls with no side effects:
+
+- `"parallel"` (default): when every call in the batch is a read, a
+  search or a listing, the allowed ones run together and their results
+  are reported afterwards, in the order the model asked. A batch
+  holding any write, edit, shell command or unknown tool runs
+  sequentially instead, because a later call may read what an earlier
+  one wrote.
+- `"sequential"`: every call is prepared, run and reported before the
+  next one is even asked about.
+
+Every call is answered in both modes, cancel included: a cancelled
+batch still reports a result for each remaining call, so the history
+keeps its `tool_call`/`tool_result` pairing and the next request is
+valid.
+
+A tool also declares its own mode, and that declaration settles the
+batch: `read_file`, `search_text`, `find_files`, `list_dir`, the six
+file readers (`read_lines`, `read_start`, `read_end`, `read_numbered`,
+`count_file`, `list_symbols`) and the fifteen day-3 readers say they may
+run beside another call, while `write_file`, `edit_file`, `shell`, its
+three job tools (`job_output`, `job_list`, `job_stop`), `update_todos`
+and the six write tools (`make_dir`, `delete_path`,
+`copy_path`, `move_path`, `stamp_path`, `write_many_files`) say they may
+not, and a tool this build does not know is treated as effectful. The
+declaration can never widen what the permission gate allows.
+
+`job_output`, `job_list` and `job_stop` are `ToolKind::Bash` in the gate,
+because they act on a process rather than on a file, and they change
+nothing on disk. They carry no command for the read-only checker to
+inspect, so `read-only` and `plan` refuse them by name; `ask` and
+`accept-edits` ask, and `full-access` allows them.
+
+## Tool set
+
+```toml
+toolset = "full"   # or "core"; full is the default
+```
+
+Which tools a run advertises. `full` is every tool this build has, and it
+is the default. `core` is the reading, editing and searching subset:
+`read_file`, `read_lines`, `write_file`, `edit_file`, `shell`,
+`search_text`, `find_files`, `list_dir`, and the two job readers
+`job_output` and `job_list`. The flag is `--toolset core`; it wins over
+the config key.
+
+The set decides two things that must agree, so both are read from one
+place:
+
+- the `definitions()` list sent with every request is that subset, with
+  the same schemas the full surface sends — the two differ in how many
+  tools are offered and in nothing else;
+- a call to a tool outside it is refused as `unknown tool: <name>`, the
+  same wording a name this build never had gets, and the refusal is
+  answered as a failed result so the call/result pairing stays valid.
+
+An unknown word is a usage error, not a fallback: a run that asked for
+`core` and silently got `full` would produce numbers that look like a
+comparison and are not one. `full` stays the default until there are
+measurements from `core` on real tasks.
+
+## Run budget
+
+```toml
+run_budget_ms = 240000   # optional; omit this key for no time budget
+```
+
+Wall-clock budget for one user turn, model calls, tool calls and a
+pending approval all included, covering any follow-up turn that queued
+work starts. Omitted means no budget, which is the default and the only
+setting portable to every workload.
+
+When the budget expires the turn is cancelled (in-flight tools see the
+token), every tool call left without an answer is answered with
+`run_budget timeout after {ms}ms`, and the turn ends as a failed turn
+with that message. `run_budget_ms = 0` is rejected like
+`max_rounds = 0`: omit the key instead.
 
 ## Permissions
 
@@ -95,11 +315,38 @@ allowed by any rule.
 
 ## Data locations
 
+Aivora keeps its own files in a state directory: `AIVORA_HOME` when that
+is set, otherwise `%USERPROFILE%\.aivora` on Windows and `~/.aivora`
+elsewhere. What a *run produced* lives there, split per workspace, so a
+`git status` stays clean and a read-only checkout still works.
+
 | Data | Location |
 |---|---|
-| Sessions and event log | `%USERPROFILE%\.aivora\sessions.db` (`~/.aivora/sessions.db` elsewhere) |
-| Project telemetry | `.aivora/events.sqlite` in the working directory |
+| Sessions | `<state dir>/sessions.db` |
+| A workspace's events | `<state dir>/workspaces/<key>/events.sqlite` |
+| A workspace's audit log | `<state dir>/workspaces/<key>/audit/decisions.jsonl` |
+| Command output cut at the budget | `<state dir>/spill/` |
+| Global config | `<state dir>/config.toml` |
+| Global skills and hooks | `<state dir>/skills`, `<state dir>/hooks` |
 
-Telemetry contains prompts and tool output. Do not commit it; the
-agent drops a `.aivora/.gitignore` guard when it creates the
-directory.
+`<key>` is the workspace's directory name plus a hash of its full path,
+so two checkouts of the same name do not share an event database.
+
+What the *project* configured stays in the project and is reviewed with
+it: `aivora.toml`, `.aivora/config.toml`, `.aivora/hooks` and
+`.aivora/skills`.
+
+A database an older build left at `.aivora/events.sqlite` inside a
+workspace is moved into the state directory the next time that workspace
+runs: it is copied, checked to hold at least as many events as the
+original, and only then removed. If the copy cannot be made, nothing is
+deleted and the sink keeps writing where the rows already are, so a
+failed move never costs a session's history. The three searching tools —
+`list_dir`, `find_files`, `search_text` — skip a `.aivora` directory
+inside a workspace whether or not `hidden` is set, so a leftover one
+never turns up as project content.
+
+Telemetry and the audit log contain prompts and tool output. Off the
+workspace they cannot be committed by accident; the one directory that
+can still be inside a repository, the old in-workspace location a
+failed move falls back to, keeps the `.gitignore` guard holding `*`.

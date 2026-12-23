@@ -3,13 +3,23 @@
 //! user can read and edit; nothing is fetched from the network.
 //!
 //! Layout:
-//! - agent dir: `%USERPROFILE%\.aivora` on Windows, `~/.aivora` elsewhere
+//! - state dir: `AIVORA_HOME` when set, else `%USERPROFILE%\.aivora` on Windows
+//!   and `~/.aivora` elsewhere
 //! - config: `<cwd>/aivora.toml`, else `<cwd>/.aivora/config.toml`,
-//!   else `<agent dir>/config.toml`
-//! - sessions: `<agent dir>/sessions.db` (owned by aivora-runtime)
-//! - skills: `<agent dir>/skills`, `~/.agents/skills`,
+//!   else `<state dir>/config.toml`
+//! - sessions: `<state dir>/sessions.db` (owned by aivora-runtime)
+//! - per-workspace state: `<state dir>/workspaces/<key>/` — the event database
+//!   and the audit log of one workspace, kept out of the workspace itself
+//! - skills: `<state dir>/skills`, `~/.agents/skills`,
 //!   `<cwd>/.aivora/skills`, `<cwd>/.agents/skills`
-//! - hooks: `<agent dir>/hooks/*.json`, `<cwd>/.aivora/hooks/*.json`
+//! - hooks: `<state dir>/hooks/*.json`, `<cwd>/.aivora/hooks/*.json`
+//!
+//! The split is deliberate: what the *user* configured — the global config,
+//! skills and hooks — lives under the state dir, and so does what a *run
+//! produced* — events, audit, spill files — because neither belongs to the
+//! project. What the *project* configured stays in the project: `aivora.toml`,
+//! `.aivora/config.toml`, `.aivora/hooks` and `.aivora/skills` are part of the
+//! repository and are reviewed with it.
 
 mod context;
 mod hooks;
@@ -19,12 +29,12 @@ pub use context::{
     load_context_files, load_prompt_files, ContextFile, PromptFiles, CONTEXT_FILE_NAMES,
 };
 pub use hooks::{
-    glob_match, load_hooks, run_hooks, Hook, HookAction, HookDecision, HookEventKind, HookLoad,
-    HookOutcome,
+    glob_match, load_hooks, run_hooks, run_hooks_cancellable, Hook, HookAction, HookDecision,
+    HookEventKind, HookLoad, HookOutcome,
 };
 pub use skills::{discover_skills, format_skills_for_prompt, Skill};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -41,6 +51,11 @@ use std::path::{Path, PathBuf};
 /// model = "some-model-id"
 ///
 /// # named profiles; the table key is the id `--provider` selects
+/// [providers.deepseek]
+/// base_url = "https://api.deepseek.com/v1"
+/// api_key = "sk-..."          # or name an env var with api_key_env
+/// model = "deepseek-chat"
+///
 /// [providers.local]
 /// base_url = "http://localhost:1234/v1"
 /// api_key_env = ""            # empty = endpoint needs no key
@@ -55,21 +70,118 @@ pub struct ProviderProfile {
     pub base_url: String,
     /// Name of the env var holding the API key. Empty string means the
     /// endpoint needs no key (typical for a local server).
+    ///
+    /// A name, not a key: a value that cannot be one — a pasted `sk-…`, a
+    /// `where` path, anything with a hyphen or a space in it, or a name over
+    /// 64 characters — is refused by the loader with an error that describes
+    /// its shape and never repeats it.
     #[serde(default = "default_api_key_env")]
     pub api_key_env: String,
+    /// The key itself, for setups that keep one profile per provider
+    /// instead of one env var each. [`AivoraConfig::api_key_for`] still
+    /// prefers the env var named by `api_key_env` when it is set and
+    /// non-empty, so a temporary override stays possible.
+    #[serde(default)]
+    pub api_key: String,
     #[serde(default)]
     pub model: String,
-    #[serde(default = "default_context")]
-    pub context_limit: u32,
+    /// The model's context window, in tokens, when the user wants to state it.
+    ///
+    /// `None` — no key written — is the documented default and means "size the
+    /// run from the endpoint's `/models` listing, then from the built-in table,
+    /// then from the assumed window", which is what a profile should usually
+    /// do: the value written here is one the user is responsible for, and it
+    /// wins over everything, including what the endpoint reports, so a proxy
+    /// that truncates below the model's real window can be described here.
+    #[serde(default)]
+    pub context_limit: Option<u32>,
+    /// Optional `HTTP-Referer` attribution header, for proxies that ask
+    /// for one (OpenRouter). Empty means "send nothing".
+    #[serde(default)]
+    pub referer: String,
+    /// Optional `X-Title` attribution header, paired with `referer`.
+    #[serde(default)]
+    pub title: String,
+    /// Ask the endpoint to reason out loud (`low`, `medium`, `high`).
+    /// Empty sends nothing: endpoints that reason on request, Agnes
+    /// included, then return no thinking at all, and the transcript
+    /// shows no `Suy nghĩ` row.
+    #[serde(default)]
+    pub reasoning_effort: String,
 }
 
 fn default_api_key_env() -> String {
     "AIVORA_API_KEY".to_string()
 }
 
-fn default_context() -> u32 {
-    131072
+/// Whether `name` is a name an environment variable can have: ASCII letters,
+/// digits and underscores, and not starting with a digit.
+///
+/// The portable rule rather than Windows' or Unix' own, because a config written
+/// on one machine is read on the other, and a name refused here should be
+/// refused for the same reason everywhere.
+fn is_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
+
+/// The longest string still read as a variable name: a name is a word a person
+/// types, and anything much longer is a value that found the wrong key.
+const MAX_ENV_NAME_LEN: usize = 64;
+
+/// The one refusal for an `api_key_env` holding a key instead of a name.
+///
+/// It describes the shape it wanted and the shape it found, and never the value:
+/// that value is a secret which has just been written into a file, and an error
+/// message is the last place it should be written a second time. `label` names
+/// the field in the file that has to be edited, which is not a secret.
+fn api_key_env_shape_error(label: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{label}.api_key_env holds a value that looks like a key was given where a variable name \
+         belongs. That field names the environment variable the key is read from — letters, \
+         digits and underscores, not starting with a digit — and the value there cannot be such \
+         a name. Put the key in `api_key`, or in the value of the variable this field names; \
+         and if what was written there was a real key, rotate it, because it has been written \
+         to a file."
+    )
+}
+
+/// Refuse a profile whose `api_key_env` cannot be a variable name.
+///
+/// Empty stays legal — it is how a profile says "this endpoint needs no key" —
+/// and so does every name a shell could set. A key pasted into the field is
+/// refused at load, before anything tries to read it, so the run cannot echo it
+/// back in a "missing API key: set …" line.
+fn check_api_key_env(path: &Path, label: &str, profile: &ProviderProfile) -> Result<()> {
+    let name = &profile.api_key_env;
+    if name.is_empty() || (is_env_var_name(name) && name.len() <= MAX_ENV_NAME_LEN) {
+        return Ok(());
+    }
+    Err(api_key_env_shape_error(&format!(
+        "parse config {}: {label}",
+        path.display()
+    )))
+}
+
+/// Smallest `context_limit` a profile may declare. Below this the window
+/// cannot hold a system prompt, the tool definitions and one exchange, so a
+/// value under it is a typo rather than a setting: compaction would either
+/// never stop or have nothing left to say.
+pub const MIN_CONTEXT_LIMIT: u32 = 4096;
+
+/// The window a run falls back to when nothing knows it, restated here only so
+/// the two error messages below can quote it.
+///
+/// The chain that actually picks a window lives in `aivora-provider`, which is
+/// where this number really belongs; this crate cannot see it (the provider is
+/// above it in the graph) and the loader never applies the value, so the copy
+/// costs a constant and keeps the messages readable. A test in the provider
+/// crate pins the number itself.
+const ASSUMED_CONTEXT_WINDOW: u32 = 128_000;
 
 /// Permission posture from config. The binary maps this onto the
 /// gate: `mode` is the default session mode (a CLI flag wins), and
@@ -95,7 +207,9 @@ pub struct PermissionsConfig {
     pub rules: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// No field defaults to anything but its type default: no round cap, no
+/// provider, no permission rules. That is the documented out-of-the-box shape.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AivoraConfig {
     /// Legacy single profile (`[provider]`).
     #[serde(default)]
@@ -103,34 +217,43 @@ pub struct AivoraConfig {
     /// Named profiles (`[providers.<id>]`), selectable via `--provider`.
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderProfile>,
-    /// Max tool rounds per turn. Must be at least 1; a config
-    /// file setting 0 is rejected at load instead of silently
-    /// running a turn that can never call a tool.
-    #[serde(default = "default_rounds")]
-    pub max_rounds: usize,
+    /// Cap on tool rounds in one user turn. Omitted means no cap: the turn
+    /// keeps going as long as the model calls tools, which is how loop behaves.
+    /// A written value of 1 or more is kept; a written 0 is rejected — omit the
+    /// key to get no cap rather than spelling it 0.
+    #[serde(default)]
+    pub max_rounds: Option<usize>,
+    /// How the tool calls of one assistant message are executed:
+    /// `"parallel"` (default) runs allowed read-only calls side by side;
+    /// `"sequential"` runs every call one at a time. A batch holding any
+    /// effectful call is always sequential, whatever this says.
+    #[serde(default)]
+    pub tool_execution: Option<String>,
+    /// Wall-clock budget for one user turn, tools included, in milliseconds.
+    /// Omitted (or null) means no budget. A written 0 is rejected: omit the
+    /// key for "no budget" rather than spelling it 0.
+    #[serde(default)]
+    pub run_budget_ms: Option<u64>,
+    /// The context window every run in this project is sized against, in
+    /// tokens. Omitted means "ask the tiers": the endpoint's `/models` listing,
+    /// then the built-in table, then the assumed window. A written value wins
+    /// over all three, which is the escape hatch for a proxy that truncates
+    /// below what the endpoint advertises.
+    #[serde(default)]
+    pub context_window: Option<u32>,
+    /// How much of the tool surface a run advertises: `"full"` (default) or
+    /// `"core"`. `aivora_tools::ToolSet` owns the two words; the loader only
+    /// refuses anything that is not one of them, because a typo must not
+    /// quietly advertise the full set to a run meant to be compared against the
+    /// reduced one.
+    #[serde(default)]
+    pub toolset: Option<String>,
     /// Default permission mode and gate rules (`[permissions]`).
     #[serde(default)]
     pub permissions: PermissionsConfig,
     /// File this config was read from, for `--debug` / `aivora config`.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
-}
-
-fn default_rounds() -> usize {
-    3
-}
-
-impl Default for AivoraConfig {
-    fn default() -> Self {
-        // Derived Default would give max_rounds = 0 (agent never calls tools).
-        Self {
-            provider: None,
-            providers: BTreeMap::new(),
-            max_rounds: default_rounds(),
-            permissions: PermissionsConfig::default(),
-            source_path: None,
-        }
-    }
 }
 
 impl AivoraConfig {
@@ -150,12 +273,57 @@ impl AivoraConfig {
                     .with_context(|| format!("read config {}", p.display()))?;
                 let mut cfg: AivoraConfig = toml::from_str(&text)
                     .with_context(|| format!("parse config {}", p.display()))?;
-                if cfg.max_rounds == 0 {
+                if cfg.run_budget_ms == Some(0) {
                     anyhow::bail!(
-                        "parse config {}: max_rounds must be at least 1 (got 0); \
-                         omit it for the default of {}",
-                        p.display(),
-                        default_rounds()
+                        "parse config {}: run_budget_ms = 0 is not a budget; omit run_budget_ms \
+                         entirely for a turn with no time budget, or set it to 1 or more",
+                        p.display()
+                    );
+                }
+                if let Some(mode) = cfg.tool_execution.as_deref() {
+                    if !matches!(mode, "parallel" | "sequential") {
+                        anyhow::bail!(
+                            "parse config {}: tool_execution = {mode:?} is not a mode; \
+                             use \"parallel\" (the default) or \"sequential\"",
+                            p.display()
+                        );
+                    }
+                }
+                if let Some(toolset) = cfg.toolset.as_deref() {
+                    if !matches!(toolset, "full" | "core") {
+                        anyhow::bail!(
+                            "parse config {}: toolset = {toolset:?} is not a tool set; use \
+                             \"full\" (the default, every tool) or \"core\" (reading, editing \
+                             and searching only)",
+                            p.display()
+                        );
+                    }
+                }
+                if let Some(window) = cfg.context_window {
+                    if window < MIN_CONTEXT_LIMIT {
+                        anyhow::bail!(
+                            "parse config {}: context_window = {window} is too small; use at \
+                             least {MIN_CONTEXT_LIMIT} tokens, or omit the key to size the run \
+                             from the endpoint, a known model, or the assumed \
+                             {ASSUMED_CONTEXT_WINDOW}",
+                            p.display()
+                        );
+                    }
+                }
+                if let Some(profile) = &cfg.provider {
+                    check_context_limit(&p, "provider", profile)?;
+                    check_api_key_env(&p, "provider", profile)?;
+                }
+                for (id, profile) in cfg.providers.iter() {
+                    check_context_limit(&p, &format!("providers.{id}"), profile)?;
+                    check_api_key_env(&p, &format!("providers.{id}"), profile)?;
+                }
+                if cfg.max_rounds == Some(0) {
+                    anyhow::bail!(
+                        "parse config {}: max_rounds = 0 is not a cap; omit max_rounds \
+                         entirely for a turn with no round cap, or set it to 1 or more \
+                         to stop after that many tool rounds",
+                        p.display()
                     );
                 }
                 for (id, profile) in cfg.providers.iter_mut() {
@@ -208,18 +376,49 @@ impl AivoraConfig {
         }
     }
 
-    /// API key for `profile`: reads the env var the profile names.
-    /// An empty `api_key_env` means "no key needed" and yields "".
-    /// With no profile at all, falls back to `AIVORA_API_KEY`.
+    /// API key for `profile`, in priority order: the env var the profile
+    /// names when it is set and non-empty (so a temporary override
+    /// works), then the key written in the profile itself. With neither,
+    /// the error names all three ways to supply one.
+    ///
+    /// An empty `api_key_env` means "no key needed" and yields the
+    /// profile's own key, or "" — typical for a local server. With no
+    /// profile at all, falls back to `AIVORA_API_KEY`.
     pub fn api_key_for(&self, profile: Option<&ProviderProfile>) -> Result<String> {
         let env_name = profile
             .map(|p| p.api_key_env.clone())
             .unwrap_or_else(default_api_key_env);
+        let from_profile = profile.map(|p| p.api_key.clone()).unwrap_or_default();
         if env_name.is_empty() {
-            return Ok(String::new());
+            return Ok(from_profile);
         }
-        std::env::var(&env_name)
-            .with_context(|| format!("missing env {env_name} (set it, or pass --api-key)"))
+        // A name that cannot be a variable name is a key that found the wrong
+        // field: reading the environment for it would always miss, and the
+        // error for that miss would print the value back. The loader refuses
+        // this already; a profile built in code reaches it here.
+        if !is_env_var_name(&env_name) || env_name.len() > MAX_ENV_NAME_LEN {
+            let which = profile
+                .map(|p| p.id.clone())
+                .filter(|id| !id.is_empty())
+                .map(|id| format!(" `{id}`"))
+                .unwrap_or_default();
+            return Err(api_key_env_shape_error(&format!("provider{which}")));
+        }
+        match std::env::var(&env_name) {
+            Ok(key) if !key.is_empty() => Ok(key),
+            _ if !from_profile.is_empty() => Ok(from_profile),
+            _ => {
+                let which = profile
+                    .map(|p| p.id.clone())
+                    .filter(|id| !id.is_empty())
+                    .map(|id| format!(" for provider `{id}`"))
+                    .unwrap_or_default();
+                Err(anyhow!(
+                    "missing API key{which}: set {env_name}, write api_key in its \
+                     profile, or pass --api-key"
+                ))
+            }
+        }
     }
 
     /// Back-compat helper: key for the default profile.
@@ -229,11 +428,41 @@ impl AivoraConfig {
     }
 }
 
-/// Agent dir: `%USERPROFILE%\.aivora` on Windows, `~/.aivora` elsewhere.
+/// Refuse a `context_limit` that cannot be a window.
+///
+/// A written 0 would mean "unknown" if it were allowed, but the documented way
+/// to say that is to omit the key; accepting 0 here would make compaction
+/// divide by a window of nothing. Omitted is the default and needs no check.
+fn check_context_limit(path: &Path, label: &str, profile: &ProviderProfile) -> Result<()> {
+    let Some(window) = profile.context_limit else {
+        return Ok(());
+    };
+    if window >= MIN_CONTEXT_LIMIT {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "parse config {}: {label}.context_limit = {window} is too small; use at least \
+         {MIN_CONTEXT_LIMIT} tokens, or omit the key to size the run from the endpoint, \
+         a known model, or the assumed {ASSUMED_CONTEXT_WINDOW}",
+        path.display()
+    )
+}
+
+/// The state directory: `AIVORA_HOME` when it is set and not empty, otherwise
+/// `%USERPROFILE%\.aivora` on Windows and `~/.aivora` elsewhere.
+///
+/// `AIVORA_HOME` is the override a container, a shared machine or a test needs,
+/// and it is read the same way `aivora-tools` reads it for the spill file it
+/// writes: the two crates cannot see each other's helper (the tools crate is
+/// above this one in the graph and depends on no config), so the rule is spelled
+/// twice on purpose and both spellings must stay one rule.
 pub fn aivora_home() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".aivora")
+    match std::env::var_os("AIVORA_HOME").filter(|value| !value.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".aivora"),
+    }
 }
 
 /// Same as [`aivora_home`]; named for the `aivora config` path listing.
@@ -247,6 +476,99 @@ pub fn config_path() -> PathBuf {
 
 pub fn sessions_path() -> PathBuf {
     aivora_home().join("sessions.db")
+}
+
+/// The name the state directory gives one workspace.
+///
+/// A workspace is a directory the user works in, and its state has to be found
+/// again from the same path, so the key is derived from the path and from
+/// nothing else: the last component, sanitised so it can be a directory name,
+/// plus a hash of the whole path so two checkouts called `aivora-core` in
+/// different trees cannot share an event database.
+///
+/// The path is canonicalised first where it exists, so `./x`, `x` and
+/// `D:/proj/x` name one workspace on the machine that can resolve them. Two
+/// spellings that differ only in case are one directory on Windows and two on
+/// Linux, which is the platform's answer rather than this function's.
+pub fn workspace_key(cwd: &Path) -> String {
+    let full = std::fs::canonicalize(cwd).unwrap_or_else(|_| {
+        // Not a directory yet, or not readable: make it absolute against the
+        // process directory rather than inventing anything.
+        if cwd.is_absolute() {
+            cwd.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|dir| dir.join(cwd))
+                .unwrap_or_else(|_| cwd.to_path_buf())
+        }
+    });
+    let text = full.to_string_lossy();
+    let leaf: String = full
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let leaf = leaf.trim_matches('-');
+    let leaf: String = leaf.chars().take(40).collect();
+    let hash = fnv1a(text.to_lowercase().as_bytes());
+    if leaf.is_empty() {
+        format!("{hash:016x}")
+    } else {
+        format!("{leaf}-{hash:016x}")
+    }
+}
+
+/// FNV-1a, 64 bit. A hash, not a checksum: it only has to keep two workspaces
+/// apart, and it is written here rather than pulled in as a dependency because
+/// nothing else needs one.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The state directory of one workspace: `<state dir>/workspaces/<key>`.
+///
+/// Everything a run produces *about* a workspace lives here — the event
+/// database, the audit log — and nothing a run produces lives inside the
+/// workspace, so a `git status` stays clean and a read-only checkout still
+/// works.
+pub fn workspace_state_dir(cwd: &Path) -> PathBuf {
+    aivora_home().join("workspaces").join(workspace_key(cwd))
+}
+
+/// The event database of one workspace, in the state directory.
+pub fn events_path(cwd: &Path) -> PathBuf {
+    workspace_state_dir(cwd).join("events.sqlite")
+}
+
+/// Where a build before the move kept the event database: inside the workspace,
+/// in the directory Aivora also uses for project config and skills.
+///
+/// It exists only so a run can adopt it once — see
+/// `aivora_telemetry::TelemetrySink::open_in` — and the searching tools skip the
+/// directory whatever it still holds.
+pub fn legacy_events_path(cwd: &Path) -> PathBuf {
+    cwd.join(".aivora").join("events.sqlite")
+}
+
+/// The audit log of one workspace: every gate decision, one JSON record a line,
+/// kept beside the events of the same workspace and out of the repository.
+pub fn audit_log_path(cwd: &Path) -> PathBuf {
+    workspace_state_dir(cwd)
+        .join("audit")
+        .join("decisions.jsonl")
 }
 
 /// Config files checked for project dir `cwd`, in priority order.

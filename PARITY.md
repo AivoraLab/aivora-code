@@ -5,13 +5,14 @@ for a modern terminal coding agent Aivora Code reproduces, behavior by
 behavior. It describes behaviors generically and judges them against
 the code as written in this repository. "Done" means the behavior is
 implemented in the shipped surface (CLI/binary), not only as a library
-API; library-only pieces are marked partial and say so. Because the
-codebase has not been compiled yet (see the status section of
-`BUILD-PLAN.md`), every row is "as written, not yet demonstrated";
-rows flip to demonstrated only when a milestone's pass criteria are
-actually run.
+API; library-only pieces are marked partial and say so. The workspace
+compiles and CI — format check, clippy with warnings denied, check and
+tests on Windows and Linux — is green, so a `done` row is backed by
+code that builds and passes its tests. Rows still flip to demonstrated
+only when a milestone's pass criteria are actually run; see the status
+section of `BUILD-PLAN.md`.
 
-**Counts: 174 behaviors — 82 done, 28 partial, 64 missing.**
+**Counts: 205 behaviors — 120 done, 30 partial, 55 missing.**
 
 Status key: `done` = implemented in the user-facing surface,
 `partial` = partly implemented or library-only, `missing` = not
@@ -23,7 +24,7 @@ items it is the milestone that delivered them.
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| Interactive REPL as the default surface | done | M0 | Line-based; streamed replies, gate prompts inline. |
+| Interactive surface: full-screen TUI, line REPL as fallback | done | M0 | TUI when stdout is a terminal, REPL when it is redirected; streamed replies, gate prompts inline. |
 | `--print <prompt>` one-shot turn, then exit | done | M0 | Empty prompt is a usage error. |
 | `--output-format text\|json\|stream-json` | done | M0 | Requires `--print`. |
 | `--cwd <dir>` working-directory selection | done | M0 | Validated; stored session cwd agrees run to run. |
@@ -44,7 +45,7 @@ items it is the milestone that delivered them.
 | Session export/import/rename/delete subcommands | partial | M1 | Runtime library implements export/import/rename; no CLI surface, no delete anywhere. |
 | Prompt from stdin / piped input | missing | M1 | `--print` takes an argument only. |
 | `@file` mentions expanding into the prompt | missing | M2 | |
-| `--max-turns` / `--max-tokens` / temperature flags | missing | M1 | `max_rounds` exists in config; provider options exist but are unwired. |
+| `--max-turns` / `--max-tokens` / temperature flags | missing | M1 | An optional `max_rounds` cap exists in config; provider options exist but are unwired. |
 | Allowed/disallowed tool list flags | missing | M2 | Rules can approximate this in config. |
 | Extra workspace directories (`--add-dir` style) | missing | M3 | Single cwd; accept-edits root is the git root. |
 | Verbose/quiet levels beyond `--debug` | partial | M1 | One diagnostics flag; no verbosity scale. |
@@ -60,7 +61,7 @@ items it is the milestone that delivered them.
 | Exit codes 0 completed / 1 failed-or-incomplete / 2 usage / 130 cancelled | done | M0 | Mirrored in the result object's `exit_code`. |
 | Empty final response with no tool calls is a failure | done | M0 | Exit 1 with an explicit error. |
 | Incomplete stops (token cap, refusal, round cap) exit non-zero | done | M0 | Stop reason names which. |
-| Ctrl+C cancels the turn, exit 130 | done | M0 | REPL and print mode. |
+| Ctrl+C cancels the turn, exit 130 | done | M0 | Cancels the stream, a running tool and a pending approval; a second Ctrl+C exits, and print mode exits 130. |
 | Ask-tier calls denied in print mode without opt-in | done | M0 | Deny reason names the flag/mode that would allow it. |
 | Cost, duration, and turn count in the result object | missing | M1 | Usage tokens only. |
 | Bidirectional stream-json input format | missing | M4 | Arrives with the daemon/wire work. |
@@ -80,7 +81,7 @@ items it is the milestone that delivered them.
 | `tool_result` with ok/is_error, output, truncated preview | done | M0 | Preview capped at 512 chars with ellipsis. |
 | `usage` event with input/output/cached tokens | partial | M1 | Reasoning tokens and non-sum totals are dropped on the wire. |
 | `notice` events | partial | M1 | Continuation notices emit; hook and gate warnings go to stderr instead. |
-| `plan` event with entries and statuses | partial | M1 | Event type exists; the `todo` tool does not emit it. |
+| `plan` event with entries and statuses | partial | M1 | Event type exists; the `update_todos` tool does not emit it. |
 | Unknown event types preserved verbatim (forward compatibility) | done | M0 | Unknown fields on known events ignored. |
 | Replay origin and re-emitting a stored log | partial | M2 | Envelope supports `origin: replay`; no replay surface. |
 
@@ -132,14 +133,14 @@ items it is the milestone that delivered them.
 | TOML config with project-over-user locations | done | M0 | `<cwd>/aivora.toml`, `<cwd>/.aivora/config.toml`, agent-dir config; first found wins. Deliberate divergence. |
 | Provider profiles with per-profile model and key env var | done | M0 | Empty key env var means a keyless local endpoint. |
 | API key indirection (key never in config) | done | M0 | Config names the env var; flags/env supply the key. |
-| `max_rounds` tool-round cap in config | done | M0 | Default 3. Deliberate divergence; see below. |
+| `max_rounds` optional tool-round cap in config | done | M0 | Omitted = no cap, as loop runs. A set cap keeps one final tool-less call. |
 | Context files: `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md` | done | M0 | Agent dir first, then ancestors root-to-cwd; path/content dedupe. |
 | `SYSTEM.md` replace and `APPEND_SYSTEM.md` append channels | done | M0 | Project and agent-dir variants. |
 | Skills discovery (`SKILL.md` frontmatter index in prompt) | done | M0 | Global and project roots; closer root wins name clashes; `disable-model-invocation` honored. |
 | Skill body loading | partial | M2 | Model reads the file with the read tool; no native invocation or arguments. |
 | User-invoked skills as slash commands | missing | M2 | Disabled-for-model skills have no invocation surface yet. |
 | JSON hooks on tool call and tool result | partial | M1 | Command or fixed-decision actions, tool glob match, timeout, exit-2 block; but tool-call hooks only fire for ask-tier calls. |
-| Hook context injection | partial | M1 | `appendContext` queues into the next user turn, not mid-turn. |
+| Hook context injection | partial | M1 | `appendContext` queues into the next user turn, not mid-turn; steering carries what the user types, not what a hook appends. |
 | Hook lifecycle events (session start/end, prompt submit, stop, compaction) | missing | M2 | Only tool call/result exist. |
 | Hook matchers beyond tool name (arguments, paths) | missing | M2 | |
 | Config scope merging and environment block | partial | M2 | Single winning file; no env injection from config. |
@@ -149,27 +150,56 @@ items it is the milestone that delivered them.
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| `read` text files | done | M0 | Binary and non-UTF-8 files refused with guidance. |
-| `read` line offset/limit ranges | missing | M1 | Whole file within budget; grep is the narrowing path. |
-| `write` whole file, creating parent folders | done | M0 | Reports created vs overwrote and byte count. |
-| `edit` exact unique-match replacement | done | M0 | Ambiguous matches refused; whitespace-normalized fallback. |
+| `read_file` text files | done | M0 | Binary and non-UTF-8 files refused with guidance. |
+| `read_file` line offset/limit ranges | missing | M1 | Whole file within budget, and `read_file` itself takes no range; `read_lines` is the narrowing path now, with `search_text`. |
+| `write_file` whole file, creating parent folders | done | M0 | Reports created vs overwrote and byte count. |
+| `edit_file` exact unique-match replacement | done | M0 | Ambiguous matches refused; whitespace-normalized fallback. |
 | Multi-edit / patch tool | missing | M2 | One replacement per call. |
-| `bash` shell execution (cmd on Windows, sh elsewhere) | done | M0 | Merged stdout+stderr, exit code, cwd, timeout default 120s max 600s. |
+| `shell` execution, in process where it can be | done | M0 | A line the in-process runner can reproduce is answered without spawning anything; an external program, an unsupported construct or an unmodelled flag is handed to the real shell (cmd on Windows, sh elsewhere), behind the same gate and blocklist. Merged stdout+stderr, exit code, cwd, timeout default 120s max 600s: a timeout leaves the command running as a job instead of killing it. |
 | Shell output spill to a temp file when truncated | done | M0 | Tail kept in context; retained output path named. |
-| API-key environment variables scrubbed from shell commands | done | M0 | `*_API_KEY` removed from the child environment. |
-| Background/long-running shell tasks with poll and kill | missing | M3 | Commands run to completion or timeout. |
-| `grep` regex search with output modes | done | M0 | Content/files/count, glob filter, ignore-case, hidden opt-in; 500-result and 2,000-char line caps. |
-| `glob` path matching | done | M0 | Bare pattern matches basename at any depth. |
-| `ls` directory listing | done | M0 | Directories first, file sizes shown. |
-| `todo` plan tool | partial | M1 | Echoes the plan as text; not persisted, no plan event, no UI. |
+| API-key environment variables scrubbed from shell commands | done | M0 | `*_API_KEY` removed from the child environment, and filtered from the environment the in-process runner reads on the path that spawns nothing. |
+| Background/long-running shell tasks with poll and kill | done | M3 | A command that runs past its `timeoutMs` is no longer killed: it keeps running as a job, in its own process group, and `shell` answers with the output so far and the job id. `job_output` reads what it has written (with `sinceByte` to read on), `job_list` shows live and finished jobs, and `job_stop` ends one and waits until the group is gone. A job's output is capped at 64 KiB of tail in memory and one result stays inside the shared budget; cancelling the turn, or the run ending, stops every job it started. A line the in-process runner answers itself has no child process, so its timeout still fails with the same error. |
+| `search_text` regex search with output modes | done | M0 | Content/files/count, glob filter, ignore-case, hidden opt-in; 500-result and 2,000-char line caps. |
+| `find_files` path matching | done | M0 | Bare pattern matches basename at any depth. |
+| `list_dir` directory listing | done | M0 | Directories first, file sizes shown. |
+| `update_todos` plan tool | partial | M1 | Echoes the plan as text; not persisted, no plan event, no UI. |
 | Shared output budget 50 KB / 2,000 lines | done | M0 | Head kept for reads/search, tail for shell; truncation announced with a narrowing hint. |
 | Hidden-file and `.gitignore` aware walking | partial | M2 | Deliberate subset of gitignore rules; a negation cannot resurrect a file under an excluded directory. |
 | Argument validation before the gate | done | M0 | Malformed calls bounce to the model; user is never asked. |
 | Diff rendering for edits | partial | M3 | Text report of replaced lines; no rendered diff view. |
 | Image/PDF/binary file reading | missing | M3 | |
 | Notebook editing | missing | M5+ | |
-| Parallel tool execution | missing | M3 | Calls in one message run sequentially, in order. |
-| Steering/follow-up queue while a turn runs | missing | M3 | |
+| Parallel tool execution | done | M3 | Read-only calls in one message run together after a sequential preflight; a batch holding any effectful call stays sequential, and results are always reported in call order. |
+| Steering queue while a turn runs | done | M3 | A message typed mid-turn is folded into the running turn at its next round, `QueueMode::OneAtATime` (default) or `All`, through `AgentBackend::steer`; a session with no turn is refused with `Idle` rather than queued silently. Leftovers are dropped when the turn ends. |
+| Follow-up queue (the next turn, not this one) | done | M3 | `ClientCommand::FollowUp` and `AgentBackend::follow_up` push onto the agent's follow-up queue; each queued message becomes its own turn after the running one ends, with its own `turn_started`. A cancelled, failed or budget-ended turn drops the queue and says so. |
+| Pre-rename tool names still resolve as aliases | done | M1 | `read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls` and `todo` are accepted for `read_file`, `write_file`, `edit_file`, `shell`, `search_text`, `find_files`, `list_dir` and `update_todos`. An alias reaches the same tool, and the gate decides it as the advertised name, so a stored session or an old transcript replays unchanged. An alias is never advertised, and the six readers were never released under another name, so they have none. |
+| `read_lines` a file by line range, several ranges in one call | done | M1 | Prints `==> path:118-200 (of 300) <==` then `118: text`. An omitted `end` runs to the end of the file, an end past EOF is clamped, a start past EOF prints `(of 300, past EOF)` and no body, and one blank line separates consecutive chunks. The middle of a large file is read without a shell command or a throwaway script. |
+| `read_start` / `read_end` a file's first or last lines | done | M1 | `lines` defaults to 10 and `0` is allowed; plain text, no line numbers. |
+| `read_numbered` numbers every line for picking a range | done | M1 | `{:>6}	` before each line, so the numbers `read_lines` takes are read off the file instead of guessed. |
+| `count_file` lines, words, bytes and characters | done | M1 | One line: `path: N lines, N words, N bytes, N chars`. Characters are Unicode scalars, so Vietnamese text has fewer chars than bytes, which is what shows the model a file's size. |
+| `list_symbols` a file's definitions without reading all of it | done | M1 | `path:LINE: source line` with the source indentation kept; per-extension rules for Rust, Python, JS/TS, Go, C/C++, Lua and a column-0 fallback; `maxLines` defaults to 200 (`0` = all), a cut keeps the head and says `... [truncated at N lines — pass maxLines 0 for all]`, and a file with nothing to list answers `no declarations found in <path>`. |
+| `file_info` a path's facts | done | M1 | One path's kind (file or directory), size and timestamps. It only reads: nothing about the path is changed. |
+| `compare_files` two text files | done | M1 | Prints the lines that differ, keeping a few unchanged lines around each difference so the change has context. Neither file is written. |
+| `sort_lines` a file's lines | done | M1 | Sorted, with reversed, de-duplicated, numeric and case-insensitive options, or `check` to report whether the file is already in order; the sorted text is printed, never written back. |
+| `unique_lines` repeated lines | done | M1 | Repeats collapsed, optionally counted, case-insensitive, or only the repeated ones kept. Nothing is written back. |
+| `select_columns` chosen fields | done | M1 | Prints only the chosen fields of every line, split on a delimiter or on white-space runs. |
+| `translate_chars` characters mapped | done | M1 | Maps the characters in `from` to those in `to` on every line, or deletes them; the file keeps its own characters. |
+| `query_json` one filter over a JSON document | done | M1 | Prints what one filter expression selects, the way a jq-style filter prints it. The supported subset is documented and anything outside it is refused with an error naming the construct, never answered by guesswork. |
+| `process_fields` a field program over records | done | M1 | One `pattern { action }` program over the fields of every line, with `$0`…`$NF`, `NF`, `NR` and `BEGIN`/`END`. The subset is documented and a construct outside it is refused with an error naming it. |
+| `convert_encoding` read in one encoding, print in another | done | M1 | A Latin-1 or UTF-16 file can be read as UTF-8: utf-8, utf-16le, utf-16be and latin1 both ways. The file keeps its own encoding. |
+| `path_file_name` the last part of a path | done | M1 | A shell's basename, without touching the disk. |
+| `path_dir_name` the directory a path sits in | done | M1 | A shell's dirname, without touching the disk. |
+| `resolve_path` an absolute, normalised path | done | M1 | A shell's realpath, without touching the disk. |
+| `dir_size` the bytes a directory tree holds | done | M1 | Adds up the bytes of a tree, hidden entries optional. |
+| `find_program` where a command name would run from | done | M1 | The path a command name would resolve to; nothing is executed. |
+| `hash_file` a file's digest | done | M1 | md5, sha1, sha256, sha384 or sha512; the file is never modified. |
+| `make_dir` a directory | done | M1 | Creates one directory, or the chain with `parents`, reporting `mkdir: created directory 'P'` once per directory created, shallowest first, and `already exists` where `parents` meets one. Classified Write, so it runs alone and the gate decides. |
+| `delete_path` a file or an empty directory | done | M1 | Reports `rm: removed 'P'`; a forced delete of a path that is not there answers nothing. An empty directory goes without `recursive`, one holding anything is refused with a sentence naming the flag. Classified Delete. |
+| `copy_path` a file or tree | done | M1 | Reports `cp: 'FROM' -> 'TO'`, naming where the bytes really landed when the destination was an existing directory. An existing destination is refused unless `overwrite` is set. Classified Write. |
+| `move_path` a file or tree | done | M1 | Reports `mv: renamed` when a rename did it and `mv: 'FROM' -> 'TO'` when the bytes were copied and the source removed; an existing destination needs `overwrite`. Classified Move. |
+| `stamp_path` a modification time | done | M1 | Reports the `touch 'P'` line it performed, and nothing when `create` is false and the path is not there. Classified Write. |
+| `write_many_files` one payload, several files | done | M1 | Writes the same content to every named file and reports that content once, however many files took it. Classified Write, one call at a time. |
+| Twenty-five read-only tools: gate kind, parallel mode, bounded output | done | M1 | `read_file`, `search_text`, `find_files`, `list_dir`, the six readers and the fifteen day-3 readers are `ToolKind::Read`, so `read-only` and `plan` allow them, and `ExecutionMode::Parallel`, so one runs beside another read-only call (see Parallel tool execution, M3); output still passes the shared budget of 50 KB / 2,000 lines with truncation announced in-band. The readers beyond those four run on the in-process core in `crates/aivora-exec` and keep their refusals: a file that is not valid UTF-8, a file that reads as binary, a missing file and bad arguments return an error to the model instead of a panic. The six write tools are the other side of that line: `make_dir`, `delete_path`, `copy_path`, `move_path`, `stamp_path` and `write_many_files` are classified Write, Delete or Move, run `ExecutionMode::Sequential`, and a `read-only` or `plan` mode refuses them before anything runs. |
 
 ## Streaming, reasoning, provider
 
@@ -183,8 +213,8 @@ items it is the milestone that delivered them.
 | Automatic continuation on output truncation | done | M0 | Up to 3 continuations, joined into one assistant message. |
 | Header timeout | done | M0 | 120s default bound on waiting for response headers. |
 | Stream idle timeout | missing | M1 | A started stream is bounded only by cancellation. |
-| Retries with backoff on rate-limit/server errors | missing | M1 | Errors surface immediately. |
-| Model switching in session | done | M0 | `/model [id]` in the REPL; persisted on the session. |
+| Retries with backoff on rate-limit/server errors | done | M1 | Transport errors and 429/500/502/503/504 are re-sent with exponential backoff and jitter, honoring `Retry-After`; 400/401/403/404/422 and header timeouts are never retried. |
+| Model switching in session | done | M0 | `/model [id]` in the TUI and the REPL; persisted on the session. |
 | Model listing/picker | missing | M2 | Model ids are typed, not enumerated. |
 | Multimodal input (images) | missing | M3 | Text-only messages. |
 | Native per-vendor provider APIs | missing | M5+ | Deliberate divergence: one OpenAI-compatible path. |
@@ -194,22 +224,24 @@ items it is the milestone that delivered them.
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| Manual `/compact` | missing | M2 | The slash command exists as a stub that says so. |
-| Automatic compaction near the context limit | missing | M2 | `context_limit` is parsed from profiles but unused. |
-| Context-usage display / token meter | missing | M2 | |
-| Summarize-and-resume handoff | missing | M2 | |
+| Manual `/compact` | done | M2 | In both the REPL and the TUI, on the same path an automatic compaction takes; it reports how many messages went, or why there was nothing to cut. |
+| Automatic compaction near the context limit | done | M2 | Threshold check before each request using `profile.context_limit` (a window under 4096 is rejected) and the latest reported `usage.input_tokens` as the anchor; 16384-token reserve, ~20000 kept. |
+| Recovery from a provider context-overflow error | done | M2 | A refusal that reads as too long compacts once and retries exactly once; quota, timeout and auth errors never trigger it. Bounded at 8 compactions per turn. |
+| Context-usage display / token meter | partial | M2 | The footer shows reported usage per turn, and a compaction announces its estimate; there is no live meter for the whole conversation. |
+| Summarize-and-resume handoff | done | M2 | The summary is stored with the transcript (one message after the system prompt), so a resume continues from it and refreshes only `history[0]`. |
+| Cutting never splits a tool call from its results | done | M2 | A cut lands only on a user message or a final assistant one; when no clean cut exists, older tool output is shortened in place and the pairing survives. |
 
 ## TUI, slash commands, keybindings, themes
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| Full-screen TUI | missing | M3 | The REPL is the only interactive surface. |
-| Slash commands: help, model, sessions, skills, quit | done | M0 | In the REPL. |
+| Full-screen TUI | done | M3 | Delivered in 0.2.0: live transcript, tool lines, usage footer, splash, approval popup. Default surface when stdout is a terminal. |
+| Slash commands: help, model, sessions, skills, compact, quit | done | M0 | In both the TUI and the REPL. One list (in `aivora-tui::commands`) drives the banner, the TUI `/help` and the REPL `/help`, and a test keeps every advertised command matched to a handler in both surfaces. |
 | Slash commands: clear/new, resume, export, config, permissions, cost | missing | M1 | |
 | Multiline input, input history, completion | missing | M3 | Line-based stdin. |
-| Keybindings (mode cycling, editor, interrupt) | partial | M3 | Ctrl+C cancels; nothing else is bound. |
+| Keybindings (mode cycling, editor, interrupt) | partial | M3 | Ctrl+C cancels, F2 toggles mouse capture, Ctrl+E toggles tool groups, PgUp/PgDn/Ctrl+U/Ctrl+D/Shift+Arrows/Home/End scroll. No mode cycling and no external editor. |
 | Themes and color schemes | missing | M3 | |
-| Markdown rendering, diff view, tool-call cards, spinner | missing | M3 | Plain text output. |
+| Markdown rendering, diff view, tool-call cards, spinner | partial | M3 | Headings, bold, inline code, fenced blocks and lists render (0.2.2), and a tool call shows the argument that matters with its result indented under it. No diff view, no bordered cards, no spinner. |
 | External editor integration | missing | M4 | |
 | Clipboard and image paste | missing | M4 | |
 
@@ -253,7 +285,7 @@ items it is the milestone that delivered them.
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| Subagent delegation | missing | M5 | Single agent until then. |
+| Subagent delegation | missing | M5 | Single agent until then. The `max_turns` cap only makes sense with subagents, so it stays an M5 item. |
 | Parallel agents in isolated worktrees | missing | M5+ | |
 | Agent teams / coordinator hierarchies | missing | M5+ | |
 | Background tasks with completion notifications | missing | M4 | |
@@ -301,8 +333,18 @@ rows above that they affect are marked accordingly.
   `.aivora/events.sqlite` inside the project and nowhere else: no
   remote collection, no account, and the directory guards itself
   against being committed.
-- **`max_rounds` cap.** A turn runs at most `max_rounds` tool rounds
-  (default 3, configurable), then makes one final tool-less call so
-  the model summarizes instead of being cut off mid-task. The cap is a
-  deliberate bound on runaway loops with weak models, not a missing
-  unlimited mode.
+- **`max_rounds` cap.** A user turn has no round cap by default: it
+  runs as long as the model keeps calling tools, which is the shape the
+  reference turn loop uses (`while has_more_tool_calls ||
+  !pending_messages.is_empty()`, with no per-turn counter). Setting
+  `max_rounds` in config opts into a bound: that many tool rounds,
+  then one final tool-less call so the model summarizes instead of
+  being cut off mid-task. A written `0` is rejected at load — omit the
+  key for no cap.
+- **Read-only file readers.** The line tools (`read_lines`,
+  `read_start`, `read_end`, `read_numbered`, `count_file`,
+  `list_symbols`) never write: each opens a file, reads it and returns
+  text, and no code path in them writes one. A file is treated as binary
+  when a NUL byte appears in its first 8 KiB — a heuristic, on purpose: a
+  NUL past that window passes through, and input that is not valid UTF-8 is
+  refused rather than decoded.

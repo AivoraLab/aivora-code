@@ -367,6 +367,7 @@ fn stop_reason_parsing_table() {
         ("cancelled", StopReason::Cancelled),
         ("canceled", StopReason::Cancelled),
         ("error", StopReason::Error),
+        ("repeat_loop", StopReason::RepeatLoop),
         ("other", StopReason::Other),
         ("brand_new_reason", StopReason::Other),
         ("", StopReason::Other),
@@ -380,6 +381,7 @@ fn stop_reason_parsing_table() {
         StopReason::MaxTurnRequests,
         StopReason::Refusal,
         StopReason::Cancelled,
+        StopReason::RepeatLoop,
         StopReason::Error,
     ] {
         assert_eq!(StopReason::parse(r.as_str()), r);
@@ -468,18 +470,54 @@ fn print_result_legacy_read_defaults() {
 #[test]
 fn tool_kind_from_name_is_token_based() {
     for (name, want) in [
-        ("read", ToolKind::Read),
+        // The name the model is offered, and the spelling stored sessions and
+        // old exports still carry: both are reads on the wire.
         ("read_file", ToolKind::Read),
+        ("read", ToolKind::Read),
+        // The six readers the whole-name arm carries, so a session JSON or
+        // JSONL export does not file them under `other`. They match as a whole
+        // name, because the token loop returns on the first token it knows:
+        // `count_file` has none, and `sed_replace` would read as `sed`.
+        ("read_lines", ToolKind::Read),
+        ("read_start", ToolKind::Read),
+        ("read_end", ToolKind::Read),
+        ("read_numbered", ToolKind::Read),
+        ("count_file", ToolKind::Read),
+        ("list_symbols", ToolKind::Read),
+        ("sed_replace", ToolKind::Edit),
+        ("outline_edit", ToolKind::Edit),
+        ("tail_scale", ToolKind::Other),
         ("write_file", ToolKind::Edit),
+        ("write", ToolKind::Edit),
+        ("edit_file", ToolKind::Edit),
         ("edit", ToolKind::Edit),
         ("delete_file", ToolKind::Delete),
         ("rename_file", ToolKind::Move),
+        // The write-side surface, matched as whole names: the edits, the delete
+        // and the move each land in the kind the stream already has for them.
+        ("make_dir", ToolKind::Edit),
+        ("copy_path", ToolKind::Edit),
+        ("stamp_path", ToolKind::Edit),
+        ("write_many_files", ToolKind::Edit),
+        ("delete_path", ToolKind::Delete),
+        ("move_path", ToolKind::Move),
+        // Job control acts on a running command, so it is an execute on the wire
+        // — matched as a whole name, or `job_list` would read as `list`.
+        ("job_output", ToolKind::Execute),
+        ("job_list", ToolKind::Execute),
+        ("job_stop", ToolKind::Execute),
+        ("search_text", ToolKind::Search),
         ("grep", ToolKind::Search),
+        ("find_files", ToolKind::Search),
         ("glob", ToolKind::Search),
+        ("list_dir", ToolKind::Read),
+        ("ls", ToolKind::Read),
+        ("shell", ToolKind::Execute),
         ("bash", ToolKind::Execute),
         ("run_command", ToolKind::Execute),
         ("fetch_url", ToolKind::Fetch),
         ("think", ToolKind::Think),
+        ("update_todos", ToolKind::Other),
         ("todo", ToolKind::Other),
         ("thread_dump", ToolKind::Other), // no substring false positive
         ("already", ToolKind::Other),
@@ -488,4 +526,84 @@ fn tool_kind_from_name_is_token_based() {
     }
     assert_eq!(ToolKind::parse("execute"), ToolKind::Execute);
     assert_eq!(ToolKind::parse("dance"), ToolKind::Other);
+}
+
+#[test]
+fn client_command_wire_shapes() {
+    let cases = [
+        (
+            ClientCommand::Prompt {
+                session: "s1".to_string(),
+                content: "hello".to_string(),
+            },
+            json!({"type": "prompt", "session": "s1", "content": "hello"}),
+        ),
+        (
+            ClientCommand::Cancel {
+                session: "s1".to_string(),
+            },
+            json!({"type": "cancel", "session": "s1"}),
+        ),
+        (
+            ClientCommand::ApprovalResponse {
+                id: "i1".to_string(),
+                outcome: ApprovalOutcome::Always,
+            },
+            json!({"type": "approval_response", "id": "i1", "outcome": "always"}),
+        ),
+        (
+            ClientCommand::Steer {
+                session: "s1".to_string(),
+                content: "also check the tests".to_string(),
+            },
+            json!({"type": "steer", "session": "s1", "content": "also check the tests"}),
+        ),
+        (
+            ClientCommand::FollowUp {
+                session: "s1".to_string(),
+                content: "and then the changelog".to_string(),
+            },
+            json!({"type": "follow_up", "session": "s1", "content": "and then the changelog"}),
+        ),
+    ];
+    for (command, wire_value) in cases {
+        let encoded = serde_json::to_value(&command).expect("command serializes");
+        assert_eq!(encoded, wire_value, "{command:?}");
+        let decoded: ClientCommand = serde_json::from_value(encoded).expect("command parses");
+        assert_eq!(decoded, command);
+    }
+}
+
+#[test]
+fn prompt_request_maps_to_its_command() {
+    let request = PromptRequest {
+        session: "s1".to_string(),
+        content: "hi".to_string(),
+    };
+    assert_eq!(
+        ClientCommand::from(request.clone()),
+        ClientCommand::Prompt {
+            session: "s1".to_string(),
+            content: "hi".to_string(),
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(&request).expect("request serializes"),
+        json!({"session": "s1", "content": "hi"})
+    );
+}
+
+#[test]
+fn approval_outcome_wire_names() {
+    for (outcome, name) in [
+        (ApprovalOutcome::Once, "once"),
+        (ApprovalOutcome::Always, "always"),
+        (ApprovalOutcome::Deny, "deny"),
+    ] {
+        assert_eq!(outcome.as_str(), name);
+        assert_eq!(
+            serde_json::to_value(outcome).expect("outcome serializes"),
+            json!(name)
+        );
+    }
 }

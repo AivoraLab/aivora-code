@@ -1,0 +1,3781 @@
+//! Aivora Code terminal UI: intro, Kaiyo Shark, transcript.
+//!
+//! The live interface is four tiers, top to bottom: the transcript (the
+//! banner scrolls away inside it), the line that says what is running, the
+//! composer it feeds, and one line of where you are. Geometry lives in
+//! [`layout`], the two thin bars in [`bottom_bar`]; this module owns the
+//! scene, the state and the frame.
+//!
+//! Scene: a coral pixel "A" grows in, slides into place as the
+//! first letter of AIVORA CODE (tui-big-text), a beach wave rolls
+//! in below and crashes with spray under a corner moon, then the
+//! sun rises and the sky brightens (half-block pixel canvas)
+//! before the main interface coalesces in (tachyonfx), where the
+//! chibi cat mascot appears. Enter skips, r replays,
+//! q / Esc / Ctrl+C quits.
+
+use ratatui::{
+    crossterm::event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseButton, MouseEventKind,
+    },
+    layout::{Alignment, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{
+        Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    },
+    Frame,
+};
+use std::{
+    io,
+    sync::mpsc::{Receiver, Sender},
+    time::{Duration, Instant},
+};
+use tachyonfx::{fx, EffectManager};
+use tui_big_text::{BigText, PixelSize};
+
+mod bottom_bar;
+pub mod commands;
+mod console;
+mod layout;
+// The mouse geography and the drag selection are written in parallel with this
+// file. The frame fills the regions and paints the selection; the event loop
+// that consumes the rest (`hit`, `WHEEL_STEP`, `Selection::text`, `copy`) is
+// wired separately, so until it lands part of both modules reads as dead.
+#[allow(
+    dead_code,
+    reason = "hit, WHEEL_STEP, Selection::text and copy are called from the event wiring"
+)]
+mod mouse;
+pub mod palette;
+mod palette_view;
+mod selection;
+mod transcript;
+
+use bottom_bar::FooterInput;
+use mouse::{Regions, Target, WHEEL_STEP};
+use selection::Selection;
+use transcript::{Entry, ToolResult};
+
+const SPLASH_MS: u128 = 8000;
+/// The most rows the palette lists before it scrolls: enough to see the
+/// commands this build answers, short enough to leave the page readable.
+const PALETTE_ROWS: usize = 8;
+const WAVE_START_MS: u128 = 2400;
+const WAVE_END_MS: u128 = 4600;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Rgb(u8, u8, u8);
+
+impl Rgb {
+    fn lerp(self, other: Rgb, t: f32) -> Rgb {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
+        Rgb(
+            mix(self.0, other.0),
+            mix(self.1, other.1),
+            mix(self.2, other.2),
+        )
+    }
+    fn color(self) -> Color {
+        Color::Rgb(self.0, self.1, self.2)
+    }
+}
+
+const SKY_TOP: Rgb = Rgb(4, 8, 20);
+const SKY_LOW: Rgb = Rgb(10, 42, 66);
+const SEA_TOP: Rgb = Rgb(14, 116, 144);
+const SEA_DEEP: Rgb = Rgb(6, 62, 96);
+const SAND: Rgb = Rgb(232, 197, 141);
+const SAND_DARK: Rgb = Rgb(196, 154, 96);
+const FOAM: Rgb = Rgb(240, 253, 255);
+const CORAL: Rgb = Rgb(255, 107, 74);
+const CYAN: Rgb = Rgb(56, 214, 238);
+
+// Transcript palette: one ocean family, so the whole surface reads as one
+// scene instead of a pile of default terminal colours.
+const USER_TEXT: Rgb = Rgb(226, 244, 255);
+const ASSIST_TEXT: Rgb = Rgb(240, 249, 255);
+const NOTE: Rgb = Rgb(148, 163, 184);
+const TOOL_NAME: Rgb = Rgb(56, 214, 238);
+const TOOL_DETAIL: Rgb = Rgb(148, 163, 184);
+const OK: Rgb = Rgb(134, 239, 172);
+const ERR: Rgb = Rgb(252, 165, 165);
+const CODE_TEXT: Rgb = Rgb(165, 243, 252);
+/// The prompt marker and the rule under it: warm, so a turn starts clearly.
+const PROMPT: Rgb = Rgb(251, 146, 60);
+const RULE: Rgb = Rgb(30, 64, 88);
+/// The group summary line and its vertical bar: present, never loud.
+const GROUP: Rgb = Rgb(148, 163, 184);
+const GROUP_BAR: Rgb = Rgb(51, 85, 110);
+/// Reasoning text, kept apart from the reply by being lighter and italic.
+const THOUGHT_TEXT: Rgb = Rgb(125, 211, 252);
+/// A drag-selection: deep sea behind the text, which is left bright enough to
+/// read through the highlight.
+const SELECT_BG: Rgb = Rgb(12, 74, 110);
+const SELECT_TEXT: Rgb = Rgb(240, 249, 255);
+fn hash(x: i32, y: i32) -> u32 {
+    let mut h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^ (h >> 16)
+}
+
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// Half-block pixel canvas: each terminal cell holds two pixels.
+struct Canvas {
+    w: usize,
+    h: usize, // pixel rows = cell rows * 2
+    px: Vec<Option<Rgb>>,
+}
+
+impl Canvas {
+    fn new(w: u16, rows: u16) -> Self {
+        Canvas {
+            w: w as usize,
+            h: rows as usize * 2,
+            px: vec![Some(SKY_TOP); w as usize * rows as usize * 2],
+        }
+    }
+    fn set(&mut self, x: i32, y: i32, c: Rgb) {
+        if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
+            self.px[y as usize * self.w + x as usize] = Some(c);
+        }
+    }
+    fn blend(&mut self, x: i32, y: i32, c: Rgb, a: f32) {
+        if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
+            let i = y as usize * self.w + x as usize;
+            self.px[i] = Some(self.px[i].unwrap_or(c).lerp(c, a));
+        }
+    }
+    fn render(&self, frame: &mut Frame, area: Rect) {
+        let buf = frame.buffer_mut();
+        for row in 0..area.height {
+            for col in 0..area.width {
+                let top = self.px[(row as usize * 2) * self.w + col as usize];
+                let bottom = self.px[(row as usize * 2 + 1) * self.w + col as usize];
+                let cell = &mut buf[(area.x + col, area.y + row)];
+                match (top, bottom) {
+                    (Some(top), Some(bottom)) => {
+                        cell.set_symbol("▀");
+                        cell.set_fg(top.color());
+                        cell.set_bg(bottom.color());
+                    }
+                    (Some(top), None) => {
+                        cell.set_symbol("▀");
+                        cell.set_fg(top.color());
+                        cell.set_bg(Color::Reset);
+                    }
+                    (None, Some(bottom)) => {
+                        cell.set_symbol("▄");
+                        cell.set_fg(bottom.color());
+                        cell.set_bg(Color::Reset);
+                    }
+                    (None, None) => {
+                        cell.set_symbol(" ");
+                        cell.set_bg(Color::Reset);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same pixels as one row of half-block spans per cell row.
+    ///
+    /// The splash paints straight into the buffer; the banner has to sit in a
+    /// transcript line instead, so it takes the art as text.
+    fn spans(&self) -> Vec<Vec<Span<'static>>> {
+        let mut out = Vec::with_capacity(self.h / 2);
+        for row in 0..self.h / 2 {
+            let mut line = Vec::with_capacity(self.w);
+            for col in 0..self.w {
+                let top = self.px[(row * 2) * self.w + col];
+                let bottom = self.px[(row * 2 + 1) * self.w + col];
+                line.push(match (top, bottom) {
+                    (Some(top), Some(bottom)) => {
+                        Span::styled("▀", Style::default().fg(top.color()).bg(bottom.color()))
+                    }
+                    (Some(top), None) => Span::styled("▀", Style::default().fg(top.color())),
+                    (None, Some(bottom)) => Span::styled("▄", Style::default().fg(bottom.color())),
+                    (None, None) => Span::raw(" "),
+                });
+            }
+            out.push(line);
+        }
+        out
+    }
+}
+
+fn dawn_p(splash_ms: u128) -> f32 {
+    ease_out(((splash_ms.saturating_sub(4500)) as f32 / 3300.0).clamp(0.0, 1.0))
+}
+
+fn sky_color(y: f32, horizon: f32, dawn: f32) -> Rgb {
+    let top = SKY_TOP.lerp(Rgb(96, 165, 250), dawn);
+    let low = SKY_LOW.lerp(Rgb(254, 215, 170), dawn);
+    top.lerp(low, (y / horizon).clamp(0.0, 1.0))
+}
+
+/// Paint sky, sea, sand, rolling waves, the big crash and spray.
+fn paint_beach(cv: &mut Canvas, t: f32, splash_ms: u128) {
+    let w = cv.w as i32;
+    let h = cv.h as i32;
+    let horizon = (h as f32 * 0.66) as i32;
+    let shore_base = h as f32 * 0.86;
+    let dawn = dawn_p(splash_ms);
+
+    // Sky + stars + moon.
+    for y in 0..h {
+        for x in 0..w {
+            cv.set(x, y, sky_color(y as f32, horizon as f32, dawn));
+        }
+    }
+    for i in 0..38 {
+        let x = (hash(i, 7) % cv.w as u32) as i32;
+        let y = (hash(i, 13) % (horizon.max(1) as u32)) as i32;
+        let twinkle = ((t * 2.0 + i as f32).sin() * 0.5 + 0.5) * 0.45 * (1.0 - dawn);
+        cv.blend(x, y, FOAM, twinkle);
+    }
+    // Crescent moon in the top-left corner, fading as dawn comes.
+    if dawn < 0.85 {
+        let orbit = dawn * 0.9 + splash_ms as f32 / 8000.0 * 0.35;
+        let (mx, my, mr) = (10.0f32 + orbit * 4.0, 8.0f32 + orbit * 9.0, 5.0f32);
+        for y in 0..30 {
+            for x in 0..26 {
+                let d = ((x as f32 - mx).powi(2) + ((y as f32 - my) * 1.35).powi(2)).sqrt();
+                let cut = ((x as f32 - mx - 2.3 * orbit.cos()).powi(2)
+                    + ((y as f32 - my + 1.2 - orbit.sin() * 2.0) * 1.35).powi(2))
+                .sqrt();
+                if d < mr && cut > mr * 0.78 {
+                    cv.blend(x, y, Rgb(254, 243, 199), (1.0 - dawn / 0.85) * 0.95);
+                }
+            }
+        }
+    }
+    // Sun rising on the right during the long dawn segment.
+    if dawn > 0.0 {
+        let sx = w as f32 * 0.86;
+        let sy = horizon as f32 + 9.0 - dawn * 27.0;
+        for y in 0..horizon {
+            for x in 0..w {
+                let dx = x as f32 - sx;
+                let dy = (y as f32 - sy) * 1.35;
+                let d = (dx * dx + dy * dy).sqrt();
+                if d < 6.0 {
+                    cv.set(x, y, Rgb(253, 224, 71));
+                } else if d < 30.0 {
+                    // Glow plus twelve slowly rotating light rays.
+                    let ang = dy.atan2(dx);
+                    let ray = (ang * 6.0 + t * 0.5).sin().abs();
+                    let ray_a = if ray > 0.86 {
+                        (ray - 0.86) / 0.14 * 0.30
+                    } else {
+                        0.0
+                    };
+                    let glow = (1.0 - (d - 6.0) / 24.0).max(0.0);
+                    cv.blend(
+                        x,
+                        y,
+                        Rgb(251, 191, 36),
+                        (glow * glow * 0.38 + ray_a * glow) * dawn,
+                    );
+                }
+            }
+        }
+    }
+    // Big wave envelope: builds, crashes around 62%, recedes.
+    let wave_p = if splash_ms < WAVE_START_MS {
+        0.0
+    } else {
+        ((splash_ms - WAVE_START_MS) as f32 / (WAVE_END_MS - WAVE_START_MS) as f32).clamp(0.0, 1.0)
+    };
+    let crash = (wave_p * std::f32::consts::PI).sin().max(0.0); // 0 -> 1 -> 0
+    let wave_cx = w as f32 * 0.58;
+    let wave_h = crash * (h as f32 * 0.22);
+
+    for x in 0..w {
+        let xf = x as f32;
+        // Shoreline: gentle diagonal curve.
+        let shore = shore_base + (xf / w as f32) * 4.0 + (xf * 0.05 + t * 0.7).sin() * 0.8;
+        // Rolling small crests.
+        let roll = (xf * 0.16 - t * 3.2).sin() * 1.1 + (xf * 0.045 - t * 1.4).sin() * 1.6;
+        // The big wave: gaussian hump travelling toward shore.
+        let dx = (xf - wave_cx) / (w as f32 * 0.20);
+        let hump = wave_h * (-dx * dx).exp();
+        let sea_top = horizon as f32 + roll - hump;
+
+        for y in 0..h {
+            let yf = y as f32;
+            if yf >= shore {
+                // Sand with a wet band near the waterline.
+                let depth = ((yf - shore) / (h as f32 - shore).max(1.0)).clamp(0.0, 1.0);
+                let mut c = SAND
+                    .lerp(SAND_DARK, depth)
+                    .lerp(Rgb(254, 230, 180), dawn * 0.45);
+                if yf - shore < 1.5 {
+                    c = c.lerp(SEA_TOP, 0.18);
+                }
+                if hash(x, y).is_multiple_of(23) {
+                    c = c.lerp(SAND_DARK, 0.5);
+                }
+                cv.set(x, y, c);
+            } else if yf >= sea_top {
+                let depth = ((yf - sea_top) / (shore - sea_top).max(1.0)).clamp(0.0, 1.0);
+                let mut c = SEA_TOP
+                    .lerp(SEA_DEEP, depth)
+                    .lerp(Rgb(45, 212, 191), dawn * 0.35);
+                // Foam cap on the big wave and on rolling crests.
+                let foam_band = if hump > 3.0 { 2.6 } else { 1.2 };
+                if yf - sea_top < foam_band && !hash(x, y / 2).is_multiple_of(3) {
+                    c = c.lerp(FOAM, 0.8 * (1.0 - (yf - sea_top) / foam_band));
+                }
+                // Sparkle.
+                if hash(x, y + (t * 6.0) as i32).is_multiple_of(131) {
+                    c = c.lerp(FOAM, 0.7);
+                }
+                // Sunlight glitter path on the water.
+                if dawn > 0.0 {
+                    let sun_x = w as f32 * 0.86;
+                    let spread = 4.0 + depth * 14.0;
+                    if (xf - sun_x).abs() < spread
+                        && hash(x, y + (t * 9.0) as i32).is_multiple_of(5)
+                    {
+                        c = c.lerp(Rgb(253, 224, 71), 0.55 * dawn);
+                    }
+                }
+                cv.set(x, y, c);
+            }
+        }
+        // Foam wash running up the sand after the crash.
+        if wave_p > 0.55 {
+            let wash = ((wave_p - 0.55) / 0.45 * std::f32::consts::PI).sin() * 3.0;
+            let mut y = shore as i32;
+            while (y as f32) < shore + wash {
+                if !hash(x, y).is_multiple_of(4) {
+                    cv.blend(x, y, FOAM, 0.55);
+                }
+                y += 1;
+            }
+        }
+    }
+
+    // Spray: particles burst off the crest as it breaks.
+    if wave_p > 0.42 {
+        let age = (wave_p - 0.42) / 0.58; // 0..1 since break
+        for i in 0..130 {
+            let seed = hash(i, 99);
+            let ox = wave_cx + ((seed % 100) as f32 / 100.0 - 0.5) * w as f32 * 0.34;
+            let vx = ((seed >> 8) % 100) as f32 / 100.0 * 26.0 - 6.0;
+            let vy = -(((seed >> 16) % 100) as f32) / 100.0 * 30.0 - 10.0;
+            let life = age * 1.15;
+            let px = ox + vx * life;
+            let py = (horizon as f32 - wave_h * 0.92) + vy * life + 34.0 * life * life;
+            let fade = (1.0 - age).clamp(0.0, 1.0);
+            if fade > 0.05 {
+                cv.blend(px as i32, py as i32, FOAM, fade);
+                cv.blend(px as i32 + 1, py as i32, CYAN, fade * 0.6);
+            }
+        }
+    }
+}
+
+/// The opening "A": the exact font8x8 glyph tui-big-text renders
+/// the wordmark with, scaled up and shrunk back into place, so it
+/// is the same font at every size. `scale` 1.0 = one glyph cell
+/// per bitmap pixel; `mix` morphs coral into the wordmark gradient.
+#[allow(clippy::too_many_arguments)]
+fn draw_font_a(
+    cv: &mut Canvas,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    alpha: f32,
+    mix: f32,
+    dawn: f32,
+    word_width: f32,
+    px_h: f32,
+) {
+    use font8x8::UnicodeFonts;
+    let glyph = font8x8::BASIC_FONTS.get('A').unwrap_or([0; 8]);
+    for (row, bits) in glyph.iter().enumerate() {
+        for col in 0..8 {
+            if bits & (1 << col) == 0 {
+                continue;
+            }
+            // Same per-column gradient the wordmark letters get.
+            let gx = col as f32 / word_width.max(1.0);
+            let cyan = CYAN.lerp(Rgb(8, 145, 178), dawn);
+            let mid = Rgb(255, 255, 255).lerp(Rgb(71, 85, 105), dawn);
+            let grad = cyan.lerp(mid, gx * 2.0);
+            let c = CORAL.lerp(grad, mix);
+            let x0 = cx + (col as f32 - 4.0) * scale;
+            let y0 = cy + (row as f32 - 4.0) * px_h * scale;
+            for yy in y0 as i32..(y0 + px_h * scale).ceil() as i32 {
+                for xx in x0 as i32..(x0 + scale).ceil() as i32 {
+                    if alpha >= 0.99 {
+                        cv.set(xx, yy, c);
+                    } else {
+                        cv.blend(xx, yy, c, alpha);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Kaiyo Shark mascot: 18x10 pixel bitmap, six states, half-block.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+#[allow(
+    dead_code,
+    reason = "Done and Sleeping are drawn but not yet picked by App::shark"
+)]
+enum SharkState {
+    Idle,
+    Thinking,
+    Working,
+    Done,
+    Error,
+    Sleeping,
+}
+
+fn draw_shark(cv: &mut Canvas, ox: i32, oy: i32, state: SharkState, t: f32) {
+    // B body, D dark fin/tail, W belly. Eye drawn per state.
+    const SHARK: [&str; 10] = [
+        "       DD         ",
+        "      DBD         ",
+        "    BBBBB      D  ",
+        "  BBBBBBBBB   BB  ",
+        " BBBBBBBBBBBB B   ",
+        "BBBBBBBBBBBBBBB BB",
+        " BBBBBBBBBBBB   D ",
+        "  BBWWWWWWBBB     ",
+        "   BWWWWWW        ",
+        "                  ",
+    ];
+    let body = Rgb(56, 189, 248);
+    let dark_fin = Rgb(2, 132, 199);
+    let belly = Rgb(224, 242, 254);
+    let swim = ((t * 2.4).sin() * 1.0).round() as i32;
+    for (row, line) in SHARK.iter().enumerate() {
+        for (col, ch) in line.chars().enumerate() {
+            let c = match ch {
+                'B' => body,
+                'D' => dark_fin,
+                'W' => belly,
+                _ => continue,
+            };
+            cv.set(ox + col as i32 + swim, oy + row as i32, c);
+        }
+    }
+    let eye = Rgb(8, 47, 73);
+    match state {
+        SharkState::Working | SharkState::Sleeping => {
+            for dx in 3..6 {
+                cv.set(ox + dx + swim, oy + 5, eye);
+            }
+        }
+        SharkState::Done => {
+            cv.set(ox + 4 + swim, oy + 5, eye);
+            cv.set(ox + 7 + swim, oy + 4, eye);
+            cv.set(ox + 7 + swim, oy + 6, eye);
+        }
+        SharkState::Error => cv.set(ox + 4 + swim, oy + 5, Rgb(248, 113, 113)),
+        _ => cv.set(ox + 4 + swim, oy + 5, eye),
+    }
+    // State accessories.
+    match state {
+        SharkState::Thinking => {
+            for i in 0..3 {
+                let rise = ((t * 1.6 + i as f32 * 0.33) % 1.0 * 3.0) as i32;
+                cv.set(ox + 4 + i * 3, oy - rise, belly);
+            }
+        }
+        SharkState::Working => {
+            for (i, len) in [3, 4, 3].iter().enumerate() {
+                let x0 = ox + 19 + ((t * 6.0 + i as f32) as i32 % 2);
+                for dx in 0..*len {
+                    if x0 + dx < ox + 24 {
+                        cv.set(x0 + dx, oy + 2 + i as i32 * 2, belly);
+                    }
+                }
+            }
+        }
+        SharkState::Done => {
+            let spark = Rgb(251, 191, 36);
+            let (sx, sy) = (ox + 1, oy - 1);
+            for (dx, dy) in [(0, -1), (-1, 0), (0, 0), (1, 0), (0, 1)] {
+                cv.set(sx + dx, sy + dy, spark);
+            }
+        }
+        SharkState::Error => {
+            cv.set(ox + 3, oy - 2, Rgb(248, 113, 113));
+            cv.set(ox + 3, oy - 1, Rgb(248, 113, 113));
+            cv.set(ox + 3, oy + 1, Rgb(248, 113, 113));
+        }
+        SharkState::Sleeping => {
+            for i in 0..3 {
+                let zx = ox + 17 + i * 2;
+                let zy = oy - i;
+                for dx in 0..3 {
+                    cv.set(zx + dx, zy, belly);
+                }
+                cv.set(zx + 1, zy + 1, belly);
+            }
+        }
+        SharkState::Idle => {}
+    }
+}
+
+fn title_area(area: Rect) -> Rect {
+    let height = if area.height >= 30 { 8 } else { 4 };
+    Rect {
+        x: area.x,
+        y: area.y + (area.height * 14 / 100).max(1),
+        width: area.width,
+        height,
+    }
+}
+
+fn draw_splash(frame: &mut Frame, version: &str, ms: u128, t: f32) {
+    let area = frame.area();
+    let ta = title_area(area);
+    let wide = area.width >= 96;
+    // The opening A becomes the first letter of the wordmark: it
+    // grows center stage, then slides left and shrinks into place
+    // while IVORA CODE unfolds out of it.
+    let rest = if wide { "IVORA CODE" } else { "IVORA" };
+    let glyph_w = 8u16;
+    let total_w = glyph_w * (rest.len() as u16 + 1);
+    let text_left = area.x + area.width.saturating_sub(total_w) / 2;
+    let rest_left = text_left + glyph_w;
+    let rest_w = glyph_w * rest.len() as u16;
+    let a_target = (text_left as f32 + 4.0, (ta.y * 2 + ta.height) as f32);
+    let px_h = if ta.height >= 8 { 2.0 } else { 1.0 };
+    // (cx, cy, scale, color mix) along the A's journey.
+    let a_at = |ms: u128| -> (f32, f32, f32, f32) {
+        if ms < 900 {
+            let p = ease_out(ms as f32 / 900.0);
+            (area.width as f32 / 2.0, a_target.1, 0.5 + p * 1.4, 0.0)
+        } else if ms < 1700 {
+            let p = ease_out((ms - 900) as f32 / 800.0);
+            let cx = area.width as f32 / 2.0 + (a_target.0 - area.width as f32 / 2.0) * p;
+            let cy = a_target.1 - (p * std::f32::consts::PI).sin() * 4.0;
+            (cx, cy, 1.9 - 0.9 * p, p)
+        } else {
+            (a_target.0, a_target.1, 1.0, 1.0)
+        }
+    };
+
+    let mut cv = Canvas::new(area.width, area.height);
+    paint_beach(&mut cv, t, ms);
+    // Motion ghosts trailing the A as it slides into place.
+    if (900..1700).contains(&ms) {
+        for (back, alpha) in [(110u128, 0.08f32), (220, 0.04)] {
+            let (gx, gy, gs, gm) = a_at(ms.saturating_sub(back));
+            draw_font_a(&mut cv, gx, gy, gs, alpha, gm, 0.0, total_w as f32, px_h);
+        }
+    }
+    let (ax, ay, asc, am) = a_at(ms);
+    draw_font_a(
+        &mut cv,
+        ax,
+        ay,
+        asc,
+        1.0,
+        am,
+        dawn_p(ms),
+        total_w as f32,
+        px_h,
+    );
+    cv.render(frame, area);
+
+    // IVORA CODE unfolds left to right, starting as the A lands.
+    if ms >= 1600 {
+        let p = ease_out(((ms - 1600) as f32 / 900.0).clamp(0.0, 1.0));
+        let size = if area.height >= 30 {
+            PixelSize::Full
+        } else {
+            PixelSize::HalfHeight
+        };
+        let wordmark = BigText::builder()
+            .pixel_size(size)
+            .style(Style::default().fg(Color::White))
+            .alignment(Alignment::Left)
+            .lines(vec![Line::from(rest)])
+            .build();
+        frame.render_widget(
+            wordmark,
+            Rect {
+                x: rest_left,
+                y: ta.y,
+                width: rest_w,
+                height: ta.height,
+            },
+        );
+        let reveal_x = rest_left + (rest_w as f32 * p) as u16;
+        let horizon = area.height as f32 * 0.66;
+        let buf = frame.buffer_mut();
+        for y in ta.y..ta.y + ta.height {
+            for x in rest_left..rest_left + rest_w {
+                let cell = &mut buf[(x, y)];
+                if x > reveal_x {
+                    let c = sky_color((y - area.y) as f32 * 2.0, horizon * 2.0, dawn_p(ms));
+                    cell.set_symbol(" ");
+                    cell.set_fg(c.color());
+                    cell.set_bg(c.color());
+                } else if cell.symbol() == "█" {
+                    let gx = (x - text_left) as f32 / total_w.max(1) as f32;
+                    let dawn = dawn_p(ms);
+                    let cyan = CYAN.lerp(Rgb(8, 145, 178), dawn);
+                    let mid = Rgb(255, 255, 255).lerp(Rgb(71, 85, 105), dawn);
+                    let coral = CORAL.lerp(Rgb(234, 88, 12), dawn);
+                    let mut c = if gx < 0.5 {
+                        cyan.lerp(mid, gx * 2.0)
+                    } else {
+                        mid.lerp(coral, (gx - 0.5) * 2.0)
+                    };
+                    if reveal_x - x <= 2 && p < 1.0 {
+                        c = Rgb(255, 255, 255); // sparkle at the reveal edge
+                    }
+                    cell.set_fg(c.color());
+                }
+            }
+        }
+
+        // Subtitle fades in under the wordmark.
+        let sub_p = ease_out((ms.saturating_sub(2300) as f32 / 700.0).clamp(0.0, 1.0));
+        if sub_p > 0.0 {
+            let c = SKY_LOW
+                .lerp(Rgb(186, 230, 253), sub_p)
+                .lerp(Rgb(51, 65, 85), dawn_p(ms));
+            let sub = Paragraph::new(format!("AI coding agent  ·  v{version}"))
+                .alignment(Alignment::Center)
+                .style(
+                    Style::default().fg(c.color()).bg(sky_color(
+                        (ta.y + ta.height + 1) as f32 * 2.0,
+                        area.height as f32 * 1.32,
+                        dawn_p(ms),
+                    )
+                    .color()),
+                );
+            frame.render_widget(
+                sub,
+                Rect {
+                    x: area.x + area.width.saturating_sub(26) / 2,
+                    y: ta.y + ta.height + 1,
+                    width: 26,
+                    height: 1,
+                },
+            );
+        }
+    }
+
+    // Quiet hint, bottom-left over the sand.
+    let hint = Paragraph::new("enter: skip   q: quit").style(
+        Style::default()
+            .fg(Rgb(120, 84, 48).color())
+            .bg(SAND.color()),
+    );
+    frame.render_widget(
+        hint,
+        Rect {
+            x: area.x + 2,
+            y: area.y + area.height - 1,
+            width: 21,
+            height: 1,
+        },
+    );
+}
+
+// ---------------------------------------------------------------------
+// Live interface: real agent events over channels, no demo script.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ApprovalChoice {
+    Once,
+    Always,
+    Deny,
+}
+
+pub enum UiEvent {
+    /// A user message, as the agent received it: the prompt that opened the
+    /// turn, or one steered in while it ran.
+    User(String),
+    Line(String),
+    Thought(String),
+    Assistant(String),
+    /// A tool call (`ok: None`, `detail` is the raw arguments object) or its
+    /// result (`ok: Some`, `detail` is the full output, summarized at draw).
+    Tool {
+        name: String,
+        detail: String,
+        ok: Option<bool>,
+    },
+    Usage {
+        input: u64,
+        output: u64,
+    },
+    Status(String),
+    Approval {
+        tool: String,
+        arguments: String,
+        reply: Sender<ApprovalChoice>,
+    },
+    TurnDone,
+}
+
+#[derive(Clone, Default)]
+pub struct HeaderInfo {
+    pub version: String,
+    pub model: String,
+    pub mode: String,
+    pub cwd: String,
+    pub worktree: String,
+    pub branch: String,
+    pub issue_pr: String,
+    /// Session id, shown in the bottom-right corner so a run can be named
+    /// without asking the store for it.
+    pub session: String,
+}
+
+struct App {
+    header: HeaderInfo,
+    /// The transcript in arrival order. Wrapping happens at draw time, so
+    /// the scroll arithmetic and the wrapping agree on the line count.
+    entries: Vec<Entry>,
+    input: String,
+    busy: bool,
+    tokens_in: u64,
+    tokens_out: u64,
+    status: String,
+    approval: Option<(String, String, Sender<ApprovalChoice>, usize)>,
+    shark_error_until: Option<Instant>,
+    /// The streamed entry still receiving fragments, when the last one is.
+    /// Consecutive deltas append to it instead of opening a line per chunk.
+    open_block: Option<OpenBlock>,
+    /// First transcript line on screen, and how many the last frame could
+    /// show. Only meaningful while `follow` is off.
+    top: usize,
+    viewport: usize,
+    total: usize,
+    /// Follow the tail until the reader scrolls away from it.
+    follow: bool,
+    /// Action groups folded down to their summary, keyed by the index of the
+    /// group's first entry. A finished turn folds; Ctrl+E opens them again.
+    folded: std::collections::BTreeSet<usize>,
+    /// Items folded inside an open group, keyed by their entry index.
+    folded_items: std::collections::BTreeSet<usize>,
+    /// How long each finished turn's activity took, keyed by the entry that
+    /// opens it, so its summary line can end with `· 12s`.
+    durations: std::collections::BTreeMap<usize, std::time::Duration>,
+    /// When the running turn started, so the loading line can say how long it
+    /// has been going. `None` while nothing runs.
+    busy_since: Option<Instant>,
+    /// Mouse regions from the last frame: what was drawn is what a click can
+    /// land on, so the two can never disagree.
+    regions: Regions,
+    /// The drag-selection the reader is making, painted over the finished
+    /// frame so it reads on top of whatever it covers.
+    selection: Option<Selection>,
+    /// Screen row of each header from the last frame, and what it does.
+    /// Every block on screen, as `(first row, last row, what a click does)`.
+    headers: Vec<(u16, u16, transcript::Header)>,
+    /// The chat area and the text on it, kept from the frame that was drawn so
+    /// a released drag copies exactly what the reader saw.
+    chat_area: Rect,
+    chat_rows: Vec<String>,
+    /// Where the mouse went down, so a release on the same header is a click
+    /// and a drag is not.
+    pressed: Option<(u16, u16)>,
+    /// Every slash command and skill the run can offer, fixed at start-up.
+    commands: Vec<palette::Item>,
+    /// The popup, while the composer holds a command being typed.
+    palette: Option<palette::Palette>,
+}
+
+/// Which stream a run of deltas belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenBlock {
+    Assistant,
+    Thought,
+}
+
+impl App {
+    /// Every line of the transcript at `width`, with a blank line before a
+    /// new user turn and before a reply so the blocks stay legible.
+    fn transcript(&self, width: usize, pulse: char) -> transcript::Rendered {
+        let durations = self.durations();
+        transcript::transcript_lines(
+            &self.entries,
+            width,
+            &self.folded,
+            &self.folded_items,
+            self.live(pulse),
+            &durations,
+        )
+    }
+
+    /// Recorded durations, plus the one still running, which grows until the
+    /// turn ends and then stays put.
+    fn durations(&self) -> std::collections::BTreeMap<usize, std::time::Duration> {
+        let mut durations = self.durations.clone();
+        if let (Some(since), Some(start)) = (self.busy_since, self.turn_start()) {
+            durations.insert(start, since.elapsed());
+        }
+        durations
+    }
+
+    /// The entry that opens the turn in progress: the first one after the last
+    /// prompt, which is also the key its group summary folds on.
+    fn turn_start(&self) -> Option<usize> {
+        self.entries
+            .iter()
+            .rposition(|entry| matches!(entry, Entry::User(_)))
+            .map(|index| index + 1)
+    }
+
+    /// The turn still being written: which entries belong to it, which one is
+    /// arriving, and the pulse glyph due this frame. Nothing while idle.
+    fn live(&self, pulse: char) -> Option<transcript::Live> {
+        if !self.busy {
+            return None;
+        }
+        let turn_from = self
+            .entries
+            .iter()
+            .rposition(|entry| matches!(entry, Entry::User(_)))
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let entry = match self.entries.last() {
+            Some(Entry::Thought(_)) => self.entries.len().checked_sub(1),
+            Some(Entry::Tool { result: None, .. }) => self.entries.len().checked_sub(1),
+            _ => None,
+        };
+        Some(transcript::Live {
+            turn_from,
+            entry,
+            glyph: pulse,
+        })
+    }
+
+    fn max_top(&self) -> usize {
+        self.total.saturating_sub(self.viewport)
+    }
+
+    /// Scroll by `delta` lines; positive is older. Leaves follow mode, and
+    /// returns to it when the tail comes back into view.
+    fn scroll_by(&mut self, delta: i32) {
+        if self.follow {
+            self.top = self.max_top();
+            self.follow = false;
+        }
+        let max = self.max_top() as i32;
+        self.top = (self.top as i32 - delta).clamp(0, max) as usize;
+        if self.top >= self.max_top() {
+            self.follow = true;
+        }
+    }
+
+    fn scroll_to_top(&mut self) {
+        self.follow = false;
+        self.top = 0;
+    }
+    fn scroll_to_end(&mut self) {
+        self.follow = true;
+        self.top = self.max_top();
+    }
+
+    /// How long the running turn has been going, for the loading line.
+    fn busy_elapsed(&self) -> Option<Duration> {
+        self.busy_since.map(|started| started.elapsed())
+    }
+
+    /// Hand the composer's text over, and say whether there was any.
+    ///
+    /// Nothing is drawn here: the transcript's prompt block comes from the
+    /// `user_message` event, so a message appears once, where it reached the
+    /// agent. While a turn runs the text is steering, and the busy clock of the
+    /// turn that is already running must not be restarted.
+    fn submit(&mut self) -> Option<String> {
+        let text = self.input.trim().to_string();
+        self.input.clear();
+        if text.is_empty() {
+            return None;
+        }
+        if !self.busy {
+            self.busy = true;
+            self.busy_since = Some(Instant::now());
+            self.status = "working".into();
+        }
+        Some(text)
+    }
+
+    /// A press: inside the transcript it starts a selection, and the release
+    /// turns that into a copy or, if the hand never moved, a click on a block
+    /// header.
+    fn press(&mut self, x: u16, y: u16) {
+        // The popup is painted over the page, so a press there must not start a
+        // selection or reach the block underneath it.
+        if self.palette.is_some() {
+            self.pressed = None;
+            self.selection = None;
+            return;
+        }
+        self.pressed = Some((x, y));
+        let in_chat = matches!(self.regions.hit(x, y), Some(Target::Chat));
+        self.selection = in_chat.then(|| Selection::new(x, y));
+    }
+
+    /// A drag, clamped to the transcript so the highlight cannot spill over
+    /// the composer or the footer.
+    fn drag_to(&mut self, x: u16, y: u16) {
+        let area = self.chat_area;
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        selection.extend(
+            x.clamp(area.x, area.right().saturating_sub(1)),
+            y.clamp(area.y, area.bottom().saturating_sub(1)),
+        );
+    }
+
+    /// A release. A hand that barely moved is a click on a block header; a
+    /// real drag copies the text it covered and says how much.
+    fn release(&mut self, x: u16, y: u16) {
+        let pressed = self.pressed.take();
+        let moved = pressed.is_some_and(|(px, py)| px.abs_diff(x) > 2 || py != y);
+        let selection = self.selection.take();
+        if !moved {
+            if let Some((_, py)) = pressed {
+                self.toggle_header_at(py);
+            }
+            return;
+        }
+        let Some(selection) = selection else {
+            return;
+        };
+        let text = selection.text(&self.chat_rows, self.chat_area.y);
+        if text.trim().is_empty() {
+            // Nothing was covered: this was a click with a wobble, not a drag
+            // over text. Open the block it landed on.
+            if let Some((_, py)) = pressed {
+                self.toggle_header_at(py);
+            }
+            return;
+        }
+        let lines = text.lines().count();
+        self.status = if selection::copy(&text) {
+            format!("đã copy {lines} dòng")
+        } else {
+            "chưa copy được: không có clipboard".to_string()
+        };
+    }
+
+    /// Open or fold the block whose header sits on screen row `y`: the group's
+    /// summary line, or one of the items inside it.
+    fn toggle_header_at(&mut self, y: u16) {
+        // Items sit inside their turn, so the spans nest: the tightest one that
+        // covers the row is the thing the reader pointed at.
+        let Some(header) = self
+            .headers
+            .iter()
+            .filter(|(first, last, _)| *first <= y && y <= *last)
+            .min_by_key(|(first, last, _)| last.saturating_sub(*first))
+            .map(|(_, _, header)| *header)
+        else {
+            return;
+        };
+        // Group summaries and their items fold on different sets, so folding
+        // one item cannot fold the group that holds it.
+        let set = if header.group {
+            &mut self.folded
+        } else {
+            &mut self.folded_items
+        };
+        if !set.remove(&header.key) {
+            set.insert(header.key);
+        }
+    }
+
+    /// Fold every group: the page becomes one line per thing the agent did.
+    ///
+    /// A block is keyed by the entry that opens it, and a turn has two of them
+    /// (its reasoning and its tool list), so every action entry is a key.
+    fn fold_all_groups(&mut self) {
+        for (index, entry) in self.entries.iter().enumerate() {
+            if matches!(entry, Entry::Thought(_) | Entry::Tool { .. }) {
+                self.folded.insert(index);
+                self.folded_items.insert(index);
+            }
+        }
+    }
+
+    /// Fold every group and every item, or open all of it when anything is
+    /// closed.
+    fn toggle_all_groups(&mut self) {
+        if self.folded.is_empty() && self.folded_items.is_empty() {
+            self.fold_all_groups();
+            self.folded_items = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| matches!(entry, Entry::Thought(_) | Entry::Tool { .. }))
+                .map(|(index, _)| index)
+                .collect();
+        } else {
+            self.folded.clear();
+            self.folded_items.clear();
+        }
+    }
+
+    fn push_entry(&mut self, entry: Entry) {
+        self.open_block = None;
+        let index = self.entries.len();
+        let folds = matches!(entry, Entry::Thought(_) | Entry::Tool { .. });
+        self.entries.push(entry);
+        // A turn arrives folded, and so does the group holding it: what it did
+        // is one line until the reader asks for more. The first index of a run
+        // is the key its summary writes, so both sets carry it.
+        if folds {
+            self.folded.insert(index);
+            self.folded_items.insert(index);
+        }
+    }
+
+    /// Re-derive the popup from the composer's text.
+    ///
+    /// A line that opens with `/` is a command being typed, so the popup opens
+    /// and filters; anything else closes it. Called after every edit, so the
+    /// marker and the popup cannot disagree with the text.
+    fn refresh_palette(&mut self) {
+        if palette::Palette::query_of(&self.input).is_none() {
+            self.palette = None;
+            return;
+        }
+        if self.palette.is_none() {
+            let mut open = palette::Palette::new(self.commands.clone());
+            open.set_height(PALETTE_ROWS);
+            self.palette = Some(open);
+        }
+        let stay = self
+            .palette
+            .as_mut()
+            .is_some_and(|open| open.sync(&self.input));
+        if !stay {
+            self.palette = None;
+        }
+    }
+
+    /// Move the highlight, clamped at both ends of the filtered list.
+    fn palette_step(&mut self, forward: bool) {
+        if let Some(open) = self.palette.as_mut() {
+            open.set_height(PALETTE_ROWS);
+            if forward {
+                open.select_next();
+            } else {
+                open.select_previous();
+            }
+        }
+    }
+
+    /// `Tab`: type the highlighted entry into the composer and close the popup.
+    fn palette_complete(&mut self) {
+        if let Some(done) = self.palette.as_ref().and_then(palette::Palette::completion) {
+            self.input = done;
+            self.palette = None;
+        }
+    }
+
+    /// `Enter` with the popup open: type the entry, then answer whether it can
+    /// run as it stands.
+    ///
+    /// A built-in runs when it takes no arguments — Enter on `/help` should
+    /// answer — or when the reader has already typed it in full, which is how
+    /// `/model` asks for the current model without a second keypress. A
+    /// half-typed command, and every skill, is a name to build on: it lands in
+    /// the composer for the reader to finish.
+    fn palette_enter(&mut self) -> bool {
+        let Some(item) = self.palette.as_ref().and_then(|open| open.selected_item()) else {
+            // Nothing matched, so there is no popup on screen and no entry to
+            // type: Enter is the composer's again, and the line goes out as
+            // written. Swallowing it left the reader pressing a key at a popup
+            // they could not see.
+            self.palette = None;
+            return true;
+        };
+        let typed = palette::Palette::query_of(&self.input).unwrap_or("");
+        let exact = typed.trim_end() == item.name;
+        let runnable = item.source == palette::Source::Builtin && (item.args.is_empty() || exact);
+        self.palette_complete();
+        self.input = self.input.trim_end().to_string();
+        runnable
+    }
+
+    /// Append streamed text to the entry of that kind when it is still open,
+    /// opening one only at the start of a run. A delta is a fragment of a
+    /// message, not a new message.
+    fn push_streamed(&mut self, kind: OpenBlock, text: &str) {
+        if self.open_block == Some(kind)
+            && self
+                .entries
+                .last_mut()
+                .is_some_and(|entry| entry.append(text))
+        {
+            return;
+        }
+        let entry = match kind {
+            OpenBlock::Assistant => Entry::Assistant(text.to_string()),
+            OpenBlock::Thought => Entry::Thought(text.to_string()),
+        };
+        let index = self.entries.len();
+        self.open_block = Some(kind);
+        self.entries.push(entry);
+        if kind == OpenBlock::Thought {
+            self.folded.insert(index);
+            self.folded_items.insert(index);
+        }
+    }
+
+    /// Attach a result to the tool call it answers, if one is still open.
+    fn finish_tool(&mut self, name: &str, text: String, ok: bool) {
+        self.open_block = None;
+        for entry in self.entries.iter_mut().rev() {
+            if let Entry::Tool {
+                name: call, result, ..
+            } = entry
+            {
+                if result.is_none() && call == name {
+                    *result = Some(ToolResult { ok, text });
+                    return;
+                }
+            }
+        }
+        // No matching call: keep the output rather than drop it on the floor.
+        self.entries.push(Entry::Note(text));
+    }
+    fn shark(&self) -> SharkState {
+        if self.shark_error_until.is_some_and(|t| Instant::now() < t) {
+            SharkState::Error
+        } else if self.approval.is_some() {
+            SharkState::Thinking
+        } else if self.busy {
+            SharkState::Working
+        } else {
+            SharkState::Idle
+        }
+    }
+}
+
+/// Run the TUI on the calling thread. User submissions go out on
+/// `input_tx`; agent events arrive on `event_rx`. Approval requests
+/// carry their own reply channel, so the gate in the agent remains
+/// the only path a tool call can take.
+pub fn run(
+    header: HeaderInfo,
+    input_tx: Sender<String>,
+    event_rx: Receiver<UiEvent>,
+    cancel_tx: Sender<()>,
+    commands: Vec<palette::Item>,
+) -> io::Result<()> {
+    let mut terminal = ratatui::init();
+    // The app takes the mouse, so a click can open a block and the wheel can
+    // scroll three lines at a time. Selecting text stays possible: terminals
+    // keep Shift+drag for themselves even while an app reports the mouse.
+    // Before capture, which writes the whole console input mode: a console
+    // still in VT input mode decodes mouse reports itself, so a click never
+    // reaches the app and nothing on screen opens.
+    let vt_input = console::disable_vt_input();
+    let _ = ratatui::crossterm::execute!(io::stdout(), EnableMouseCapture);
+    // On Windows crossterm's capture is a console-mode call only: it writes no
+    // terminal sequences at all, so Windows Terminal never hears that the app
+    // wants the mouse and keeps it for text selection. Ask in VT terms too:
+    // press and release, drag, and SGR coordinates.
+    if cfg!(windows) {
+        let _ = ratatui::crossterm::execute!(
+            io::stdout(),
+            ratatui::crossterm::style::Print("[?1006h")
+        );
+        // What the console input mode actually is, once, for the log.
+        trace_mode();
+    }
+    let result = run_inner(
+        &mut terminal,
+        header,
+        input_tx,
+        event_rx,
+        cancel_tx,
+        commands,
+    );
+    let _ = ratatui::crossterm::execute!(io::stdout(), DisableMouseCapture);
+    console::restore_vt_input(vt_input);
+    if cfg!(windows) {
+        let _ = ratatui::crossterm::execute!(
+            io::stdout(),
+            ratatui::crossterm::style::Print("[?1006l")
+        );
+    }
+    ratatui::restore();
+    result
+}
+
+/// Record the console input mode when `AIVORA_TUI_MOUSE_LOG` names a file: the
+/// mouse lives or dies on two bits (mouse input set, VT input clear).
+fn trace_mode() {
+    let Some(path) = std::env::var_os("AIVORA_TUI_MOUSE_LOG") else {
+        return;
+    };
+    let mode = match console::input_mode() {
+        Some(mode) => format!("0x{mode:04x}"),
+        None => "unknown".to_string(),
+    };
+    let line = format!("capture: console input mode {mode}\n");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| io::Write::write_all(&mut file, line.as_bytes()));
+}
+
+/// Record every mouse event when `AIVORA_TUI_MOUSE_LOG` names a file, with the
+/// region it landed in and the header rows of the frame it landed on. A click
+/// that looks dead is either an event that never arrived or a hit that missed,
+/// and this tells the two apart without guessing.
+fn trace_mouse(app: &App, mouse: &ratatui::crossterm::event::MouseEvent) {
+    let Some(path) = std::env::var_os("AIVORA_TUI_MOUSE_LOG") else {
+        return;
+    };
+    let region = match app.regions.hit(mouse.column, mouse.row) {
+        Some(Target::Chat) => "chat",
+        Some(Target::Composer) => "composer",
+        Some(Target::Approval) => "approval",
+        Some(Target::Completion) => "completion",
+        None => "none",
+    };
+    let header = app
+        .headers
+        .iter()
+        .filter(|(first, last, _)| *first <= mouse.row && mouse.row <= *last)
+        .min_by_key(|(first, last, _)| last.saturating_sub(*first))
+        .map(|(_, _, header)| format!("key={} group={}", header.key, header.group))
+        .unwrap_or_else(|| "-".to_string());
+    let line = format!(
+        "{:?} col={} row={} region={region} header={header}\n",
+        mouse.kind, mouse.column, mouse.row
+    );
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| io::Write::write_all(&mut file, line.as_bytes()));
+}
+
+fn run_inner(
+    terminal: &mut ratatui::DefaultTerminal,
+    header: HeaderInfo,
+    input_tx: Sender<String>,
+    event_rx: Receiver<UiEvent>,
+    cancel_tx: Sender<()>,
+    commands: Vec<palette::Item>,
+) -> io::Result<()> {
+    let start = Instant::now();
+    let mut intro_done = false;
+    // Whether this turn already asked to be cancelled: a second Ctrl+C
+    // leaves the app instead of asking again.
+    let mut cancel_sent = false;
+    let mut fx: EffectManager<()> = EffectManager::default();
+    let mut last = Instant::now();
+    let mut app = App {
+        header,
+        entries: Vec::new(),
+        input: String::new(),
+        busy: false,
+        tokens_in: 0,
+        tokens_out: 0,
+        status: "ready".into(),
+        approval: None,
+        shark_error_until: None,
+        open_block: None,
+        top: 0,
+        viewport: 0,
+        total: 0,
+        follow: true,
+        folded: std::collections::BTreeSet::new(),
+        folded_items: std::collections::BTreeSet::new(),
+        durations: std::collections::BTreeMap::new(),
+        busy_since: None,
+        regions: Regions::default(),
+        selection: None,
+        headers: Vec::new(),
+        chat_area: Rect::default(),
+        chat_rows: Vec::new(),
+        pressed: None,
+        commands,
+        palette: None,
+    };
+
+    loop {
+        let ms = start.elapsed().as_millis();
+        let t = start.elapsed().as_secs_f32();
+        let delta = last.elapsed();
+        last = Instant::now();
+        if !intro_done && ms >= SPLASH_MS {
+            intro_done = true;
+            fx.add_effect(fx::coalesce(650));
+        }
+
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                UiEvent::User(text) => {
+                    app.push_entry(Entry::User(text));
+                    app.scroll_to_end();
+                }
+                UiEvent::Line(text) => app.push_entry(Entry::Note(text)),
+                UiEvent::Thought(text) => app.push_streamed(OpenBlock::Thought, &text),
+                UiEvent::Assistant(text) => app.push_streamed(OpenBlock::Assistant, &text),
+                UiEvent::Tool { name, detail, ok } => match ok {
+                    None => {
+                        let summary = transcript::compact_args(&name, &detail);
+                        app.push_entry(Entry::Tool {
+                            name,
+                            detail: summary,
+                            result: None,
+                        });
+                    }
+                    Some(ok) => {
+                        if !ok {
+                            app.shark_error_until = Some(Instant::now() + Duration::from_secs(2));
+                        }
+                        app.finish_tool(&name, detail, ok);
+                    }
+                },
+                UiEvent::Usage { input, output } => {
+                    app.tokens_in += input;
+                    app.tokens_out += output;
+                }
+                UiEvent::Status(s) => app.status = s,
+                UiEvent::Approval {
+                    tool,
+                    arguments,
+                    reply,
+                } => {
+                    app.approval = Some((tool, arguments, reply, 0));
+                }
+                UiEvent::TurnDone => {
+                    if let (Some(since), Some(start)) = (app.busy_since, app.turn_start()) {
+                        app.durations.insert(start, since.elapsed());
+                    }
+                    app.busy = false;
+                    app.busy_since = None;
+                    app.open_block = None;
+                    // A turn that ended while a question was open (cancel, run
+                    // budget) must not leave the box behind: nobody is waiting
+                    // for its answer any more.
+                    app.approval = None;
+                    cancel_sent = false;
+                    // Nothing folds here: what it did is already one line per
+                    // item, and the reader closes it with a click if they want.
+                    app.status = "ready".into();
+                }
+            }
+        }
+
+        terminal.draw(|frame| {
+            if !intro_done {
+                draw_splash(frame, &app.header.version, ms, t);
+            } else {
+                draw_app(frame, &mut app, t);
+                let area = frame.area();
+                fx.process_effects(delta.into(), frame.buffer_mut(), area);
+            }
+        })?;
+
+        // The console mode is shared: re-assert it before every read, or a
+        // child process that touched it silently kills the mouse.
+        console::keep_mouse_mode();
+        if event::poll(Duration::from_millis(16))? {
+            let ev = event::read()?;
+            if let Event::Mouse(mouse) = ev {
+                trace_mouse(&app, &mouse);
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => app.scroll_by(WHEEL_STEP),
+                    MouseEventKind::ScrollDown => app.scroll_by(-WHEEL_STEP),
+                    MouseEventKind::Down(MouseButton::Left) => app.press(mouse.column, mouse.row),
+                    MouseEventKind::Drag(MouseButton::Left) => app.drag_to(mouse.column, mouse.row),
+                    MouseEventKind::Up(MouseButton::Left) => app.release(mouse.column, mouse.row),
+                    _ => {}
+                }
+                continue;
+            }
+            if let Event::Key(key) = ev {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                    if app.busy && !cancel_sent {
+                        cancel_sent = true;
+                        app.status = "cancelling…".into();
+                        let _ = cancel_tx.send(());
+                    } else {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                // Scrollback: positive is older. End returns to the tail.
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                match key.code {
+                    KeyCode::PageUp => app.scroll_by(10),
+                    KeyCode::PageDown => app.scroll_by(-10),
+                    KeyCode::Char('u') if ctrl => app.scroll_by(10),
+                    KeyCode::Char('d') if ctrl => app.scroll_by(-10),
+                    KeyCode::Up if shift || app.input.is_empty() => app.scroll_by(1),
+                    KeyCode::Down if shift || app.input.is_empty() => app.scroll_by(-1),
+                    KeyCode::Home => app.scroll_to_top(),
+                    KeyCode::End => app.scroll_to_end(),
+                    KeyCode::Char('e') if ctrl => app.toggle_all_groups(),
+                    _ => {}
+                }
+                if !intro_done {
+                    match key.code {
+                        KeyCode::Enter => {
+                            intro_done = true;
+                            fx.add_effect(fx::coalesce(650));
+                        }
+                        KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                        _ => {}
+                    }
+                    continue;
+                }
+                if app.approval.is_some() {
+                    let mut done: Option<ApprovalChoice> = None;
+                    if let Some((_, _, _, sel)) = &mut app.approval {
+                        match key.code {
+                            KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+                            KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(2),
+                            KeyCode::Char('1') => done = Some(ApprovalChoice::Once),
+                            KeyCode::Char('2') => done = Some(ApprovalChoice::Always),
+                            KeyCode::Char('3') | KeyCode::Esc => done = Some(ApprovalChoice::Deny),
+                            KeyCode::Enter => {
+                                done = Some(match *sel {
+                                    0 => ApprovalChoice::Once,
+                                    1 => ApprovalChoice::Always,
+                                    _ => ApprovalChoice::Deny,
+                                })
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(choice) = done {
+                        if let Some((_, _, reply, _)) = app.approval.take() {
+                            let _ = reply.send(choice);
+                        }
+                    }
+                    continue;
+                }
+                // The palette owns the keys that steer it, before the page
+                // sees them: Up/Down (and Ctrl+P/Ctrl+N) move the highlight,
+                // Tab types the entry, Esc closes the popup without touching
+                // the input or the running turn.
+                if app.palette.is_some() {
+                    let up = key.code == KeyCode::Up || (ctrl && key.code == KeyCode::Char('p'));
+                    let down =
+                        key.code == KeyCode::Down || (ctrl && key.code == KeyCode::Char('n'));
+                    if up {
+                        app.palette_step(false);
+                        continue;
+                    }
+                    if down {
+                        app.palette_step(true);
+                        continue;
+                    }
+                    match key.code {
+                        KeyCode::Tab => {
+                            app.palette_complete();
+                            continue;
+                        }
+                        KeyCode::Esc => {
+                            app.palette = None;
+                            continue;
+                        }
+                        // A command that takes no arguments runs as it
+                        // stands; anything else is typed for the reader to
+                        // finish, so the keypress ends here.
+                        KeyCode::Enter if !app.palette_enter() => continue,
+                        _ => {}
+                    }
+                }
+                match key.code {
+                    KeyCode::Enter => {
+                        let text = app.input.trim().to_string();
+                        if text == "/quit" || text == "/exit" {
+                            return Ok(());
+                        }
+                        if let Some(text) = app.submit() {
+                            if input_tx.send(text).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        app.input.pop();
+                        app.refresh_palette();
+                    }
+                    KeyCode::Char(c) => {
+                        app.input.push(c);
+                        app.refresh_palette();
+                    }
+                    KeyCode::Esc => return Ok(()),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// The banner the transcript opens with: the shark, the version and the
+/// commands worth knowing (the list lives in [`commands`], one row per line so
+/// it wraps instead of losing its tail).
+///
+/// It is the page's first item rather than a fixed block, so it scrolls off the
+/// top like any other line and the frame stops paying seven rows for a hello.
+fn banner_lines(app: &App, width: usize, t: f32) -> Vec<Line<'static>> {
+    let mut words = vec![
+        Line::from(Span::styled(
+            format!("AIVORA CODE v{}", app.header.version),
+            Style::default()
+                .fg(CYAN.color())
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "Chào cậu. Kaiyo Shark đang trông chừng phiên này.",
+            Style::default().fg(ASSIST_TEXT.color()),
+        )),
+    ];
+    // One command row rides beside the shark, where the greeting is short; any
+    // further row goes under the art, which has the full width to itself and so
+    // normally comes back as a single row.
+    let mut below: Vec<Line<'static>> = Vec::new();
+    for (index, row) in commands::banner_lines(width.saturating_sub(20).max(16))
+        .into_iter()
+        .enumerate()
+    {
+        let line = Line::from(Span::styled(row, Style::default().fg(NOTE.color())));
+        if index == 0 || width < 56 {
+            words.push(line);
+        } else {
+            below.push(line);
+        }
+    }
+    // The shark needs eighteen columns beside the words; under that the words
+    // carry the banner alone, which beats half a mascot.
+    if width < 56 {
+        words.push(Line::default());
+        return words;
+    }
+    let mut cv = Canvas::new(18, 5);
+    cv.px.iter_mut().for_each(|pixel| *pixel = None);
+    draw_shark(&mut cv, 0, 0, app.shark(), t);
+    let mut out = Vec::with_capacity(6);
+    for (row, art) in cv.spans().into_iter().enumerate() {
+        let mut line = art;
+        line.push(Span::raw("  "));
+        if let Some(extra) = words.get(row) {
+            line.extend(extra.spans.iter().cloned());
+        }
+        out.push(Line::from(line));
+    }
+    // A wrapped command row takes the row the trailing gap would have used, so
+    // the banner keeps its six rows whatever the width.
+    if below.is_empty() {
+        out.push(Line::default());
+    } else {
+        out.extend(below);
+    }
+    out
+}
+
+/// The composer: a clean border around the input.
+///
+/// The working directory and the branch used to sit on that border as a title;
+/// they now live in the footer, so nothing crowds the box the reader types
+/// into and the border is just a border.
+fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) {
+    // The caret blinks on the frame clock, like the rest of the animation.
+    let caret = if (t * 1.6) as i32 % 2 == 0 {
+        "▌"
+    } else {
+        " "
+    };
+    let mut lines = composer_lines(
+        composer_body(&app.input),
+        area.width,
+        app.input.starts_with('/'),
+    );
+    let style = Style::default().fg(USER_TEXT.color());
+    if let Some(last) = lines.last_mut() {
+        last.spans.push(Span::styled(caret, style));
+    }
+    // A prompt longer than the cap keeps its caret line on screen instead of
+    // scrolling the box back to the line the reader has moved on from.
+    let visible = area.height.saturating_sub(layout::COMPOSER_BORDER) as usize;
+    let scroll = lines.len().saturating_sub(visible) as u16;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Rgb(14, 116, 144).color()));
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(block), area);
+}
+
+/// The composer's text as it is drawn.
+///
+/// In command mode the leading `/` is the prompt marker, so it is not printed
+/// twice: `/ help`, never `/ /help`. The wrapping, the box height and the caret
+/// all work from this text, so the box stays as tall as what it holds.
+fn composer_body(input: &str) -> &str {
+    input.strip_prefix('/').unwrap_or(input)
+}
+
+/// The input as drawn: the marker on the first line, four columns of hanging
+/// indent after it, and the same wrapping [`layout::input_rows`] counted, so
+/// the box is exactly as tall as the text it holds.
+fn composer_lines(text: &str, width: u16, command: bool) -> Vec<Line<'static>> {
+    let body = width
+        .saturating_sub(layout::COMPOSER_BORDER + layout::COMPOSER_MARKER)
+        .max(1) as usize;
+    let marker = Style::default().fg(PROMPT.color());
+    let mut out = Vec::new();
+    for (index, raw) in text.split('\n').enumerate() {
+        for (piece_index, piece) in transcript::wrap(raw, body).into_iter().enumerate() {
+            // The marker says which mode the composer is in: a prompt, or the
+            // slash that opened one. The caller has already dropped the input's
+            // own slash, so exactly one reaches the line.
+            let head = if index == 0 && piece_index == 0 {
+                if command {
+                    "  / "
+                } else {
+                    "  ❯ "
+                }
+            } else {
+                "    "
+            };
+            out.push(Line::from(vec![
+                Span::styled(head, marker),
+                Span::styled(piece, Style::default().fg(USER_TEXT.color())),
+            ]));
+        }
+    }
+    out
+}
+
+/// The question the permission gate is asking, laid out for the slot the
+/// composer would have used: the answer belongs where the prompt goes, not on
+/// top of the page it is about.
+fn approval_lines(
+    tool: &str,
+    arguments: &str,
+    selected: usize,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let options = ["Cho phép một lần", "Cho phép luôn (session)", "Từ chối"];
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("  {tool}"),
+            Style::default()
+                .fg(TOOL_NAME.color())
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!("  {}", truncate(arguments, width.saturating_sub(4))),
+            Style::default().fg(TOOL_DETAIL.color()),
+        )),
+        Line::default(),
+    ];
+    for (index, option) in options.iter().enumerate() {
+        let style = if index == selected {
+            Style::default()
+                .fg(Rgb(4, 18, 31).color())
+                .bg(CYAN.color())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(Span::styled(
+            format!("  [{}] {option}", index + 1),
+            style,
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "  ↑↓ chọn · Enter xác nhận · Esc từ chối",
+        Style::default().fg(NOTE.color()),
+    )));
+    lines
+}
+
+fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
+    let area = frame.area();
+
+    // Four tiers, top to bottom: the transcript, what is running, the composer
+    // it feeds, and one line of where you are. The approval panel borrows the
+    // composer's slot, so the two never share a frame.
+    let loading = bottom_bar::loading_lines(
+        app.busy,
+        &app.status,
+        app.busy_elapsed(),
+        !app.follow,
+        bottom_bar::spinner_frame(t),
+    );
+    let loading_rows = (loading.len() as u16).max(1);
+    // The gate's question needs its own height, and it is never shown beside
+    // the composer, so the slot simply takes whichever of the two is asking.
+    let approval = app
+        .approval
+        .as_ref()
+        .map(|(tool, arguments, _, selected)| (tool.clone(), arguments.clone(), *selected));
+    let input_rows = if approval.is_some() {
+        layout::APPROVAL_ROWS
+    } else {
+        layout::composer_height(composer_body(&app.input), area.width, area.height)
+    };
+    let tiers = layout::tiers(area, loading_rows, input_rows);
+
+    // The page: the banner, then the transcript. The last column is only given
+    // up to the scrollbar once the page actually overflows, which needs a
+    // second pass because dropping that column changes the wrapping.
+    // The pulse: a filled square, then a hollow one, four times a second, so a
+    // running block breathes without the page moving.
+    let pulse = if ((t * 4.0) as u64).is_multiple_of(2) {
+        transcript::PULSE_SOLID
+    } else {
+        transcript::PULSE_HOLLOW
+    };
+    let mut width = tiers.chat.width as usize;
+    let mut banner = banner_lines(app, width, t);
+    let mut page = app.transcript(width, pulse);
+    if banner.len() + page.lines.len() > tiers.chat.height as usize && width > 8 {
+        width -= 1;
+        banner = banner_lines(app, width, t);
+        page = app.transcript(width, pulse);
+    }
+    let transcript::Rendered {
+        lines: body,
+        headers,
+    } = page;
+    let banner_len = banner.len();
+    let mut lines = banner;
+    lines.extend(body);
+    let overflow = lines.len() > tiers.chat.height as usize;
+
+    app.total = lines.len();
+    app.viewport = tiers.chat.height as usize;
+    let max = app.max_top();
+    if app.follow {
+        app.top = max;
+    } else {
+        app.top = app.top.min(max);
+        if app.top >= max {
+            app.follow = true;
+        }
+    }
+    // Where each block landed on screen, banner offset and scroll included, so
+    // a click anywhere in it finds it.
+    let height = tiers.chat.height as usize;
+    app.headers = headers
+        .iter()
+        .filter_map(|block| {
+            let first = (block.first + banner_len).checked_sub(app.top)?;
+            let last = (block.last + banner_len).checked_sub(app.top)?;
+            if first >= height {
+                return None;
+            }
+            let last = last.min(height.saturating_sub(1));
+            Some((
+                tiers.chat.y + first as u16,
+                tiers.chat.y + last as u16,
+                block.header,
+            ))
+        })
+        .collect();
+    let offset = app.top.min(u16::MAX as usize) as u16;
+    app.chat_area = tiers.chat;
+    app.chat_rows = lines
+        .iter()
+        .skip(app.top)
+        .take(tiers.chat.height as usize)
+        .map(line_text)
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(Color::Reset))
+            .scroll((offset, 0)),
+        tiers.chat,
+    );
+    // Thin, dim, and only there when there is something to scroll.
+    if overflow {
+        let mut bar = ScrollbarState::new(app.total)
+            .viewport_content_length(app.viewport)
+            .position(app.top);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_symbol("▐")
+                .track_symbol(Some("│"))
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::default().fg(CYAN.color()))
+                .track_style(Style::default().fg(RULE.color())),
+            tiers.chat,
+            &mut bar,
+        );
+    }
+
+    // The palette sits over the bottom of the page, so opening it never
+    // reflows the transcript the reader is looking at.
+    if let Some(open) = &app.palette {
+        let view = open.view();
+        let rows = (view.rows.len() as u16).saturating_add(2);
+        if !view.rows.is_empty() && rows >= 3 && tiers.chat.height >= rows {
+            let area = Rect {
+                y: tiers.chat.y + tiers.chat.height - rows,
+                height: rows,
+                ..tiers.chat
+            };
+            frame.render_widget(Paragraph::new(palette_view::block(&view, area)), area);
+        }
+    }
+
+    // The loading tier: nothing at all while idle, so the line stays quiet.
+    if !loading.is_empty() {
+        frame.render_widget(Paragraph::new(loading), tiers.loading);
+    }
+
+    if let Some((tool, arguments, selected)) = &approval {
+        let panel = Paragraph::new(approval_lines(
+            tool,
+            arguments,
+            *selected,
+            tiers.input.width as usize,
+        ))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Rgb(251, 191, 36).color()))
+                .title(" ? Agent hỏi cậu "),
+        );
+        frame.render_widget(panel, tiers.input);
+    } else {
+        draw_composer(frame, app, tiers.input, t);
+    }
+
+    // Footer: the right half first, because it is the part that must not be
+    // clipped; the left takes whatever is left of the row.
+    let footer = bottom_bar::footer(
+        &FooterInput {
+            cwd: &app.header.cwd,
+            branch: &app.header.branch,
+            model: &app.header.model,
+            mode: &app.header.mode,
+            tokens: app.tokens_in + app.tokens_out,
+            session: &app.header.session,
+        },
+        tiers.bottom.width,
+    );
+    let right_width = bottom_bar::width_of(&footer.right.spans) as u16;
+    frame.render_widget(
+        Paragraph::new(footer.right)
+            .alignment(Alignment::Right)
+            .style(Style::default().bg(Color::Reset)),
+        tiers.bottom,
+    );
+    let left_width = tiers.bottom.width.saturating_sub(right_width + 1);
+    frame.render_widget(
+        Paragraph::new(bottom_bar::clip_line(&footer.left, left_width as usize))
+            .style(Style::default().bg(Color::Reset)),
+        Rect {
+            width: left_width,
+            ..tiers.bottom
+        },
+    );
+
+    // What a click is answered against. The regions are filled from the frame
+    // that was just drawn, so they can never describe a stale layout, and the
+    // selection is painted over the finished page so it reads on top of it.
+    app.regions.clear();
+    app.regions.register(tiers.chat, Target::Chat);
+    app.regions.register(
+        tiers.input,
+        if approval.is_some() {
+            Target::Approval
+        } else {
+            Target::Composer
+        },
+    );
+    if let Some(selection) = &app.selection {
+        // A click is not a selection: one highlighted cell after a plain press
+        // would read as a stuck cursor.
+        if !selection.collapsed() {
+            selection.paint(frame.buffer_mut(), tiers.chat);
+        }
+    }
+}
+
+/// A rendered line as plain text: what the copy path adds up.
+fn line_text(line: &Line<'static>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!(
+            "{}…",
+            s.chars().take(max.saturating_sub(1)).collect::<String>()
+        )
+    }
+}
+
+#[cfg(test)]
+mod stream_blocks {
+    use super::*;
+
+    fn app() -> App {
+        App {
+            header: HeaderInfo::default(),
+            entries: Vec::new(),
+            input: String::new(),
+            busy: false,
+            tokens_in: 0,
+            tokens_out: 0,
+            status: "ready".into(),
+            approval: None,
+            shark_error_until: None,
+            open_block: None,
+            top: 0,
+            viewport: 10,
+            total: 0,
+            follow: true,
+            folded: std::collections::BTreeSet::new(),
+            folded_items: std::collections::BTreeSet::new(),
+            durations: std::collections::BTreeMap::new(),
+            busy_since: None,
+            regions: Regions::default(),
+            selection: None,
+            headers: Vec::new(),
+            chat_area: Rect::default(),
+            chat_rows: Vec::new(),
+            pressed: None,
+            commands: Vec::new(),
+            palette: None,
+        }
+    }
+
+    /// A test terminal and the screen it last drew, so assertions read the
+    /// frame back instead of the model that produced it.
+    fn drawn(a: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                .expect("test terminal");
+        terminal
+            .draw(|frame| draw_app(frame, a, 1.0))
+            .expect("draw");
+        screen(&terminal)
+    }
+
+    /// The banner is the transcript's first item, so it scrolls away with it
+    /// instead of holding rows of the frame for the whole session.
+    #[test]
+    fn the_banner_scrolls_with_the_transcript() {
+        let mut a = app();
+        a.header.version = "0.2.2".into();
+        let rows = drawn(&mut a, 80, 24);
+        assert!(
+            rows[0].contains("AIVORA CODE v0.2.2"),
+            "the page opens with the banner: {rows:?}"
+        );
+
+        // A long page pushes it off the top, and the tail is what is on screen.
+        for line in 0..40 {
+            a.push_streamed(OpenBlock::Assistant, &format!("dòng {line}\n"));
+        }
+        let rows = drawn(&mut a, 80, 24);
+        assert!(
+            rows.iter().all(|row| !row.contains("AIVORA CODE")),
+            "the banner scrolled away: {rows:?}"
+        );
+        assert!(rows.iter().any(|row| row.contains("dòng 39")), "{rows:?}");
+
+        // Home brings it back, because it is page content, not chrome.
+        a.scroll_to_top();
+        let rows = drawn(&mut a, 80, 24);
+        assert!(rows[0].contains("AIVORA CODE"), "{rows:?}");
+    }
+
+    /// The loading row: what runs, for how long, and how to stop it — then
+    /// nothing at all once the turn is over.
+    #[test]
+    fn the_loading_row_speaks_only_while_a_turn_runs() {
+        let mut a = app();
+        a.header.model = "agnes-3.0-flash".into();
+        a.status = "working".into();
+        a.busy = true;
+        a.busy_since = Some(Instant::now());
+        let rows = drawn(&mut a, 80, 24);
+        let composer_top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer border is on screen");
+        let loading = &rows[composer_top - 1];
+        assert!(loading.contains("working"), "{loading:?}");
+        assert!(loading.contains("Ctrl+C huỷ"), "{loading:?}");
+        assert!(loading.contains('s'), "the clock is running: {loading:?}");
+
+        // Idle: the row is still there, but nothing is painted on it.
+        a.busy = false;
+        a.busy_since = None;
+        a.status = "ready".into();
+        let rows = drawn(&mut a, 80, 24);
+        let composer_top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer border is on screen");
+        assert_eq!(
+            rows[composer_top - 1].trim(),
+            "",
+            "an idle app says nothing above the box"
+        );
+    }
+
+    /// The composer's border is clean: the working directory and the branch
+    /// moved to the footer, and the box holds the prompt and nothing else.
+    #[test]
+    fn the_composer_border_carries_no_title() {
+        let mut a = app();
+        a.header.cwd = "/d/Kaiyo/Project/aivora-code".into();
+        a.header.worktree = "wt-1".into();
+        a.header.branch = "main".into();
+        let rows = drawn(&mut a, 80, 24);
+        let top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer border is on screen");
+        for noise in ["aivora-code", "nhánh", "worktree", "chưa có PR"] {
+            assert!(
+                !rows[top].contains(noise),
+                "{noise} is back on the border: {:?}",
+                rows[top]
+            );
+        }
+        // The same information is one line below it, in the footer.
+        let footer = rows.last().expect("a footer");
+        assert!(footer.contains("Project/aivora-code"), "{footer:?}");
+        assert!(footer.contains("nhánh main"), "{footer:?}");
+    }
+
+    /// The composer grows with the prompt, stops at its share of the frame,
+    /// and always leaves the transcript a row.
+    #[test]
+    fn the_composer_grows_and_stops_at_its_cap() {
+        let mut a = app();
+        a.input = "một\nhai\nba".into();
+        let rows = drawn(&mut a, 80, 24);
+        let top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer border is on screen");
+        let bottom = rows
+            .iter()
+            .rposition(|row| row.contains('╰'))
+            .expect("the composer closes");
+        assert_eq!(bottom - top + 1, 5, "three lines of text plus the border");
+
+        a.input = "dòng\n".repeat(40);
+        let rows = drawn(&mut a, 80, 24);
+        let top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer border is on screen");
+        let bottom = rows
+            .iter()
+            .rposition(|row| row.contains('╰'))
+            .expect("the composer closes");
+        // 40% of 24 rows is 9 text rows, plus the two border rows.
+        assert_eq!(bottom - top + 1, 9 + 2, "clamped to its share");
+        assert!(top >= 1, "the transcript still has the rows above it");
+    }
+
+    /// The footer's two halves on a real frame: the path and the branch on the
+    /// left, the model, mode and tokens on the right, the id at the far right.
+    #[test]
+    fn the_footer_puts_places_on_the_left_and_state_on_the_right() {
+        let mut a = app();
+        a.header.cwd = "/d/Kaiyo/Project/aivora-code".into();
+        a.header.branch = "main".into();
+        a.header.model = "agnes-3.0-flash".into();
+        a.header.mode = "ask".into();
+        a.header.session = "s1797581500622-21292".into();
+        a.tokens_in = 900;
+        a.tokens_out = 300;
+
+        let rows = drawn(&mut a, 100, 24);
+        let footer = rows.last().expect("a footer").clone();
+        assert!(footer.starts_with("Project/aivora-code"), "{footer:?}");
+        assert!(footer.contains("nhánh main"), "{footer:?}");
+        assert!(footer.contains("agnes-3.0-flash"), "{footer:?}");
+        assert!(footer.contains("mode ask"), "{footer:?}");
+        assert!(footer.contains("tokens 1.2k"), "{footer:?}");
+        assert!(
+            footer.trim_end().ends_with("s1797581500622-21292"),
+            "the id sits at the far right: {footer:?}"
+        );
+        // Keys belong in /help; a footer that lists them is a manual.
+        for gone in ["PgUp", "Ctrl+E", "kéo chuột", "q/Esc"] {
+            assert!(!footer.contains(gone), "{gone} still in {footer:?}");
+        }
+
+        // A narrow frame drops the id before it crowds out the state.
+        let rows = drawn(&mut a, 44, 24);
+        let footer = rows.last().expect("a footer").clone();
+        assert!(!footer.contains("s1797581500622-21292"), "{footer:?}");
+        assert!(footer.contains("tokens 1.2k"), "{footer:?}");
+    }
+
+    /// The frame side of the mouse work: an active drag is painted over the
+    /// finished page, and a plain click paints nothing.
+    #[test]
+    fn an_active_selection_is_painted_over_the_page() {
+        let mut a = app();
+        a.push_streamed(OpenBlock::Assistant, "chọn dòng này");
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).unwrap();
+
+        let mut selection = Selection::new(0, 1);
+        selection.extend(20, 1);
+        a.selection = Some(selection);
+        terminal
+            .draw(|frame| draw_app(frame, &mut a, 1.0))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        for x in 0..=20u16 {
+            assert_eq!(
+                buffer[(x, 1)].bg,
+                SELECT_BG.color(),
+                "column {x} carries the highlight"
+            );
+        }
+        assert_ne!(buffer[(30, 1)].bg, SELECT_BG.color(), "the row ends");
+
+        // A click is not a selection, so it paints nothing at all.
+        a.selection = Some(Selection::new(4, 1));
+        terminal
+            .draw(|frame| draw_app(frame, &mut a, 1.0))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        assert_ne!(
+            buffer[(4, 1)].bg,
+            SELECT_BG.color(),
+            "a click is not a drag"
+        );
+    }
+
+    /// A frame smaller than the chrome still draws: the tiers squeeze rather
+    /// than panic, which is what a resized terminal does on the way down.
+    #[test]
+    fn a_tiny_frame_still_draws() {
+        let mut a = app();
+        a.header.session = "s-1".into();
+        a.input = "một hai ba".into();
+        for (width, height) in [(1u16, 1u16), (4, 3), (10, 6), (30, 8)] {
+            let rows = drawn(&mut a, width, height);
+            assert_eq!(rows.len(), height as usize, "{width}x{height}");
+        }
+    }
+
+    /// The session id sits in the bottom-right corner, so a run can be named
+    /// without asking the store.
+    #[test]
+    fn the_drawn_frame_puts_the_session_in_the_corner() {
+        let mut a = app();
+        a.header.session = "s1797581500622-21292".into();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| draw_app(frame, &mut a, 1.0))
+            .expect("draw");
+        let backend = terminal.backend();
+        let buffer = backend.buffer();
+        let last_row = buffer.area.height - 1;
+        let row: String = (0..buffer.area.width)
+            .map(|x| buffer[(x, last_row)].symbol())
+            .collect();
+        assert!(
+            row.trim_end().ends_with("s1797581500622-21292"),
+            "footer row: {row:?}"
+        );
+    }
+
+    /// The approval question takes the composer's slot at the composer's
+    /// width, instead of covering the page it is asking about.
+    #[test]
+    fn the_approval_panel_sits_in_the_composer_slot() {
+        let mut a = app();
+        a.push_streamed(OpenBlock::Assistant, "đang chờ duyệt");
+        let (reply, _pending) = std::sync::mpsc::channel();
+        a.approval = Some((
+            "bash".into(),
+            r#"{"command":"rm -rf build"}"#.into(),
+            reply,
+            1,
+        ));
+
+        let rows = drawn(&mut a, 80, 24);
+        let title = rows
+            .iter()
+            .position(|row| row.contains("Agent hỏi cậu"))
+            .expect("the question is on screen");
+        assert!(
+            rows[title].contains('╭'),
+            "in a bordered slot: {:?}",
+            rows[title]
+        );
+        assert!(rows[title + 1].contains("bash"), "{rows:?}");
+        // The choices are the ones the keys answer, with the current one
+        // highlighted.
+        let options: Vec<&String> = rows
+            .iter()
+            .filter(|row| row.contains("[1]") || row.contains("[2]") || row.contains("[3]"))
+            .collect();
+        assert_eq!(options.len(), 3, "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("[2] Cho phép luôn")));
+        // The key hint is on the panel too: it is the last line, so the slot
+        // has to be tall enough not to clip it.
+        assert!(
+            rows.iter().any(|row| row.contains("Esc từ chối")),
+            "{rows:?}"
+        );
+        // The transcript above it is untouched: the page is not covered.
+        assert!(
+            rows.iter().any(|row| row.contains("đang chờ duyệt")),
+            "{rows:?}"
+        );
+        // And the slot is as wide as the composer would have been.
+        assert_eq!(rows[title].chars().count(), 80);
+    }
+
+    fn screen(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> Vec<String> {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                let row: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                row.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    fn flat(line: &Line<'static>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn text(app: &App, width: usize) -> Vec<String> {
+        // The solid half of the pulse: a settled page never shows it, but a
+        // test that sets busi
+        app.transcript(width, transcript::PULSE_SOLID)
+            .lines
+            .iter()
+            .map(flat)
+            .collect()
+    }
+
+    /// A streamed reply arrives one fragment at a time; it is one message.
+    #[test]
+    fn streamed_deltas_stay_in_one_block() {
+        let mut app = app();
+        for delta in ["Hel", "lo", " there"] {
+            app.push_streamed(OpenBlock::Assistant, delta);
+        }
+        assert_eq!(app.entries.len(), 1, "one entry, not one per delta");
+        assert_eq!(text(&app, 80)[0], "Hello there", "the reply has no marker");
+    }
+
+    /// Reasoning streams the same way, and switching to the reply starts a
+    /// new block with a blank line between them.
+    #[test]
+    fn streamed_thought_stays_in_one_block() {
+        let mut app = app();
+        for delta in ["Let me ", "not run ", "tools"] {
+            app.push_streamed(OpenBlock::Thought, delta);
+        }
+        app.push_streamed(OpenBlock::Assistant, "done");
+        // A turn arrives folded; a reader opens it, and so does the test.
+        app.toggle_all_groups();
+        let lines = text(&app, 80);
+        // One item is the block: no summary line repeating "Suy nghĩ".
+        assert_eq!(lines[0], "▾ Suy nghĩ");
+        assert_eq!(lines[1], "└ Let me not run tools");
+        assert_eq!(lines[2], "", "a reply gets a gap before it");
+        assert_eq!(lines[3], "done");
+    }
+
+    /// The complaint this exists for: a turn with one item must open when it is
+    /// clicked. The row is the block, so one click has to be enough.
+    #[test]
+    fn a_click_opens_a_single_item_turn() {
+        let mut app = app();
+        app.push_entry(Entry::User("hi bạn".into()));
+        app.push_entry(Entry::Thought("The user said hi.".into()));
+
+        let rows = drawn(&mut app, 80, 24);
+        let row = rows
+            .iter()
+            .position(|line| line.contains("Suy nghĩ"))
+            .expect("the row is on screen") as u16;
+        assert!(
+            rows.iter().all(|line| !line.contains("The user said hi.")),
+            "it arrives closed: {rows:?}"
+        );
+
+        app.press(4, row);
+        app.release(4, row);
+        let rows = drawn(&mut app, 80, 24);
+        assert!(
+            rows.iter().any(|line| line.contains("The user said hi.")),
+            "one click opens it: {rows:?}"
+        );
+    }
+
+    /// A block's rows are the rows it is drawn on, even after blank lines are
+    /// dropped, so a click lands on the block the reader pointed at.
+    #[test]
+    fn block_rows_point_at_the_rows_they_are_drawn_on() {
+        let mut app = app();
+        app.push_entry(Entry::User("quét".into()));
+        app.push_streamed(OpenBlock::Assistant, "để xem\n\n");
+        app.push_entry(Entry::Thought("cần ls".into()));
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls".into(),
+            result: Some(ToolResult {
+                ok: true,
+                text: "src".into(),
+            }),
+        });
+
+        let rendered = app.transcript(80, transcript::PULSE_SOLID);
+        let rows: Vec<String> = rendered.lines.iter().map(flat).collect();
+        assert!(!rendered.headers.is_empty());
+        for block in &rendered.headers {
+            assert!(block.last < rows.len(), "{block:?} past the page");
+            assert!(block.first <= block.last, "{block:?} is inverted");
+            let head = &rows[block.first];
+            assert!(
+                head.contains("Suy nghĩ") || head.contains("bash") || head.contains("Đã chạy"),
+                "block {block:?} starts on {head:?}"
+            );
+        }
+    }
+
+    /// While a turn runs the composer's text is steering: handing it over must
+    /// not open a second prompt block, and must not restart the turn's clock.
+    #[test]
+    fn submitting_during_a_turn_steers_without_restarting_it() {
+        let mut app = app();
+        app.busy = true;
+        app.busy_since = Some(Instant::now());
+        let started = app.busy_since;
+        app.input = "  thêm điều này  ".into();
+
+        assert_eq!(app.submit().as_deref(), Some("thêm điều này"));
+        assert!(app.input.is_empty(), "the composer is cleared");
+        assert_eq!(
+            app.busy_since, started,
+            "the running turn keeps its own clock"
+        );
+        assert!(app.entries.is_empty(), "no prompt block is opened here");
+
+        // Idle: the same call starts the turn.
+        app.busy = false;
+        app.busy_since = None;
+        app.input = "một lượt mới".into();
+        assert_eq!(app.submit().as_deref(), Some("một lượt mới"));
+        assert!(app.busy, "a new turn marks the app busy");
+        assert!(app.busy_since.is_some());
+    }
+
+    /// The rendered rows with their styles, for the tests that care about how a
+    /// run of text is drawn and not only about its characters.
+    fn styled_rows(app: &App, width: usize) -> Vec<Vec<(String, ratatui::style::Style)>> {
+        app.transcript(width, transcript::PULSE_SOLID)
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| (span.content.to_string(), span.style))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A list item is markdown like any paragraph: its bullets carry bold and
+    /// inline code, and neither delimiter may reach the screen.
+    #[test]
+    fn a_bullet_list_renders_the_markdown_inside_it() {
+        let mut app = app();
+        app.push_entry(Entry::Assistant(
+            "- **Chạy `bash`** để xem\n* dùng `read` cho file\n1. bước **một**".into(),
+        ));
+
+        let lines = text(&app, 80);
+
+        assert_eq!(lines[0], "• Chạy bash để xem");
+        assert_eq!(lines[1], "• dùng read cho file");
+        assert_eq!(lines[2], "1. bước một");
+        for line in &lines {
+            assert!(!line.contains("**"), "no raw bold marker: {line:?}");
+            assert!(!line.contains('`'), "no raw backtick: {line:?}");
+        }
+    }
+
+    /// Inline code is a colour on the text, never a box: the page sits on a
+    /// wallpaper often enough that a highlight block reads as a hole in it.
+    #[test]
+    fn inline_code_colours_the_text_and_leaves_the_background_alone() {
+        let mut app = app();
+        app.push_entry(Entry::Assistant("gọi `bash` là chạy".into()));
+
+        let rows = styled_rows(&app, 80);
+        let code = rows[0]
+            .iter()
+            .find(|(text, _)| text == "bash")
+            .expect("the code run is on the page");
+
+        assert_eq!(code.1.fg, Some(crate::CYAN.color()));
+        assert_eq!(code.1.bg, None, "inline code must not paint a background");
+    }
+
+    /// A bold run that crosses the wrap stays bold on both lines: the styles are
+    /// parsed first and each character carries its own through the wrap.
+    #[test]
+    fn a_long_bold_run_stays_bold_across_the_wrap() {
+        let mut app = app();
+        let bold = format!("**{}**", "đậm ".repeat(12));
+        app.push_entry(Entry::Assistant(bold));
+
+        let rows = styled_rows(&app, 40);
+
+        assert!(rows.len() > 1, "the run wrapped: {rows:?}");
+        for row in &rows {
+            let joined: String = row.iter().map(|(text, _)| text.as_str()).collect();
+            assert!(!joined.contains("**"), "no raw marker: {joined:?}");
+            for (text, style) in row {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                assert!(
+                    style.add_modifier.contains(Modifier::BOLD),
+                    "{text:?} lost its weight in {joined:?}"
+                );
+            }
+        }
+    }
+
+    /// Opening a reasoning block shows all of it — no tail truncation, and no
+    /// closing corner left dangling on an empty row.
+    #[test]
+    fn an_opened_thought_shows_every_line() {
+        let mut app = app();
+        let body = (0..25)
+            .map(|index| format!("dòng {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n\n";
+        app.push_entry(Entry::Thought(body));
+        // The reader opened it.
+        app.folded_items.clear();
+
+        let lines = text(&app, 80);
+
+        assert_eq!(lines[0], "▾ Suy nghĩ");
+        for index in 0..25 {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(&format!("dòng {index}"))),
+                "line {index} is missing: {lines:?}"
+            );
+        }
+        assert!(
+            !lines.iter().any(|line| line.contains("… (+")),
+            "nothing is cut: {lines:?}"
+        );
+        assert_eq!(
+            lines.last().unwrap(),
+            "└ dòng 24",
+            "the corner sits on the last line of text: {lines:?}"
+        );
+    }
+
+    /// An open turn hangs its items from one bar, and its summary carries how
+    /// long the turn took.
+    #[test]
+    fn an_open_group_draws_a_bar_and_its_duration() {
+        let mut app = app();
+        app.push_entry(Entry::User("quét".into()));
+        app.push_entry(Entry::Thought("nghĩ".into()));
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls".into(),
+            result: Some(ToolResult {
+                ok: true,
+                text: "src\n\n".into(),
+            }),
+        });
+        app.durations.insert(1, std::time::Duration::from_secs(72));
+        // A turn arrives folded; this test is about the opened one.
+        open_turn(&mut app);
+
+        let lines = text(&app, 80);
+
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "▾ Đã chạy 1 lệnh, đã suy nghĩ · 1m 12s"),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line == "│ ▸ Suy nghĩ"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line == "└ ▸ bash ls"),
+            "the last item closes the bar: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.trim_end() == "│ └"),
+            "no corner on an empty row: {lines:?}"
+        );
+    }
+
+    /// A turn that did one thing is one block, and folding it leaves one line.
+    #[test]
+    fn a_single_item_folds_to_its_own_line() {
+        let mut app = app();
+        app.push_entry(Entry::Thought("The user said hi.".into()));
+        app.push_streamed(OpenBlock::Assistant, "chào bạn");
+
+        // One item is the whole block, and it arrives folded: one line, and
+        // the answer under it.
+        let lines = text(&app, 80);
+        assert_eq!(lines[0], "▸ Suy nghĩ", "{lines:?}");
+        assert!(lines.iter().any(|line| line == "chào bạn"), "{lines:?}");
+
+        // Opening it brings the reasoning back, one column deep.
+        app.folded_items.clear();
+        let lines = text(&app, 80);
+        assert_eq!(lines[0], "▾ Suy nghĩ", "{lines:?}");
+        assert_eq!(lines[1], "└ The user said hi.", "{lines:?}");
+    }
+
+    /// A tool call in the middle ends the run of text.
+    #[test]
+    fn a_tool_call_opens_a_new_block() {
+        let mut app = app();
+        app.push_streamed(OpenBlock::Assistant, "first");
+        app.push_entry(Entry::Tool {
+            name: "read".into(),
+            detail: "a.txt".into(),
+            result: None,
+        });
+        app.push_streamed(OpenBlock::Assistant, "second");
+        assert_eq!(app.entries.len(), 3);
+        // The turn arrives folded; open it the way a reader would.
+        app.toggle_all_groups();
+        let lines = text(&app, 80);
+        assert!(
+            lines.iter().any(|line| line == "▾ read a.txt"),
+            "one call is the block itself: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("Đã chạy")),
+            "no summary wrapper for a single call: {lines:?}"
+        );
+        assert_eq!(lines.last().unwrap(), "second");
+    }
+
+    /// Tool arguments are summarized: the command, not a JSON dump.
+    #[test]
+    fn tool_arguments_are_summarized() {
+        assert_eq!(
+            transcript::compact_args("bash", r#"{"command":"ls -la","timeoutMs":1000}"#),
+            "ls -la"
+        );
+        assert_eq!(transcript::compact_args("ls", r#"{"path":"."}"#), ".");
+        assert_eq!(
+            transcript::compact_args("glob", r#"{"pattern":"**/Cargo.toml"}"#),
+            "**/Cargo.toml"
+        );
+        assert_eq!(
+            transcript::compact_args("grep", r#"{"pattern":"fn main","path":"src"}"#),
+            "fn main"
+        );
+        // A multi-line command stays on one line.
+        assert_eq!(
+            transcript::compact_args("bash", r#"{"command":"echo a\n echo b"}"#),
+            "echo a echo b"
+        );
+    }
+
+    /// Opening an output shows all of it: no line cap, no hidden count, and the
+    /// corner on the last line that has text.
+    #[test]
+    fn an_opened_output_is_shown_whole() {
+        let mut app = app();
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "seq 1 5".into(),
+            result: Some(ToolResult {
+                ok: true,
+                text: "one\ntwo\nthree\nfour\nfive".into(),
+            }),
+        });
+        app.folded_items.clear();
+        let lines = text(&app, 60);
+        assert_eq!(
+            lines,
+            vec![
+                "▾ bash seq 1 5",
+                "│ one",
+                "│ two",
+                "│ three",
+                "│ four",
+                "└ five",
+            ],
+            "every line of the output is on the page"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("… (+")),
+            "nothing is summarised away: {lines:?}"
+        );
+        for line in &lines {
+            assert!(line.chars().count() <= 60, "{line:?}");
+        }
+    }
+
+    /// A failure gets one line of its own: a folded group must not hide why
+    /// something did not work.
+    #[test]
+    fn a_failed_call_keeps_its_reason() {
+        let mut app = app();
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls /nope".into(),
+            result: Some(ToolResult {
+                ok: false,
+                text: "No such file or directory
+second line"
+                    .into(),
+            }),
+        });
+        app.toggle_all_groups();
+        let lines = text(&app, 60);
+        assert_eq!(
+            lines,
+            vec![
+                "▾ bash ls /nope",
+                "│ ✗ No such file or directory",
+                "└ second line",
+            ],
+            "the reason sits under the call that failed"
+        );
+    }
+
+    /// Folding is the reader's choice, and a closed group still says what ran.
+    #[test]
+    fn a_group_folds_to_one_line() {
+        let mut app = app();
+        app.push_entry(Entry::Thought("thinking".into()));
+        app.push_entry(Entry::Tool {
+            name: "read".into(),
+            detail: "a.txt".into(),
+            result: Some(ToolResult {
+                ok: true,
+                text: "contents".into(),
+            }),
+        });
+
+        // A finished turn arrives as one line: the turn is closed, and so is
+        // everything in it.
+        assert_eq!(
+            text(&app, 80),
+            vec!["▸ Đã chạy 1 lệnh, đã suy nghĩ"],
+            "closed: what it did is one line"
+        );
+
+        // Opened, one line per item, each still folded.
+        open_turn(&mut app);
+        assert_eq!(
+            text(&app, 80),
+            vec![
+                "▾ Đã chạy 1 lệnh, đã suy nghĩ",
+                "│ ▸ Suy nghĩ",
+                "└ ▸ read a.txt",
+            ]
+        );
+
+        // Folding one item hides its rows and leaves the turn open.
+        app.headers = vec![(
+            1,
+            1,
+            transcript::Header {
+                key: 0,
+                group: false,
+            },
+        )];
+        app.toggle_header_at(1);
+        assert!(!app.folded_items.contains(&0), "the clicked item opened");
+        assert!(app.folded_items.contains(&1), "the other stayed closed");
+        assert!(app.folded.is_empty(), "the turn is still open");
+
+        // Closing the turn leaves the one summary line.
+        app.fold_all_groups();
+        assert_eq!(
+            text(&app, 80),
+            vec!["▸ Đã chạy 1 lệnh, đã suy nghĩ"],
+            "folded: one summary line"
+        );
+
+        // Ctrl+E opens everything again.
+        app.toggle_all_groups();
+        assert!(app.folded.is_empty());
+        assert_eq!(text(&app, 80).len(), 5, "both items opened");
+    }
+
+    /// While a turn runs, its block carries a square — Vibe's "this is
+    /// happening now" — and it stays one line. Once it settles, the square
+    /// turns into the handle a click acts on.
+    #[test]
+    fn a_running_turn_pulses_its_block() {
+        let mut app = app();
+        app.push_entry(Entry::User("quét dự án".into()));
+        app.push_entry(Entry::Thought("đang nghĩ".into()));
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls".into(),
+            result: None,
+        });
+        app.busy = true;
+
+        // While the turn runs its own line wears the pulse, and nothing hangs
+        // off it: the reading stays one line until asked.
+        let lines = text(&app, 80);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "■ Đã chạy 1 lệnh, đã suy nghĩ"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("│ ") || line.starts_with("└ ")),
+            "a closed turn draws no child row: {lines:?}"
+        );
+
+        // The turn settles: the pulse becomes a fold handle, and the turn is
+        // still that one line.
+        app.busy = false;
+        let lines = text(&app, 80);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "▸ Đã chạy 1 lệnh, đã suy nghĩ"),
+            "{lines:?}"
+        );
+
+        // Opened, each item wears the marker its own state earns.
+        open_turn(&mut app);
+        let lines = text(&app, 80);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "▾ Đã chạy 1 lệnh, đã suy nghĩ"),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line == "│ ▸ Suy nghĩ"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line == "└ ▪ bash ls"),
+            "a call with nothing to open says so, and closes the run: {lines:?}"
+        );
+    }
+
+    /// The whole path the event loop takes: entries arrive, a frame is drawn,
+    /// a click folds a block, the wheel scrolls, Ctrl+E opens everything. The
+    /// frame is read back from the buffer, not asserted on the model.
+    #[test]
+    fn a_turn_draws_and_answers_the_mouse_and_the_keys() {
+        let mut app = app();
+        app.header.model = "agnes-3.0-flash".into();
+        app.header.mode = "ask".into();
+        app.header.session = "s-test".into();
+
+        app.push_entry(Entry::User("quét dự án".into()));
+        app.push_streamed(OpenBlock::Thought, "Cần xem cấu trúc trước.");
+        app.push_entry(Entry::Tool {
+            name: "ls".into(),
+            detail: ".".into(),
+            result: Some(ToolResult {
+                ok: true,
+                text: "crates\nsrc".into(),
+            }),
+        });
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls /nope".into(),
+            result: Some(ToolResult {
+                ok: false,
+                text: "No such file or directory".into(),
+            }),
+        });
+        app.push_streamed(OpenBlock::Assistant, "Xong.");
+
+        // Tall enough that the whole turn is on screen: the transcript gets
+        // the height minus the header, the input box and the footer.
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 30)).unwrap();
+        let mut draw = |app: &mut App| {
+            terminal
+                .draw(|frame| draw_app(frame, app, 1.0))
+                .expect("draw");
+            screen(&terminal)
+        };
+
+        // 1. A settled turn is one line: what it did, then the answer. Nothing
+        //    is dumped on screen unasked.
+        let rows = draw(&mut app);
+        let joined = rows.join("\n");
+        assert!(joined.contains("> quét dự án"), "{joined}");
+        assert!(joined.contains("▸ Đã chạy 2 lệnh, đã suy nghĩ"), "{joined}");
+        assert!(!joined.contains("│ ▸ ls ."), "folded: {joined}");
+        assert!(joined.contains("Xong."), "{joined}");
+
+        // 2. A click on the summary opens the turn: one line per item, each
+        //    still folded.
+        let row = rows
+            .iter()
+            .position(|line| line.contains("▸ Đã chạy 2 lệnh"))
+            .expect("the summary is on screen") as u16;
+        app.press(4, row);
+        app.release(4, row);
+        let rows = draw(&mut app);
+        let joined = rows.join("\n");
+        assert!(joined.contains("▾ Đã chạy 2 lệnh, đã suy nghĩ"), "{joined}");
+        assert!(joined.contains("│ ▸ Suy nghĩ"), "{joined}");
+        assert!(joined.contains("│ ▸ ls ."), "{joined}");
+        assert!(joined.contains("└ ▸ bash ls /nope"), "{joined}");
+        assert!(!joined.contains("│ crates"), "items stay folded: {joined}");
+
+        // 3. A click on an item opens only that item's body.
+        let row = rows
+            .iter()
+            .position(|line| line.contains("▸ ls ."))
+            .expect("the item is on screen") as u16;
+        app.press(4, row);
+        app.release(4, row);
+        let rows = draw(&mut app);
+        let joined = rows.join("\n");
+        assert!(joined.contains("│ ▾ ls ."), "{joined}");
+        assert!(joined.contains("│ │ crates"), "{joined}");
+        assert!(joined.contains("│ └ src"), "{joined}");
+        assert!(
+            joined.contains("└ ▸ bash ls /nope"),
+            "the sibling stayed closed"
+        );
+
+        // 4. A click on the summary closes the turn again: one line, the items
+        //    gone, the answer kept.
+        let row = rows
+            .iter()
+            .position(|line| line.contains("▾ Đã chạy 2 lệnh"))
+            .expect("the turn header is on screen") as u16;
+        app.press(4, row);
+        app.release(4, row);
+        let joined = draw(&mut app).join("\n");
+        assert!(joined.contains("▸ Đã chạy 2 lệnh"), "{joined}");
+        assert!(!joined.contains("│ ▸ ls ."), "the items are gone: {joined}");
+        assert!(joined.contains("Xong."), "the answer stays: {joined}");
+
+        // 5. Ctrl+E opens everything, and again closes it all.
+        app.toggle_all_groups();
+        let joined = draw(&mut app).join("\n");
+        assert!(joined.contains("│ ▾ ls ."), "{joined}");
+        app.toggle_all_groups();
+        let joined = draw(&mut app).join("\n");
+        assert!(!joined.contains("│ ▾ ls ."), "closed: {joined}");
+
+        // 6. The wheel scrolls: the page has to overflow first.
+        for line in 0..40 {
+            app.push_streamed(OpenBlock::Assistant, &format!("dòng {line}\n"));
+        }
+        draw(&mut app);
+        let bottom = app.top;
+        assert!(bottom > 0, "the transcript overflows");
+        app.scroll_by(3);
+        assert_eq!(app.top, bottom - 3, "one notch up is three lines");
+        assert!(!app.follow, "scrolling away from the tail holds the view");
+        app.scroll_to_end();
+        assert_eq!(app.top, bottom, "End returns to the tail");
+        assert!(app.follow);
+    }
+
+    /// A drag inside the transcript is a selection clamped to it; a press
+    /// outside is not a selection at all.
+    #[test]
+    fn a_drag_over_the_chat_becomes_a_selection_inside_it() {
+        let mut a = app();
+        a.chat_area = Rect::new(0, 5, 40, 10);
+        a.regions.clear();
+        a.regions.register(a.chat_area, Target::Chat);
+
+        a.press(4, 7);
+        assert!(a.selection.is_some(), "the press starts a selection");
+        a.drag_to(30, 90);
+        let selection = a.selection.expect("still selecting");
+        assert_eq!(selection.bounds().1, (30, 14), "clamped to the last row");
+        assert!(!selection.collapsed());
+
+        // Nothing was drawn on those rows, so the release has nothing to copy.
+        a.chat_rows = Vec::new();
+        a.release(30, 14);
+        assert!(a.selection.is_none(), "the selection is spent");
+        assert_eq!(a.status, "ready", "no copy message");
+
+        // Outside the transcript, a press is not a selection.
+        a.press(4, 2);
+        assert!(a.selection.is_none());
+    }
+
+    /// A click on a block header folds it, and a drag past it does not: the
+    /// wheel and the click belong to the app, text selection to Shift+drag.
+    #[test]
+    fn a_click_on_a_header_folds_that_block() {
+        let mut app = app();
+        app.push_entry(Entry::Thought("thinking".into()));
+        // This test is about where a click lands, so start from open.
+        app.folded.clear();
+        app.headers = vec![
+            (
+                6,
+                10,
+                transcript::Header {
+                    key: 0,
+                    group: true,
+                },
+            ),
+            (
+                9,
+                9,
+                transcript::Header {
+                    key: 1,
+                    group: false,
+                },
+            ),
+        ];
+        app.press(4, 7);
+        app.release(4, 7);
+        assert!(
+            app.folded.contains(&0),
+            "a click inside the turn folds the turn"
+        );
+        app.press(4, 9);
+        app.release(4, 9);
+        assert!(
+            app.folded_items.contains(&1),
+            "an item folds on its own set"
+        );
+        app.press(4, 9);
+        app.release(4, 9);
+        assert!(!app.folded_items.contains(&1), "clicking again opened it");
+        // A release on another row is a drag, not a click.
+        app.press(4, 7);
+        app.release(4, 9);
+        assert!(app.folded.contains(&0), "the drag left the block alone");
+    }
+
+    /// The sketch the tree was asked for, line for line.
+    #[test]
+    fn the_turn_tree_matches_the_sketch() {
+        let mut app = app();
+        app.push_entry(Entry::Thought(
+            "File hello.txt đang chứa hello old, cần sửa thành hello new rồi kiểm tra lại.".into(),
+        ));
+        app.push_entry(Entry::Tool {
+            name: "edit".into(),
+            detail: "/tmp/aivora-face-test/hello.txt".into(),
+            result: Some(ToolResult {
+                ok: true,
+                text: "- hello old\n+ hello new".into(),
+            }),
+        });
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls /nope".into(),
+            result: Some(ToolResult {
+                ok: false,
+                text: "No such file or directory".into(),
+            }),
+        });
+
+        // A settled turn is one line. Opened, it is one line per item hanging
+        // from a single bar — Vibe's shape.
+        assert_eq!(
+            text(&app, 100),
+            vec!["▸ Đã chạy 2 lệnh, đã suy nghĩ"],
+            "closed: one line"
+        );
+        open_turn(&mut app);
+        assert_eq!(
+            text(&app, 100),
+            vec![
+                "▾ Đã chạy 2 lệnh, đã suy nghĩ",
+                "│ ▸ Suy nghĩ",
+                "│ ▸ edit /tmp/aivora-face-test/hello.txt",
+                "└ ▸ bash ls /nope",
+            ]
+        );
+
+        // Opening an item shows its body two cells in from the bar, and only
+        // the turn's very last row closes.
+        app.folded_items.clear();
+        assert_eq!(
+            text(&app, 100),
+            vec![
+                "▾ Đã chạy 2 lệnh, đã suy nghĩ",
+                "│ ▾ Suy nghĩ",
+                "│ └ File hello.txt đang chứa hello old, cần sửa thành hello new rồi kiểm tra lại.",
+                "│ ▾ edit /tmp/aivora-face-test/hello.txt",
+                "│ │ - hello old",
+                "│ └ + hello new",
+                "│ ▾ bash ls /nope",
+                "└ └ ✗ No such file or directory",
+            ]
+        );
+
+        // Closing the turn leaves its one line and nothing else.
+        app.folded_items.clear();
+        app.folded.insert(0);
+        assert_eq!(text(&app, 100), vec!["▸ Đã chạy 2 lệnh, đã suy nghĩ"]);
+    }
+
+    /// A note that lands after the answer — the round-cap warning — is part of
+    /// the turn but outside its tree, so folding the turn must not eat it.
+    #[test]
+    fn a_note_after_the_answer_survives_the_fold() {
+        let mut app = app();
+        app.push_entry(Entry::Thought("cần xem thư mục dự án".into()));
+        app.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls".into(),
+            result: Some(ToolResult {
+                ok: true,
+                text: "Cargo.toml".into(),
+            }),
+        });
+        app.push_streamed(OpenBlock::Assistant, "Tôi đang trong thư mục target/debug");
+        app.push_entry(Entry::Note(
+            "Lượt bị dừng vì hết số vòng tool (max_rounds). Gửi tiếp nếu cần làm nốt.".into(),
+        ));
+
+        let lines = text(&app, 100);
+        let answer = lines
+            .iter()
+            .position(|line| line.contains("target/debug"))
+            .expect("the answer is on the page");
+        let note = lines
+            .iter()
+            .position(|line| line.contains("max_rounds"))
+            .expect("the note is on the page");
+        assert!(note > answer, "the note follows the answer: {lines:?}");
+
+        // Closing the turn keeps the answer and the note.
+        app.fold_all_groups();
+        let lines = text(&app, 100);
+        assert!(
+            lines[0].starts_with("▸ Đã chạy 1 lệnh"),
+            "the turn still folds to one line: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("target/debug")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("max_rounds")),
+            "a folded turn must not swallow the note: {lines:?}"
+        );
+    }
+
+    /// The prompt is marked and ruled off; the reply is not.
+    #[test]
+    fn the_prompt_is_marked_and_ruled() {
+        let mut app = app();
+        app.push_entry(Entry::User("sửa hello.txt".into()));
+        let lines = text(&app, 40);
+        assert_eq!(lines[0], "> sửa hello.txt");
+        assert_eq!(lines[1], "─".repeat(40));
+        assert_eq!(lines.len(), 2, "prompt then rule, nothing else");
+    }
+
+    /// Everything one turn did is one group, even when the model narrates
+    /// between rounds: a single request must not read as several runs.
+    #[test]
+    fn one_turn_is_one_group_even_with_narration() {
+        let mut app = app();
+        app.push_entry(Entry::User("quét dự án".into()));
+        app.push_entry(Entry::Tool {
+            name: "ls".into(),
+            detail: ".".into(),
+            result: None,
+        });
+        app.push_entry(Entry::Tool {
+            name: "grep".into(),
+            detail: "fn main".into(),
+            result: None,
+        });
+        app.push_entry(Entry::Assistant("Để tôi xem thêm.".into()));
+        app.push_entry(Entry::Tool {
+            name: "read".into(),
+            detail: "src/main.rs".into(),
+            result: None,
+        });
+        app.push_entry(Entry::Assistant("Xong.".into()));
+        // The turn arrives folded; open it to see the group it is.
+        open_turn(&mut app);
+        let lines = text(&app, 80);
+        assert_eq!(
+            lines.iter().filter(|line| line.starts_with("▾ ")).count(),
+            1,
+            "one summary line: {lines:?}"
+        );
+        assert_eq!(lines[0], "> quét dự án");
+        for want in [
+            "▾ Đã chạy 3 lệnh",
+            "│ ▪ ls .",
+            "│ ▪ grep fn main",
+            "└ ▪ read src/main.rs",
+            "Để tôi xem thêm.",
+            "Xong.",
+        ] {
+            assert!(lines.iter().any(|line| line == want), "{want:?}: {lines:?}");
+        }
+    }
+
+    /// Streamed replies carry their own blank lines; the page keeps one, not
+    /// four, so the transcript does not open holes between blocks.
+    #[test]
+    fn runs_of_blank_lines_collapse_to_one() {
+        let mut app = app();
+        app.push_streamed(
+            OpenBlock::Assistant,
+            "một
+
+
+
+hai",
+        );
+        let lines = text(&app, 40);
+        assert_eq!(lines, vec!["một", "", "hai"], "{lines:?}");
+    }
+
+    /// Markdown markers are rendered, not printed.
+    #[test]
+    fn markdown_loses_its_markers() {
+        let mut app = app();
+        app.push_streamed(
+            OpenBlock::Assistant,
+            "**bold** and `code`\n# heading\n- item\n1. first",
+        );
+        let joined = text(&app, 80).join("\n");
+        assert!(joined.contains("bold and code"), "{joined}");
+        assert!(!joined.contains("**"), "{joined}");
+        assert!(!joined.contains('`'), "{joined}");
+        assert!(
+            joined.contains("heading") && !joined.contains('#'),
+            "{joined}"
+        );
+        assert!(joined.contains("• item"), "{joined}");
+        assert!(joined.contains("1. first"), "{joined}");
+    }
+
+    /// A fenced block is one thin frame across the width, and nothing is
+    /// painted behind the code.
+    #[test]
+    fn fenced_code_draws_a_thin_frame() {
+        let mut app = app();
+        app.push_streamed(
+            OpenBlock::Assistant,
+            "```rust\nfn main() {}\nlet x = 1;\n```",
+        );
+        let lines = text(&app, 80);
+        assert_eq!(lines.len(), 4, "top, two rows, bottom: {lines:?}");
+        assert!(lines[0].starts_with('┌'), "{lines:?}");
+        assert!(
+            lines[0].contains("─ rust "),
+            "the language tags the top rule: {lines:?}"
+        );
+        assert!(lines[0].ends_with('┐'), "{lines:?}");
+        assert!(lines[1].starts_with("│ fn main() {}"), "{lines:?}");
+        assert!(
+            lines[1].ends_with('│'),
+            "the right border closes: {lines:?}"
+        );
+        assert!(lines[2].starts_with("│ let x = 1;"), "{lines:?}");
+        assert!(lines[3].starts_with('└'), "{lines:?}");
+        assert!(lines[3].ends_with('┘'), "{lines:?}");
+        assert_eq!(lines[0].chars().count(), 80, "the frame spans the width");
+        assert_eq!(lines[1].chars().count(), 80, "and so does its body");
+    }
+
+    /// A tab is not one column: expanding it keeps the measured width honest.
+    #[test]
+    fn tabs_are_expanded_before_measuring() {
+        assert_eq!(transcript::wrap("a\tb", 20), vec!["a    b"]);
+        assert_eq!(transcript::wrap("a\r\nb", 20), vec!["a", "b"]);
+    }
+
+    /// Wrapping keeps words whole and breaks only over-long ones.
+    #[test]
+    fn wrap_keeps_words_and_breaks_long_ones() {
+        assert_eq!(transcript::wrap("Chào bạn nhé", 8), vec!["Chào bạn", "nhé"]);
+        assert_eq!(
+            transcript::wrap("abcdefghij", 4),
+            vec!["abcd", "efgh", "ij"]
+        );
+    }
+
+    /// Nothing in the transcript is wider than the frame.
+    #[test]
+    fn lines_fit_the_width() {
+        let mut app = app();
+        app.push_entry(Entry::User("hãy đọc file này và tóm tắt nội dung".into()));
+        app.push_streamed(
+            OpenBlock::Assistant,
+            "Đây là một câu trả lời dài để kiểm tra việc xuống dòng theo chiều rộng.",
+        );
+        for width in [20usize, 40] {
+            for line in text(&app, width) {
+                assert!(
+                    line.chars().count() <= width,
+                    "{:?} is wider than {width}",
+                    line
+                );
+            }
+        }
+    }
+
+    /// Scrolling leaves follow mode, clamps, and returns at the tail.
+    #[test]
+    fn scroll_clamps_and_follows_the_tail() {
+        let mut app = app();
+        app.viewport = 10;
+        app.total = 30;
+        assert!(app.follow);
+
+        app.scroll_by(5);
+        assert!(!app.follow, "scrolling up stops following");
+        assert_eq!(app.top, 15, "five lines back from the tail");
+
+        app.scroll_by(-100);
+        assert_eq!(app.top, 20);
+        assert!(app.follow, "back at the tail");
+
+        app.scroll_by(1000);
+        assert_eq!(app.top, 0, "clamped to the top");
+        assert!(!app.follow);
+
+        app.scroll_to_end();
+        assert!(app.follow);
+        assert_eq!(app.top, 20);
+    }
+
+    /// One cell of a drawn frame: its glyph plus the three style channels a
+    /// text snapshot cannot show.
+    fn cell_at(
+        terminal: &ratatui::Terminal<ratatui::backend::TestBackend>,
+        x: u16,
+        y: u16,
+    ) -> (String, Color, Color, Modifier) {
+        let cell = &terminal.backend().buffer()[(x, y)];
+        (cell.symbol().to_string(), cell.fg, cell.bg, cell.modifier)
+    }
+
+    /// A drawn frame kept around, so styles are read from the same frame the
+    /// snapshot shows.
+    fn frame(
+        a: &mut App,
+        width: u16,
+        height: u16,
+    ) -> ratatui::Terminal<ratatui::backend::TestBackend> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                .expect("test terminal");
+        terminal.draw(|f| draw_app(f, a, 1.0)).expect("draw");
+        terminal
+    }
+
+    /// Where a needle's first glyph lands: the column in cells, not in bytes,
+    /// because every call to account for here is box drawing or Vietnamese.
+    fn find(rows: &[String], needle: &str) -> (u16, u16) {
+        for (y, row) in rows.iter().enumerate() {
+            if let Some(byte) = row.find(needle) {
+                return (row[..byte].chars().count() as u16, y as u16);
+            }
+        }
+        panic!("{needle:?} is on screen: {rows:#?}");
+    }
+
+    /// A turn arrives folded to its summary line. Open the turn but leave its
+    /// items folded: this is the tree a reader sees after one click.
+    fn open_turn(a: &mut App) {
+        a.folded.clear();
+    }
+
+    /// A turn that ran one tool and thought once, with a recorded duration, so
+    /// the summary line has both things it reports.
+    fn turn(a: &mut App) {
+        a.push_entry(Entry::User("dọn build đi".into()));
+        a.push_entry(Entry::Thought("xem thư mục trước đã".into()));
+        a.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls build".into(),
+            result: Some(ToolResult {
+                ok: true,
+                text: "target".into(),
+            }),
+        });
+        a.durations.insert(1, std::time::Duration::from_secs(7));
+    }
+
+    /// The activity group, closed and then open: a summary that carries what
+    /// ran and how long it took, then the children under one vertical bar.
+    #[test]
+    fn an_activity_group_reads_as_one_line_then_opens_under_a_bar() {
+        let mut a = app();
+        turn(&mut a);
+
+        // Closed: the summary is the whole turn, so nothing hangs off it.
+        a.fold_all_groups();
+        let closed = drawn(&mut a, 80, 24);
+        let summary = closed
+            .iter()
+            .position(|row| row.contains("Đã chạy 1 lệnh, đã suy nghĩ"))
+            .unwrap_or_else(|| panic!("the summary is on screen: {closed:#?}"));
+        assert!(
+            closed[summary].contains('▸'),
+            "a folded turn says it can be opened: {:?}",
+            closed[summary]
+        );
+        assert!(
+            closed[summary].contains("· 7s"),
+            "the duration rides on the summary: {:?}",
+            closed[summary]
+        );
+        assert!(
+            !closed.iter().any(|row| row.contains("xem thư mục trước")),
+            "closed means the children are not drawn: {closed:#?}"
+        );
+        insta::assert_snapshot!("activity_group_closed", closed.join("\n"));
+
+        // Open: the bar down the outside, the children under it.
+        a.toggle_all_groups();
+        let open = drawn(&mut a, 80, 24);
+        assert!(
+            open.iter().any(|row| row.contains("xem thư mục trước")),
+            "the opened thought is on the page: {open:#?}"
+        );
+        assert!(
+            open.iter().any(|row| row.contains("│ ")),
+            "the children hang from the bar: {open:#?}"
+        );
+        // The closing `└` sits on the last row that has text on it, never on a
+        // blank row of its own.
+        assert!(
+            !open.iter().any(|row| row.trim_end().ends_with('└')),
+            "a `└` row with nothing after it: {open:#?}"
+        );
+        insta::assert_snapshot!("activity_group_open", open.join("\n"));
+    }
+
+    /// A thinking block nobody truncated: the page opens on its tail, its top
+    /// is still reachable, and no line was dropped to fit the frame.
+    #[test]
+    fn a_long_thought_is_never_cut() {
+        let mut a = app();
+        a.push_entry(Entry::User("nghĩ kỹ rồi làm".into()));
+        let thought: Vec<String> = (1..=30).map(|n| format!("dòng suy nghĩ số {n}")).collect();
+        a.push_entry(Entry::Thought(thought.join("\n")));
+        a.toggle_all_groups();
+
+        let tail = drawn(&mut a, 80, 24);
+        assert!(
+            tail.iter().any(|row| row.contains("số 30 ")),
+            "the last line is on the page: {tail:#?}"
+        );
+        a.scroll_to_top();
+        let top = drawn(&mut a, 80, 24);
+        assert!(
+            top.iter().any(|row| row.contains("số 1 ")),
+            "the first line is still reachable: {top:#?}"
+        );
+        assert!(
+            !top.iter().chain(tail.iter()).any(|row| row.contains('…')),
+            "nothing is elided: {top:#?}"
+        );
+        insta::assert_snapshot!("long_thought_uncut", top.join("\n"));
+    }
+
+    /// Markdown is drawn, not printed: on a real frame, a paragraph and the
+    /// three list forms lose their markers, including across a wrap.
+    #[test]
+    fn markdown_markers_never_reach_the_page() {
+        let mut a = app();
+        a.push_entry(Entry::User("giải thích giúp".into()));
+        a.push_entry(Entry::Assistant(
+            "Đây là **chữ đậm** cùng `cargo test` trong một câu đủ dài để phải xuống dòng, và **đậm có `code` bên trong** cũng vậy.\n- gạch đầu dòng có **đậm**\n* sao cũng là bullet với `code`\n1. mục số một có **đậm**\n"
+                .into(),
+        ));
+
+        let page = drawn(&mut a, 80, 24).join("\n");
+        assert!(!page.contains("**"), "bold markers leaked: {page}");
+        assert!(!page.contains('`'), "code markers leaked: {page}");
+        for kept in [
+            "chữ đậm",
+            "cargo test",
+            "có code bên trong",
+            "• gạch đầu dòng có đậm",
+            "• sao cũng là bullet với code",
+            "1. mục số một có đậm",
+        ] {
+            assert!(page.contains(kept), "{kept} survived the markup: {page}");
+        }
+        insta::assert_snapshot!("markdown_paragraph_and_list", page);
+    }
+
+    /// Inline code is a colour, not a highlight, and bold around it keeps the
+    /// weight. Read cell by cell, because a text snapshot sees neither.
+    #[test]
+    fn inline_code_is_cyan_and_never_highlighted() {
+        let mut a = app();
+        a.push_entry(Entry::User("chạy test đi".into()));
+        a.push_entry(Entry::Assistant(
+            "gõ `cargo test` rồi **đậm `--all` luôn**".into(),
+        ));
+        let terminal = frame(&mut a, 80, 24);
+        let rows = screen(&terminal);
+
+        let (x, y) = find(&rows, "cargo test");
+        let run: String = (0..10).map(|d| cell_at(&terminal, x + d, y).0).collect();
+        assert_eq!(run, "cargo test", "the run is contiguous: {rows:#?}");
+        for offset in 0..10u16 {
+            let (_, fg, bg, _) = cell_at(&terminal, x + offset, y);
+            assert_eq!(fg, CYAN.color(), "inline code is cyan at {offset}");
+            assert_eq!(bg, Color::Reset, "and never highlighted at {offset}");
+        }
+
+        // Code inside bold keeps the weight as well as the colour.
+        let (x, y) = find(&rows, "--all");
+        let (_, fg, bg, modifier) = cell_at(&terminal, x, y);
+        assert_eq!(fg, CYAN.color(), "still the code colour");
+        assert_eq!(bg, Color::Reset, "still no highlight");
+        assert!(
+            modifier.contains(Modifier::BOLD),
+            "the bold run carries through the code: {modifier:?}"
+        );
+    }
+
+    /// A finished turn is one line until the reader asks for the tree. The
+    /// summary is the only handle, so a click on it has to be enough.
+    #[test]
+    fn a_finished_turn_stays_closed_until_it_is_clicked() {
+        let mut a = app();
+        turn(&mut a);
+
+        let rows = drawn(&mut a, 80, 24);
+        let header = rows
+            .iter()
+            .position(|row| row.contains("Đã chạy 1 lệnh, đã suy nghĩ"))
+            .expect("the summary is on screen");
+        assert!(
+            rows[header].contains('▸'),
+            "it arrives closed: {:?}",
+            rows[header]
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("xem thư mục trước")),
+            "and draws nothing inside itself: {rows:#?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("bash ls build")),
+            "not even the name of what it ran: {rows:#?}"
+        );
+        insta::assert_snapshot!("finished_turn_closed", rows.join("\n"));
+
+        a.press(4, header as u16);
+        a.release(4, header as u16);
+        let rows = drawn(&mut a, 80, 24);
+        let header = rows
+            .iter()
+            .position(|row| row.contains("Đã chạy 1 lệnh, đã suy nghĩ"))
+            .expect("the summary is still on screen");
+        assert!(
+            rows[header].contains('▾'),
+            "one click opens it: {:?}",
+            rows[header]
+        );
+        // Opened, the turn is a tree of folded items: a reader sees what ran,
+        // and still has to open the one whose body they want.
+        assert!(
+            rows.iter().any(|row| row.contains("Suy nghĩ")),
+            "the thinking row is on the page: {rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("bash ls build")),
+            "and the call it made: {rows:#?}"
+        );
+    }
+
+    /// A fenced block is a thin frame and nothing else: not one cell behind the
+    /// code carries a background, so the page shows through it.
+    #[test]
+    fn a_fenced_block_is_a_frame_with_nothing_painted_behind_it() {
+        let mut a = app();
+        a.push_entry(Entry::User("xem đi".into()));
+        a.push_entry(Entry::Assistant(
+            "```\nfn main() {}\nlet x = 1;\n```".into(),
+        ));
+        let terminal = frame(&mut a, 60, 24);
+        let rows = screen(&terminal);
+
+        let top = rows
+            .iter()
+            .position(|row| row.contains('┌'))
+            .expect("the frame opens");
+        let bottom = rows
+            .iter()
+            .position(|row| row.contains('└'))
+            .expect("the frame closes");
+        assert!(rows[top].contains('┐'), "{rows:#?}");
+        assert!(rows[bottom].contains('┘'), "{rows:#?}");
+        assert!(rows[top + 1].contains("│ fn main() {}"), "{rows:#?}");
+        assert!(rows[top + 2].contains("│ let x = 1;"), "{rows:#?}");
+
+        for y in top..=bottom {
+            for x in 0..60u16 {
+                let (_, _, bg, _) = cell_at(&terminal, x, y as u16);
+                assert_eq!(bg, Color::Reset, "no highlight at ({x}, {y}): {rows:#?}");
+            }
+        }
+        insta::assert_snapshot!("fence_frame", rows.join("\n"));
+    }
+
+    /// A heading is weight and colour, never an underline, and it keeps a row of
+    /// air above and below so it is not glued to its paragraph.
+    #[test]
+    fn a_heading_is_bold_and_never_underlined() {
+        let mut a = app();
+        a.push_entry(Entry::User("giải thích đi".into()));
+        a.push_entry(Entry::Assistant("Mở đầu.\n## Phần hai\nNội dung.".into()));
+        let terminal = frame(&mut a, 60, 24);
+        let rows = screen(&terminal);
+
+        let (x, y) = find(&rows, "Phần hai");
+        let (_, fg, _, modifier) = cell_at(&terminal, x, y);
+        assert_eq!(fg, CYAN.color(), "the heading takes the accent colour");
+        assert!(
+            modifier.contains(Modifier::BOLD),
+            "and the weight: {modifier:?}"
+        );
+        assert!(
+            !modifier.contains(Modifier::UNDERLINED),
+            "with no rule under it: {modifier:?}"
+        );
+
+        assert_eq!(
+            rows[y as usize - 1].trim(),
+            "",
+            "a row of air above: {rows:#?}"
+        );
+        assert_eq!(rows[y as usize + 1].trim(), "", "and below: {rows:#?}");
+        insta::assert_snapshot!("heading_air", rows.join("\n"));
+    }
+
+    /// A heading's inline code is parsed, not printed: the page must never show
+    /// a backtick in a title.
+    #[test]
+    fn a_heading_parses_its_inline_markdown() {
+        let mut a = app();
+        a.push_entry(Entry::User("tra cứu đi".into()));
+        a.push_entry(Entry::Assistant(
+            "### Chi tiết trong `.aivora/events.sqlite`".into(),
+        ));
+        let terminal = frame(&mut a, 80, 24);
+        let rows = screen(&terminal);
+        let page = rows.join("\n");
+
+        assert!(!page.contains('`'), "no backtick reaches the page: {page}");
+        assert!(
+            page.contains("Chi tiết trong .aivora/events.sqlite"),
+            "the title reads whole: {page}"
+        );
+
+        let (x, y) = find(&rows, "events.sqlite");
+        let (_, fg, _, modifier) = cell_at(&terminal, x, y);
+        assert_eq!(fg, CYAN.color(), "the code keeps the accent colour");
+        assert!(
+            modifier.contains(Modifier::BOLD),
+            "and the heading's weight: {modifier:?}"
+        );
+    }
+
+    /// A GFM table: one frame, columns measured from the rendered text, cells
+    /// wrapping inside their own column, nothing painted behind them.
+    #[test]
+    fn a_gfm_table_keeps_its_frame_and_its_columns() {
+        let mut a = app();
+        a.push_entry(Entry::User("bảng đi".into()));
+        a.push_entry(Entry::Assistant(
+            "| Mục | Chi tiết |\n|---|---|\n| Sự kiện | `events.sqlite` giữ mọi envelope, truy vấn được bằng SQL thường |\n| Phiên | `sessions.db` nằm trong thư mục agent, có lease chống hai tiến trình |\n| Cấu hình | `aivora.toml` hoặc `config.toml` trong thư mục agent |".into(),
+        ));
+        let terminal = frame(&mut a, 60, 24);
+        let rows = screen(&terminal);
+        let page = rows.join("\n");
+
+        // The frame, and no raw pipes anywhere.
+        assert!(page.contains('┌'), "the frame opens: {page}");
+        assert!(page.contains('┬'), "with its first joint: {page}");
+        assert!(page.contains('┼'), "and the header rule: {page}");
+        assert!(page.contains('└'), "and closes: {page}");
+        assert!(page.contains('┴'), "{page}");
+        assert!(page.contains('┘'), "{page}");
+        assert!(!page.contains('|'), "no raw pipe: {page}");
+        assert!(!page.contains('`'), "no raw backtick: {page}");
+        assert!(!page.contains("**"), "no raw bold marker: {page}");
+
+        // Every drawn row of the table agrees on where its verticals are, which
+        // is what "aligned" means: a wrapped cell must not push its column.
+        // The table is the run between its top and bottom rule; the composer
+        // below draws rails of its own and must not be counted.
+        let top = rows
+            .iter()
+            .position(|row| row.contains('┌'))
+            .expect("the frame opens");
+        let bottom = rows
+            .iter()
+            .rposition(|row| row.contains('└'))
+            .expect("the frame closes");
+        let table: Vec<(usize, &String)> = rows
+            .iter()
+            .enumerate()
+            .skip(top)
+            .take(bottom - top + 1)
+            .collect();
+        assert!(table.len() >= 7, "three cells wrapped: {page}");
+        let rails: Vec<Vec<usize>> = table
+            .iter()
+            .map(|(_, row)| {
+                row.char_indices()
+                    .filter(|(_, ch)| {
+                        matches!(
+                            ch,
+                            '│' | '┌' | '┬' | '┐' | '├' | '┼' | '┤' | '└' | '┴' | '┘'
+                        )
+                    })
+                    .map(|(index, _)| row[..index].chars().count())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            rails.iter().all(|rail| *rail == rails[0]),
+            "every row has its borders in the same columns: {rails:?}"
+        );
+
+        // Nothing is painted behind the table.
+        for (y, _) in &table {
+            let y = *y as u16;
+            for x in 0..60u16 {
+                let (_, _, bg, _) = cell_at(&terminal, x, y);
+                assert_eq!(bg, Color::Reset, "no highlight at ({x}, {y}): {page}");
+            }
+        }
+
+        // The header is bold, and the code inside a cell keeps its colour.
+        let (x, y) = find(&rows, "Mục");
+        let (_, _, _, modifier) = cell_at(&terminal, x, y);
+        assert!(
+            modifier.contains(Modifier::BOLD),
+            "the header row is bold: {modifier:?}"
+        );
+        let (x, y) = find(&rows, "events.sqlite");
+        let (_, fg, _, _) = cell_at(&terminal, x, y);
+        assert_eq!(fg, CYAN.color(), "inline code keeps its colour in a cell");
+
+        insta::assert_snapshot!("gfm_table", page);
+    }
+
+    /// The prompt marker carries the slash in command mode, so the drawn line
+    /// holds one slash and then the query — never the input's own slash again.
+    #[test]
+    fn the_command_prompt_does_not_repeat_its_slash() {
+        let mut a = app();
+        a.commands = vec![palette::Item::command(&commands::COMMANDS[0])];
+        a.input = "/sk".into();
+        a.refresh_palette();
+
+        let rows = drawn(&mut a, 60, 12);
+        // The composer's first text row, below its top border: the banner also
+        // mentions "/skills", so the row cannot be found by its text.
+        let top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer is on screen");
+        let line = &rows[top + 1];
+        assert!(line.contains("/ sk"), "one slash, then the query: {line:?}");
+        assert!(
+            !line.contains("/ /"),
+            "the input's slash is not drawn a second time: {line:?}"
+        );
+
+        // Back to a prompt: the marker returns with the text gone.
+        a.input.clear();
+        a.refresh_palette();
+        let page = drawn(&mut a, 60, 12).join("\n");
+        assert!(
+            page.contains('\u{276f}'),
+            "the prompt marker comes back: {page}"
+        );
+    }
+
+    /// A query nothing matches draws no popup, so Enter has to reach the
+    /// composer instead of being swallowed by a state nobody can see.
+    #[test]
+    fn enter_submits_a_command_that_matched_nothing() {
+        let mut a = app();
+        a.commands = vec![palette::Item::command(&commands::COMMANDS[0])];
+        a.input = "/zzz".into();
+        a.refresh_palette();
+        assert!(a.palette.is_some(), "the state keeps filtering");
+
+        assert!(a.palette_enter(), "Enter falls through to the composer");
+        assert!(a.palette.is_none(), "and the popup is closed");
+        assert_eq!(a.input, "/zzz", "the line goes out as it was typed");
+    }
+}

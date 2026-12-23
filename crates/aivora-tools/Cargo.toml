@@ -3,11 +3,16 @@ name = "aivora-tools"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-serde_json = "1"
-anyhow = "1"
-regex = "1"
+aivora-exec = { path = "../aivora-exec" }
+serde_json.workspace = true
+anyhow.workspace = true
+regex.workspace = true
 
 [dev-dependencies]
-serde_json = "1"
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Security"] }

@@ -12,11 +12,48 @@ aivora --model "<model-id>"
 See [configuration.md](configuration.md) for provider profiles and
 permission rules. `aivora --help` lists every flag.
 
+## Steering a running turn
+
+Typing and pressing Enter while a turn runs does not start a second
+turn: the message is folded into the one that is running, at its next
+round. The transcript shows it as a prompt block at the point it
+entered the conversation, and the turn keeps its busy clock.
+
+`QueueMode::OneAtATime` (the default) hands the model one queued
+message per round; `QueueMode::All` hands it everything queued so far.
+A message that arrives when no turn is running is refused with an
+error rather than queued, so nothing looks sent that was not.
+
+Slash commands wait: typing `/help` mid-turn answers that the turn is
+running and leaves it alone, because running the command would take the
+agent out from under the turn.
+
+## Terminal UI
+
+Running `aivora` with no prompt opens the full-screen UI in the current
+directory (or `--cwd <dir>`) when stdout is a terminal; redirected
+output falls back to the line-based REPL below. Replies stream as they
+arrive, reasoning is kept visually separate from the reply, and each
+tool call is one line naming the argument that matters, with its result
+indented under it. The same slash commands and gate approvals work in
+both surfaces.
+
+| Key | Effect |
+|---|---|
+| `Enter` | Send the prompt |
+| `Ctrl+C` | Cancel the running turn; when idle, leave (a second press always leaves) |
+| `1` / `2` / `3` or `Esc` | At an approval popup: allow once / always for this tool group / refuse (arrows and `Enter` also work) |
+| `PgUp`, `PgDn`, `Ctrl+U`, `Ctrl+D` | Scroll the transcript |
+| `Shift+Up`, `Shift+Down` | Scroll when the input line is not empty |
+| `Home`, `End` | Jump to the top / back to the live tail |
+| `Ctrl+E` | Toggle expanded tool groups |
+| `F2` | Hand the mouse back to the terminal so a drag selects text |
+
 ## Interactive REPL
 
-Running `aivora` with no prompt starts the REPL in the current
-directory (or `--cwd <dir>`). Type a task in plain language; replies
-stream as they arrive. Slash commands:
+When stdout is not a terminal, `aivora` starts the line-based REPL
+instead. Type a task in plain language; replies stream as they arrive.
+Slash commands:
 
 | Command | Effect |
 |---|---|
@@ -75,7 +112,7 @@ that allows them.
 | `--print <prompt>` | Run one turn and exit |
 | `--output-format <format>` | `text`, `json`, or `stream-json` (with `--print`) |
 | `--yes` | Approve every ask-tier tool call without prompting |
-| `--debug` | Path/profile diagnostics on stderr |
+| `--debug` | Path/profile diagnostics and startup timings on stderr |
 
 ## Subcommands
 

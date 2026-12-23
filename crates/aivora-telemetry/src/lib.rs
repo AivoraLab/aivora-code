@@ -1,14 +1,28 @@
-//! Project-local telemetry sink: every protocol event is also
-//! appended to `.aivora/events.sqlite` inside the project, so the
-//! history travels with the code and can be queried with plain SQL.
+//! Event telemetry: every protocol event is appended to a database that can be
+//! queried with plain SQL.
 //!
-//! Recordings can contain prompts and tool output: never commit
-//! `.aivora/`. Opening the sink drops a `.aivora/.gitignore`
-//! containing `*` (only when absent) so the directory stays out of
-//! git even in projects whose root `.gitignore` forgets it.
+//! The database lives in the *state* directory, not in the workspace
+//! ([`TelemetrySink::open_in`]): a command's output and the user's prompts are
+//! not the project's content, a diff of the tree must not find files the session
+//! wrote about itself, and a workspace on a read-only mount would have nowhere to
+//! put them. The caller decides where the state directory is — in the binary that
+//! is `aivora_config::workspace_state_dir`, one folder per workspace — so this
+//! crate holds no opinion about `AIVORA_HOME` or about a workspace's path.
 //!
-//! Deferred, deliberately not built yet: a separate daemon-owned
-//! event database aggregating every project.
+//! An older build wrote the database inside the workspace at
+//! `<project>/.aivora/events.sqlite`. [`TelemetrySink::open_in`] adopts that file
+//! once: it is copied to the state directory and only deleted after the copy is
+//! open and holds at least as many rows. A copy that fails leaves the original
+//! exactly where it was and the sink keeps writing to it, because losing a
+//! session's history to a migration is the one outcome worth any amount of care.
+//!
+//! Recordings can contain prompts and tool output, so the one place that can
+//! still be inside a repository — the adopted-for-fallback location — keeps the
+//! `.gitignore` guard an older build wrote: a directory holding `*` and nothing
+//! else, created only when absent, so a customized one is never overwritten.
+//!
+//! Deferred, deliberately not built yet: a separate daemon-owned event database
+//! aggregating every project.
 
 use aivora_protocol::{Envelope, Event};
 use anyhow::Result;
@@ -69,44 +83,115 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Re
     Ok(())
 }
 
+/// The name the database has inside a state directory. One file, so a
+/// workspace's events are one thing to copy, inspect or delete.
+pub const EVENTS_FILE: &str = "events.sqlite";
+
+/// What happened to the database an older build kept inside the workspace.
+///
+/// The caller reports it: a move the user can see is a move they can trust, and a
+/// copy that could not be made is a reason to fix permissions rather than a
+/// silent reason for their history to be split in two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Adoption {
+    /// Nothing was there, or the state directory already had its own database:
+    /// the one in the state directory was opened.
+    None,
+    /// The workspace's database became the state directory's own, and the
+    /// workspace's copy is gone.
+    Moved { from: PathBuf, events: u64 },
+    /// The copy could not be made or did not verify. Nothing was deleted, and the
+    /// sink is still writing to the workspace's file.
+    Kept { from: PathBuf, why: String },
+}
+
+impl Adoption {
+    /// The line a surface may show, or `None` when nothing moved.
+    pub fn notice(&self) -> Option<String> {
+        match self {
+            Adoption::None => None,
+            Adoption::Moved { from, events } => Some(format!(
+                "moved {events} recorded event(s) out of the workspace: {} is now kept with \
+                 this workspace's state",
+                from.display()
+            )),
+            Adoption::Kept { from, why } => Some(format!(
+                "warning: could not move {} out of the workspace ({why}); its events are still \
+                 being written there, and nothing was deleted",
+                from.display()
+            )),
+        }
+    }
+}
+
 pub struct TelemetrySink {
     conn: Connection,
     pub path: PathBuf,
 }
 
 impl TelemetrySink {
-    /// Where the sink for `project_dir` lives, without creating it.
-    pub fn events_path(project_dir: &Path) -> PathBuf {
-        project_dir.join(".aivora").join("events.sqlite")
+    /// Where the sink lives inside a state directory, without creating it.
+    pub fn events_path(state_dir: &Path) -> PathBuf {
+        state_dir.join(EVENTS_FILE)
     }
 
-    /// Open (creating if needed) `<project_dir>/.aivora/events.sqlite`.
-    /// Creation is idempotent and safe to race: directory creation
-    /// tolerates an existing directory, the `.gitignore` guard is
-    /// create-new only, and WAL plus a busy timeout let two
-    /// processes append at once. If `.aivora` exists as a plain
-    /// file, this errors rather than deleting anything.
-    pub fn open(project_dir: &Path) -> Result<Self> {
-        let dir = project_dir.join(".aivora");
-        std::fs::create_dir_all(&dir)?;
-        // Never-commit guard, best effort: never overwrite a
-        // .gitignore the user may have customized.
-        let guard = dir.join(".gitignore");
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&guard)
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                file,
-                "# Aivora telemetry: prompts and tool output. Never commit."
-            );
-            let _ = writeln!(file, "*");
+    /// Open (creating if needed) the database of one workspace, adopting the one
+    /// an older build left inside the workspace at `legacy`.
+    ///
+    /// Creation is idempotent and safe to race: directory creation tolerates an
+    /// existing directory, WAL plus a busy timeout let two processes append at
+    /// once, and the table and its projection columns are created only when
+    /// missing. If the state directory exists as a plain file, this errors rather
+    /// than deleting anything.
+    ///
+    /// The legacy database is copied, verified and only then removed, and a
+    /// failure leaves it untouched and keeps writing to it (see [`Adoption`]).
+    /// When both databases exist the state directory's one wins and the legacy
+    /// file is left exactly as it is: it may hold rows the other one does not, and
+    /// deleting it would be the one loss this move must not cause.
+    pub fn open_in(state_dir: &Path, legacy: Option<&Path>) -> Result<(Self, Adoption)> {
+        let target = Self::events_path(state_dir);
+        let legacy = legacy.filter(|path| path.is_file());
+        let Some(legacy) = legacy else {
+            return Ok((Self::open_at(&target)?, Adoption::None));
+        };
+        if target.is_file() {
+            return Ok((Self::open_at(&target)?, Adoption::None));
         }
-        let path = dir.join("events.sqlite");
-        let conn = Connection::open(&path)?;
+        match adopt(legacy, &target) {
+            Ok(events) => Ok((
+                Self::open_at(&target)?,
+                Adoption::Moved {
+                    from: legacy.to_path_buf(),
+                    events,
+                },
+            )),
+            // The sink stays where the rows already are. Opening a fresh empty
+            // database beside a file that could not be read would look like the
+            // history had been lost, which is the opposite of what happened.
+            Err(error) => Ok((
+                Self::open_at(legacy)?,
+                Adoption::Kept {
+                    from: legacy.to_path_buf(),
+                    why: format!("{error:#}"),
+                },
+            )),
+        }
+    }
+
+    /// Open `path` as the sink, creating its directory and its schema.
+    fn open_at(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+            keep_out_of_git(dir);
+        }
+        let conn = Connection::open(path)?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        // The sink is an audit trail, not a write-ahead log of its own: under
+        // WAL, `NORMAL` keeps every committed row visible to readers and
+        // recoverable after a crash while leaving the fsync to the checkpoints
+        // instead of to every event.
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS events (
@@ -126,7 +211,10 @@ impl TelemetrySink {
              CREATE INDEX IF NOT EXISTS idx_events_kind ON events (kind);",
         )?;
         backfill_projections(&conn)?;
-        Ok(Self { conn, path })
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+        })
     }
 
     pub fn record(&self, envelope: &Envelope) -> Result<()> {
@@ -139,7 +227,7 @@ impl TelemetrySink {
             _ => (None, None, None),
         };
         self.conn.execute(
-            "INSERT OR REPLACE INTO events
+            "INSERT INTO events
                 (session, seq, json, recorded_at, kind, tool,
                  input_tokens, output_tokens, cached_tokens)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -239,6 +327,95 @@ impl TelemetrySink {
             )
             .optional()?;
         Ok(usage)
+    }
+}
+
+/// Copy the workspace's database into the state directory, verify it, and only
+/// then remove the workspace's copy. Answers how many events moved.
+///
+/// The copy is SQLite's own `VACUUM INTO`, not a byte copy of the file: a
+/// database with a write-ahead log can hold committed rows that are in the `-wal`
+/// file and not yet in the main file, and copying the main file alone would lose
+/// them. `VACUUM INTO` reads through the log and writes one self-contained file.
+///
+/// The write goes to a staging name and is renamed into place only after it opens
+/// and holds at least as many rows as the original. A half-written database at the
+/// real path would look like a successful migration on the next run, so the real
+/// path never sees a file that has not been checked.
+fn adopt(legacy: &Path, target: &Path) -> Result<u64> {
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| anyhow::anyhow!("create {}: {error}", dir.display()))?;
+    }
+    let staging = target.with_extension("adopting");
+    let _ = std::fs::remove_file(&staging);
+    let original = rows_in(legacy)?;
+    {
+        let source = Connection::open(legacy)?;
+        source
+            .execute("VACUUM INTO ?1", params![staging.to_string_lossy()])
+            .map_err(|error| anyhow::anyhow!("copy {}: {error}", legacy.display()))?;
+    }
+    let copied = match rows_in(&staging) {
+        Ok(copied) => copied,
+        Err(error) => {
+            let _ = std::fs::remove_file(&staging);
+            return Err(error);
+        }
+    };
+    if copied < original {
+        let _ = std::fs::remove_file(&staging);
+        anyhow::bail!("the copy holds {copied} of {original} recorded events, so it was discarded");
+    }
+    std::fs::rename(&staging, target)
+        .map_err(|error| anyhow::anyhow!("place {}: {error}", target.display()))?;
+    // Verified and in place: the workspace's copy may go. A sidecar left beside it
+    // belongs to the file it was written for and would be stale without it.
+    let _ = std::fs::remove_file(legacy);
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(sidecar(legacy, suffix));
+    }
+    Ok(copied)
+}
+
+/// `path` with SQLite's suffix for one of its sidecar files.
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// How many events a database holds, or 0 when it cannot be read as one.
+fn rows_in(path: &Path) -> Result<u64> {
+    let conn = Connection::open(path)
+        .map_err(|error| anyhow::anyhow!("open {}: {error}", path.display()))?;
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+        .unwrap_or(0);
+    Ok(count.max(0) as u64)
+}
+
+/// Keep a directory that may be inside a repository out of git.
+///
+/// The state directory is outside every repository, so this is for the one place
+/// that can still be inside a checkout: the `.aivora` directory an older build
+/// used, which the sink falls back to when the move fails. The guard is
+/// create-new only, so a `.gitignore` the user has customized is never
+/// overwritten, and it is a best effort: a failure here is not a reason to stop
+/// recording.
+fn keep_out_of_git(dir: &Path) {
+    let guard = dir.join(".gitignore");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&guard)
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            file,
+            "# Aivora telemetry: prompts and tool output. Never commit."
+        );
+        let _ = writeln!(file, "*");
     }
 }
 

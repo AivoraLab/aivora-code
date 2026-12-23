@@ -1,0 +1,28 @@
+---
+source: crates/aivora-tui/src/lib.rs
+expression: "open.join(\"\\n\")"
+---
+       ▄▀▀          AIVORA CODE v
+   ▄▄▀▀▀▀▀▄▄   ▄▀   Chào cậu. Kaiyo Shark đang trông chừng phiên này.
+ ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  /help · /model · /sessions · /skills · /compact · /quit
+  ▀▀▀▀▀▀▀▀▀▀▀▀   ▀
+    ▀▀▀▀▀▀▀
+
+> dọn build đi
+────────────────────────────────────────────────────────────────────────────────
+
+▾ Đã chạy 1 lệnh, đã suy nghĩ · 7s
+│ ▾ Suy nghĩ
+│ └ xem thư mục trước đã
+│ ▾ bash ls build
+└ └ target
+
+
+
+
+
+
+╭──────────────────────────────────────────────────────────────────────────────╮
+│  ❯                                                                           │
+╰──────────────────────────────────────────────────────────────────────────────╯
+                                                           · mode  · tokens 0.0k

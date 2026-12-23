@@ -2,10 +2,18 @@
 //! about terminals or windows. Every tool call goes through the
 //! gate, and everything that happens is emitted as a protocol event.
 //!
-//! Tool calls in one assistant message run sequentially, in order:
-//! later calls may depend on earlier writes, and gate prompts must
-//! not race. Steering / follow-up message queues and parallel tool
-//! execution are deliberately deferred until a surface needs them.
+//! Tool calls in one assistant message: their preflight (validate,
+//! gate, approval, audit, grant) is sequential and in call order, and
+//! only calls with no side effects may then run in parallel, reported
+//! back in the order the model asked. A batch holding any effectful
+//! call runs entirely sequentially, and a tool may declare itself
+//! sequential through [`tools::execution_mode`].
+//!
+//! Three queues feed a turn: [`Agent::steering`] folds a message the
+//! user typed mid-turn into the round that follows, [`Agent::follow_up`]
+//! starts a new turn once the current one has answered, and the
+//! conversation itself is compacted (see [`compaction`]) when it
+//! approaches the model's window or the provider refuses it as too long.
 //!
 //! Pre-tool hooks and audit: every validated tool call is offered
 //! to [`Agent::pre_tool_hook`] before it can run, including calls
@@ -25,14 +33,45 @@
 //! `message_started` / `message_ended`, one message id per provider
 //! call. Surfaces that only want the final text turn it off and get
 //! the plain assembled response instead.
+//!
+//! Repetition: a tool called again with identical arguments on the 3rd,
+//! 5th and 8th consecutive time has a short hint appended to *that*
+//! call's result (see [`repeat`]). The call still runs and its real
+//! output stays first — the note asks for a different approach, it never
+//! refuses or blocks. Poll-style tools, whose work *is* asking again, are
+//! skipped, and an earlier result is never rewritten.
 
+use aivora_backend::{BackendFuture, CancellationToken, Host, TurnOutcome};
 use aivora_gate::{
     classify_tool, CallContext, CallRequest, Decision, Gate, GrantGroup, ToolKind as GateToolKind,
 };
-use aivora_protocol::{Event, Role, Usage};
-use aivora_provider::{ChatResponse, FinishReason, Message, OpenAiCompatibleProvider, StreamEvent};
+use aivora_protocol::{ApprovalOutcome, Event, Role, StopReason, Usage};
+use aivora_provider::{
+    is_context_overflow_text, ChatOptions, ChatResponse, FinishReason, Message,
+    OpenAiCompatibleProvider, StreamEvent, ToolCall,
+};
 use aivora_tools as tools;
 use anyhow::Result;
+
+pub mod compaction;
+pub mod repeat;
+
+pub use compaction::{
+    CompactionError, CompactionReport, CompactionSettings, CompactionState, CompactionTrigger,
+    SUMMARY_MAX_TOKENS,
+};
+
+/// What one compaction did, and where the running turn's request ended up.
+///
+/// The index travels with the report because a turn that compacts more than once
+/// cannot carry the one it started with: the history is shorter, and a second cut
+/// through the old index would land past the request — or on the summary that now
+/// stands where the request used to be.
+struct Compacted {
+    report: CompactionReport,
+    /// The request's index in the history as the cut left it.
+    turn_start: usize,
+}
 
 /// How many times a length-truncated reply is auto-continued.
 const MAX_CONTINUATIONS: usize = 3;
@@ -50,6 +89,128 @@ pub enum Approval {
     Deny,
 }
 
+/// How the tool calls of one assistant message are executed.
+///
+/// The preflight — validate, gate, approvals, audit, grants — is always
+/// sequential and in the order the model called: two approvals must never be
+/// in flight at once (the surface holds one box, the gate mutates grants one
+/// at a time), and the events must read in call order. Only the execution of
+/// calls that are already allowed runs concurrently, and only for calls with
+/// no side effects; see [`Agent::tool_execution`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolExecutionMode {
+    /// Prepare, run and finish each call before the next one starts.
+    Sequential,
+    /// Prepare in order, run allowed read-only calls together, then report
+    /// every result in the order the model asked for.
+    #[default]
+    Parallel,
+}
+
+/// How many queued steering messages one step takes.
+///
+/// A steering message is a user message that arrives while a turn runs; the
+/// turn folds it into the conversation instead of starting another one. This is
+/// loop's [`QueueMode`]: `OneAtATime` (the default) hands the model one message
+/// per round, `All` hands it everything queued so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QueueMode {
+    /// Take every queued message in one go.
+    All,
+    /// Take one message per round, in arrival order.
+    #[default]
+    OneAtATime,
+}
+
+/// The queue steering messages land in, shared with whoever accepts them.
+///
+/// A surface cannot reach the agent while a turn holds it, so the queue is a
+/// handle: an `Arc<Mutex<..>>` that a backend clones and pushes into from
+/// another task, and the turn drains at its next round.
+#[derive(Debug, Clone, Default)]
+pub struct SteeringQueue {
+    inner: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+}
+
+impl SteeringQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queue one user message. It is picked up at the next round, never mid
+    /// model call: a request already sent cannot be changed.
+    pub fn push(&self, text: impl Into<String>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push_back(text.into());
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_empty()
+    }
+
+    /// Take what this round gets, in arrival order.
+    fn drain(&self, mode: QueueMode) -> Vec<String> {
+        let mut queue = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match mode {
+            QueueMode::All => queue.drain(..).collect(),
+            QueueMode::OneAtATime => queue.pop_front().into_iter().collect(),
+        }
+    }
+
+    /// Drop everything still queued and report how much went. A finished turn
+    /// does this, so a message meant for it cannot surface in the next one.
+    pub fn clear(&self) -> usize {
+        let mut queue = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let dropped = queue.len();
+        queue.clear();
+        dropped
+    }
+}
+
+/// What one tool call produced, and whether it asks the turn to stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallOutcome {
+    pub id: String,
+    pub name: String,
+    pub ok: bool,
+    pub output: String,
+    /// `Some(true)` asks the loop to stop after this batch. It only counts
+    /// when every call in the batch agrees; `None` is "no opinion".
+    pub terminate: Option<bool>,
+}
+
+/// Patches one call's outcome before it is emitted: the after-tool hook.
+pub type AfterToolCallHook = Box<dyn FnMut(&mut ToolCallOutcome) + Send>;
+
+/// Whether the batch asked the turn to stop: non-empty and unanimous, the
+/// all-agree rule loop uses. One `None` or `Some(false)` keeps the turn going.
+pub fn should_terminate_tool_batch(outcomes: &[ToolCallOutcome]) -> bool {
+    !outcomes.is_empty()
+        && outcomes
+            .iter()
+            .all(|outcome| outcome.terminate == Some(true))
+}
+
+/// Whether a call has no side effects, so running it beside another is safe.
+/// Anything unknown is treated as effectful.
+fn is_read_only(name: &str) -> bool {
+    matches!(
+        classify_tool(name),
+        GateToolKind::Read | GateToolKind::Search | GateToolKind::List
+    )
+}
+
 /// A pre-tool hook's answer for one validated tool call.
 /// `Allow` means "no objection" — the gate still decides (rules,
 /// grants, mode, approver), so a hook cannot wave a call past a
@@ -65,15 +226,19 @@ pub enum PreToolVerdict {
 /// Callback invoked for every validated tool call, before the
 /// gate's grant/mode/approver layers. See the module docs for the
 /// exact order against blocklist and deny rules.
-pub type PreToolHook = Box<dyn FnMut(&str, &serde_json::Value) -> PreToolVerdict>;
+///
+/// It receives the turn's cancellation flag so a command hook can stop
+/// when the user cancels instead of sitting out its own timeout.
+pub type PreToolHook = Box<
+    dyn FnMut(&str, &serde_json::Value, &std::sync::atomic::AtomicBool) -> PreToolVerdict + Send,
+>;
 
-/// What one turn did, beyond the final text. Surfaces use this for
-/// exit codes and summaries: e.g. a `--print` run whose final text
-/// is empty (`empty_final`) after tools ran is a failure even
-/// though the turn itself completed.
-#[derive(Debug, Clone)]
-pub struct TurnOutcome {
-    pub text: String,
+/// Per-turn tallies: what the turn did beyond producing text.
+/// Surfaces use these for exit codes and summaries: e.g. a `--print`
+/// run whose final text is empty (`empty_final`) after tools ran is a
+/// failure even though the turn itself completed.
+#[derive(Debug, Clone, Default)]
+pub struct TurnStats {
     /// Tool calls that passed validation and the gate and executed
     /// (whether they succeeded or returned an error).
     pub tools_run: usize,
@@ -84,19 +249,74 @@ pub struct TurnOutcome {
     pub tool_errors: usize,
     /// Auto-continuations after length-truncated replies.
     pub continuations: usize,
-    /// Provider stop mapped to protocol vocabulary: "end_turn",
-    /// "max_tokens" (still truncated after all continuations),
-    /// "tool_calls", "refusal", "error", "other", or "max_rounds"
-    /// when the tool-round cap ended the turn.
-    pub stop_reason: String,
     /// Final text is empty or whitespace only.
     pub empty_final: bool,
+}
+
+/// What one turn did: how it ended, its final text, and the tallies.
+///
+/// The contract's [`aivora_backend::TurnOutcome`] carries no text —
+/// surfaces read it from the event stream — but the in-process path
+/// returns it here as well, because `--print` has no stream to read.
+#[derive(Debug, Clone)]
+pub struct TurnReport {
+    pub outcome: TurnOutcome,
+    pub text: String,
+    pub stats: TurnStats,
+}
+
+impl TurnReport {
+    /// The outcome in the protocol's stop vocabulary.
+    pub fn stop(&self) -> StopReason {
+        self.outcome.stop_reason()
+    }
 }
 
 pub struct Agent {
     pub provider: OpenAiCompatibleProvider,
     pub gate: Gate,
-    pub max_rounds: usize,
+    /// Cap on tool rounds in one turn. `None` means no cap: the turn runs as
+    /// long as the model keeps calling tools, which is what loop does.
+    pub max_rounds: Option<usize>,
+    /// Whether a batch's allowed calls may run side by side. Default
+    /// [`ToolExecutionMode::Parallel`], and even then a batch holding any
+    /// effectful call runs sequentially: later calls may depend on earlier
+    /// writes.
+    pub tool_execution: ToolExecutionMode,
+    /// Wall-clock budget for one user turn, tools included. `None` (default)
+    /// means no budget; on elapse the turn stops and reports a timeout.
+    pub run_budget: Option<std::time::Duration>,
+    /// Called once per tool call, before its result is emitted, so a surface
+    /// can patch the outcome or ask the batch to stop (see
+    /// [`ToolCallOutcome::terminate`]).
+    pub after_tool_call: Option<AfterToolCallHook>,
+    /// User messages arriving while a turn runs. The turn folds them into the
+    /// conversation at its next round instead of making the user wait for a
+    /// new turn, the way loop drains `pending_messages`.
+    pub steering: SteeringQueue,
+    /// How many queued steering messages one round takes.
+    pub queue_mode: QueueMode,
+    /// Messages that arrived while a turn was answering but belong to the
+    /// *next* turn: they run once the current one has ended, each as its own
+    /// user turn with its own `turn_started`.
+    pub follow_up: SteeringQueue,
+    /// How many queued follow-up messages start a turn at a time.
+    pub follow_up_mode: QueueMode,
+    /// The model's context window, in tokens. `None` (default) means unknown,
+    /// and unknown means no automatic compaction: guessing a window is how a
+    /// conversation gets summarised for no reason. A surface that resolved a
+    /// window from the flags, the endpoint's `/models` listing or a table sets
+    /// it here, and the compaction threshold follows it.
+    pub context_window: Option<u32>,
+    /// How much of the tool surface this turn advertises. [`tools::ToolSet::Full`]
+    /// (the default) is every tool this build has; `Core` is the reading,
+    /// editing and searching subset, for comparing the two on real work.
+    ///
+    /// It is read in two places that must agree: the definitions sent with every
+    /// request, and the check that refuses a call the surface does not offer.
+    pub tool_set: tools::ToolSet,
+    /// When and how much to compact.
+    pub compaction: CompactionSettings,
     /// Session id copied onto gate decision records, when the
     /// surface has one.
     pub session_id: Option<String>,
@@ -110,36 +330,65 @@ pub struct Agent {
     /// Forward model deltas as chunk events (default true). Turn
     /// off for surfaces that only render the final text.
     pub streaming: bool,
-    /// Outcome of the most recent turn, for callers using the
+    /// Report of the most recent turn, for callers using the
     /// text-only `run_turn`.
-    pub last_outcome: Option<TurnOutcome>,
+    pub last_outcome: Option<TurnReport>,
+    /// Explicit working directory for tools; never the process cwd.
+    pub cwd: std::path::PathBuf,
+    /// Cooperative cancellation for the running turn.
+    pub cancel: CancellationToken,
     turn: u64,
     message_seq: u64,
+    /// Identical calls in a row within the current turn; see [`repeat`].
+    repeat: repeat::RepeatCounter,
 }
 
 impl Agent {
-    /// `max_rounds` is clamped to at least 1: a turn that can
-    /// never call a tool is a config error, not a mode (the config
-    /// loader rejects 0 outright).
-    pub fn new(provider: OpenAiCompatibleProvider, max_rounds: usize) -> Self {
+    /// `max_rounds` is the cap the user asked for, or `None` for no cap. A cap
+    /// of 0 is not a mode (the config loader rejects it): it would be a turn
+    /// that can never call a tool.
+    pub fn new(provider: OpenAiCompatibleProvider, max_rounds: Option<usize>) -> Self {
         Self {
             provider,
             gate: Gate::default(),
-            max_rounds: max_rounds.max(1),
+            max_rounds: max_rounds.filter(|rounds| *rounds > 0),
+            tool_execution: ToolExecutionMode::default(),
+            run_budget: None,
+            after_tool_call: None,
+            steering: SteeringQueue::new(),
+            queue_mode: QueueMode::default(),
+            follow_up: SteeringQueue::new(),
+            follow_up_mode: QueueMode::default(),
+            context_window: None,
+            tool_set: tools::ToolSet::default(),
+            compaction: CompactionSettings::default(),
             session_id: None,
             pre_tool_hook: None,
             audit_log_path: None,
             streaming: true,
             last_outcome: None,
+            cwd: std::env::current_dir().unwrap_or_default(),
+            cancel: CancellationToken::new(),
             turn: 0,
             message_seq: 0,
+            repeat: repeat::RepeatCounter::new(),
         }
+    }
+
+    /// Install a fresh cancellation token for the turn about to run and
+    /// hand it back, so a cancel meant for the previous turn cannot leak
+    /// into this one. The caller races the returned token against Ctrl+C.
+    pub fn begin_turn(&mut self) -> CancellationToken {
+        self.cancel = CancellationToken::new();
+        self.cancel.clone()
     }
 
     /// Install the pre-tool hook (see [`PreToolVerdict`]).
     pub fn set_pre_tool_hook(
         &mut self,
-        hook: impl FnMut(&str, &serde_json::Value) -> PreToolVerdict + 'static,
+        hook: impl FnMut(&str, &serde_json::Value, &std::sync::atomic::AtomicBool) -> PreToolVerdict
+            + Send
+            + 'static,
     ) {
         self.pre_tool_hook = Some(Box::new(hook));
     }
@@ -155,7 +404,7 @@ impl Agent {
         &mut self,
         history: &mut Vec<Message>,
         user_input: &str,
-        emit: &mut dyn FnMut(Event),
+        emit: &mut (dyn FnMut(Event) + Send),
         approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
     ) -> Result<String> {
         Ok(self
@@ -172,28 +421,273 @@ impl Agent {
         &mut self,
         history: &mut Vec<Message>,
         user_input: &str,
-        emit: &mut dyn FnMut(Event),
+        emit: &mut (dyn FnMut(Event) + Send),
         approve: &mut dyn FnMut(&str, &serde_json::Value) -> Approval,
-    ) -> Result<TurnOutcome> {
+    ) -> Result<TurnReport> {
+        // Legacy closure surface, adapted to the async Host trait.
+        type Approver<'a> = &'a mut dyn FnMut(&str, &serde_json::Value) -> Approval;
+        struct ClosureHost<'a> {
+            approve: std::sync::Mutex<Approver<'a>>,
+        }
+        // SAFETY: the closure is only ever called from this turn's
+        // future; the Mutex serialises access.
+        unsafe impl Send for ClosureHost<'_> {}
+        unsafe impl Sync for ClosureHost<'_> {}
+        impl Host for ClosureHost<'_> {
+            fn interact<'a>(
+                &'a self,
+                _id: &'a str,
+                tool: &'a str,
+                arguments: &'a serde_json::Value,
+            ) -> BackendFuture<'a, ApprovalOutcome> {
+                let outcome = match (self.approve.lock().unwrap())(tool, arguments) {
+                    Approval::Once => ApprovalOutcome::Once,
+                    Approval::Always => ApprovalOutcome::Always,
+                    Approval::Deny => ApprovalOutcome::Deny,
+                };
+                Box::pin(async move { outcome })
+            }
+        }
+        let host = ClosureHost {
+            approve: std::sync::Mutex::new(approve),
+        };
+        self.run_turn_host(history, user_input, emit, &host).await
+    }
+
+    /// One user turn, with the run budget applied around it when one is set.
+    ///
+    /// The budget is wall clock: model calls, tool calls and a pending
+    /// approval all count, the way loop's `run_budget_ms` covers the whole
+    /// run. When it expires the turn is cancelled (in-flight tools see the
+    /// token), any tool call left without an answer is answered with the
+    /// timeout text so the history stays a valid pairing, and the turn reports
+    /// [`TurnOutcome::Failed`] with `run_budget timeout after {ms}ms`.
+    pub async fn run_turn_host(
+        &mut self,
+        history: &mut Vec<Message>,
+        user_input: &str,
+        emit: &mut (dyn FnMut(Event) + Send),
+        host: &dyn Host,
+    ) -> Result<TurnReport> {
+        let Some(budget) = self.run_budget else {
+            return self
+                .run_turn_then_follow_ups(history, user_input, emit, host)
+                .await;
+        };
+        let millis = budget.as_millis();
+        let attempt = tokio::time::timeout(
+            budget,
+            self.run_turn_then_follow_ups(history, user_input, emit, host),
+        )
+        .await;
+        match attempt {
+            Ok(report) => report,
+            Err(_) => {
+                // Stop anything still in flight before touching history: a
+                // tool that honours the token winds down on its own.
+                self.cancel.cancel();
+                // Out of budget ends the work, so a queued follow-up will never
+                // run: drop it and say so rather than leaving it to surface in
+                // some later turn.
+                self.discard_follow_ups(emit);
+                let message = format!("run_budget timeout after {millis}ms");
+                repair_orphan_tool_calls(history, &message);
+                let stats = self.last_stats();
+                Ok(self.finish_failed(
+                    emit,
+                    self.turn,
+                    message,
+                    stats.tools_run,
+                    stats.tools_denied,
+                    stats.tool_errors,
+                    stats.continuations,
+                ))
+            }
+        }
+    }
+
+    /// One turn, then one more for every follow-up message that arrived while
+    /// it ran.
+    ///
+    /// Follow-up is loop's second queue, kept apart from steering on purpose:
+    /// a steered message is folded into the turn that is running, while a
+    /// follow-up is work for *after* it — its `turn_started` is emitted only
+    /// once the previous turn has ended, so the transcript reads in order.
+    /// A turn that was cancelled, failed or ran out of budget does not drain
+    /// the queue at all: the user stopping is not a reason to start more work.
+    async fn run_turn_then_follow_ups(
+        &mut self,
+        history: &mut Vec<Message>,
+        user_input: &str,
+        emit: &mut (dyn FnMut(Event) + Send),
+        host: &dyn Host,
+    ) -> Result<TurnReport> {
+        let mut report = match self.run_turn_inner(history, user_input, emit, host).await {
+            Ok(report) => report,
+            Err(error) => {
+                // A provider failure ends the work as surely as a cancel does:
+                // a queue waiting for a turn that never finished is thrown
+                // away, and said so.
+                self.discard_follow_ups(emit);
+                return Err(error);
+            }
+        };
+        loop {
+            if !matches!(report.outcome, TurnOutcome::Completed(_)) {
+                self.discard_follow_ups(emit);
+                return Ok(report);
+            }
+            let queued = self.follow_up.drain(self.follow_up_mode);
+            if queued.is_empty() {
+                return Ok(report);
+            }
+            for next in queued {
+                report = match self.run_turn_inner(history, &next, emit, host).await {
+                    Ok(report) => report,
+                    Err(error) => {
+                        self.discard_follow_ups(emit);
+                        return Err(error);
+                    }
+                };
+                if !matches!(report.outcome, TurnOutcome::Completed(_)) {
+                    self.discard_follow_ups(emit);
+                    return Ok(report);
+                }
+            }
+        }
+    }
+
+    /// Throw away queued follow-ups after a turn that did not complete, and
+    /// say so: a message the user typed should never vanish silently.
+    fn discard_follow_ups(&self, emit: &mut (dyn FnMut(Event) + Send)) {
+        let dropped = self.follow_up.clear();
+        if dropped > 0 {
+            emit(Event::notice(format!(
+                "dropped {dropped} queued follow-up message(s): the turn did not finish"
+            )));
+        }
+    }
+
+    /// Stats of the turn that just ran, when it got far enough to report
+    /// nothing else: the budget path uses them so the report is not a lie.
+    fn last_stats(&self) -> TurnStats {
+        self.last_outcome
+            .as_ref()
+            .map(|report| report.stats.clone())
+            .unwrap_or_default()
+    }
+
+    /// Turn loop with async host interaction: approval awaits
+    /// `host.interact(..)` racing the cancellation token, so no
+    /// thread is held while the user decides.
+    async fn run_turn_inner(
+        &mut self,
+        history: &mut Vec<Message>,
+        user_input: &str,
+        emit: &mut (dyn FnMut(Event) + Send),
+        host: &dyn Host,
+    ) -> Result<TurnReport> {
         self.turn += 1;
         let turn = self.turn;
+        // A repeat is a repeat within this run: the previous turn's last call
+        // may have been identical without anything looping.
+        self.repeat.reset();
         emit(Event::TurnStarted { turn });
         emit(Event::UserMessage {
             text: user_input.to_string(),
         });
         history.push(Message::user(user_input));
+        // Where this turn began, exactly: a steered message arrives later as a
+        // user message too, so recomputing this from the history would drift
+        // onto the steering and let a compaction summarise the real request.
+        let mut turn_start = history.len() - 1;
 
         let mut tools_run = 0usize;
         let mut tools_denied = 0usize;
         let mut tool_errors = 0usize;
         let mut continuations = 0usize;
+        // This turn's compaction budget and token-estimate anchor.
+        let mut compaction = CompactionState::default();
 
-        let tool_defs = tools::definitions();
-        for _ in 0..self.max_rounds {
-            let (resp, prefix, used, still_truncated) = self
-                .chat_with_continuation(history, &tool_defs, emit)
-                .await?;
+        // The surface this turn advertises. A call to anything outside it is
+        // refused as an unknown tool, so the advertisements and the refusals are
+        // one decision made in one place.
+        let tool_defs = self.tool_set.definitions();
+        // One turn runs as long as the model keeps calling tools. A cap, when
+        // the user set one, ends it early and the final call below lets the
+        // model summarize with no tools. With no cap the only exits are the
+        // model answering, a cancel, and a provider error.
+        let mut round = 0usize;
+        loop {
+            if self.max_rounds.is_some_and(|cap| round >= cap) {
+                break;
+            }
+            // A message that arrived while the last round ran is part of this
+            // turn, not the next one: fold it in before asking the model.
+            self.inject_steering(history, emit);
+            round += 1;
+            if self.cancel.is_cancelled() {
+                return Ok(self.finish_cancelled(
+                    emit,
+                    turn,
+                    tools_run,
+                    tools_denied,
+                    tool_errors,
+                    continuations,
+                ));
+            }
+            // Compact before asking when the conversation has reached the
+            // window's reserve, the way loop's threshold check runs first.
+            self.compact_before_request(
+                history,
+                emit,
+                &mut compaction,
+                &tool_defs,
+                &mut turn_start,
+            )
+            .await;
+            // A cancel during the request drops the connection, so this
+            // returns immediately with nothing to record.
+            let answered = match self
+                .chat_recovering(history, &tool_defs, emit, &mut compaction, &mut turn_start)
+                .await
+            {
+                Ok(value) => value,
+                // A provider failure ends the turn, but the history still has
+                // to be a valid pairing for whatever runs next, and a message
+                // steered into a turn that is over belongs to no one.
+                Err(error) => {
+                    self.steering.clear();
+                    repair_orphan_tool_calls(history, &format!("provider error: {error:#}"));
+                    return Err(error);
+                }
+            };
+            let Some((resp, prefix, used, still_truncated)) = answered else {
+                return Ok(self.finish_cancelled(
+                    emit,
+                    turn,
+                    tools_run,
+                    tools_denied,
+                    tool_errors,
+                    continuations,
+                ));
+            };
             continuations += used;
+            if let Some(usage) = &resp.usage {
+                compaction.record_usage(history.len(), usage);
+            }
+            // Nothing of this response is in the transcript yet, so a
+            // cancel here leaves no orphan tool call behind.
+            if self.cancel.is_cancelled() {
+                return Ok(self.finish_cancelled(
+                    emit,
+                    turn,
+                    tools_run,
+                    tools_denied,
+                    tool_errors,
+                    continuations,
+                ));
+            }
             let mut text = format!("{}{}", prefix, resp.content.clone().unwrap_or_default());
 
             if resp.tool_calls.is_empty() {
@@ -210,6 +704,13 @@ impl Agent {
                 } else {
                     stop_string(&resp.finish_reason)
                 };
+                // The model thinks it is done, but a message arrived while it
+                // was answering: answer that instead of ending. loop's
+                // `while has_more_tool_calls || !pending_messages.is_empty()`
+                // does the same.
+                if self.inject_steering(history, emit) {
+                    continue;
+                }
                 return Ok(self.finish(
                     history,
                     emit,
@@ -286,155 +787,82 @@ impl Agent {
                     .with_reasoning_content(resp.reasoning_content.clone()),
             );
 
-            for call in &resp.tool_calls {
-                emit(Event::ToolCall {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
-                });
-
-                // Malformed calls bounce straight back to the model;
-                // the user is never asked to approve one.
-                if let Err(e) = tools::validate(&call.name, &call.arguments) {
-                    tool_errors += 1;
-                    emit(Event::ToolResult {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        ok: false,
-                        output: e.clone(),
-                    });
-                    history.push(Message::tool_result(&call.id, &e));
-                    continue;
-                }
-
-                // Full request, not just the tool name: pattern
-                // rules, the blocklist, the read-only bash allowlist
-                // and workspace checks all need the subject/args.
-                let mut context = CallContext::new()
-                    .with_turn(turn)
-                    .with_call(call.id.clone());
-                if let Some(session) = &self.session_id {
-                    context = context.with_session(session.clone());
-                }
-                let request = CallRequest::new(call.name.clone())
-                    .with_args(call.arguments.clone())
-                    .with_context(context);
-
-                // Order: blocklist + deny rules, then the pre-tool
-                // hook, then grants/mode/approver. The hook fires
-                // for every validated call — including ones the
-                // gate would allow outright — but a hard deny
-                // outranks both its allow and its block reason.
-                let hard_deny = self.gate.hard_deny(&request).is_some();
-                let hook_block = match &mut self.pre_tool_hook {
-                    Some(hook) => match hook(&call.name, &call.arguments) {
-                        PreToolVerdict::Allow => None,
-                        PreToolVerdict::Block(reason) => Some(reason),
-                    },
-                    None => None,
-                };
-
-                // An ask goes to the approver callback only when
-                // somebody can answer; otherwise the gate denies it
-                // itself, with the reason (and how to allow it) in
-                // the verdict. The final decision is what gets
-                // recorded (audit log included) and emitted.
-                let audit_path = self.audit_log_path.as_deref();
-                let mut always = false;
-                let (mut verdict, audit_error) =
-                    if let Some(reason) = hook_block.filter(|_| !hard_deny) {
-                        self.gate.decide_hook_blocked(&request, &reason, audit_path)
-                    } else if self.gate.approver_available() && !hard_deny {
-                        let mut approver = |req: &CallRequest, _verdict: &aivora_gate::Verdict| {
-                            let args = req
-                                .args
-                                .as_ref()
-                                .cloned()
-                                .unwrap_or(serde_json::Value::Null);
-                            match approve(&req.tool, &args) {
-                                Approval::Once => true,
-                                Approval::Always => {
-                                    always = true;
-                                    true
-                                }
-                                Approval::Deny => false,
-                            }
-                        };
-                        self.gate
-                            .decide_audited(&request, Some(&mut approver), audit_path)
-                    } else {
-                        self.gate.decide_audited(&request, None, audit_path)
-                    };
-
-                // Audit failure policy: an effectful call whose
-                // decision could not be recorded does not run
-                // (fail-closed); a purely reading call proceeds
-                // with the failure surfaced as a notice.
-                if let Some(error) = audit_error {
-                    let effectful = matches!(
-                        classify_tool(&call.name),
-                        GateToolKind::Write
-                            | GateToolKind::Bash
-                            | GateToolKind::Web
-                            | GateToolKind::Unknown
-                    );
-                    if effectful && verdict.decision == Decision::Allow {
-                        verdict.decision = Decision::Deny;
-                        verdict.reason = format!(
-                            "audit log write failed ({error}); refusing \
-                             effectful tool call (fail-closed)"
-                        );
-                    } else {
-                        emit(Event::notice(format!(
-                            "warning: audit log write failed: {error}"
-                        )));
-                    }
-                }
-
-                let grant_group = GrantGroup::for_tool(&call.name)
-                    .filter(|_| always && verdict.decision == Decision::Allow);
-                if let Some(group) = grant_group {
-                    self.gate.grant(group);
-                }
-                emit(Event::ToolGate {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    decision: verdict.decision.as_str().to_string(),
-                });
-
-                let (ok, result) = if verdict.decision == Decision::Allow {
-                    tools_run += 1;
-                    match execute_guarded(&call.name, &call.arguments) {
-                        Ok(out) => (true, out),
-                        Err(e) => {
-                            tool_errors += 1;
-                            (false, format!("tool error: {e}"))
-                        }
-                    }
-                } else {
-                    tools_denied += 1;
-                    // The gate's own reason, so the model can adapt
-                    // (and the user can see what would allow it).
-                    (
-                        false,
-                        format!("denied by permission gate: {}", verdict.reason),
-                    )
-                };
-                emit(Event::ToolResult {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    ok,
-                    output: result.clone(),
-                });
-                history.push(Message::tool_result(&call.id, &result));
+            let calls = resp.tool_calls.clone();
+            let batch = self
+                .run_tool_batch(turn, &calls, history, emit, host)
+                .await?;
+            tools_run += batch.tools_run;
+            tools_denied += batch.tools_denied;
+            tool_errors += batch.tool_errors;
+            if batch.cancelled {
+                return Ok(self.finish_cancelled(
+                    emit,
+                    turn,
+                    tools_run,
+                    tools_denied,
+                    tool_errors,
+                    continuations,
+                ));
+            }
+            // A call ended the batch on its own: the turn stops with the reason
+            // that call named, and the model is not asked again.
+            if let Some((stop, notice)) = batch.stop {
+                return Ok(self.finish_stopped(
+                    emit,
+                    turn,
+                    stop,
+                    notice,
+                    tools_run,
+                    tools_denied,
+                    tool_errors,
+                    continuations,
+                ));
+            }
+            // Every call in the batch asked for the turn to stop: do not ask
+            // the model again. loop reports this as an ordinary turn end.
+            if should_terminate_tool_batch(&batch.outcomes) {
+                return Ok(self.finish_terminated(
+                    emit,
+                    turn,
+                    tools_run,
+                    tools_denied,
+                    tool_errors,
+                    continuations,
+                ));
             }
         }
 
-        // Round cap hit: one last call without tools so the model
-        // can summarize instead of being cut off mid-task.
-        let (resp, prefix, used, _still_truncated) =
-            self.chat_with_continuation(history, &[], emit).await?;
+        // The cap was asked for and reached: one last call without tools so
+        // the model can summarize instead of being cut off mid-task. It carries
+        // no tool schema, and a compaction here sends the same empty one, so the
+        // summary request stays the cache-friendly copy of that call.
+        self.compact_before_request(history, emit, &mut compaction, &[], &mut turn_start)
+            .await;
+        let answered = match self
+            .chat_recovering(history, &[], emit, &mut compaction, &mut turn_start)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                self.steering.clear();
+                repair_orphan_tool_calls(history, &format!("provider error: {error:#}"));
+                return Err(error);
+            }
+        };
+        let Some((resp, prefix, used, _still_truncated)) = answered else {
+            return Ok(self.finish_cancelled(
+                emit,
+                turn,
+                tools_run,
+                tools_denied,
+                tool_errors,
+                continuations,
+            ));
+        };
         continuations += used;
+        if let Some(usage) = &resp.usage {
+            compaction.record_usage(history.len(), usage);
+        }
         let mut text = format!("{}{}", prefix, resp.content.clone().unwrap_or_default());
         match &resp.refusal {
             Some(refusal) if text.trim().is_empty() => {
@@ -455,6 +883,309 @@ impl Agent {
         ))
     }
 
+    /// Compact before a request when the estimate has reached the window's
+    /// reserve. A failure here is reported and the request still goes out: a
+    /// conversation that cannot be summarised is better than no answer at all.
+    ///
+    /// Two phases, and the cheap one goes first.
+    ///
+    /// Older tool output is pulled down in place, which asks nobody anything and
+    /// costs no tokens, so it neither counts against the turn's compaction budget
+    /// nor can fail. It is also usually the whole answer: the file contents a
+    /// turn has finished with are what makes it grow, not the conversation.
+    ///
+    /// Only when that is not enough does the model write a summary. That one is
+    /// bounded by [`compaction::MAX_COMPACTIONS_PER_RUN`], and a failed attempt
+    /// is remembered as the estimate it failed at rather than as a flag for the
+    /// rest of the turn: once the conversation has grown by half a reserve there
+    /// is new material — another round of output, another answer — and the
+    /// question deserves asking again.
+    async fn compact_before_request(
+        &mut self,
+        history: &mut Vec<Message>,
+        emit: &mut (dyn FnMut(Event) + Send),
+        state: &mut CompactionState,
+        tool_defs: &[serde_json::Value],
+        turn_start: &mut usize,
+    ) {
+        let Some(window) = self.context_window else {
+            return;
+        };
+        // The tool schema is part of the prompt, so the estimate without it
+        // would quietly overshoot the window.
+        let tool_tokens = compaction::estimate_tool_tokens(tool_defs);
+        let mut estimated = state.estimate(history, tool_tokens);
+        if !compaction::should_compact(estimated, window, &self.compaction) {
+            return;
+        }
+        let shortened = compaction::shorten_old_tool_output(
+            history,
+            u64::from(self.compaction.keep_recent_tokens),
+        );
+        if shortened > 0 {
+            emit(Event::notice(format!(
+                "context is near its limit (about {estimated} of {window} tokens); shortened \
+                 {shortened} older tool result(s) in place"
+            )));
+            estimated = state.estimate(history, tool_tokens);
+            if !compaction::should_compact(estimated, window, &self.compaction) {
+                return;
+            }
+        }
+        if state.compactions >= compaction::MAX_COMPACTIONS_PER_RUN {
+            return;
+        }
+        if let Some(failed_at) = state.threshold_failed_at {
+            let retry_at = failed_at + compaction::effective_reserve(window, &self.compaction) / 2;
+            if estimated < retry_at {
+                return;
+            }
+        }
+        emit(Event::notice(format!(
+            "context is near its limit (about {estimated} of {window} tokens); compacting first"
+        )));
+        match self
+            .compact(
+                history,
+                CompactionTrigger::Threshold,
+                state,
+                emit,
+                *turn_start,
+                tool_defs,
+            )
+            .await
+        {
+            Ok(compacted) => {
+                // The history is shorter and the request has moved: the index
+                // this turn started with now points past it, so the next cut in
+                // this same turn has to be given the new one.
+                *turn_start = compacted.turn_start;
+                emit(Event::notice(compacted.report.describe()));
+            }
+            Err(error) => {
+                state.threshold_failed_at = Some(estimated);
+                emit(Event::notice(format!(
+                    "warning: compaction failed, sending the context as-is: {error:#}"
+                )));
+            }
+        }
+    }
+
+    /// One request, with a bounded overflow recovery around it.
+    ///
+    /// A provider error that reads as "the prompt did not fit" is not the end
+    /// of the turn: the conversation is compacted and the request is asked
+    /// again, up to [`compaction::MAX_OVERFLOW_RETRIES`] times and never past
+    /// the turn's compaction budget. One recovery is not always enough — a
+    /// summary can replace very little when the cut had to be narrow — so the
+    /// retry is a loop, and the bound is what keeps a conversation that cannot
+    /// be made to fit from spending the user's tokens on it. Any other error,
+    /// or an overflow with the budget used up, is passed up so the caller ends
+    /// the turn with the real reason.
+    #[allow(clippy::type_complexity)]
+    async fn chat_recovering(
+        &mut self,
+        history: &mut Vec<Message>,
+        tool_defs: &[serde_json::Value],
+        emit: &mut (dyn FnMut(Event) + Send),
+        state: &mut CompactionState,
+        turn_start: &mut usize,
+    ) -> Result<Option<(ChatResponse, String, usize, bool)>> {
+        let mut recoveries = 0u32;
+        loop {
+            let error = match self.chat_with_continuation(history, tool_defs, emit).await {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            };
+            if !is_context_overflow_text(&format!("{error:#}")) {
+                return Err(error);
+            }
+            if recoveries >= compaction::MAX_OVERFLOW_RETRIES
+                || state.compactions >= compaction::MAX_COMPACTIONS_PER_RUN
+            {
+                return Err(error.context(format!(
+                    "the provider refused the request as too long, and {} compaction(s) in \
+                     this turn did not fix it",
+                    state.compactions
+                )));
+            }
+            recoveries += 1;
+            emit(Event::notice(format!(
+                "the provider refused the request as too long ({error:#}); compacting and \
+                 retrying ({recoveries}/{})",
+                compaction::MAX_OVERFLOW_RETRIES
+            )));
+            // The same cheap pass a threshold compaction starts with: a refusal
+            // means the request was too large, and old tool output is the likeliest
+            // reason. Doing it here as well is what lets the recovery work in a
+            // single turn, where there is no older history to summarise.
+            let shortened = compaction::shorten_old_tool_output(
+                history,
+                u64::from(self.compaction.keep_recent_tokens),
+            );
+            if shortened > 0 {
+                emit(Event::notice(format!(
+                    "shortened {shortened} older tool result(s) in place before summarising"
+                )));
+            }
+            let compacted = match self
+                .compact(
+                    history,
+                    CompactionTrigger::Overflow,
+                    state,
+                    emit,
+                    *turn_start,
+                    tool_defs,
+                )
+                .await
+            {
+                Ok(compacted) => compacted,
+                // "Nothing to compact" on an overflow is not the useful answer:
+                // the provider's own refusal stays the error, and this says why
+                // it was not answered, or the reader is left guessing which half
+                // went wrong. Asking again would be refused the same way, so the
+                // turn ends here instead of retrying.
+                Err(compaction_error)
+                    if compaction_error.downcast_ref::<CompactionError>().is_some() =>
+                {
+                    return Err(error.context(format!(
+                        "the provider refused the request as too long, and the conversation \
+                         could not be compacted ({compaction_error:#}), so the request was \
+                         not made again"
+                    )));
+                }
+                Err(failure) => return Err(failure),
+            };
+            // Same reason as the threshold path: the retry asks again with a
+            // shorter history, and the request inside it has moved.
+            *turn_start = compacted.turn_start;
+            emit(Event::notice(compacted.report.describe()));
+        }
+    }
+
+    /// Replace the older part of the conversation with a summary the model
+    /// writes, keeping the system prompt and the running turn.
+    ///
+    /// When no clean cut exists — one tool round is itself too large — older
+    /// tool results are shortened in place first, which keeps the message
+    /// count and the call/result pairing valid. Nothing is emitted as
+    /// applied unless it actually happened: a failure leaves `history` as it
+    /// was.
+    ///
+    /// `tool_defs` is the schema the running turn sends with every request, and
+    /// it goes out with the summary request unchanged: the schema is rendered
+    /// into the prompt ahead of the messages, so the provider's prompt cache
+    /// only serves the copied head of the conversation when the schema matches
+    /// too. A summary call that offered no tools would miss on every byte.
+    async fn compact(
+        &mut self,
+        history: &mut Vec<Message>,
+        trigger: CompactionTrigger,
+        state: &mut CompactionState,
+        emit: &mut (dyn FnMut(Event) + Send),
+        protect_from: usize,
+        tool_defs: &[serde_json::Value],
+    ) -> Result<Compacted> {
+        let keep = u64::from(self.compaction.keep_recent_tokens);
+        let mut shortened = 0usize;
+        let cut = match compaction::cut_point(history, keep, protect_from) {
+            Some(cut) => cut,
+            None => {
+                shortened = compaction::shorten_old_tool_results(history, protect_from);
+                if shortened == 0 {
+                    return Err(CompactionError::NothingToCompact.into());
+                }
+                emit(Event::notice(format!(
+                    "no clean cut point; shortened {shortened} older tool result(s) in place"
+                )));
+                if let Some(window) = self.context_window {
+                    let estimated = state.estimate(history, 0);
+                    if compaction::should_compact(estimated, window, &self.compaction) {
+                        return Err(CompactionError::StillTooLarge.into());
+                    }
+                }
+                state.after_compaction(history.len());
+                // Nothing moved: only the content of old results changed.
+                return Ok(Compacted {
+                    report: CompactionReport {
+                        trigger,
+                        removed: 0,
+                        shortened,
+                        summary: String::new(),
+                    },
+                    turn_start: protect_from,
+                });
+            }
+        };
+
+        // A cut that would replace nothing but the summary standing there is not a
+        // compaction: it would ask the model to paraphrase its own paraphrase.
+        if compaction::replaces_only_summaries(history, cut) {
+            return Err(CompactionError::NothingToCompact.into());
+        }
+
+        let budget = compaction::summary_budget_chars(self.context_window);
+        // The whole history up to the cut, system prompt included: this is how
+        // the summary request starts with the same bytes every other request of
+        // the session started with.
+        let request = compaction::summary_request(&history[..cut.tail_from], budget);
+        let options = ChatOptions {
+            max_tokens: Some(SUMMARY_MAX_TOKENS),
+            temperature: Some(0.0),
+            // A summariser has nothing to reason about.
+            reasoning_effort: Some(None),
+        };
+        let response = tokio::select! {
+            // Only the text of the answer is read, so a call the schema invites
+            // cannot turn a summary into a tool round; the instruction asks for
+            // prose, and an answer without text is refused just below.
+            result = self.provider.chat_with_options(&request, tool_defs, &options) => result?,
+            _ = self.cancel.cancelled() => anyhow::bail!("cancelled while compacting"),
+        };
+        let summary = response.content.unwrap_or_default().trim().to_string();
+        if summary.is_empty() {
+            anyhow::bail!("the summariser returned no text; the context was left alone");
+        }
+        let turn_start = compaction::request_after_cut(cut, protect_from);
+        let removed = compaction::apply_summary(history, cut, &summary);
+        state.after_compaction(history.len());
+        Ok(Compacted {
+            report: CompactionReport {
+                trigger,
+                removed,
+                shortened,
+                summary,
+            },
+            turn_start,
+        })
+    }
+
+    /// Compact on demand, for `/compact`: the same core path as an automatic
+    /// compaction, but it runs whenever the caller holds the history.
+    ///
+    /// The tool schema is the one a turn sends, read from the same place a turn
+    /// reads it: the summary request repeats the conversation's head, and the
+    /// head is only cache-friendly when the schema is identical.
+    pub async fn compact_now(
+        &mut self,
+        history: &mut Vec<Message>,
+        emit: &mut (dyn FnMut(Event) + Send),
+    ) -> Result<CompactionReport> {
+        let mut state = CompactionState::default();
+        let protect_from = compaction::current_turn_start(history);
+        let tool_defs = self.tool_set.definitions();
+        self.compact(
+            history,
+            CompactionTrigger::Manual,
+            &mut state,
+            emit,
+            protect_from,
+            &tool_defs,
+        )
+        .await
+        .map(|compacted| compacted.report)
+    }
+
     /// One provider call, auto-continuing up to `MAX_CONTINUATIONS`
     /// times when the reply was cut off by the output limit and
     /// made no tool call. Returns the final response, the joined
@@ -463,22 +1194,29 @@ impl Agent {
     /// Fragments are only joined into history by the caller, as one
     /// assistant message; the continuation prompt itself is sent on
     /// a scratch copy of the history and never persisted.
+    ///
+    /// `None` means a cancel landed while the request was in flight;
+    /// the caller ends the turn.
+    #[allow(clippy::type_complexity)]
     async fn chat_with_continuation(
         &mut self,
         history: &[Message],
         tool_defs: &[serde_json::Value],
-        emit: &mut dyn FnMut(Event),
-    ) -> Result<(ChatResponse, String, usize, bool)> {
+        emit: &mut (dyn FnMut(Event) + Send),
+    ) -> Result<Option<(ChatResponse, String, usize, bool)>> {
         let mut prefix = String::new();
         let mut used = 0usize;
         loop {
-            let resp = if used == 0 {
+            let resp = match if used == 0 {
                 self.chat_once(history, tool_defs, emit).await?
             } else {
                 let mut scratch = history.to_vec();
                 scratch.push(Message::assistant(&prefix));
                 scratch.push(Message::user(CONTINUE_PROMPT));
                 self.chat_once(&scratch, tool_defs, emit).await?
+            } {
+                Some(resp) => resp,
+                None => return Ok(None),
             };
             if let Some(u) = &resp.usage {
                 emit(Event::Usage {
@@ -490,7 +1228,14 @@ impl Agent {
                 });
             }
             let truncated = resp.is_truncated();
-            if truncated && resp.tool_calls.is_empty() && used < MAX_CONTINUATIONS {
+            // A half answer is worth continuing only while nothing else is
+            // waiting to be said: steering wins, the way loop skips its length
+            // continuation when `pending_messages` is non-empty.
+            if truncated
+                && resp.tool_calls.is_empty()
+                && used < MAX_CONTINUATIONS
+                && self.steering.is_empty()
+            {
                 prefix.push_str(resp.content.as_deref().unwrap_or(""));
                 used += 1;
                 emit(Event::notice(format!(
@@ -499,21 +1244,30 @@ impl Agent {
                 )));
                 continue;
             }
-            return Ok((resp, prefix, used, truncated));
+            return Ok(Some((resp, prefix, used, truncated)));
         }
     }
 
     /// One provider call. Streaming on: deltas become chunk events
     /// under a fresh message id. Streaming off: the assembled
     /// response only, no chunk events.
+    ///
+    /// `None` means the turn was cancelled while the request was in
+    /// flight. The provider future is dropped, which drops the
+    /// connection: a cancel does not wait for the endpoint to answer.
     async fn chat_once(
         &mut self,
         messages: &[Message],
         tool_defs: &[serde_json::Value],
-        emit: &mut dyn FnMut(Event),
-    ) -> Result<ChatResponse> {
+        emit: &mut (dyn FnMut(Event) + Send),
+    ) -> Result<Option<ChatResponse>> {
         if !self.streaming {
-            return self.provider.chat(messages, tool_defs).await;
+            let cancel = &self.cancel;
+            let call = self.provider.chat(messages, tool_defs);
+            return tokio::select! {
+                result = call => result.map(Some),
+                _ = cancel.cancelled() => Ok(None),
+            };
         }
         self.message_seq += 1;
         let message_id = format!("t{}-m{}", self.turn, self.message_seq);
@@ -521,6 +1275,7 @@ impl Agent {
             message_id: message_id.clone(),
             role: Role::Assistant,
         });
+        let cancel = &self.cancel;
         let result = {
             let chunk_id = message_id.clone();
             let mut on_event = |event: StreamEvent| match event {
@@ -538,19 +1293,64 @@ impl Agent {
                 // assembled response and the events around it.
                 _ => {}
             };
-            self.provider
-                .chat_stream(messages, tool_defs, &mut on_event)
-                .await
+            tokio::select! {
+                result = self
+                    .provider
+                    .chat_stream(messages, tool_defs, &mut on_event) => Some(result),
+                _ = cancel.cancelled() => None,
+            }
         };
         emit(Event::MessageEnded { message_id });
-        result
+        match result {
+            Some(result) => result.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// End a cancelled turn: close the transcript's call/result pairing,
+    /// say the turn ended, and report `Cancelled`. Nothing drops the
+    /// turn future, so callers always see one settled outcome.
+    fn finish_cancelled(
+        &mut self,
+        emit: &mut (dyn FnMut(Event) + Send),
+        turn: u64,
+        tools_run: usize,
+        tools_denied: usize,
+        tool_errors: usize,
+        continuations: usize,
+    ) -> TurnReport {
+        // Steering queued for a turn that is ending belongs to no one: drop it
+        // here so it cannot surface in the next turn instead.
+        self.steering.clear();
+        // A cancel ends the work this session started, and a background job is
+        // work: its process group goes with the turn, or it would outlive the
+        // reason it was started. A `shell` still waiting on a job-free command
+        // stops through its own flag; this is the other half.
+        tools::stop_all_jobs();
+        emit(Event::TurnEnded {
+            turn,
+            stop: "cancelled".to_string(),
+        });
+        let report = TurnReport {
+            outcome: TurnOutcome::Cancelled,
+            text: String::new(),
+            stats: TurnStats {
+                tools_run,
+                tools_denied,
+                tool_errors,
+                continuations,
+                empty_final: true,
+            },
+        };
+        self.last_outcome = Some(report.clone());
+        report
     }
 
     #[allow(clippy::too_many_arguments)]
     fn finish(
         &mut self,
         history: &mut Vec<Message>,
-        emit: &mut dyn FnMut(Event),
+        emit: &mut (dyn FnMut(Event) + Send),
         turn: u64,
         text: String,
         stop: &str,
@@ -558,7 +1358,7 @@ impl Agent {
         tools_denied: usize,
         tool_errors: usize,
         continuations: usize,
-    ) -> TurnOutcome {
+    ) -> TurnReport {
         let empty_final = text.trim().is_empty();
         history.push(Message::assistant(&text));
         emit(Event::AssistantMessage { text: text.clone() });
@@ -567,27 +1367,657 @@ impl Agent {
                 "assistant returned an empty final message ({tools_run} tool call(s) ran)"
             )));
         }
+        self.steering.clear();
         emit(Event::TurnEnded {
             turn,
             stop: stop.to_string(),
         });
-        let outcome = TurnOutcome {
+        let report = TurnReport {
+            outcome: TurnOutcome::Completed(StopReason::parse(stop)),
             text,
+            stats: TurnStats {
+                tools_run,
+                tools_denied,
+                tool_errors,
+                continuations,
+                empty_final,
+            },
+        };
+        self.last_outcome = Some(report.clone());
+        report
+    }
+}
+
+/// What a batch of tool calls produced, and what it cost.
+struct BatchReport {
+    outcomes: Vec<ToolCallOutcome>,
+    tools_run: usize,
+    tools_denied: usize,
+    tool_errors: usize,
+    cancelled: bool,
+    /// Set when a call stopped the batch: the turn ends with this reason and
+    /// this notice instead of asking the model again.
+    stop: Option<(StopReason, String)>,
+}
+
+/// What the preflight decided for one call.
+enum Prepared {
+    /// Answered without running: malformed, blocked by a hook, or denied.
+    Answered {
+        outcome: ToolCallOutcome,
+        denied: bool,
+        error: bool,
+    },
+    /// The gate allowed it, so it still has to run.
+    Allowed,
+    /// Answered *and* the turn ends here: the model has repeated this one call
+    /// past the point where another attempt could tell it anything new.
+    Stopped {
+        outcome: ToolCallOutcome,
+        notice: String,
+    },
+}
+
+/// One call's outcome, before any after-tool hook patches it.
+fn outcome_of(id: &str, name: &str, ok: bool, output: String) -> ToolCallOutcome {
+    ToolCallOutcome {
+        id: id.to_string(),
+        name: name.to_string(),
+        ok,
+        output,
+        terminate: None,
+    }
+}
+
+impl Agent {
+    /// Run one assistant message's tool calls.
+    ///
+    /// The preflight is strictly sequential and in call order — the gate's
+    /// grants mutate one at a time, a surface shows one approval box, and the
+    /// events must read in the order the model asked.
+    ///
+    /// Sequential mode (and any batch holding an effectful call, whatever the
+    /// mode says) interleaves: prepare, run and report one call before the
+    /// next is even asked about, so the reader answers the second prompt
+    /// knowing what the first one did.
+    ///
+    /// Parallel mode prepares every call first, then runs the allowed ones
+    /// together, then reports them in the model's own order: the provider
+    /// pairs results to calls, and strict endpoints reject a batch reported
+    /// out of order.
+    ///
+    /// Every call is answered whatever happens: a cancelled batch still
+    /// reports a result for each remaining call, so the history keeps its
+    /// tool_call/tool_result pairing and the next request is valid.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_tool_batch(
+        &mut self,
+        turn: u64,
+        calls: &[ToolCall],
+        history: &mut Vec<Message>,
+        emit: &mut (dyn FnMut(Event) + Send),
+        host: &dyn Host,
+    ) -> Result<BatchReport> {
+        let mut outcomes: Vec<Option<ToolCallOutcome>> = vec![None; calls.len()];
+        let mut ordered: Vec<ToolCallOutcome> = Vec::with_capacity(calls.len());
+        let mut tools_run = 0usize;
+        let mut tools_denied = 0usize;
+        let mut tool_errors = 0usize;
+        let mut cancelled = false;
+        // How many leading calls have already been reported, in order.
+        let mut reported = 0usize;
+        // Set when a call asks for the turn to end; the batch runs nothing more.
+        let mut stop: Option<(StopReason, String)> = None;
+
+        // Parallel only when the mode allows it, every call is read-only and
+        // no tool in the batch declares itself sequential: one effectful or
+        // self-declared-sequential call anywhere in the batch settles it.
+        let parallel = self.tool_execution == ToolExecutionMode::Parallel
+            && !calls.is_empty()
+            && calls.iter().all(|call| is_read_only(&call.name))
+            && !calls.iter().any(|call| {
+                tools::execution_mode(&call.name) == Some(tools::ExecutionMode::Sequential)
+            });
+
+        if parallel {
+            let mut to_run: Vec<usize> = Vec::new();
+            for (index, call) in calls.iter().enumerate() {
+                if self.cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                emit(Event::ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                });
+                match self.preflight_call(turn, call, emit, host).await {
+                    Prepared::Answered {
+                        outcome,
+                        denied,
+                        error,
+                    } => {
+                        tools_denied += usize::from(denied);
+                        tool_errors += usize::from(error);
+                        // Reported in order by the pass at the end of the batch.
+                        outcomes[index] = Some(outcome);
+                    }
+                    Prepared::Allowed => to_run.push(index),
+                    Prepared::Stopped { outcome, notice } => {
+                        tool_errors += 1;
+                        outcomes[index] = Some(outcome);
+                        stop = Some((repeat::stop_reason(), notice));
+                        break;
+                    }
+                }
+            }
+            // A stopped batch runs nothing else: the turn is over, and the
+            // calls that were allowed are answered below.
+            if stop.is_some() {
+                to_run.clear();
+            }
+
+            let mut set = tokio::task::JoinSet::new();
+            for index in to_run.iter().copied() {
+                let call = calls[index].clone();
+                let cwd = self.cwd.clone();
+                let cancel = self.cancel.clone();
+                set.spawn(async move {
+                    let result =
+                        execute_guarded_in(&call.name, &call.arguments, &cwd, &cancel).await;
+                    (index, result)
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                // A task torn down with the runtime is left unanswered here and
+                // reported below, so no pairing hole survives.
+                let Ok((index, result)) = joined else {
+                    continue;
+                };
+                let call = &calls[index];
+                tools_run += 1;
+                outcomes[index] = Some(match result {
+                    Ok(output) => outcome_of(&call.id, &call.name, true, output),
+                    Err(e) => {
+                        tool_errors += 1;
+                        outcome_of(&call.id, &call.name, false, format!("tool error: {e}"))
+                    }
+                });
+            }
+            // Notes are attached in call order, not in the order the tasks
+            // happened to finish, so a batch reads the same however its calls
+            // were scheduled.
+            for index in to_run.iter().copied() {
+                if let Some(outcome) = outcomes[index].as_mut() {
+                    self.note_repeat(&calls[index], outcome);
+                }
+            }
+        } else {
+            for call in calls {
+                if self.cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                emit(Event::ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                });
+                let mut outcome = match self.preflight_call(turn, call, emit, host).await {
+                    Prepared::Answered {
+                        outcome,
+                        denied,
+                        error,
+                    } => {
+                        tools_denied += usize::from(denied);
+                        tool_errors += usize::from(error);
+                        outcome
+                    }
+                    Prepared::Stopped {
+                        mut outcome,
+                        notice,
+                    } => {
+                        tool_errors += 1;
+                        stop = Some((repeat::stop_reason(), notice));
+                        self.report(&mut outcome, history, emit);
+                        ordered.push(outcome);
+                        reported += 1;
+                        break;
+                    }
+                    Prepared::Allowed => {
+                        tools_run += 1;
+                        let mut outcome = match execute_guarded_in(
+                            &call.name,
+                            &call.arguments,
+                            &self.cwd,
+                            &self.cancel,
+                        )
+                        .await
+                        {
+                            Ok(output) => outcome_of(&call.id, &call.name, true, output),
+                            Err(e) => {
+                                tool_errors += 1;
+                                outcome_of(&call.id, &call.name, false, format!("tool error: {e}"))
+                            }
+                        };
+                        // A repeat that keeps failing is exactly the loop the
+                        // note is for, so a failed call counts like any other.
+                        self.note_repeat(call, &mut outcome);
+                        outcome
+                    }
+                };
+                self.report(&mut outcome, history, emit);
+                ordered.push(outcome);
+                reported += 1;
+            }
+        }
+
+        // Calls the cancel or the stop cut off are still answered, one by one,
+        // in order: an unanswered call would leave the pairing broken.
+        for (call, slot) in calls.iter().zip(outcomes.iter_mut()).skip(reported) {
+            if slot.is_none() {
+                tool_errors += 1;
+                let why = match &stop {
+                    Some(_) => "not run: the turn ended at this call".to_string(),
+                    None => {
+                        cancelled = true;
+                        "cancelled before this call could run".to_string()
+                    }
+                };
+                *slot = Some(outcome_of(&call.id, &call.name, false, why));
+            }
+        }
+        for slot in outcomes.iter_mut().skip(reported) {
+            let mut outcome = slot
+                .take()
+                .expect("every call is answered before it is reported");
+            self.report(&mut outcome, history, emit);
+            ordered.push(outcome);
+        }
+
+        Ok(BatchReport {
+            outcomes: ordered,
+            tools_run,
+            tools_denied,
+            tool_errors,
+            cancelled,
+            stop,
+        })
+    }
+
+    /// Note one executed call and the answer it gave, and append the hint when
+    /// this is the third identical answer in a row.
+    ///
+    /// The note is appended, never substituted and never a refusal: the call
+    /// already ran through the gate, so its real output stays first and the
+    /// hint only follows it. Only calls that actually executed are noted, which
+    /// is also why a call that never runs cannot pull its model towards the hard
+    /// block: a denied or malformed call produced nothing to repeat.
+    fn note_repeat(&mut self, call: &ToolCall, outcome: &mut ToolCallOutcome) {
+        if let Some(hint) =
+            self.repeat
+                .note_result(&call.name, &call.arguments, outcome.ok, &outcome.output)
+        {
+            outcome.output.push_str("\n\n");
+            outcome.output.push_str(&hint);
+        }
+    }
+
+    /// Emit one call's result and record it, after the after-tool hook has had
+    /// its say. Results are reported one at a time, in call order.
+    fn report(
+        &mut self,
+        outcome: &mut ToolCallOutcome,
+        history: &mut Vec<Message>,
+        emit: &mut (dyn FnMut(Event) + Send),
+    ) {
+        if let Some(hook) = self.after_tool_call.as_mut() {
+            hook(outcome);
+        }
+        emit(Event::ToolResult {
+            id: outcome.id.clone(),
+            name: outcome.name.clone(),
+            ok: outcome.ok,
+            output: outcome.output.clone(),
+        });
+        history.push(Message::tool_result(&outcome.id, &outcome.output));
+    }
+
+    /// One call, from validation to the gate's final decision.
+    ///
+    /// Order: validate, hard deny, pre-tool hook, approver (only when the gate
+    /// would ask and somebody can answer), audit, session grant, gate event.
+    /// Nothing here runs two approvals at once because nothing here runs
+    /// concurrently.
+    async fn preflight_call(
+        &mut self,
+        turn: u64,
+        call: &ToolCall,
+        emit: &mut (dyn FnMut(Event) + Send),
+        host: &dyn Host,
+    ) -> Prepared {
+        // A tool this run never advertised is not a tool this run has. The answer
+        // is the one an unknown name gets, because that is what it is from the
+        // model's side: the reduced set is the whole surface, and a name outside
+        // it is a guess about a build this one is not. Checked before validation
+        // so the refusal never depends on what arguments were invented.
+        if !self.tool_set.contains(&call.name) {
+            return Prepared::Answered {
+                outcome: outcome_of(
+                    &call.id,
+                    &call.name,
+                    false,
+                    tools::unknown_tool_message(&call.name),
+                ),
+                denied: false,
+                error: true,
+            };
+        }
+        // A call the model has already made four times, with the same answer
+        // every time, is refused before it runs; the eighth ends the turn. This
+        // sits ahead of everything else so no path can execute a call the
+        // counter has already answered.
+        match self.repeat.before(&call.name, &call.arguments) {
+            repeat::Repeat::Run => {}
+            repeat::Repeat::Blocked(reason) => {
+                return Prepared::Answered {
+                    outcome: outcome_of(&call.id, &call.name, false, reason),
+                    denied: false,
+                    error: true,
+                };
+            }
+            repeat::Repeat::Stop(reason) => {
+                return Prepared::Stopped {
+                    outcome: outcome_of(&call.id, &call.name, false, reason.clone()),
+                    notice: reason,
+                };
+            }
+        }
+        // Malformed calls bounce straight back to the model; the user is
+        // never asked to approve one.
+        if let Err(e) = tools::validate(&call.name, &call.arguments) {
+            return Prepared::Answered {
+                outcome: outcome_of(&call.id, &call.name, false, e),
+                denied: false,
+                error: true,
+            };
+        }
+
+        let mut context = CallContext::new()
+            .with_turn(turn)
+            .with_call(call.id.clone());
+        if let Some(session) = &self.session_id {
+            context = context.with_session(session.clone());
+        }
+        let request = CallRequest::new(call.name.clone())
+            .with_args(call.arguments.clone())
+            .with_context(context);
+
+        // Order: blocklist + deny rules, then the pre-tool hook, then
+        // grants/mode/approver. The hook fires for every validated call —
+        // including ones the gate would allow outright — but a hard deny
+        // outranks both its allow and its block reason.
+        let hard_deny = self.gate.hard_deny(&request).is_some();
+        let hook_block = match &mut self.pre_tool_hook {
+            Some(hook) => {
+                match run_pre_tool_hook(hook, &call.name, &call.arguments, self.cancel.as_atomic())
+                {
+                    PreToolVerdict::Allow => None,
+                    PreToolVerdict::Block(reason) => Some(reason),
+                }
+            }
+            None => None,
+        };
+
+        let audit_path = self.audit_log_path.as_deref();
+        let mut always = false;
+        let mut asked = false;
+        let (mut verdict, audit_error) = if let Some(reason) = hook_block.filter(|_| !hard_deny) {
+            self.gate.decide_hook_blocked(&request, &reason, audit_path)
+        } else if self.gate.approver_available()
+            && !hard_deny
+            && self.gate.preview(&request).decision == Decision::Ask
+        {
+            asked = true;
+            emit(Event::InteractionRequested {
+                id: call.id.clone(),
+                tool: call.name.clone(),
+                arguments: call.arguments.clone(),
+                options: vec!["once".to_string(), "always".to_string(), "deny".to_string()],
+            });
+            let outcome = tokio::select! {
+                outcome = host.interact(&call.id, &call.name, &call.arguments) => outcome,
+                _ = self.cancel.cancelled() => ApprovalOutcome::Deny,
+            };
+            always = outcome == ApprovalOutcome::Always;
+            self.gate
+                .decide_resolved(&request, outcome != ApprovalOutcome::Deny, audit_path)
+        } else {
+            self.gate.decide_audited(&request, None, audit_path)
+        };
+
+        // Audit failure policy: an effectful call whose decision could not be
+        // recorded does not run (fail-closed); a purely reading call proceeds
+        // with the failure surfaced as a notice.
+        if let Some(error) = audit_error {
+            let effectful = !is_read_only(&call.name);
+            if effectful && verdict.decision == Decision::Allow {
+                verdict.decision = Decision::Deny;
+                verdict.reason = format!(
+                    "audit log write failed ({error}); refusing \
+                     effectful tool call (fail-closed)"
+                );
+            } else {
+                emit(Event::notice(format!(
+                    "warning: audit log write failed: {error}"
+                )));
+            }
+        }
+
+        let grant_group = GrantGroup::for_tool(&call.name)
+            .filter(|_| always && verdict.decision == Decision::Allow);
+        if let Some(group) = grant_group {
+            self.gate.grant(group);
+        }
+        if asked {
+            emit(Event::InteractionResolved {
+                id: call.id.clone(),
+                outcome: if always {
+                    "always".to_string()
+                } else if verdict.decision == Decision::Allow {
+                    "once".to_string()
+                } else {
+                    "deny".to_string()
+                },
+            });
+        }
+        emit(Event::ToolGate {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            decision: verdict.decision.as_str().to_string(),
+        });
+
+        if verdict.decision == Decision::Allow {
+            return Prepared::Allowed;
+        }
+        Prepared::Answered {
+            outcome: outcome_of(
+                &call.id,
+                &call.name,
+                false,
+                format!("denied by permission gate: {}", verdict.reason),
+            ),
+            denied: true,
+            error: false,
+        }
+    }
+
+    /// Move queued steering messages into the conversation, the way loop drains
+    /// `pending_messages` at the top of a round. Returns true when it injected
+    /// anything, which is also the signal for a turn to keep going.
+    fn inject_steering(
+        &mut self,
+        history: &mut Vec<Message>,
+        emit: &mut (dyn FnMut(Event) + Send),
+    ) -> bool {
+        let queued = self.steering.drain(self.queue_mode);
+        if queued.is_empty() {
+            return false;
+        }
+        for text in queued {
+            // The surface shows the prompt where it enters the conversation,
+            // not where it was typed: one block, at the point it took effect.
+            emit(Event::UserMessage { text: text.clone() });
+            history.push(Message::user(&text));
+        }
+        true
+    }
+
+    /// End a turn whose batch asked to stop: no further model request.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_terminated(
+        &mut self,
+        emit: &mut (dyn FnMut(Event) + Send),
+        turn: u64,
+        tools_run: usize,
+        tools_denied: usize,
+        tool_errors: usize,
+        continuations: usize,
+    ) -> TurnReport {
+        self.finish_stopped(
+            emit,
+            turn,
+            StopReason::EndTurn,
+            "every tool call in the batch asked to stop; ending the turn here".to_string(),
             tools_run,
             tools_denied,
             tool_errors,
             continuations,
-            stop_reason: stop.to_string(),
-            empty_final,
+        )
+    }
+
+    /// End a turn the batch stopped, with the reason it gave. The notice says
+    /// why in the same words the model was told, so a surface and a log agree.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_stopped(
+        &mut self,
+        emit: &mut (dyn FnMut(Event) + Send),
+        turn: u64,
+        stop: StopReason,
+        notice: String,
+        tools_run: usize,
+        tools_denied: usize,
+        tool_errors: usize,
+        continuations: usize,
+    ) -> TurnReport {
+        emit(Event::notice(notice));
+        self.steering.clear();
+        emit(Event::TurnEnded {
+            turn,
+            stop: stop.as_str().to_string(),
+        });
+        let report = TurnReport {
+            outcome: TurnOutcome::Completed(stop),
+            text: String::new(),
+            stats: TurnStats {
+                tools_run,
+                tools_denied,
+                tool_errors,
+                continuations,
+                empty_final: true,
+            },
         };
-        self.last_outcome = Some(outcome.clone());
-        outcome
+        self.last_outcome = Some(report.clone());
+        report
+    }
+
+    /// End a turn that failed for a reason outside the model: the run budget
+    /// expiring, today. `Failed` is the same outcome a provider error reports.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_failed(
+        &mut self,
+        emit: &mut (dyn FnMut(Event) + Send),
+        turn: u64,
+        message: String,
+        tools_run: usize,
+        tools_denied: usize,
+        tool_errors: usize,
+        continuations: usize,
+    ) -> TurnReport {
+        emit(Event::notice(format!("error: {message}")));
+        self.steering.clear();
+        emit(Event::TurnEnded {
+            turn,
+            stop: "error".to_string(),
+        });
+        let report = TurnReport {
+            outcome: TurnOutcome::Failed(aivora_backend::ErrorInfo {
+                code: "run_budget".to_string(),
+                message,
+            }),
+            text: String::new(),
+            stats: TurnStats {
+                tools_run,
+                tools_denied,
+                tool_errors,
+                continuations,
+                empty_final: true,
+            },
+        };
+        self.last_outcome = Some(report.clone());
+        report
     }
 }
 
 /// Provider finish reason in protocol stop vocabulary. The
 /// provider's `as_str` already uses these names; mapping explicitly
 /// keeps the agent's contract stable if either side renames.
+/// Answer every tool call the last assistant message left without a result.
+///
+/// A budget that expires mid-turn drops the turn future, which can leave an
+/// assistant message whose tool_calls have no answers. Strict providers reject
+/// the next request over that, so the calls are answered here — with the
+/// timeout text, which is also what the transcript then shows.
+fn repair_orphan_tool_calls(history: &mut Vec<Message>, message: &str) -> usize {
+    let Some(last_assistant) = history
+        .iter()
+        .rposition(|m| m.role == "assistant" && m.tool_calls.is_some())
+    else {
+        return 0;
+    };
+    // A later assistant message means that batch was already settled.
+    if history[last_assistant + 1..]
+        .iter()
+        .any(|m| m.role == "assistant")
+    {
+        return 0;
+    }
+    let answered: std::collections::HashSet<String> = history[last_assistant + 1..]
+        .iter()
+        .filter_map(|m| m.tool_call_id.clone())
+        .collect();
+    let ids: Vec<String> = history[last_assistant]
+        .tool_calls
+        .as_ref()
+        .and_then(|calls| calls.as_array())
+        .map(|calls| {
+            calls
+                .iter()
+                .filter_map(|call| call.get("id").and_then(|id| id.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut repaired = 0;
+    for id in ids {
+        if !answered.contains(&id) {
+            history.push(Message::tool_result(&id, message));
+            repaired += 1;
+        }
+    }
+    repaired
+}
+
 fn stop_string(reason: &FinishReason) -> &'static str {
     match reason {
         FinishReason::EndTurn => "end_turn",
@@ -601,9 +2031,49 @@ fn stop_string(reason: &FinishReason) -> &'static str {
 
 /// Run a tool, converting even a panic into an error result: a tool
 /// bug must not take the whole turn (or session) down with it.
-fn execute_guarded(name: &str, args: &serde_json::Value) -> Result<String> {
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tools::execute(name, args)));
+async fn execute_guarded_in(
+    name: &str,
+    args: &serde_json::Value,
+    cwd: &std::path::Path,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let name = name.to_string();
+    let args = args.clone();
+    let cwd = cwd.to_path_buf();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || execute_guarded(&name, &args, &cwd, cancel.as_atomic()))
+        .await
+        .map_err(|e| anyhow::anyhow!("tool task failed: {e}"))?
+}
+
+/// Run the pre-tool hook off the runtime worker when the runtime can
+/// compensate for it: the hook spawns a subprocess, and holding a worker
+/// for its whole timeout is the stall this hook point is meant to avoid.
+fn run_pre_tool_hook(
+    hook: &mut PreToolHook,
+    name: &str,
+    arguments: &serde_json::Value,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> PreToolVerdict {
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .map(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false);
+    if multi_thread {
+        tokio::task::block_in_place(|| hook(name, arguments, cancel))
+    } else {
+        hook(name, arguments, cancel)
+    }
+}
+
+fn execute_guarded(
+    name: &str,
+    args: &serde_json::Value,
+    cwd: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<String> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tools::execute_in_cancel(name, args, cwd, Some(cancel))
+    }));
     match result {
         Ok(r) => r,
         Err(payload) => {
@@ -626,15 +2096,170 @@ fn synthesize_raw_tool_calls(resp: &ChatResponse) -> serde_json::Value {
         resp.tool_calls
             .iter()
             .map(|call| {
-                serde_json::json!({
+                let mut element = serde_json::json!({
                     "id": call.id,
                     "type": "function",
                     "function": {
                         "name": call.name,
                         "arguments": call.arguments.to_string(),
                     },
-                })
+                });
+                // Provider-specific fields (Gemini's thought signature)
+                // have to survive the rebuild too, or the next request
+                // is rejected.
+                if let (Some(obj), Some(extra)) = (
+                    element.as_object_mut(),
+                    call.extra.as_ref().and_then(|e| e.as_object()),
+                ) {
+                    for (key, value) in extra {
+                        obj.insert(key.clone(), value.clone());
+                    }
+                }
+                element
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod send_gate {
+    #[test]
+    fn agent_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<super::Agent>();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(id: &str, terminate: Option<bool>) -> ToolCallOutcome {
+        ToolCallOutcome {
+            id: id.to_string(),
+            name: "read".to_string(),
+            ok: true,
+            output: String::new(),
+            terminate,
+        }
+    }
+
+    /// The all-agree rule: every call has to ask, and an empty batch never
+    /// stops a turn. `None` is "no opinion" and defeats the rule.
+    #[test]
+    fn a_batch_terminates_only_when_every_call_agrees() {
+        assert!(should_terminate_tool_batch(&[
+            outcome("a", Some(true)),
+            outcome("b", Some(true)),
+        ]));
+        assert!(!should_terminate_tool_batch(&[
+            outcome("a", Some(true)),
+            outcome("b", None),
+        ]));
+        assert!(!should_terminate_tool_batch(&[
+            outcome("a", Some(true)),
+            outcome("b", Some(false)),
+        ]));
+        assert!(!should_terminate_tool_batch(&[]));
+    }
+
+    /// Only tools with no side effects may run beside each other; anything
+    /// unknown is treated as effectful.
+    #[test]
+    fn only_read_only_tools_may_run_in_parallel() {
+        for name in [
+            "read_file",
+            "search_text",
+            "find_files",
+            "list_dir",
+            "read_lines",
+            "read_start",
+            "read_end",
+            "read_numbered",
+            "count_file",
+            "list_symbols",
+            "file_info",
+            "compare_files",
+            "sort_lines",
+            "unique_lines",
+            "select_columns",
+            "translate_chars",
+            "query_json",
+            "process_fields",
+            "convert_encoding",
+            "path_file_name",
+            "path_dir_name",
+            "resolve_path",
+            "dir_size",
+            "find_program",
+            "hash_file",
+        ] {
+            assert!(is_read_only(name), "{name} reads");
+        }
+        for name in [
+            "write_file",
+            "edit_file",
+            "shell",
+            "update_todos",
+            "mcp_thing",
+        ] {
+            assert!(!is_read_only(name), "{name} does not read");
+        }
+        // An alias is classified exactly like the name it stands for, so an
+        // old transcript and a new call are batched the same way.
+        for (old, current) in [
+            ("read", "read_file"),
+            ("write", "write_file"),
+            ("edit", "edit_file"),
+            ("bash", "shell"),
+            ("grep", "search_text"),
+            ("glob", "find_files"),
+            ("ls", "list_dir"),
+            ("todo", "update_todos"),
+        ] {
+            assert_eq!(is_read_only(old), is_read_only(current), "{old}/{current}");
+        }
+    }
+
+    /// A timeout leaves the assistant's tool calls unanswered; the repair is
+    /// what keeps the next request a valid pairing.
+    #[test]
+    fn a_timed_out_batch_is_answered_for_every_call() {
+        let calls = serde_json::json!([
+            {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+            {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": "{}"}},
+        ]);
+        let mut history = vec![
+            Message::user("go"),
+            Message::assistant_tool_calls(Some("looking".into()), calls),
+            Message::tool_result("c1", "already answered"),
+        ];
+
+        let repaired = repair_orphan_tool_calls(&mut history, "run_budget timeout after 5ms");
+
+        assert_eq!(repaired, 1, "only the call without a result is answered");
+        let answered: Vec<&str> = history
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(answered, vec!["c1", "c2"]);
+        assert_eq!(
+            history.last().unwrap().content.as_deref(),
+            Some("run_budget timeout after 5ms")
+        );
+    }
+
+    /// A settled batch is left alone: a later assistant message means those
+    /// calls already had their answers.
+    #[test]
+    fn a_settled_batch_is_not_touched() {
+        let calls = serde_json::json!([{"id": "c1", "function": {"name": "read"}}]);
+        let mut history = vec![
+            Message::assistant_tool_calls(None, calls),
+            Message::tool_result("c1", "ok"),
+            Message::assistant("done"),
+        ];
+        assert_eq!(repair_orphan_tool_calls(&mut history, "timeout"), 0);
+        assert_eq!(history.len(), 3);
+    }
 }

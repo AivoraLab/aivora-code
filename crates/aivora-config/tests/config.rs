@@ -31,7 +31,7 @@ fn config_priority_project_file_wins() {
     std::fs::create_dir_all(dir.join(".aivora")).unwrap();
     std::fs::write(dir.join(".aivora/config.toml"), "max_rounds = 7\n").unwrap();
     let cfg = AivoraConfig::load_from(&dir).unwrap();
-    assert_eq!(cfg.max_rounds, 7);
+    assert_eq!(cfg.max_rounds, Some(7));
     assert_eq!(
         cfg.source_path.as_deref(),
         Some(dir.join(".aivora/config.toml").as_path())
@@ -39,7 +39,42 @@ fn config_priority_project_file_wins() {
 
     std::fs::write(dir.join("aivora.toml"), "max_rounds = 5\n").unwrap();
     let cfg = AivoraConfig::load_from(&dir).unwrap();
-    assert_eq!(cfg.max_rounds, 5, "aivora.toml beats .aivora/config.toml");
+    assert_eq!(
+        cfg.max_rounds,
+        Some(5),
+        "aivora.toml beats .aivora/config.toml"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tool_execution_and_run_budget_parse_and_are_validated() {
+    let dir = temp_dir("exec-budget");
+
+    std::fs::write(
+        dir.join("aivora.toml"),
+        "tool_execution = \"sequential\"\nrun_budget_ms = 1500\n",
+    )
+    .unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.tool_execution.as_deref(), Some("sequential"));
+    assert_eq!(cfg.run_budget_ms, Some(1500));
+
+    // Omitted keys are the defaults: parallel, and no budget at all.
+    std::fs::write(dir.join("aivora.toml"), "").unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.tool_execution, None);
+    assert_eq!(cfg.run_budget_ms, None);
+
+    // A zero budget is refused, and the message says how to spell "no budget".
+    std::fs::write(dir.join("aivora.toml"), "run_budget_ms = 0\n").unwrap();
+    let err = AivoraConfig::load_from(&dir).unwrap_err().to_string();
+    assert!(err.contains("run_budget_ms = 0"), "{err}");
+
+    // So is a mode that is not one of the two.
+    std::fs::write(dir.join("aivora.toml"), "tool_execution = \"fanned\"\n").unwrap();
+    let err = AivoraConfig::load_from(&dir).unwrap_err().to_string();
+    assert!(err.contains("tool_execution"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -61,7 +96,7 @@ mode = "accept-edits"
     )
     .unwrap();
     let cfg = AivoraConfig::load_from(&dir).unwrap();
-    assert_eq!(cfg.max_rounds, 3, "documented default");
+    assert_eq!(cfg.max_rounds, None, "no cap unless the user sets one");
     assert_eq!(cfg.permissions.mode.as_deref(), Some("accept-edits"));
     assert_eq!(
         cfg.permissions
@@ -73,6 +108,34 @@ mode = "accept-edits"
     assert_eq!(cfg.permissions.rules.len(), 2);
     assert!(cfg.provider.is_none());
     assert!(cfg.profile(None).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn profile_carries_a_reasoning_switch_only_when_asked() {
+    let dir = temp_dir("reasoning");
+    std::fs::write(
+        dir.join("aivora.toml"),
+        r#"
+[providers.agnesAI]
+base_url = "https://apihub.agnes-ai.com/v1"
+api_key_env = ""
+model = "agnes-3.0-flash"
+reasoning_effort = "high"
+
+[providers.plain]
+base_url = "https://api.example.com/v1"
+api_key_env = ""
+model = "plain-model"
+"#,
+    )
+    .unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+
+    let agnes = cfg.profile(Some("agnesAI")).unwrap().unwrap();
+    assert_eq!(agnes.reasoning_effort, "high");
+    let plain = cfg.profile(Some("plain")).unwrap().unwrap();
+    assert_eq!(plain.reasoning_effort, "", "unset means send nothing");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -100,7 +163,10 @@ model = "local-model"
     // Named selection; id filled from the table key.
     let local = cfg.profile(Some("local")).unwrap().unwrap();
     assert_eq!(local.id, "local");
-    assert_eq!(local.context_limit, 131072, "documented default");
+    assert_eq!(
+        local.context_limit, None,
+        "an omitted window is not a value: the run asks the tiers"
+    );
     // Empty api_key_env means no key needed.
     assert_eq!(cfg.api_key_for(Some(local)).unwrap(), "");
     // Legacy profile selectable by its id too.
@@ -260,6 +326,55 @@ fn skills_project_root_wins_name_clash() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A skill pack reached through a directory link is still discovered.
+///
+/// The walk stopped resolving every directory it visited — that cost a system
+/// call per entry on a tree where almost every entry is a file nobody wants —
+/// and resolves only the links now. Following a link is the case that change
+/// could have broken, and it is the one a dotfile-managed skill pack uses, so it
+/// is the one that has to keep working.
+#[test]
+fn skills_behind_a_directory_link_are_still_discovered() {
+    let dir = temp_dir("skills-link");
+    let name = format!("linked-{}", std::process::id());
+    let real = dir.join("outside").join(&name);
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(
+        real.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: kept outside the root\n---\n"),
+    )
+    .unwrap();
+    let root = dir.join(".aivora/skills");
+    std::fs::create_dir_all(&root).unwrap();
+    if !make_dir_link(&real, &root.join(&name)) {
+        // Windows wants a privilege or developer mode for this. Without it there
+        // is nothing to test, which is not the same as a failure.
+        eprintln!("skipping: this account cannot create a directory link");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let skills = discover_skills(&dir);
+    let linked = skills.iter().find(|s| s.name == name);
+    assert!(
+        linked.is_some(),
+        "a linked skill pack is discovered: {skills:?}"
+    );
+    assert_eq!(linked.unwrap().description, "kept outside the root");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+fn make_dir_link(target: &Path, link: &Path) -> bool {
+    std::os::windows::fs::symlink_dir(target, link).is_ok()
+}
+
+#[cfg(unix)]
+fn make_dir_link(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
 // -------------------------------------------------------------------- hooks
 
 fn write_hook(dir: &Path, file: &str, json_text: &str) {
@@ -370,10 +485,19 @@ fn shell_hook(name: &str, script_unix: &str, script_windows: &str, timeout_ms: u
 #[test]
 fn command_hook_exit0_json_verdict_and_append_context() {
     let dir = temp_dir("hooks-json");
+    // The verdict travels through a file because cmd.exe cannot carry
+    // quoted JSON in a `/C` argument: Rust escapes the inner quotes as
+    // `\"` and cmd keeps the backslashes.
+    let verdict = dir.join("verdict.json");
+    std::fs::write(
+        &verdict,
+        r#"{"decision":"block","reason":"from hook","appendContext":"extra info"}"#,
+    )
+    .unwrap();
     let hook = shell_hook(
         "verdict",
-        "cat >/dev/null; echo '{\"decision\":\"block\",\"reason\":\"from hook\",\"appendContext\":\"extra info\"}'",
-        "echo {\"decision\":\"block\",\"reason\":\"from hook\",\"appendContext\":\"extra info\"}",
+        r#"cat >/dev/null; cat "$AIVORA_PROJECT_DIR/verdict.json""#,
+        r"type %AIVORA_PROJECT_DIR%\verdict.json",
         5_000,
     );
     let event = serde_json::json!({"tool": "bash", "arguments": {"command": "ls"}});
@@ -472,4 +596,345 @@ fn hook_glob_match_basics() {
     assert!(glob_match("*it*", "write"));
     assert_eq!(HookEventKind::ToolCall.as_str(), "tool_call");
     assert_eq!(HookEventKind::ToolResult.as_str(), "tool_result");
+}
+
+/// A profile can carry its own key, so several providers work without
+/// any env var; an env var that is set and non-empty still wins, so a
+/// temporary override stays possible.
+#[test]
+fn profile_api_key_is_used_and_the_env_overrides_it() {
+    let dir = temp_dir("profile-key");
+    std::fs::write(
+        dir.join("aivora.toml"),
+        r#"
+[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key = "sk-from-profile"
+api_key_env = "AIVORA_TEST_KEY_PROFILE_ONLY"
+model = "deepseek-chat"
+
+[providers.inline]
+base_url = "http://localhost:1234/v1"
+api_key_env = ""
+api_key = "sk-local-inline"
+model = "local-model"
+
+[providers.keyless]
+base_url = "http://localhost:1234/v1"
+api_key_env = ""
+model = "local-model"
+"#,
+    )
+    .unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    std::env::remove_var("AIVORA_TEST_KEY_PROFILE_ONLY");
+
+    let deepseek = cfg.profile(Some("deepseek")).unwrap().unwrap();
+    assert_eq!(cfg.api_key_for(Some(deepseek)).unwrap(), "sk-from-profile");
+
+    // An empty api_key_env still hands back the profile's own key.
+    let inline = cfg.profile(Some("inline")).unwrap().unwrap();
+    assert_eq!(cfg.api_key_for(Some(inline)).unwrap(), "sk-local-inline");
+
+    // ... and "" when the profile carries none either.
+    let keyless = cfg.profile(Some("keyless")).unwrap().unwrap();
+    assert_eq!(cfg.api_key_for(Some(keyless)).unwrap(), "");
+
+    // The env var wins over the profile.
+    std::env::set_var("AIVORA_TEST_KEY_PROFILE_ONLY", "sk-from-env");
+    assert_eq!(cfg.api_key_for(Some(deepseek)).unwrap(), "sk-from-env");
+
+    // An env var that is present but empty is not an override.
+    std::env::set_var("AIVORA_TEST_KEY_PROFILE_ONLY", "");
+    assert_eq!(cfg.api_key_for(Some(deepseek)).unwrap(), "sk-from-profile");
+    std::env::remove_var("AIVORA_TEST_KEY_PROFILE_ONLY");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With neither an env var nor a profile key, the error has to name every
+/// way to supply one.
+#[test]
+fn missing_key_names_every_way_to_supply_one() {
+    let dir = temp_dir("profile-key-missing");
+    std::fs::write(
+        dir.join("aivora.toml"),
+        r#"
+[providers.blank]
+base_url = "https://example.invalid/v1"
+api_key_env = "AIVORA_TEST_KEY_MISSING"
+model = "m"
+"#,
+    )
+    .unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    std::env::remove_var("AIVORA_TEST_KEY_MISSING");
+
+    let blank = cfg.profile(Some("blank")).unwrap().unwrap();
+    let err = cfg.api_key_for(Some(blank)).unwrap_err().to_string();
+    assert!(err.contains("AIVORA_TEST_KEY_MISSING"), "{err}");
+    assert!(err.contains("api_key"), "{err}");
+    assert!(err.contains("--api-key"), "{err}");
+    assert!(err.contains("blank"), "the profile is named: {err}");
+
+    // A profile key makes the same config load fine.
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A key pasted where the variable's *name* belongs is refused at load, and
+/// the error never repeats what it found.
+///
+/// The field names an environment variable, so a key in it can do nothing but
+/// fail — and the failure it used to reach ("missing API key: set sk-…") would
+/// print the secret into a terminal, a log and a transcript. The message has to
+/// carry the shape instead of the value.
+#[test]
+fn a_key_written_into_api_key_env_is_refused_without_repeating_it() {
+    // A plausible key: the shape a real OpenAI-style secret has, dashes and all.
+    let key = "sk-proj-9f3c2a71b4e8d05c6fa2b7d1e4c80931";
+    let dir = temp_dir("api-key-env-is-a-key");
+    std::fs::write(
+        dir.join("aivora.toml"),
+        format!(
+            "[providers.pasted]\nbase_url = \"https://api.example.com/v1\"\n\
+             api_key_env = \"{key}\"\nmodel = \"m\"\n"
+        ),
+    )
+    .unwrap();
+
+    let err = AivoraConfig::load_from(&dir).unwrap_err().to_string();
+    assert!(!err.contains(key), "the value is never repeated: {err}");
+    // Not even a window of it: a message long enough to hold eight characters of
+    // the key is a message that leaks a guessable part of it.
+    for start in 0..key.len().saturating_sub(8) {
+        let window = &key[start..start + 8];
+        assert!(!err.contains(window), "{window:?} leaked: {err}");
+    }
+    assert!(
+        err.contains("looks like a key") && err.contains("variable name"),
+        "the error says what shape it wanted: {err}"
+    );
+    assert!(err.contains("api_key_env"), "it names the field: {err}");
+    assert!(
+        err.contains(&dir.join("aivora.toml").display().to_string()),
+        "it names the file to edit: {err}"
+    );
+    assert!(err.contains("rotate"), "it says what to do about it: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The legacy single `[provider]` table is held to the same rule.
+#[test]
+fn a_key_in_the_legacy_providers_api_key_env_is_refused_too() {
+    let key = "sk-live-4d81ba7e0c95f362";
+    let dir = temp_dir("api-key-env-legacy");
+    std::fs::write(
+        dir.join("aivora.toml"),
+        format!(
+            "[provider]\nid = \"router\"\nbase_url = \"https://router.example/v1\"\n\
+             api_key_env = \"{key}\"\nmodel = \"m\"\n"
+        ),
+    )
+    .unwrap();
+
+    let err = AivoraConfig::load_from(&dir).unwrap_err().to_string();
+    assert!(!err.contains(key), "{err}");
+    assert!(err.contains("looks like a key"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Names that a shell could really set keep loading, empty keeps meaning "no
+/// key needed", and a value built only of name characters is indistinguishable
+/// from a name — so it is read as one, and is *not* refused.
+#[test]
+fn a_name_shaped_value_is_still_read_as_a_name() {
+    let dir = temp_dir("api-key-env-names");
+    std::fs::write(
+        dir.join("aivora.toml"),
+        r#"
+[providers.upper]
+base_url = "https://api.example.com/v1"
+api_key_env = "AIVORA_TEST_KEY_NAME_OK"
+model = "m"
+
+[providers.mixed]
+base_url = "https://api.example.com/v1"
+api_key_env = "someThing_2"
+model = "m"
+
+[providers.keyless]
+base_url = "http://localhost:1234/v1"
+api_key_env = ""
+model = "m"
+
+[providers.nameshaped]
+base_url = "https://api.example.com/v1"
+api_key_env = "ghp_16C7e42F292c6912E7710c838347Ae178B4a"
+model = "m"
+"#,
+    )
+    .unwrap();
+
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    let env_of = |id: &str| cfg.profile(Some(id)).unwrap().unwrap().api_key_env.clone();
+    assert_eq!(env_of("upper"), "AIVORA_TEST_KEY_NAME_OK");
+    assert_eq!(env_of("mixed"), "someThing_2", "case is not a factor");
+    assert_eq!(env_of("keyless"), "", "empty still means no key needed");
+    assert_eq!(
+        env_of("nameshaped"),
+        "ghp_16C7e42F292c6912E7710c838347Ae178B4a",
+        "a token built only of name characters cannot be told from a name"
+    );
+    // The name-shaped one is looked up as a variable, and never echoed back with
+    // a value in front of it: the profile carries no key, so the miss is the
+    // documented one.
+    let nameshaped = cfg.profile(Some("nameshaped")).unwrap().unwrap();
+    std::env::remove_var("ghp_16C7e42F292c6912E7710c838347Ae178B4a");
+    let err = cfg.api_key_for(Some(nameshaped)).unwrap_err().to_string();
+    assert!(err.contains("missing API key"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A profile built in code — never through the loader — is refused by
+/// `api_key_for` in the same words, so no path reads the environment for
+/// something that is not a name.
+#[test]
+fn api_key_for_refuses_a_profile_built_with_a_key_in_the_name_field() {
+    let key = "sk-ant-api03-Q2hlbGxvV29ybGQ";
+    let mut profile = ProviderProfile {
+        id: "built".into(),
+        base_url: "https://api.example.com/v1".into(),
+        api_key_env: key.into(),
+        api_key: String::new(),
+        model: "m".into(),
+        context_limit: None,
+        referer: String::new(),
+        title: String::new(),
+        reasoning_effort: String::new(),
+    };
+    let cfg = AivoraConfig::default();
+
+    let err = cfg.api_key_for(Some(&profile)).unwrap_err().to_string();
+    assert!(!err.contains(key), "{err}");
+    assert!(err.contains("looks like a key"), "{err}");
+    assert!(err.contains("built"), "the profile is still named: {err}");
+
+    // An empty name with a key on the profile is how a local endpoint says it
+    // needs nothing; that path is untouched.
+    profile.api_key_env = String::new();
+    profile.api_key = "local".into();
+    assert_eq!(cfg.api_key_for(Some(&profile)).unwrap(), "local");
+}
+
+/// A context window that cannot hold a prompt is a typo, not a setting: the
+/// loader refuses it instead of letting compaction divide by nothing.
+#[test]
+fn a_context_limit_that_cannot_be_a_window_is_refused() {
+    for written in [0u32, 1, 4095] {
+        let dir = temp_dir(&format!("ctx-{written}"));
+        std::fs::write(
+            dir.join("aivora.toml"),
+            format!(
+                "[providers.local]\nbase_url = \"http://localhost:1234/v1\"\napi_key_env = \"\"\nmodel = \"m\"\ncontext_limit = {written}\n"
+            ),
+        )
+        .unwrap();
+        let err = AivoraConfig::load_from(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("context_limit") && err.contains("too small"),
+            "{written}: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The smallest acceptable window, and the documented default, both load.
+    for written in [4096u32, 131_072] {
+        let dir = temp_dir(&format!("ctx-ok-{written}"));
+        std::fs::write(
+            dir.join("aivora.toml"),
+            format!(
+                "[providers.local]\nbase_url = \"http://localhost:1234/v1\"\napi_key_env = \"\"\nmodel = \"m\"\ncontext_limit = {written}\n"
+            ),
+        )
+        .unwrap();
+        let cfg = AivoraConfig::load_from(&dir).unwrap();
+        let profile = cfg.profile(Some("local")).unwrap().unwrap();
+        assert_eq!(profile.context_limit, Some(written));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The window a run is sized against can be written at the top level, where it
+/// applies to every profile; an omitted key is not a value, and a window too
+/// small to hold a prompt is a typo.
+#[test]
+fn a_project_context_window_is_read_and_validated() {
+    let dir = temp_dir("ctx-window");
+    std::fs::write(dir.join("aivora.toml"), "context_window = 64000\n").unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.context_window, Some(64_000));
+
+    // Omitted: the run asks the tiers instead of being given a number.
+    let dir = temp_dir("ctx-window-omitted");
+    std::fs::write(dir.join("aivora.toml"), "max_rounds = 4\n").unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.context_window, None);
+
+    // A window that cannot hold the prompt, the tool definitions and one
+    // exchange is refused, and the message says what to do instead.
+    for written in [0u32, 1, 4095] {
+        let dir = temp_dir(&format!("ctx-window-{written}"));
+        std::fs::write(
+            dir.join("aivora.toml"),
+            format!("context_window = {written}\n"),
+        )
+        .unwrap();
+        let err = AivoraConfig::load_from(&dir).unwrap_err().to_string();
+        assert!(err.contains("context_window"), "{written}: {err}");
+        assert!(err.contains("too small"), "{written}: {err}");
+        assert!(err.contains("128000"), "the assumed value is named: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The tool set is one of two words, and anything else is refused: a typo must
+/// not quietly advertise the full surface to a run that was meant to compare
+/// against the reduced one.
+#[test]
+fn the_tool_set_is_one_of_two_words() {
+    for (written, expected) in [("full", Some("full")), ("core", Some("core"))] {
+        let dir = temp_dir(&format!("toolset-{written}"));
+        std::fs::write(
+            dir.join("aivora.toml"),
+            format!("toolset = \"{written}\"\n"),
+        )
+        .unwrap();
+        let cfg = AivoraConfig::load_from(&dir).unwrap();
+        assert_eq!(cfg.toolset.as_deref(), expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Omitted means the default surface; main resolves that to `full` and this
+    // loader says nothing, so no value is invented here.
+    let dir = temp_dir("toolset-omitted");
+    std::fs::write(dir.join("aivora.toml"), "max_rounds = 2\n").unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.toolset, None);
+
+    for written in ["small", "core ", "Full", "minimal"] {
+        let dir = temp_dir("toolset-bad");
+        std::fs::write(
+            dir.join("aivora.toml"),
+            format!("toolset = \"{written}\"\n"),
+        )
+        .unwrap();
+        let err = AivoraConfig::load_from(&dir).unwrap_err().to_string();
+        assert!(err.contains("toolset"), "{written:?}: {err}");
+        assert!(err.contains("full") && err.contains("core"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

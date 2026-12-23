@@ -125,8 +125,9 @@ impl Role {
 
 /// Why a turn stopped. Serialized snake_case: `end_turn`,
 /// `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`,
-/// `error`, `other`. Unknown values parse into `Other` instead of
-/// failing, so newer stop reasons degrade gracefully.
+/// `error`, `repeat_loop`, `other`. Unknown values parse into
+/// `Other` instead of failing, so newer stop reasons degrade
+/// gracefully.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
@@ -142,6 +143,10 @@ pub enum StopReason {
     /// The user interrupted the turn.
     #[serde(alias = "canceled")]
     Cancelled,
+    /// The turn was ended because the model kept making one identical tool call:
+    /// the same call, the same arguments, the same answer, past the point where
+    /// another attempt could tell it anything new.
+    RepeatLoop,
     /// The turn failed (provider, tool, or internal error).
     Error,
     #[default]
@@ -157,6 +162,7 @@ impl StopReason {
             StopReason::MaxTurnRequests => "max_turn_requests",
             StopReason::Refusal => "refusal",
             StopReason::Cancelled => "cancelled",
+            StopReason::RepeatLoop => "repeat_loop",
             StopReason::Error => "error",
             StopReason::Other => "other",
         }
@@ -171,6 +177,7 @@ impl StopReason {
             "max_turn_requests" | "max_rounds" => StopReason::MaxTurnRequests,
             "refusal" => StopReason::Refusal,
             "cancelled" | "canceled" => StopReason::Cancelled,
+            "repeat_loop" => StopReason::RepeatLoop,
             "error" => StopReason::Error,
             _ => StopReason::Other,
         }
@@ -257,8 +264,55 @@ impl ToolKind {
     /// per name token (split on non-alphanumerics), first recognized
     /// token wins, so `thread` does not read as `read`.
     pub fn from_tool_name(name: &str) -> Self {
+        let name = name.to_ascii_lowercase();
+        // The read-only readers aivora-tools ships are reads on the wire too,
+        // not `other`: this crate cannot call the gate (the dependency points
+        // the other way), so the names live here as well as in
+        // `classify_tool`. They are matched as a WHOLE name, before the token
+        // loop, because that loop returns on the first recognised token, which
+        // would file a name like `read_lines_write` as a read. The names this
+        // build renamed keep their token mapping (`read`, `write`, `bash`,
+        // `grep`, `glob`, `ls`), because stored sessions still carry them.
+        if matches!(
+            name.as_str(),
+            "read_lines"
+                | "read_start"
+                | "read_end"
+                | "read_numbered"
+                | "count_file"
+                | "list_symbols"
+                | "file_info"
+                | "compare_files"
+                | "sort_lines"
+                | "unique_lines"
+                | "select_columns"
+                | "translate_chars"
+                | "query_json"
+                | "process_fields"
+                | "convert_encoding"
+                | "path_file_name"
+                | "path_dir_name"
+                | "resolve_path"
+                | "dir_size"
+                | "find_program"
+                | "hash_file"
+        ) {
+            return ToolKind::Read;
+        }
+        // The tools that change the file system are matched the same way: a
+        // whole name, before the token loop, to the kind the stream already has
+        // for it.
+        match name.as_str() {
+            "make_dir" | "copy_path" | "stamp_path" | "write_many_files" => return ToolKind::Edit,
+            "delete_path" => return ToolKind::Delete,
+            "move_path" => return ToolKind::Move,
+            // Job control runs no command but acts on one that is running, so it
+            // is an execute on the wire. Whole names, because `job_list` would
+            // otherwise land in `Read` on its `list` token.
+            "job_output" | "job_list" | "job_stop" => return ToolKind::Execute,
+            _ => {}
+        }
         for token in name
-            .to_ascii_lowercase()
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|t| !t.is_empty())
         {
@@ -588,6 +642,19 @@ pub enum Event {
         name: String,
         decision: String,
     },
+    /// The gate needs a human answer before this tool call may run.
+    /// Surfaces render it; the answer returns as
+    /// [`ClientCommand::ApprovalResponse`].
+    InteractionRequested {
+        id: String,
+        tool: String,
+        arguments: Value,
+        options: Vec<String>,
+    },
+    InteractionResolved {
+        id: String,
+        outcome: String,
+    },
     /// A finished tool call. Wire form carries both the original
     /// `ok`/`output` and the consumer-facing `is_error` (negated
     /// `ok`) and `output_preview` (truncated `output`).
@@ -646,6 +713,8 @@ impl Event {
             Event::ThoughtChunk { .. } => "thought_chunk",
             Event::ToolCall { .. } | Event::ToolCallState { .. } => "tool_call",
             Event::ToolGate { .. } => "tool_gate",
+            Event::InteractionRequested { .. } => "interaction_requested",
+            Event::InteractionResolved { .. } => "interaction_resolved",
             Event::ToolResult { .. } => "tool_result",
             Event::Usage { .. } => "usage",
             Event::Notice { .. } => "notice",
@@ -760,6 +829,21 @@ impl Serialize for Event {
                 map.serialize_entry("id", id)?;
                 map.serialize_entry("name", name)?;
                 map.serialize_entry("decision", decision)?;
+            }
+            Event::InteractionRequested {
+                id,
+                tool,
+                arguments,
+                options,
+            } => {
+                map.serialize_entry("id", id)?;
+                map.serialize_entry("tool", tool)?;
+                map.serialize_entry("arguments", arguments)?;
+                map.serialize_entry("options", options)?;
+            }
+            Event::InteractionResolved { id, outcome } => {
+                map.serialize_entry("id", id)?;
+                map.serialize_entry("outcome", outcome)?;
             }
             Event::ToolResult {
                 id,
@@ -912,6 +996,25 @@ impl<'de> Deserialize<'de> for Event {
                 id: str_field(&map, "id"),
                 name: str_field(&map, "name"),
                 decision: str_field(&map, "decision"),
+            },
+            "interaction_requested" => Event::InteractionRequested {
+                id: str_field(&map, "id"),
+                tool: str_field(&map, "tool"),
+                arguments: map.get("arguments").cloned().unwrap_or(Value::Null),
+                options: map
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
+            "interaction_resolved" => Event::InteractionResolved {
+                id: str_field(&map, "id"),
+                outcome: str_field(&map, "outcome"),
             },
             "tool_result" => {
                 let ok = match bool_field(&map, "ok") {
@@ -1205,3 +1308,86 @@ impl PrintResult {
         serde_json::from_str(s)
     }
 }
+
+// ---------------------------------------------------------------------
+// M3.5 gate: client -> core contract. Every surface (REPL, TUI,
+// print, future daemon clients) speaks these commands; the core
+// answers with `Event`s. Nothing here knows about terminals.
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalOutcome {
+    Once,
+    Always,
+    Deny,
+}
+
+impl ApprovalOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ApprovalOutcome::Once => "once",
+            ApprovalOutcome::Always => "always",
+            ApprovalOutcome::Deny => "deny",
+        }
+    }
+}
+
+/// The payload of [`ClientCommand::Prompt`], kept as its own type so a
+/// backend's `prompt()` takes exactly what the wire carries and an M4
+/// dispatcher maps between them field for field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptRequest {
+    pub session: String,
+    pub content: String,
+}
+
+impl From<PromptRequest> for ClientCommand {
+    fn from(request: PromptRequest) -> Self {
+        ClientCommand::Prompt {
+            session: request.session,
+            content: request.content,
+        }
+    }
+}
+
+/// Commands a client sends to the core, serialized as internally
+/// tagged JSON (`{"type":"prompt", …}`) so a wire client and an
+/// in-process surface speak the same shapes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientCommand {
+    Prompt {
+        session: String,
+        content: String,
+    },
+    Cancel {
+        session: String,
+    },
+    ApprovalResponse {
+        id: String,
+        outcome: ApprovalOutcome,
+    },
+    /// Fold a message into the turn that is running. The core picks it up at
+    /// its next tool round — a request already sent cannot be changed — and a
+    /// session with no turn running refuses it with `Idle` rather than
+    /// queueing it silently.
+    Steer {
+        session: String,
+        content: String,
+    },
+    /// Start a new turn from `content` once the running turn has ended.
+    ///
+    /// The difference from [`ClientCommand::Steer`] is timing, not intent: a
+    /// steered message is part of the turn in flight, a follow-up is the next
+    /// one, with its own `turn_started`. A session with no turn running
+    /// refuses it with `Idle`, because there is nothing to follow.
+    FollowUp {
+        session: String,
+        content: String,
+    },
+}
+
+// The `AgentBackend` and `Host` traits, and the boxed future they
+// return, live in `aivora-backend`: they need tokio's sync primitives,
+// and this crate stays wire types only.

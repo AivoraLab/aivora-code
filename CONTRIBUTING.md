@@ -52,6 +52,24 @@ cargo test
 All four must pass. A change is not ready while any of them fails on
 either platform.
 
+## Tests
+
+`cargo test` runs two layers, and a terminal UI needs both:
+
+- **Rendering tests** in `crates/aivora-tui` draw into a `TestBackend`
+  and read the frame back, cell by cell. Fast and deterministic.
+- **Surface tests** in `tests/tui_pty.rs` drive the real `aivora`
+  binary in a Windows pseudo terminal: handshake, resize, exit. Slower,
+  and every wait is bounded.
+
+[docs/testing.md](docs/testing.md) covers what each layer can see, the
+`insta` snapshot workflow, the Windows ConPTY rules that decide what
+may be asserted, and what to do when the machine has no MSVC linker.
+Read it before adding or changing a TUI test.
+
+A behavior change needs a test that fails without it. Do not accept a
+changed snapshot to make a red test green — read the diff first.
+
 ## Code style
 
 - Format with `cargo fmt`; the formatted output is the style. Do not
