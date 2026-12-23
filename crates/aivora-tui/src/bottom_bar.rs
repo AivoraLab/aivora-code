@@ -90,6 +90,11 @@ pub(crate) struct Footer {
     /// Columns of `left` taken by the `← sessions` hint, or 0 when it did not
     /// fit. The caller makes those columns a click target.
     pub sessions_width: u16,
+    /// Columns of `right` taken by the `ctx` gauge, or 0 when it painted no
+    /// gauge at all. The caller makes those columns a click target, the same
+    /// way the hint's are: what was painted is what can be clicked, so a window
+    /// nobody knows leaves nothing to click rather than a link over a blank.
+    pub ctx_width: u16,
 }
 
 /// Cells of the wide gauge; each holds eight steps.
@@ -198,10 +203,13 @@ pub(crate) fn footer(input: &FooterInput, width: u16) -> Footer {
             }
         }
     }
+    let right = Line::from(gauges.into_iter().nth(gauge).unwrap_or_default());
+    let ctx_width = width_of(&right.spans).min(width) as u16;
     Footer {
         left: Line::from(left),
-        right: Line::from(gauges.into_iter().nth(gauge).unwrap_or_default()),
+        right,
         sessions_width: if hint_painted { HINT.width() as u16 } else { 0 },
+        ctx_width,
     }
 }
 
@@ -783,6 +791,111 @@ mod tests {
         let no_hint = footer(&input(CWD, "main", measured(), false), 200);
         assert_eq!(no_hint.sessions_width, 0);
         assert!(!flat(&no_hint.left).starts_with(HINT));
+    }
+
+    /// The gauge's columns are reported exactly as it paints them, in all three
+    /// forms it narrows through, because those columns are what the caller arms
+    /// as the `/context` link: a number one cell short would leave the gauge's
+    /// last cell dead, and one cell over would put the link on the path.
+    #[test]
+    fn the_gauge_reports_the_columns_it_paints_in_every_form() {
+        let footer_input = input(CWD, "main", measured(), true);
+        let forms = gauge_forms(measured());
+        let share = percent_of(23_000, 131_072);
+
+        // Wide: six cells of bar beside both counts.
+        let widest = footer(&footer_input, 200);
+        assert_eq!(
+            flat(&widest.right),
+            format!("ctx {} 23k/131k", bar(share).content)
+        );
+        assert_eq!(widest.ctx_width, 19, "{:?}", flat(&widest.right));
+        assert_eq!(widest.ctx_width as usize, width_of(&forms[0]));
+
+        // Medium: the level and the share it is rounded to.
+        let levelled = footer(&footer_input, (row_width(&widest) - 1) as u16);
+        assert_eq!(
+            flat(&levelled.right),
+            format!("ctx {} 18%", level(share).content),
+            "{:?}",
+            flat(&levelled.right)
+        );
+        assert_eq!(levelled.ctx_width, 9, "{:?}", flat(&levelled.right));
+        assert_eq!(levelled.ctx_width as usize, width_of(&forms[1]));
+
+        // Narrow: the one cell of level, and nothing else.
+        let bare = footer(&footer_input, (row_width(&levelled) - 1) as u16);
+        assert_eq!(flat(&bare.right), format!("ctx {}", level(share).content));
+        assert_eq!(bare.ctx_width, 5, "{:?}", flat(&bare.right));
+        assert_eq!(bare.ctx_width as usize, width_of(&forms[2]));
+
+        // And in all three the count is the display width of what was drawn, so
+        // the caller's rect and the painted spans name the same columns.
+        for painted in [&widest, &levelled, &bare] {
+            assert_eq!(
+                painted.ctx_width as usize,
+                flat(&painted.right).width(),
+                "{:?}",
+                flat(&painted.right)
+            );
+        }
+    }
+
+    /// No window known is no gauge, and no gauge is no link: a row that painted
+    /// nothing must not answer a click over the blank columns beside the path.
+    #[test]
+    fn an_unknown_window_reports_no_columns_to_click() {
+        for width in [0u16, 1, 2, 5, 19, 30, 80, 200] {
+            let footer = footer(&input(CWD, "main", Window::Unknown, true), width);
+            assert_eq!(footer.ctx_width, 0, "{width}");
+            assert_eq!(flat(&footer.right), "", "{width}");
+        }
+        // A window nobody has read yet is still a window, so its dash is still
+        // a gauge and still reports the columns it took.
+        let dash = footer(&input(CWD, "main", Window::Unmeasured(131_072), true), 200);
+        assert_eq!(dash.ctx_width as usize, "ctx –/131k".width());
+    }
+
+    /// A row narrower than the gauge reports columns that stay inside the row:
+    /// the caller offsets its target from the right edge, so a count wider than
+    /// the row would be a link off the frame and a subtraction below zero.
+    #[test]
+    fn the_gauge_never_reports_more_columns_than_the_row_has() {
+        let inputs = [
+            input(CWD, "main", measured(), true),
+            input(CWD, "", Window::Unmeasured(131_072), false),
+            input("", "main", measured(), true),
+            input("/data/project/aivora-code", "main", Window::Unknown, true),
+            input(
+                "/数据/プロジェクト名/aivora-code",
+                "main",
+                Window::Measured { used: 0, limit: 0 },
+                true,
+            ),
+        ];
+        for footer_input in &inputs {
+            for width in 0..=40u16 {
+                let footer = footer(footer_input, width);
+                assert!(
+                    footer.ctx_width <= width,
+                    "{width}: {} columns claimed",
+                    footer.ctx_width
+                );
+                // And never more than the gauge it painted, which is the other
+                // way the same link could land on something it does not cover.
+                assert!(
+                    footer.ctx_width as usize <= width_of(&footer.right.spans),
+                    "{width}: {} claimed over {} painted",
+                    footer.ctx_width,
+                    width_of(&footer.right.spans)
+                );
+            }
+        }
+        // The narrowest row that still has a gauge: the whole row is the link,
+        // exactly once, and nothing is claimed past its edge.
+        let narrow = footer(&input(CWD, "main", measured(), true), 5);
+        assert_eq!(narrow.ctx_width, 5);
+        assert_eq!(width_of(&narrow.left.spans), 0, "the gauge stands alone");
     }
 
     /// The hard part of a shared row: at every width a terminal can have, the
