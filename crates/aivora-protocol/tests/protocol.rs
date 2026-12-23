@@ -367,6 +367,7 @@ fn stop_reason_parsing_table() {
         ("cancelled", StopReason::Cancelled),
         ("canceled", StopReason::Cancelled),
         ("error", StopReason::Error),
+        ("repeat_loop", StopReason::RepeatLoop),
         ("other", StopReason::Other),
         ("brand_new_reason", StopReason::Other),
         ("", StopReason::Other),
@@ -380,6 +381,7 @@ fn stop_reason_parsing_table() {
         StopReason::MaxTurnRequests,
         StopReason::Refusal,
         StopReason::Cancelled,
+        StopReason::RepeatLoop,
         StopReason::Error,
     ] {
         assert_eq!(StopReason::parse(r.as_str()), r);

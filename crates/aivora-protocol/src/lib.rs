@@ -125,8 +125,9 @@ impl Role {
 
 /// Why a turn stopped. Serialized snake_case: `end_turn`,
 /// `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`,
-/// `error`, `other`. Unknown values parse into `Other` instead of
-/// failing, so newer stop reasons degrade gracefully.
+/// `error`, `repeat_loop`, `other`. Unknown values parse into
+/// `Other` instead of failing, so newer stop reasons degrade
+/// gracefully.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
@@ -142,6 +143,10 @@ pub enum StopReason {
     /// The user interrupted the turn.
     #[serde(alias = "canceled")]
     Cancelled,
+    /// The turn was ended because the model kept making one identical tool call:
+    /// the same call, the same arguments, the same answer, past the point where
+    /// another attempt could tell it anything new.
+    RepeatLoop,
     /// The turn failed (provider, tool, or internal error).
     Error,
     #[default]
@@ -157,6 +162,7 @@ impl StopReason {
             StopReason::MaxTurnRequests => "max_turn_requests",
             StopReason::Refusal => "refusal",
             StopReason::Cancelled => "cancelled",
+            StopReason::RepeatLoop => "repeat_loop",
             StopReason::Error => "error",
             StopReason::Other => "other",
         }
@@ -171,6 +177,7 @@ impl StopReason {
             "max_turn_requests" | "max_rounds" => StopReason::MaxTurnRequests,
             "refusal" => StopReason::Refusal,
             "cancelled" | "canceled" => StopReason::Cancelled,
+            "repeat_loop" => StopReason::RepeatLoop,
             "error" => StopReason::Error,
             _ => StopReason::Other,
         }
