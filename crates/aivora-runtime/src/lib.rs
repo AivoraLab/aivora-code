@@ -182,6 +182,28 @@ fn make_title(text: &str) -> Option<String> {
     Some(out)
 }
 
+/// Store the crash marker for `session`. Takes the connection so a caller that
+/// is already inside a transaction writes it there instead of opening a second
+/// one that would wait on the first.
+fn set_turn_state_in(conn: &Connection, session: &str, state: TurnState) -> Result<()> {
+    conn.execute(
+        "UPDATE sessions SET last_turn_state = ?2, updated_at = ?3 WHERE id = ?1",
+        params![session, state.as_str(), now_secs()],
+    )?;
+    Ok(())
+}
+
+/// Set the derived title of `session` if it has none yet and the user never
+/// named one.
+fn derive_title_in(conn: &Connection, session: &str, title: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE sessions SET title = ?2
+         WHERE id = ?1 AND title IS NULL AND title_explicit = 0",
+        params![session, title],
+    )?;
+    Ok(())
+}
+
 /// First user-message text in a slice of message JSON strings.
 fn first_user_text(messages: &[String]) -> Option<String> {
     for line in messages {
@@ -233,6 +255,12 @@ impl SessionStore {
         // Two processes may share the store (lease holder + a lister);
         // WAL plus a busy timeout keeps that from erroring out.
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        // WAL makes a committed transaction durable across a crash without an
+        // fsync per commit; `NORMAL` is the pairing that trusts the file system
+        // to have the bytes, which is what turns one event from a disk round
+        // trip into an append to the log. The alternative, `FULL`, fsyncs the
+        // log on every single event, and a streaming turn records hundreds.
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sessions (
@@ -325,11 +353,16 @@ impl SessionStore {
     }
 
     pub fn append_event(&self, session: &str, seq: u64, json: &str) -> Result<()> {
-        self.conn.execute(
+        // One event is one unit: its row, the session's `updated_at` and the
+        // turn marker or title it implies either all land or none does. Run as
+        // three autocommitted statements they were three WAL commits, which is
+        // most of the cost of recording a streaming turn.
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO events (session, seq, json) VALUES (?1, ?2, ?3)",
             params![session, seq as i64, json],
         )?;
-        self.conn.execute(
+        tx.execute(
             "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
             params![session, now_secs()],
         )?;
@@ -346,7 +379,7 @@ impl SessionStore {
                 let event = v.get("event").unwrap_or(&v);
                 match event.get("type").and_then(|t| t.as_str()) {
                     Some("turn_started") => {
-                        self.set_turn_state(session, TurnState::Running)?;
+                        set_turn_state_in(&tx, session, TurnState::Running)?;
                     }
                     Some("turn_ended") => {
                         let stop = event.get("stop").and_then(|s| s.as_str()).unwrap_or("");
@@ -358,12 +391,12 @@ impl SessionStore {
                         } else {
                             TurnState::Completed
                         };
-                        self.set_turn_state(session, state)?;
+                        set_turn_state_in(&tx, session, state)?;
                     }
                     Some("user_message") => {
                         if let Some(text) = event.get("text").and_then(|t| t.as_str()) {
                             if let Some(title) = make_title(text) {
-                                self.derive_title(session, &title)?;
+                                derive_title_in(&tx, session, &title)?;
                             }
                         }
                     }
@@ -371,6 +404,7 @@ impl SessionStore {
                 }
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -529,15 +563,6 @@ impl SessionStore {
             .ok_or_else(|| anyhow!("session '{}' vanished during rename", info.id))
     }
 
-    fn derive_title(&self, session: &str, title: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE sessions SET title = ?2
-             WHERE id = ?1 AND title IS NULL AND title_explicit = 0",
-            params![session, title],
-        )?;
-        Ok(())
-    }
-
     pub fn set_model(&self, session: &str, model: Option<&str>) -> Result<()> {
         self.conn.execute(
             "UPDATE sessions SET model = ?2 WHERE id = ?1",
@@ -558,11 +583,7 @@ impl SessionStore {
     // ---- turn state ------------------------------------------------
 
     pub fn set_turn_state(&self, session: &str, state: TurnState) -> Result<()> {
-        self.conn.execute(
-            "UPDATE sessions SET last_turn_state = ?2, updated_at = ?3 WHERE id = ?1",
-            params![session, state.as_str(), now_secs()],
-        )?;
-        Ok(())
+        set_turn_state_in(&self.conn, session, state)
     }
 
     pub fn begin_turn(&self, session: &str) -> Result<()> {
