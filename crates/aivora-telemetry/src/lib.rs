@@ -187,6 +187,11 @@ impl TelemetrySink {
         }
         let conn = Connection::open(path)?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        // The sink is an audit trail, not a write-ahead log of its own: under
+        // WAL, `NORMAL` keeps every committed row visible to readers and
+        // recoverable after a crash while leaving the fsync to the checkpoints
+        // instead of to every event.
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS events (
