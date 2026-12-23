@@ -115,3 +115,23 @@ Palette lệnh `/` (issue #8, PR #10):
 - Báo cáo trên issue #8 — https://github.com/AivoraLab/aivora-code/issues/8#issuecomment-7870349726
 - Trả lời review — https://github.com/AivoraLab/aivora-code/pull/10#issuecomment-7870735633
 - Ghi chú rebase — https://github.com/AivoraLab/aivora-code/pull/10#issuecomment-7871111088
+
+## 9. Cách phiên này làm việc: điều phối + subagent
+
+Chủ repo (Kaiyo) muốn phiên điều phối **chia việc rồi gọi subagent**, không tự
+gõ hết:
+
+- Việc chia được thành từ hai phần độc lập (khác file, khác crate, khác câu hỏi)
+  thì tách, mỗi phần một subagent, chạy song song rồi tổng hợp.
+- Việc nhỏ — một lệnh, một file, một quyết định cần ngay — thì tự làm.
+- Trước khi giao phải tự khảo sát để viết brief tự đứng một mình: subagent
+  không thấy lịch sử của phiên điều phối.
+- Mỗi subagent một phạm vi file riêng; chỗ giao nhau thì phiên điều phối cầm.
+- `cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings` và
+  `test --workspace` là cổng chung, phiên điều phối chạy ở cuối vì chỉ nó thấy
+  cả cây. Subagent tự `cargo check` phần mình trước khi trả bài.
+- Báo cáo tách rõ ba loại: subagent làm gì, cái gì đã kiểm bằng lệnh thật, cái
+  gì chưa kiểm được.
+
+Luật này nằm ở `~/.vibe/AGENTS.md` (mọi repo đọc), mục này để đồng nghiệp và
+agent vào sau đọc được mà không cần biết file kia.
