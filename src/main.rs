@@ -18,7 +18,7 @@ use aivora_protocol::{
 };
 use aivora_provider::{Message, OpenAiCompatibleProvider};
 use aivora_runtime::{
-    InProcessBackend, LeaseOutcome, Recorder, SessionInfo, SessionStore, TurnState,
+    InProcessBackend, LeaseOutcome, Recorder, SessionInfo, SessionStore, TurnState, WindowFacts,
 };
 use aivora_telemetry::TelemetrySink;
 use anyhow::Result;
@@ -1890,6 +1890,17 @@ async fn run_repl(
                         Err(e) => eprintln!("error: {:#}", e),
                     }
                 }
+                "context" => match read_context(&backend, skills, stats) {
+                    // The plain table is the REPL's version of the panel: same
+                    // rows, no borders, so a terminal without the TUI still
+                    // reads the same numbers.
+                    Some(breakdown) => {
+                        for row in aivora_tui::context_panel::plain(&breakdown, 40) {
+                            println!("{row}");
+                        }
+                    }
+                    None => println!("{CONTEXT_BUSY}"),
+                },
                 "skills" => {
                     if skills.is_empty() {
                         println!("no skills discovered");
@@ -2148,14 +2159,88 @@ fn slash_while_busy(command: &str) -> String {
 /// answer them, and `every_advertised_command_has_a_handler_in_both_surfaces`
 /// keeps the two in step.
 const REPL_COMMANDS: &[&str] = &[
-    "help", "model", "sessions", "skills", "compact", "quit", "exit",
+    "help", "model", "sessions", "context", "skills", "compact", "quit", "exit",
 ];
 
 /// The same for the TUI. `quit` and `exit` are answered by the widget itself —
 /// it closes the screen on them — which still counts as handled here.
 const TUI_COMMANDS: &[&str] = &[
-    "help", "model", "sessions", "skills", "compact", "quit", "exit",
+    "help", "model", "sessions", "context", "skills", "compact", "quit", "exit",
 ];
+
+/// What a surface says when the window cannot be counted.
+///
+/// `/context` is a reading rather than a change, so it is asked for while a turn
+/// streams too — and a running turn owns the agent, so there is no history to
+/// measure. Saying that is better than a panel of invented numbers.
+const CONTEXT_BUSY: &str =
+    "/context: lượt đang chạy nên chưa đếm được cửa sổ context — thử lại khi lượt xong.";
+
+/// The `/context` numbers, from the runtime's reading of the window.
+///
+/// The skills listing is *inside* the system prompt, so it is taken out of that
+/// count rather than added beside it: one token belongs to one part, or the
+/// panel would show a window more spent than the request really is. The
+/// subtraction saturates because a prompt shorter than the listing is a prompt
+/// that never held all of it.
+///
+/// `measured` is the provider's own count for the last turn it answered, and it
+/// stays `None` when no provider reported one: a zero from silence is not a
+/// measurement, and the panel says which number it is showing.
+fn context_breakdown(
+    facts: WindowFacts,
+    skills: &[Skill],
+    measured: Option<u64>,
+) -> aivora_tui::context_panel::ContextBreakdown {
+    let skills_tokens =
+        aivora_agent::compaction::estimate_text_tokens(&format_skills_for_prompt(skills));
+    aivora_tui::context_panel::ContextBreakdown {
+        window: facts.window.map(u64::from),
+        system_prompt: facts.system.saturating_sub(skills_tokens),
+        tool_definitions: facts.tools,
+        skills: skills_tokens,
+        conversation: facts.conversation,
+        reserve: facts.reserve,
+        measured,
+    }
+}
+
+/// Read the window off the backend, or `None` while a turn runs.
+///
+/// The measured count is the turn's input tokens as the provider reported them;
+/// the tallies add up across a turn's rounds, so a turn that called tools is
+/// several requests deep. It is reported only when usage was really seen, which
+/// is what `usage_reported` keeps apart from a provider that said nothing.
+fn read_context(
+    backend: &InProcessBackend,
+    skills: &[Skill],
+    stats: &Arc<Mutex<TurnStats>>,
+) -> Option<aivora_tui::context_panel::ContextBreakdown> {
+    let facts = backend.window_facts()?;
+    let measured = {
+        let stats = stats.lock().unwrap();
+        stats.usage_reported.then_some(stats.input_tokens)
+    };
+    Some(context_breakdown(facts, skills, measured))
+}
+
+/// Answer `/context` on a surface with a transcript: the panel the surface draws
+/// from the breakdown, or the one line saying why there is none.
+fn tell_context(
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    backend: &InProcessBackend,
+    skills: &[Skill],
+    stats: &Arc<Mutex<TurnStats>>,
+) {
+    match read_context(backend, skills, stats) {
+        Some(breakdown) => {
+            let _ = event_tx.send(aivora_tui::UiEvent::Context(breakdown));
+        }
+        None => {
+            let _ = event_tx.send(aivora_tui::UiEvent::Line(CONTEXT_BUSY.to_string()));
+        }
+    }
+}
 
 /// Report a finished turn on the surface: the cancellation, the failure, or the
 /// answer when it never streamed.
@@ -2694,6 +2779,14 @@ async fn run_tui(
             // same news as a closed input channel.
             Wake::Page(None) => break,
             Wake::Page(Some(request)) => {
+                // `/context` is answered here rather than inside `serve_page`:
+                // the breakdown is a reading of the backend and of the skills
+                // this process discovered, and a page question is handed
+                // neither. The page owns the store; this owns the window.
+                if matches!(request, aivora_tui::UiRequest::Context) {
+                    tell_context(&event_tx, &backend, skills, stats);
+                    continue;
+                }
                 // The store the page reads is this process's one store, so the
                 // lease it shows is the lease a switch has to respect.
                 if let Some((next_backend, next_session)) = serve_page(
@@ -2786,6 +2879,14 @@ async fn run_tui(
                         let _ = event_tx.send(aivora_tui::UiEvent::Model(arg.to_string()));
                         format!("model: {arg}")
                     }
+                }
+                // The panel is a view over the transcript, not a line in it, so
+                // it answers by sending the panel rather than printing rows.
+                // The composer intercepts `/context` itself; this arm is what
+                // answers the name if it ever reaches the match.
+                "context" => {
+                    tell_context(&event_tx, &backend, skills, stats);
+                    String::new()
                 }
                 "skills" => skills
                     .iter()
@@ -3499,6 +3600,11 @@ fn serve_page(
             send_rows(event_tx, store);
             None
         }
+        // `/context` is answered before it gets here: the breakdown needs the
+        // running backend and the skills this process discovered, and a page
+        // question is given neither. Saying nothing is the honest answer for a
+        // request this function cannot serve; the caller already handled it.
+        aivora_tui::UiRequest::Context => None,
         aivora_tui::UiRequest::Preview(id) => {
             send_preview(event_tx, store, &id);
             None
@@ -3768,6 +3874,107 @@ mod tests {
                 "/{name} is handled but never advertised"
             );
         }
+    }
+
+    /// `/context` reaches a handler on both surfaces, and both draw one
+    /// breakdown: the TUI's panel and the REPL's plain table are the same rows,
+    /// so neither surface can count a window its own way.
+    #[test]
+    fn the_context_command_has_a_handler_on_both_surfaces() {
+        let command = aivora_tui::commands::COMMANDS
+            .iter()
+            .find(|command| command.name == "context")
+            .expect("/context is advertised");
+        assert_eq!(command.usage(), "/context", "it takes no argument");
+        assert!(REPL_COMMANDS.contains(&"context"), "the REPL has no arm");
+        assert!(TUI_COMMANDS.contains(&"context"), "the TUI has no arm");
+        assert!(aivora_tui::commands::help().contains("/context"));
+
+        // Both answer from this breakdown, and both say the same thing when
+        // there is none to answer with.
+        let facts = WindowFacts {
+            window: Some(131_072),
+            reserve: 16_384,
+            system: 0,
+            tools: 0,
+            conversation: 0,
+        };
+        let breakdown = context_breakdown(facts, &[], None);
+        assert!(aivora_tui::context_panel::title(&breakdown).starts_with("Context"));
+        assert!(aivora_tui::context_panel::plain(&breakdown, 40).len() > 1);
+        assert!(CONTEXT_BUSY.starts_with("/context:"), "{CONTEXT_BUSY}");
+    }
+
+    /// The parts are the total: the skills listing is taken out of the system
+    /// prompt rather than added beside it, and the threshold falls out of the
+    /// reserve the turn compacts at instead of a constant.
+    #[test]
+    fn the_context_breakdown_counts_each_part_once_and_marks_the_threshold() {
+        let facts = WindowFacts {
+            window: Some(131_072),
+            reserve: 16_384,
+            system: 3_000,
+            tools: 4_000,
+            conversation: 50_000,
+        };
+        let breakdown = context_breakdown(facts, &[], Some(57_400));
+
+        assert_eq!(breakdown.window, Some(131_072));
+        assert_eq!(breakdown.reserve, 16_384);
+        assert_eq!(breakdown.skills, 0);
+        assert_eq!(breakdown.system_prompt, 3_000);
+        assert_eq!(breakdown.tool_definitions, 4_000);
+        assert_eq!(breakdown.conversation, 50_000);
+        assert_eq!(breakdown.used(), 57_000);
+        // The provider's own count is carried as it came, not recomputed.
+        assert_eq!(breakdown.measured, Some(57_400));
+        assert_eq!(
+            aivora_tui::context_panel::threshold(&breakdown).as_deref(),
+            Some("auto-compact at 87% ▼")
+        );
+    }
+
+    /// A skill rides inside the system prompt, so it moves tokens from one part
+    /// to the other; an unresolved window has no threshold, and the plain table
+    /// the REPL prints says that instead of dividing by nothing.
+    #[test]
+    fn skills_leave_the_system_prompt_and_an_unknown_window_has_no_threshold() {
+        let skills = vec![Skill {
+            name: "commit".into(),
+            description: "write a commit message".into(),
+            path: PathBuf::from("/home/reader/.aivora/skills/commit/SKILL.md"),
+            disable_model_invocation: false,
+        }];
+        let listing = format_skills_for_prompt(&skills);
+        let listing_tokens = aivora_agent::compaction::estimate_text_tokens(&listing);
+        let system = listing_tokens + 100;
+        let facts = WindowFacts {
+            window: Some(131_072),
+            reserve: 16_384,
+            system,
+            tools: 0,
+            conversation: 0,
+        };
+        let breakdown = context_breakdown(facts, &skills, None);
+        assert_eq!(breakdown.skills, listing_tokens);
+        assert_eq!(breakdown.system_prompt + breakdown.skills, system);
+        // No provider spoke, so there is nothing measured to pass off as one.
+        assert_eq!(breakdown.measured, None);
+
+        let unknown = context_breakdown(
+            WindowFacts {
+                window: None,
+                reserve: 16_384,
+                system: 0,
+                tools: 0,
+                conversation: 10,
+            },
+            &[],
+            None,
+        );
+        assert_eq!(aivora_tui::context_panel::threshold(&unknown), None);
+        let rows = aivora_tui::context_panel::plain(&unknown, 40);
+        assert!(rows[0].contains("chưa rõ context window"), "{rows:?}");
     }
 
     /// A throwaway directory under the system temp dir, removed on drop.
