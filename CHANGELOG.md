@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `/context` puts a panel over the conversation that says where the model's
+  window went: `Context  43% (57k of 131k tokens)` on the title row, the mark
+  `auto-compact at 87% ▼` above a bar cut into six parts — system prompt, tool
+  definitions, skills, conversation, free space and the compaction buffer — and
+  one legend row per part carrying its share and its token count. `Esc` closes
+  it and leaves the page as it was. A panel with fewer rows to spend keeps the
+  title, the mark and the bar and gives up the legend, so a short frame never
+  shows a box with nothing in it.
+- The auto-compact mark is the reserve the agent actually compacts with, not a
+  fixed percentage: a session whose window is smaller than the default reserve
+  lands on its own share of that window instead of the 87% a 131k window gives,
+  and a conversation already past the mark says so rather than reading as a bar
+  with room left. A window nobody resolved is not guessed at — no bar, no mark,
+  and the title says the window is unknown — and a window smaller than what the
+  conversation already holds leaves free space and the reserve at zero, so the
+  bar reads full instead of stretching an overflow that is not there.
+- The footer's `ctx` gauge is a link: a click on the gauge's own columns asks
+  for `/context`, the way typing it does, and a click on the path beside it asks
+  for nothing. A run with no window paints no gauge at all, so there is never a
+  link over a blank.
+- `/context` on the REPL prints the same breakdown as text: the title, the mark
+  over a bar drawn in `█` for what is spent, `░` for the room before the
+  threshold and `▒` for the reserve, then one row per part with its share and
+  its count, and a closing line when the conversation is already past the
+  auto-compact mark.
+
 ## [0.3.0] - 2026-12-23
 
 The page names the question you are reading, and the line at the bottom says
