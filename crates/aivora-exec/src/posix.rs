@@ -260,20 +260,21 @@ impl<'a> Session<'a> {
 
     /// Refuse to go on when the run has been asked to stop or has taken too
     /// long.
+    ///
+    /// A cancel ends the line here, because it was asked for. Running out of time
+    /// does not: it gives the line back instead of answering for it. The real
+    /// shell starts on its own clock and turns a command that outlives that one
+    /// into a job, which is what the caller asked for — and an error from here
+    /// would take that away from any line whose first word happened to be a
+    /// builtin, on a host slow enough to spend the budget before reaching a
+    /// command that needs a process. A line that already wrote a file is the one
+    /// exception, and it cannot run twice.
     fn alive(&self) -> Step<()> {
         cancel::check(self.request.cancel).map_err(Abort::Fail)?;
         if self.request.timeout.is_zero() || self.started.elapsed() >= self.request.timeout {
-            return Err(self.timed_out());
+            return Err(self.hand_back());
         }
         Ok(())
-    }
-
-    /// The error a run that took too long answers with.
-    fn timed_out(&self) -> Abort {
-        fail(format!(
-            "timed out after {} ms",
-            self.request.timeout.as_millis()
-        ))
     }
 
     /// Give the line back if that is still safe, and otherwise say why it
@@ -7159,31 +7160,38 @@ mod tests {
 
     // ------------------------------------------------------------- time and stop
 
+    /// A deadline that has already run out is not an answer: nothing has been
+    /// done, so the line goes back to the caller's real shell, which runs it on
+    /// its own clock and turns a command that outlives that one into a job.
     #[test]
-    fn a_deadline_that_is_already_spent_stops_the_line() {
+    fn a_spent_deadline_hands_the_line_back() {
         let dir = fixture();
         let empty = BTreeMap::new();
-        let outcome =
-            attempt(dir.path(), "echo hello", &empty, Duration::ZERO, None).expect("handled");
-        let error = outcome.expect_err("a zero deadline is an exhausted one");
-        assert!(error.to_string().contains("timed out"), "answered {error}");
+        assert!(
+            attempt(dir.path(), "echo hello", &empty, Duration::ZERO, None).is_none(),
+            "nothing ran, so nothing is answered for"
+        );
     }
 
+    /// `sleep` is a builtin, so the wait happens in this engine and really has to
+    /// end near the deadline — by handing the line back, not by waiting out the
+    /// five seconds and not by failing a command the caller wanted to keep.
     #[test]
-    fn a_deadline_ends_a_wait_that_is_still_going() {
+    fn a_wait_that_runs_out_of_time_hands_the_line_back() {
         let dir = fixture();
         let empty = BTreeMap::new();
         let started = Instant::now();
-        let outcome = attempt(
-            dir.path(),
-            "sleep 5",
-            &empty,
-            Duration::from_millis(50),
-            None,
-        )
-        .expect("handled");
-        let error = outcome.expect_err("the deadline has to be honoured");
-        assert!(error.to_string().contains("timed out"), "answered {error}");
+        assert!(
+            attempt(
+                dir.path(),
+                "sleep 5",
+                &empty,
+                Duration::from_millis(50),
+                None
+            )
+            .is_none(),
+            "the deadline is honoured by handing back"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "the wait has to end near the deadline"
