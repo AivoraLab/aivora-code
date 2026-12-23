@@ -40,6 +40,7 @@ mod bottom_bar;
 pub mod commands;
 mod composer_title;
 mod console;
+pub mod context_panel;
 mod layout;
 // The mouse geography and the drag selection are written in parallel with this
 // file. The frame fills the regions and paints the selection; the event loop
@@ -59,6 +60,7 @@ mod sticky;
 mod transcript;
 
 use bottom_bar::{FooterInput, Window};
+use context_panel::ContextBreakdown;
 use mouse::{Regions, Target, WHEEL_STEP};
 use selection::Selection;
 use transcript::{Entry, ToolResult};
@@ -67,6 +69,10 @@ const SPLASH_MS: u128 = 8000;
 /// The most rows the palette lists before it scrolls: enough to see the
 /// commands this build answers, short enough to leave the page readable.
 const PALETTE_ROWS: usize = 8;
+/// The `/context` panel: wide enough for a legend row and its counts, tall
+/// enough for the six legend rows, the mark, the bar and the keys.
+const CONTEXT_WIDTH: u16 = 62;
+const CONTEXT_HEIGHT: u16 = 12;
 const WAVE_START_MS: u128 = 2400;
 const WAVE_END_MS: u128 = 4600;
 
@@ -727,6 +733,10 @@ pub enum UiRequest {
     Rename { id: String, name: String },
     /// Mark `id` read or unread, for the `●` the list shows.
     Read { id: String, read: bool },
+    /// Send the breakdown of the window for the `/context` panel: what the four
+    /// fixed parts hold, what is spent on the conversation, and the reserve the
+    /// agent compacts at.
+    Context,
 }
 
 pub enum UiEvent {
@@ -761,6 +771,8 @@ pub enum UiEvent {
     Sessions(Vec<sessions::Row>),
     /// The stored conversation of one session, for the page's right column.
     SessionPreview(sessions::Preview),
+    /// Where the model's window went, for the `/context` panel.
+    Context(ContextBreakdown),
     /// A line the page says back, such as why an open was refused.
     PageNotice(String),
     /// One session's name, read after the list was sent: the page opens
@@ -889,6 +901,12 @@ struct App {
     prompt_rows: Vec<(usize, usize)>,
     /// The `← sessions` hint on the last frame, when it was painted.
     sessions_link: Option<Rect>,
+    /// The `ctx` gauge on the last frame, when it painted one: a click there
+    /// asks for the `/context` panel the way typing the command does.
+    ctx_link: Option<Rect>,
+    /// Where the model's window went, while the panel is open. The numbers are
+    /// the binary's: the surface draws them and asks nothing else.
+    context: Option<ContextBreakdown>,
     /// A command the surface itself asked for — a click on a link — waiting for
     /// the event loop to hand it over as if it had been typed.
     pending_line: Option<String>,
@@ -1042,8 +1060,13 @@ impl App {
                 mouse::contains(self.page_preview_text, x, y).then(|| Selection::new(x, y));
             return;
         }
-        // The popup is painted over the page, so a press there must not start a
-        // selection or reach the block underneath it.
+        // The panel and the popup are painted over the page, so a press there
+        // must not start a selection or reach the block underneath them.
+        if self.context.is_some() {
+            self.pressed = None;
+            self.selection = None;
+            return;
+        }
         if self.palette.is_some() {
             self.pressed = None;
             self.selection = None;
@@ -1230,6 +1253,36 @@ impl App {
         self.page = Some(sessions::Page::new(Vec::new(), &self.header.session));
         self.preview_asked = None;
         self.ask(UiRequest::List);
+    }
+
+    /// Ask the binary where the window went, which opens the `/context` panel
+    /// when the answer lands.
+    ///
+    /// The surface holds no agent, so it cannot count a window itself; asking
+    /// keeps one number in one place, and a panel that never opened is better
+    /// than a panel of guesses.
+    fn open_context(&mut self) {
+        self.ask(UiRequest::Context);
+    }
+
+    /// Close the panel. The conversation behind it never moved, so there is
+    /// nothing to restore.
+    fn close_context(&mut self) {
+        self.context = None;
+    }
+
+    /// Whether the panel took this key. It is modal while it is up — the page
+    /// behind it is a reading, not something to type into — and the keys it
+    /// answers are the ones it says it does: `Esc`, and `q` for the reader who
+    /// learned the splash's habit.
+    fn panel_key(&mut self, code: KeyCode) -> bool {
+        if self.context.is_none() {
+            return false;
+        }
+        if matches!(code, KeyCode::Esc | KeyCode::Char('q')) {
+            self.close_context();
+        }
+        true
     }
 
     /// Close the page and put the reader back at the tail of the conversation.
@@ -1596,6 +1649,15 @@ impl App {
             self.open_page();
             return true;
         }
+        if self
+            .ctx_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            // The gauge is the second way in, and it leaves the same way a
+            // typed line does: one path out of the surface for both.
+            self.pending_line = Some("/context".to_string());
+            return true;
+        }
         false
     }
 
@@ -1941,6 +2003,8 @@ fn run_inner(
         sticky: None,
         prompt_rows: Vec::new(),
         sessions_link: None,
+        ctx_link: None,
+        context: None,
         pending_line: None,
         page: None,
         page_rows: Vec::new(),
@@ -2033,6 +2097,7 @@ fn run_inner(
                         page.rename(&id, name);
                     }
                 }
+                UiEvent::Context(breakdown) => app.context = Some(breakdown),
                 UiEvent::PageNotice(text) => {
                     if let Some(page) = app.page.as_mut() {
                         page.set_notice(Some(text));
@@ -2230,6 +2295,12 @@ fn run_inner(
                     app.page_key(key);
                     continue;
                 }
+                // The panel owns the keyboard while it is up, and the turn
+                // behind it keeps streaming: it is a reading of the window, not
+                // a place to type into.
+                if app.panel_key(key.code) {
+                    continue;
+                }
                 // The palette owns the keys that steer it, before the page
                 // sees them: Up/Down (and Ctrl+P/Ctrl+N) move the highlight,
                 // Tab types the entry, Esc closes the popup without touching
@@ -2278,6 +2349,14 @@ fn run_inner(
                         if text == "/sessions" {
                             app.input.clear();
                             app.open_page();
+                            continue;
+                        }
+                        // `/context` is a panel too, and it is asked for here so
+                        // it opens while a turn is streaming: the numbers are a
+                        // reading of the window, not a change to the turn.
+                        if text == "/context" {
+                            app.input.clear();
+                            app.open_context();
                             continue;
                         }
                         if let Some(text) = app.submit() {
@@ -2542,6 +2621,7 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             );
         }
         app.sessions_link = None;
+        app.ctx_link = None;
         app.sticky = None;
         return;
     }
@@ -2824,6 +2904,14 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             width: footer.sessions_width,
             ..tiers.bottom
         });
+    // The gauge is the second link on the row, and only its own columns are:
+    // a click on the path beside it is still a click on nothing.
+    app.ctx_link =
+        (footer.ctx_width > 0 && footer.ctx_width <= tiers.bottom.width).then_some(Rect {
+            x: tiers.bottom.x + tiers.bottom.width - footer.ctx_width,
+            width: footer.ctx_width,
+            ..tiers.bottom
+        });
 
     // What a click is answered against. The regions are filled from the frame
     // that was just drawn, so they can never describe a stale layout, and the
@@ -2845,6 +2933,47 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             selection.paint(frame.buffer_mut(), tiers.chat);
         }
     }
+    // Last, so the numbers are never cut by the page under them.
+    if let Some(breakdown) = app.context.as_ref() {
+        draw_context_panel(frame, breakdown, frame.area());
+    }
+}
+
+/// The `/context` panel: a box in the middle of the screen, the size its own
+/// contents ask for and never wider than the terminal.
+fn draw_context_panel(frame: &mut Frame, breakdown: &ContextBreakdown, area: Rect) {
+    // The panel needs the border's two columns and two rows, and it shrinks
+    // rather than pushing past a narrow terminal.
+    let width = CONTEXT_WIDTH.min(area.width);
+    let height = CONTEXT_HEIGHT.min(area.height);
+    if width < 8 || height < 5 {
+        return;
+    }
+    let rect = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Rgb(56, 214, 238).color()))
+        .title(Span::styled(
+            " /context ",
+            Style::default().fg(Rgb(148, 163, 184).color()),
+        ));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new(context_panel::panel(breakdown, inner.width, inner.height))
+            .style(Style::default().bg(Color::Reset)),
+        inner,
+    );
 }
 
 /// A rendered line as plain text: what the copy path adds up.
@@ -2904,6 +3033,8 @@ mod stream_blocks {
             sticky: None,
             prompt_rows: Vec::new(),
             sessions_link: None,
+            ctx_link: None,
+            context: None,
             pending_line: None,
             page: None,
             page_rows: Vec::new(),
@@ -5470,5 +5601,134 @@ hai",
             rx.try_recv().is_err(),
             "closing asked the store for nothing: the mark is the reader's"
         );
+    }
+
+    /// The breakdown the panel draws in these tests: a 131072 window, the
+    /// default 16384 reserve, and 57k spent.
+    fn breakdown() -> ContextBreakdown {
+        ContextBreakdown {
+            window: Some(131_072),
+            system_prompt: 9_000,
+            tool_definitions: 12_000,
+            skills: 2_000,
+            conversation: 34_000,
+            reserve: 16_384,
+            measured: Some(57_400),
+        }
+    }
+
+    /// The gauge is a link, and only its own columns are: a click there asks for
+    /// `/context` the way typing it does, and a click on the path beside it asks
+    /// for nothing.
+    #[test]
+    fn a_click_on_the_gauge_asks_for_the_panel() {
+        let mut a = app();
+        a.options.context_limit = 131_072;
+        a.last_usage = Some((40_000, 17_000));
+        let rows = drawn(&mut a, 100, 30);
+        let rect = a.ctx_link.expect("the gauge was painted, so it is a link");
+        assert!(
+            rect.width > 0 && rect.right() <= 100,
+            "the gauge is on the row: {rect:?}"
+        );
+        assert!(
+            rows[rect.y as usize].contains("ctx"),
+            "the row it points at is the gauge's: {:?}",
+            rows[rect.y as usize]
+        );
+
+        a.press(rect.x, rect.y);
+        a.release(rect.x, rect.y);
+        assert_eq!(
+            a.pending_line.as_deref(),
+            Some("/context"),
+            "the gauge leaves the surface the way a typed line does"
+        );
+
+        // The path on the left of the row is not part of the link.
+        let mut b = app();
+        b.options.context_limit = 131_072;
+        b.last_usage = Some((40_000, 17_000));
+        drawn(&mut b, 100, 30);
+        b.press(1, b.ctx_link.expect("gauge").y);
+        b.release(1, b.ctx_link.expect("gauge").y);
+        assert_eq!(b.pending_line, None);
+    }
+
+    /// A window nobody knows paints no gauge, so there is nothing to click: a
+    /// link over an invented limit would open a panel of guesses.
+    #[test]
+    fn an_unknown_window_arms_no_gauge_link() {
+        let mut a = app();
+        a.options.context_limit = 0;
+        a.last_usage = Some((40_000, 17_000));
+        drawn(&mut a, 100, 30);
+        assert!(a.ctx_link.is_none());
+    }
+
+    /// The panel says where the window went: the title's share, the mark the
+    /// reserve puts on the bar, the six parts and the key that closes it.
+    #[test]
+    fn the_panel_draws_the_title_the_mark_and_the_six_parts() {
+        let mut a = app();
+        a.context = Some(breakdown());
+        let joined = drawn(&mut a, 100, 30).join(
+            "
+",
+        );
+        for expected in [
+            "Context  43% (57k of 131k tokens)",
+            "auto-compact at 87%",
+            "System prompt",
+            "Tool definitions",
+            "Skills",
+            "Conversation",
+            "Free space",
+            "Compaction buffer",
+            "Esc close",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "panel is missing {expected:?}:
+{joined}"
+            );
+        }
+        // The bar is drawn, and the panel sits in the middle of the page
+        // rather than filling it: the footer is still the last row.
+        assert!(joined.contains('█'), "the bar has cells");
+    }
+
+    /// With no window there is no share, no bar and no mark — and the panel
+    /// still names what the conversation holds, which is what it can know.
+    #[test]
+    fn an_unknown_window_panels_without_a_bar() {
+        let mut a = app();
+        a.context = Some(ContextBreakdown {
+            window: None,
+            ..breakdown()
+        });
+        let joined = drawn(&mut a, 100, 30).join(
+            "
+",
+        );
+        assert!(joined.contains("chưa rõ context window"), "{joined}");
+        assert!(!joined.contains("auto-compact"), "{joined}");
+        assert!(joined.contains("(9k tokens)"), "{joined}");
+    }
+
+    /// The panel owns the keyboard while it is up, and gives it back when it
+    /// closes: the keys it does not name do nothing, and claim nothing.
+    #[test]
+    fn the_panel_closes_on_esc_and_claims_no_key_before_it_opens() {
+        let mut a = app();
+        assert!(!a.panel_key(KeyCode::Esc), "no panel, no claim on the key");
+
+        a.context = Some(breakdown());
+        assert!(a.panel_key(KeyCode::Char('x')));
+        assert!(a.context.is_some(), "a stray key leaves the panel up");
+
+        assert!(a.panel_key(KeyCode::Esc));
+        assert!(a.context.is_none(), "Esc closes it");
+        assert!(!a.panel_key(KeyCode::Esc));
     }
 }
