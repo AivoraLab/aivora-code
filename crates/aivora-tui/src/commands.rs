@@ -48,6 +48,11 @@ pub const COMMANDS: &[Command] = &[
         summary: "recent sessions in this directory",
     },
     Command {
+        name: "context",
+        args: "",
+        summary: "where the model's context window went",
+    },
+    Command {
         name: "skills",
         args: "",
         summary: "discovered skills",
