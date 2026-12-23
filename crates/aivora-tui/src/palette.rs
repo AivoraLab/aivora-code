@@ -404,7 +404,7 @@ mod tests {
         );
     }
 
-    /// A three-row popup over six matches scrolls with the highlight, and the
+    /// A three-row popup over the whole list scrolls with the highlight, and the
     /// window is exactly as tall as the popup allows.
     #[test]
     fn a_short_popup_follows_the_selection_through_the_list() {
@@ -415,7 +415,7 @@ mod tests {
         let first = palette.view();
         assert_eq!((first.offset, first.selected), (0, 0));
         assert_eq!(first.rows.len(), 3);
-        assert!(first.overflow, "six entries do not fit in three rows");
+        assert!(first.overflow, "the whole list does not fit in three rows");
         // The row also carries the argument sketch, the source and the summary.
         assert_eq!(first.rows[1].name, "/model [id]");
         assert_eq!(first.rows[1].label, "builtin");
@@ -427,7 +427,9 @@ mod tests {
         let later = palette.view();
         assert_eq!((later.offset, later.selected), (2, 2));
         assert_eq!(later.rows.len(), 3);
-        assert_eq!(later.rows[2].name, "/compact");
+        // The bottom row is the selected entry itself, whichever one that is:
+        // the window followed the highlight rather than the other way round.
+        assert_eq!(later.rows[2].name, COMMANDS[4].usage());
 
         // Walking back up scrolls only once the highlight leaves the window.
         palette.select_previous();
@@ -451,12 +453,12 @@ mod tests {
         }
         let tall = palette.view();
         assert_eq!((tall.offset, tall.selected), (0, 5));
-        assert!(!tall.overflow, "six entries do fit in eight rows");
+        assert!(!tall.overflow, "the whole list does fit in eight rows");
 
         palette.set_height(2);
         let short = palette.view();
         assert_eq!((short.offset, short.selected), (4, 1));
-        assert_eq!(short.rows[1].name, "/quit");
+        assert_eq!(short.rows[1].name, COMMANDS[5].usage());
     }
 
     /// Tightening the query keeps the highlight where the reader put it for as
