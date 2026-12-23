@@ -2,10 +2,11 @@
 //! through the gate in aivora-agent; this crate only defines,
 //! validates and executes.
 //!
-//! Every result is bounded by the shared budget in `budget.rs`
-//! (50,000 bytes / 2,000 lines) and truncation is announced in-band
-//! so the model knows to narrow its next call instead of assuming
-//! it saw everything.
+//! Every result is bounded by the shared budget in `budget.rs` (16 KiB /
+//! 2,000 lines) and truncation is announced in-band so the model knows to
+//! narrow its next call instead of assuming it saw everything. What did not fit
+//! is not lost: it is written to the state directory and the notice names the
+//! file, which `read_lines` can read a range of.
 //!
 //! The names in [`TOOL_NAMES`] are the ones the model is offered. The
 //! eight tools that predate this naming still answer to their old
@@ -302,7 +303,7 @@ pub fn definitions() -> Vec<Value> {
     vec![
         json!({"type":"function","function":{
             "name":"read_file",
-            "description":"Read a whole text file. Output is capped at 50000 bytes / 2000 lines (head kept, truncation announced); for a specific line range of a large file use read_lines, with read_numbered or search_text first if you do not know the line number.",
+            "description":"Read a whole text file. Output is capped at 16384 bytes / 2000 lines (head kept, truncation announced); for a specific line range of a large file use read_lines, with read_numbered or search_text first if you do not know the line number.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
                 "required":["path"]}}}),
@@ -353,7 +354,7 @@ pub fn definitions() -> Vec<Value> {
                 "required":["id"]}}}),
         json!({"type":"function","function":{
             "name":"search_text",
-            "description":"Search file contents with a regular expression, one line at a time. Use it instead of a shell grep or a python regex script. Skips binary files, hidden files and gitignored files unless hidden=true. Caps: 500 results, 2000 chars per line. Content mode prints path:line:text.",
+            "description":"Search file contents with a regular expression, one line at a time. Use it instead of a shell grep or a python regex script. Skips binary files, hidden files and gitignored files unless hidden=true. Caps: 500 results, 2000 chars per line, 16 KiB of output with the rest saved to a file named in the result. Content mode prints path:line:text.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "pattern":{"type":"string","description":"Regular expression to search for"},
@@ -365,7 +366,7 @@ pub fn definitions() -> Vec<Value> {
                 "required":["pattern"]}}}),
         json!({"type":"function","function":{
             "name":"find_files",
-            "description":"List paths matching a glob pattern, e.g. **/*.rs or src/*.ts. Use it instead of a shell find or a python walk. A pattern without / matches the file name at any depth; otherwise it matches the path relative to path. Skips hidden and gitignored paths unless hidden=true. Directories end with /. At most 500 paths are listed, and at most 200000 entries are walked to find them; the result says so when either ceiling stopped the search.",
+            "description":"List paths matching a glob pattern, e.g. **/*.rs or src/*.ts. Use it instead of a shell find or a python walk. A pattern without / matches the file name at any depth; otherwise it matches the path relative to path. Skips hidden and gitignored paths unless hidden=true. Directories end with /. At most 500 paths are listed, and at most 200000 entries are walked to find them; the result says so when either ceiling stopped the search, and an answer longer than the 16 KiB output budget is cut with the whole of it saved to a file named in the result.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "pattern":{"type":"string"},
@@ -390,7 +391,7 @@ pub fn definitions() -> Vec<Value> {
                 "required":["todos"]}}}),
         json!({"type":"function","function":{
             "name":"read_lines",
-            "description":"Read chosen line ranges of a text file, 1-based and inclusive, several ranges in one call. This is the way to read a middle section of a large file, and it replaces a shell `sed -n \"a,bp\"` or a python one-liner that prints a range; output is capped at 50000 bytes / 2000 lines.",
+            "description":"Read chosen line ranges of a text file, 1-based and inclusive, several ranges in one call. This is the way to read a middle section of a large file, and it replaces a shell `sed -n \"a,bp\"` or a python one-liner that prints a range; output is capped at 16384 bytes / 2000 lines.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
@@ -402,7 +403,7 @@ pub fn definitions() -> Vec<Value> {
                 "required":["path","ranges"]}}}),
         json!({"type":"function","function":{
             "name":"read_start",
-            "description":"Read the first lines of a text file (default 10). Use it instead of a shell `head -n` or a python one-liner when you only need the top of a file; for a range further in, use read_lines. Output is capped at 50000 bytes / 2000 lines.",
+            "description":"Read the first lines of a text file (default 10). Use it instead of a shell `head -n` or a python one-liner when you only need the top of a file; for a range further in, use read_lines. Output is capped at 16384 bytes / 2000 lines.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
@@ -410,7 +411,7 @@ pub fn definitions() -> Vec<Value> {
                 "required":["path"]}}}),
         json!({"type":"function","function":{
             "name":"read_end",
-            "description":"Read the last lines of a text file (default 10). Use it instead of a shell `tail -n` or a python one-liner when the end of a file is what you need, e.g. the newest lines of a log; output is capped at 50000 bytes / 2000 lines.",
+            "description":"Read the last lines of a text file (default 10). Use it instead of a shell `tail -n` or a python one-liner when the end of a file is what you need, e.g. the newest lines of a log; output is capped at 16384 bytes / 2000 lines.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "path":{"type":"string","description":"File path, relative to the working directory or absolute"},
@@ -418,7 +419,7 @@ pub fn definitions() -> Vec<Value> {
                 "required":["path"]}}}),
         json!({"type":"function","function":{
             "name":"read_numbered",
-            "description":"Print every line of a text file with its line number, so you can name exact lines in a follow-up read_lines. Use it instead of a shell `cat -n` or a python one-liner; output is capped at 50000 bytes / 2000 lines.",
+            "description":"Print every line of a text file with its line number, so you can name exact lines in a follow-up read_lines. Use it instead of a shell `cat -n` or a python one-liner; output is capped at 16384 bytes / 2000 lines.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
                 "required":["path"]}}}),
@@ -1416,9 +1417,13 @@ const DEFAULT_DIFF_CONTEXT: usize = 3;
 /// shared budget with a hint that names the tool.
 fn budgeted(tool: &str, result: Result<String>) -> Result<String> {
     let text = result.map_err(|error| anyhow::anyhow!("{tool}: {error}"))?;
-    Ok(budget::truncate_head(
+    Ok(budget::truncate_head_clipped(
         &text,
-        &format!("Ask {tool} for less: one result is capped at 50,000 bytes / 2,000 lines."),
+        &format!(
+            "Ask {tool} for less: one result is capped at {} bytes / {} lines.",
+            budget::MAX_BYTES,
+            budget::MAX_LINES
+        ),
     ))
 }
 
@@ -1505,7 +1510,7 @@ fn read_file(path: &str) -> Result<String> {
     if text.is_empty() {
         return Ok(format!("{path} is empty"));
     }
-    Ok(budget::truncate_head(
+    Ok(budget::truncate_head_clipped(
         &text,
         "Use read_lines for the range you need, or search_text to find it; the rest was not shown.",
     ))

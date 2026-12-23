@@ -2090,3 +2090,95 @@ fn a_write_tool_drops_what_the_reader_cached() {
     assert_eq!(out, "bbbb\n", "the cache was dropped by the write");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------------------------------ the read budget
+
+/// A file bigger than one answer is cut at the shared budget, the cut is
+/// announced, and the whole of it is written to a file the next call can read
+/// with `read_lines`. Nothing is lost and nothing is silently shortened.
+#[test]
+fn read_file_is_bounded_by_the_shared_budget_and_saves_what_it_cut() {
+    let dir = temp_dir("read-budget");
+    let body: String = (1..=4000)
+        .map(|i| format!("line {i} of a file longer than one answer\n"))
+        .collect();
+    std::fs::write(dir.join("big.txt"), &body).unwrap();
+    let out = run("read_file", json!({"path": p(&dir, "big.txt")}));
+
+    // Sixteen kibibytes of content, plus the notice that says where the rest is.
+    assert!(
+        out.len() <= 16 * 1024 + 1_024,
+        "one answer stays inside the budget, got {} bytes",
+        out.len()
+    );
+    assert!(out.starts_with("line 1 of a file"), "{:.200}", out);
+    assert!(out.contains("[truncated:"), "the cut is announced");
+    assert!(out.contains("of 4000 lines"), "{:.300}", out);
+    assert!(
+        out.contains("read_lines tool reads any range"),
+        "the notice names the tool that reads a range: {:.400}",
+        out
+    );
+    assert!(!out.contains("line 4000 of a file"), "the tail is cut");
+
+    // The spill file named in the notice holds every byte the file had, so the
+    // next call can read the part this one could not show.
+    let spill = out
+        .split("The whole of it is saved to ")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .expect("the notice names the file")
+        .to_string();
+    let saved = std::fs::read_to_string(&spill).expect("the spill file exists");
+    assert_eq!(saved, body, "the whole of it was saved");
+
+    // And the range it was told to read is really there.
+    let middle = run(
+        "read_lines",
+        json!({"path": spill, "ranges": [{"start": 3998, "end": 4000}]}),
+    );
+    assert!(middle.contains("line 3999 of a file"), "{middle}");
+    let _ = std::fs::remove_file(&spill);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file of one very long line — a minified bundle — does not fill the answer
+/// with one line: the line is clipped, and the notice says so.
+#[test]
+fn read_file_clips_a_line_too_long_to_read() {
+    let dir = temp_dir("read-minified");
+    let one_line = format!("var a={};\n", "x".repeat(30_000));
+    std::fs::write(dir.join("bundle.js"), &one_line).unwrap();
+    let out = run("read_file", json!({"path": p(&dir, "bundle.js")}));
+
+    assert!(
+        out.len() <= 16 * 1024 + 1_024,
+        "one line cannot fill the budget, got {} bytes",
+        out.len()
+    );
+    assert!(out.contains("[line clipped]"), "{:.300}", out);
+    assert!(
+        out.contains("line(s) longer than 2000 characters were clipped"),
+        "the notice says what was clipped: {:.500}",
+        out
+    );
+    assert!(out.starts_with("var a=xxx"), "{:.80}", out);
+    let shown = out.matches('x').count();
+    assert!(
+        (1_900..=2_100).contains(&shown),
+        "two thousand characters of the line, and no more: {shown}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file that fits is returned exactly as it is: the budget only speaks when it
+/// has to, and no spill file is written for a read that was already small.
+#[test]
+fn read_file_that_fits_is_not_touched() {
+    let dir = temp_dir("read-fits");
+    let body = "alpha\nbeta\n".to_string();
+    std::fs::write(dir.join("small.txt"), &body).unwrap();
+    let out = run("read_file", json!({"path": p(&dir, "small.txt")}));
+    assert_eq!(out, body, "nothing was cut and nothing was added");
+    let _ = std::fs::remove_dir_all(&dir);
+}
