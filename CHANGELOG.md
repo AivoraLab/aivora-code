@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 The page names the question you are reading, and the line at the bottom says
 how full the model's window is.
 
@@ -77,24 +79,17 @@ how full the model's window is.
   measure, and gets no gauge rather than a bar over a guessed limit.
 - The footer opens with a `← sessions` link, and `/sessions` prints no line
   list any more: both open the page.
-
-### Changed
-
-- The model name and the approval mode moved off the footer and onto the top
-  edge of the composer, where they still fit on a narrow terminal by dropping
-  the model first. A `/model` switch now updates that line: it used to keep
-  the model it started with.
-- A steering message is drawn as `↳` where a question is drawn as `>`, so the
-  page shows where the conversation turned without calling a correction a new
-  question.
-- The footer no longer carries the session id or the session's token total;
-  the gauge takes that room, and the Sessions page names a run.
-
-A long session stops dying: the conversation is compacted when it approaches
-the window or when the endpoint refuses it, and a message typed mid-turn now
-has a queue for "after this turn" as well as "into this turn".
-
-### Added
+- A slash in an empty composer opens an autocomplete palette above the input,
+  and the prompt marker becomes `/` while it is there. It lists every command
+  from `aivora_tui::commands` — the list `/help` and the handlers are tested
+  against — then every skill discovery found, each skill labelled `project` or
+  `user` with its own description. Typing filters by name and summary, prefix
+  matches first; `Up`/`Down` (and `Ctrl+P`/`Ctrl+N`) move the highlight, `Tab`
+  types the entry, `Enter` runs a no-argument or fully typed command and types
+  anything else, `Esc` closes the popup without touching the input or a running
+  turn, and `Backspace` past the slash returns the composer to a prompt. The
+  window scrolls with a thumb on its edge, and the popup is drawn over the
+  bottom of the page so opening it never reflows the transcript.
 
 - `--toolset full|core` and the `toolset` config key, for comparing a smaller
   advertised surface against the whole one. `full` is the default and is exactly
@@ -221,6 +216,20 @@ has a queue for "after this turn" as well as "into this turn".
 
 ### Changed
 
+- The model name and the approval mode moved off the footer and onto the top
+  edge of the composer, where they still fit on a narrow terminal by dropping
+  the model first. A `/model` switch now updates that line: it used to keep
+  the model it started with.
+- A steering message is drawn as `↳` where a question is drawn as `>`, so the
+  page shows where the conversation turned without calling a correction a new
+  question.
+- The footer no longer carries the session id or the session's token total;
+  the gauge takes that room, and the Sessions page names a run.
+
+A long session stops dying: the conversation is compacted when it approaches
+the window or when the endpoint refuses it, and a message typed mid-turn now
+has a queue for "after this turn" as well as "into this turn".
+
 - The context window is chosen in tiers instead of coming only from the provider
   profile: `--context-window` / `AIVORA_CONTEXT_WINDOW`, then the config's
   `context_window`, then a window the profile declares, then the endpoint's
@@ -298,22 +307,6 @@ has a queue for "after this turn" as well as "into this turn".
 - CI runs `fmt`, `clippy`, `check` and `test` with `--workspace`, so a crate
   member's tests run on both operating systems instead of only the root
   package's.
-
-## [Unreleased]
-
-### Added
-
-- A slash in an empty composer opens an autocomplete palette above the input,
-  and the prompt marker becomes `/` while it is there. It lists every command
-  from `aivora_tui::commands` — the list `/help` and the handlers are tested
-  against — then every skill discovery found, each skill labelled `project` or
-  `user` with its own description. Typing filters by name and summary, prefix
-  matches first; `Up`/`Down` (and `Ctrl+P`/`Ctrl+N`) move the highlight, `Tab`
-  types the entry, `Enter` runs a no-argument or fully typed command and types
-  anything else, `Esc` closes the popup without touching the input or a running
-  turn, and `Backspace` past the slash returns the composer to a prompt. The
-  window scrolls with a thumb on its edge, and the popup is drawn over the
-  bottom of the page so opening it never reflows the transcript.
 
 ## [0.2.4] - 2026-12-19
 
@@ -565,7 +558,8 @@ First release.
 - Windows-first build; CI runs format, clippy, check, and tests on
   Windows and Ubuntu for every push.
 
-[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/AivoraLab/aivora-code/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/AivoraLab/aivora-code/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/AivoraLab/aivora-code/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/AivoraLab/aivora-code/compare/v0.2.1...v0.2.2
