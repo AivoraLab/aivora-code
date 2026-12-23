@@ -1403,7 +1403,7 @@ fn push_tool_result(out: &mut Vec<Line<'static>>, result: &ToolResult, width: us
 }
 
 /// The argument a reader cares about, as one line: the command for a shell
-/// call, the pattern for a search, the path otherwise.
+/// call, the pattern for a search, the job for a job tool, the path otherwise.
 ///
 /// The tools were renamed — `bash` to `shell`, `grep` to `search_text`, `glob`
 /// to `find_files`, and the reads to `read_file` and friends — and a session
@@ -1415,18 +1415,58 @@ pub fn compact_args(name: &str, raw: &str) -> String {
     let key = match name {
         "shell" | "bash" => "command",
         "search_text" | "find_files" | "grep" | "glob" => "pattern",
+        // A job tool names a job: the id is the only thing that tells two of
+        // them apart, and the command it runs is not in the call.
+        "job_output" | "job_stop" => "id",
+        // The one tool whose subject is a program rather than a file.
+        "find_program" => "name",
+        // Two paths, and the first one is the side the reader is asking about:
+        // what is being compared, copied or moved.
+        "compare_files" => "left",
+        "copy_path" | "move_path" => "from",
+        // A list of paths, of which the first is the one to show.
+        "write_many_files" => "paths",
         // `read_file`, `write_file`, `edit_file`, `list_dir`, `read_lines`,
         // `read_start`, `read_end`, `read_numbered`, `count_file`,
-        // `list_symbols`, and their old names: all of them name a path first.
+        // `list_symbols`, `file_info`, `query_json`, `process_fields`,
+        // `convert_encoding`, `sort_lines`, `unique_lines`, `select_columns`,
+        // `translate_chars`, `hash_file`, `dir_size`, `make_dir`,
+        // `delete_path`, `stamp_path`, `path_file_name`, `path_dir_name`,
+        // `resolve_path`, and their old names: all of them name a path first.
         _ => "path",
     };
-    let text = json_string_field(raw, key).unwrap_or_else(|| {
-        raw.trim()
-            .trim_start_matches('{')
-            .trim_end_matches('}')
-            .to_string()
-    });
+    let text = json_string_field(raw, key)
+        .or_else(|| json_first_array_string(raw, key))
+        .unwrap_or_else(|| {
+            raw.trim()
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+                .to_string()
+        });
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The first string of an array field, for the handful of tools that take a
+/// list of paths: one path on the line beats the whole array in braces.
+fn json_first_array_string(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let after = &raw[raw.find(&needle)? + needle.len()..];
+    let rest = after[after.find(':')? + 1..].trim_start();
+    let inner = rest.strip_prefix('[')?;
+    let mut chars = inner.trim_start().strip_prefix('"')?.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next() {
+                Some('n') | Some('t') => out.push(' '),
+                Some(other) => out.push(other),
+                None => break,
+            },
+            c => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 /// Pull a string field out of the arguments object without a JSON parser.
