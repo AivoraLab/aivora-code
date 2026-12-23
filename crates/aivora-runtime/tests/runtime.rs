@@ -469,3 +469,46 @@ fn model_and_grants_roundtrip_and_resume() {
     assert_eq!(TurnState::Interrupted.as_str(), "interrupted");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Opening one fresh store from several threads at once: every opener runs the
+/// same migration, and the local build did this for real — the lease heartbeat
+/// thread opens its own handle moments after the surface opens the first one.
+/// A deferred migration let two of them read the same empty `PRAGMA table_info`
+/// and then both add the same column, which SQLite refuses as `duplicate column
+/// name` on whichever lost; one immediate transaction makes the second waiter
+/// find the columns already there.
+#[test]
+fn a_store_opened_from_many_threads_at_once_migrates_once() {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "aivora-runtime-test-race-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sessions.db");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let path = path.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            SessionStore::open(&path)
+        }));
+    }
+    let mut stores = Vec::new();
+    for handle in handles {
+        let store = handle
+            .join()
+            .expect("a thread that only opens a store does not panic")
+            .expect("every opener migrates or waits for the one that did");
+        stores.push(store);
+    }
+    // The store is usable from the handle that waited, not only the winner.
+    stores[0].create_session("s1", "/p").unwrap();
+    assert_eq!(stores[0].session_info("s1").unwrap().unwrap().cwd, "/p");
+    assert_eq!(stores[7].session_info("s1").unwrap().unwrap().cwd, "/p");
+    let _ = std::fs::remove_dir_all(&dir);
+}
