@@ -61,6 +61,18 @@ pub use compaction::{
     SUMMARY_MAX_TOKENS,
 };
 
+/// What one compaction did, and where the running turn's request ended up.
+///
+/// The index travels with the report because a turn that compacts more than once
+/// cannot carry the one it started with: the history is shorter, and a second cut
+/// through the old index would land past the request — or on the summary that now
+/// stands where the request used to be.
+struct Compacted {
+    report: CompactionReport,
+    /// The request's index in the history as the cut left it.
+    turn_start: usize,
+}
+
 /// How many times a length-truncated reply is auto-continued.
 const MAX_CONTINUATIONS: usize = 3;
 const CONTINUE_PROMPT: &str =
@@ -588,7 +600,7 @@ impl Agent {
         // Where this turn began, exactly: a steered message arrives later as a
         // user message too, so recomputing this from the history would drift
         // onto the steering and let a compaction summarise the real request.
-        let turn_start = history.len() - 1;
+        let mut turn_start = history.len() - 1;
 
         let mut tools_run = 0usize;
         let mut tools_denied = 0usize;
@@ -626,12 +638,18 @@ impl Agent {
             }
             // Compact before asking when the conversation has reached the
             // window's reserve, the way loop's threshold check runs first.
-            self.compact_before_request(history, emit, &mut compaction, &tool_defs, turn_start)
-                .await;
+            self.compact_before_request(
+                history,
+                emit,
+                &mut compaction,
+                &tool_defs,
+                &mut turn_start,
+            )
+            .await;
             // A cancel during the request drops the connection, so this
             // returns immediately with nothing to record.
             let answered = match self
-                .chat_recovering(history, &tool_defs, emit, &mut compaction, turn_start)
+                .chat_recovering(history, &tool_defs, emit, &mut compaction, &mut turn_start)
                 .await
             {
                 Ok(value) => value,
@@ -818,10 +836,10 @@ impl Agent {
         // the model can summarize instead of being cut off mid-task. It carries
         // no tool schema, and a compaction here sends the same empty one, so the
         // summary request stays the cache-friendly copy of that call.
-        self.compact_before_request(history, emit, &mut compaction, &[], turn_start)
+        self.compact_before_request(history, emit, &mut compaction, &[], &mut turn_start)
             .await;
         let answered = match self
-            .chat_recovering(history, &[], emit, &mut compaction, turn_start)
+            .chat_recovering(history, &[], emit, &mut compaction, &mut turn_start)
             .await
         {
             Ok(value) => value,
@@ -888,7 +906,7 @@ impl Agent {
         emit: &mut (dyn FnMut(Event) + Send),
         state: &mut CompactionState,
         tool_defs: &[serde_json::Value],
-        turn_start: usize,
+        turn_start: &mut usize,
     ) {
         let Some(window) = self.context_window else {
             return;
@@ -932,12 +950,18 @@ impl Agent {
                 CompactionTrigger::Threshold,
                 state,
                 emit,
-                turn_start,
+                *turn_start,
                 tool_defs,
             )
             .await
         {
-            Ok(report) => emit(Event::notice(report.describe())),
+            Ok(compacted) => {
+                // The history is shorter and the request has moved: the index
+                // this turn started with now points past it, so the next cut in
+                // this same turn has to be given the new one.
+                *turn_start = compacted.turn_start;
+                emit(Event::notice(compacted.report.describe()));
+            }
             Err(error) => {
                 state.threshold_failed_at = Some(estimated);
                 emit(Event::notice(format!(
@@ -965,7 +989,7 @@ impl Agent {
         tool_defs: &[serde_json::Value],
         emit: &mut (dyn FnMut(Event) + Send),
         state: &mut CompactionState,
-        turn_start: usize,
+        turn_start: &mut usize,
     ) -> Result<Option<(ChatResponse, String, usize, bool)>> {
         let mut recoveries = 0u32;
         loop {
@@ -1004,18 +1028,18 @@ impl Agent {
                     "shortened {shortened} older tool result(s) in place before summarising"
                 )));
             }
-            let report = match self
+            let compacted = match self
                 .compact(
                     history,
                     CompactionTrigger::Overflow,
                     state,
                     emit,
-                    turn_start,
+                    *turn_start,
                     tool_defs,
                 )
                 .await
             {
-                Ok(report) => report,
+                Ok(compacted) => compacted,
                 // "Nothing to compact" on an overflow is not the useful answer:
                 // the provider's own refusal stays the error, and this says why
                 // it was not answered, or the reader is left guessing which half
@@ -1032,7 +1056,10 @@ impl Agent {
                 }
                 Err(failure) => return Err(failure),
             };
-            emit(Event::notice(report.describe()));
+            // Same reason as the threshold path: the retry asks again with a
+            // shorter history, and the request inside it has moved.
+            *turn_start = compacted.turn_start;
+            emit(Event::notice(compacted.report.describe()));
         }
     }
 
@@ -1058,7 +1085,7 @@ impl Agent {
         emit: &mut (dyn FnMut(Event) + Send),
         protect_from: usize,
         tool_defs: &[serde_json::Value],
-    ) -> Result<CompactionReport> {
+    ) -> Result<Compacted> {
         let keep = u64::from(self.compaction.keep_recent_tokens);
         let mut shortened = 0usize;
         let cut = match compaction::cut_point(history, keep, protect_from) {
@@ -1078,14 +1105,24 @@ impl Agent {
                     }
                 }
                 state.after_compaction(history.len());
-                return Ok(CompactionReport {
-                    trigger,
-                    removed: 0,
-                    shortened,
-                    summary: String::new(),
+                // Nothing moved: only the content of old results changed.
+                return Ok(Compacted {
+                    report: CompactionReport {
+                        trigger,
+                        removed: 0,
+                        shortened,
+                        summary: String::new(),
+                    },
+                    turn_start: protect_from,
                 });
             }
         };
+
+        // A cut that would replace nothing but the summary standing there is not a
+        // compaction: it would ask the model to paraphrase its own paraphrase.
+        if compaction::replaces_only_summaries(history, cut) {
+            return Err(CompactionError::NothingToCompact.into());
+        }
 
         let budget = compaction::summary_budget_chars(self.context_window);
         // The whole history up to the cut, system prompt included: this is how
@@ -1109,13 +1146,17 @@ impl Agent {
         if summary.is_empty() {
             anyhow::bail!("the summariser returned no text; the context was left alone");
         }
+        let turn_start = compaction::request_after_cut(cut, protect_from);
         let removed = compaction::apply_summary(history, cut, &summary);
         state.after_compaction(history.len());
-        Ok(CompactionReport {
-            trigger,
-            removed,
-            shortened,
-            summary,
+        Ok(Compacted {
+            report: CompactionReport {
+                trigger,
+                removed,
+                shortened,
+                summary,
+            },
+            turn_start,
         })
     }
 
@@ -1142,6 +1183,7 @@ impl Agent {
             &tool_defs,
         )
         .await
+        .map(|compacted| compacted.report)
     }
 
     /// One provider call, auto-continuing up to `MAX_CONTINUATIONS`

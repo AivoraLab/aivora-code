@@ -719,12 +719,48 @@ pub fn shorten_old_tool_output(messages: &mut [Message], keep_recent_tokens: u64
     shortened
 }
 
+/// Where the running turn's request sits after [`apply_summary`] has run with
+/// `cut`, given the index it had before the cut.
+///
+/// A turn that compacts twice cannot carry the index it started with. The history
+/// is shorter afterwards, so the old index points past the request — and in the
+/// case that matters it points at the summary that now stands where the request
+/// used to be. A second cut through it would keep that summary as if it were the
+/// request and leave two summaries stacked, which is why the index travels with
+/// the cut instead of being remembered once per turn.
+pub fn request_after_cut(cut: Cut, protect_from: usize) -> usize {
+    match cut.request {
+        // The cut landed inside the turn and kept the request itself, right
+        // after the summary.
+        Some(_) => 2,
+        // The cut landed before the turn, so the request moved with the tail it
+        // was already part of: the system prompt, the summary, then that tail.
+        None => 2 + protect_from.saturating_sub(cut.tail_from),
+    }
+}
+
+/// Whether the range a cut replaces holds nothing but summaries.
+///
+/// A cut there would swap one summary for another: a model call, and a rewritten
+/// paragraph for a conversation that has not changed. It is the shape an overflow
+/// reaches once the older turns are already gone, so it is reported as nothing to
+/// compact rather than paid for.
+pub fn replaces_only_summaries(messages: &[Message], cut: Cut) -> bool {
+    let to = cut.tail_from.min(messages.len());
+    1 < to && messages[1..to].iter().all(is_summary)
+}
+
+/// Whether one message is a summary.
+fn is_summary(message: &Message) -> bool {
+    message
+        .content
+        .as_deref()
+        .is_some_and(|content| content.starts_with(SUMMARY_PREFIX))
+}
+
 /// Whether `messages` already carries a summary right after the system prompt.
 pub fn has_summary(messages: &[Message]) -> bool {
-    messages
-        .get(1)
-        .and_then(|message| message.content.as_deref())
-        .is_some_and(|content| content.starts_with(SUMMARY_PREFIX))
+    messages.get(1).is_some_and(is_summary)
 }
 
 #[cfg(test)]
@@ -1417,5 +1453,149 @@ mod tests {
         state.after_compaction(10);
         assert_eq!(state.threshold_failed_at, None);
         assert_eq!(state.compactions, 1);
+    }
+
+    // ------------------------------------------- more than one cut in a turn
+
+    /// How many summaries a history carries.
+    fn summary_count(history: &[Message]) -> usize {
+        history
+            .iter()
+            .filter(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content.starts_with(SUMMARY_PREFIX))
+            })
+            .count()
+    }
+
+    /// The index a cut leaves behind is the one the next cut has to be given: a
+    /// split cut keeps the request right after the summary, and a cut before the
+    /// turn moves it along with the tail it was already in.
+    #[test]
+    fn the_request_index_follows_the_cut() {
+        // Inside the turn: system, summary, the request itself, then the tail.
+        let mut history = one_turn(6, 2_000);
+        let cut = cut_point(&history, 1_000, 1).expect("a cut inside the turn");
+        let turn_start = request_after_cut(cut, 1);
+        assert_eq!(turn_start, 2);
+        apply_summary(&mut history, cut, "the summary");
+        assert_eq!(
+            history[turn_start].content.as_deref(),
+            Some("the request"),
+            "the index names the request the turn is answering"
+        );
+
+        // Before the turn: the request travels with the tail, two places later.
+        let mut history = history_with_rounds("system", 4, "output");
+        history.push(Message::user("the request"));
+        let protect = current_turn_start(&history);
+        let cut = cut_point(&history, 0, protect).expect("a cut before the turn");
+        let turn_start = request_after_cut(cut, protect);
+        let expected = cut.tail_from + (turn_start - 2);
+        assert_eq!(expected, protect, "the arithmetic lands on the old index");
+        apply_summary(&mut history, cut, "the summary");
+        assert_eq!(
+            history[turn_start].content.as_deref(),
+            Some("the request"),
+            "and the new index names the same message"
+        );
+    }
+
+    /// Two compactions inside one user turn: the second is given the index the
+    /// first left behind, so the request survives both and one summary stands for
+    /// everything that was dropped.
+    #[test]
+    fn a_second_cut_in_one_turn_keeps_the_request_and_one_summary() {
+        let mut history = one_turn(24, 2_000);
+
+        let cut = cut_point(&history, 1_000, 1).expect("a first cut");
+        apply_summary(&mut history, cut, "what the first half did");
+        let mut turn_start = request_after_cut(cut, 1);
+        assert_eq!(history[turn_start].content.as_deref(), Some("the request"));
+
+        let cut = cut_point(&history, 1_000, turn_start).expect("a second cut");
+        apply_summary(&mut history, cut, "what the second half did");
+        turn_start = request_after_cut(cut, turn_start);
+
+        assert_eq!(
+            history[turn_start].content.as_deref(),
+            Some("the request"),
+            "the request is still what the turn is answering"
+        );
+        assert_eq!(summary_count(&history), 1, "one summary, not two");
+        assert_eq!(
+            history[1].content.as_deref(),
+            Some("[Summary of earlier conversation]\nwhat the second half did")
+        );
+        assert!(has_summary(&history));
+        assert!(
+            every_call_is_answered(&history),
+            "no call was left without its result"
+        );
+    }
+
+    /// A cut whose replaced range is nothing but the summary standing there is
+    /// not a compaction: it would ask the model to paraphrase its own paraphrase,
+    /// and change nothing about what the next request has to carry.
+    #[test]
+    fn a_cut_over_only_a_summary_is_not_a_compaction() {
+        let mut history = vec![Message::system("system")];
+        history.push(Message::user(&format!(
+            "{SUMMARY_PREFIX}
+the brief"
+        )));
+        history.push(Message::user("the request"));
+        history.push(Message::assistant("an answer"));
+
+        // Cut right after the summary: the only thing replaced would be the
+        // summary itself.
+        let keep = 10_000;
+        let cut = cut_point(&history, keep, 2).expect("a cut");
+        assert_eq!(cut.tail_from, 2);
+        assert!(
+            replaces_only_summaries(&history, cut),
+            "the range holds one summary and nothing else"
+        );
+
+        // Cut one message later: a real turn is replaced along with it, so the
+        // summary is being rewritten to include something new.
+        let cut = cut_point(&history, keep, 3).expect("a cut");
+        assert_eq!(cut.tail_from, 3);
+        assert!(!replaces_only_summaries(&history, cut));
+    }
+
+    /// And the trap the carried index avoids: the index the turn started with
+    /// now sits on the summary, so a second cut through it would keep that
+    /// summary as if it were the request and leave two of them behind.
+    #[test]
+    fn the_index_from_before_the_cut_would_stack_two_summaries() {
+        let mut history = one_turn(24, 2_000);
+        // A generous recent budget, so the tail the first cut keeps still holds
+        // several rounds: with one round left there is nothing a second cut could
+        // do, and the trap would not be reachable at all.
+        let cut = cut_point(&history, 10_000, 1).expect("a first cut");
+        apply_summary(&mut history, cut, "what the first half did");
+
+        let stale = cut_point(&history, 10_000, 1).expect("a cut through the old index");
+        assert_eq!(
+            stale.request,
+            Some(1),
+            "the summary is taken for the request"
+        );
+        apply_summary(&mut history, stale, "what the second half did");
+
+        assert_eq!(
+            summary_count(&history),
+            2,
+            "which is exactly the stacking the carried index prevents"
+        );
+        assert!(
+            history
+                .iter()
+                .all(|message| message.content.as_deref() != Some("the request")),
+            "and the request it was answering is gone"
+        );
     }
 }
