@@ -906,6 +906,62 @@ fn decide_logged_writes_jsonl_and_fails_closed() {
     assert_eq!(g.log().len(), before);
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// Every decision reaches the log; the durability flag only decides how far the
+/// line travels, never whether it is written. A refused call is recorded like an
+/// allowed one, because the record of the refusal is all there is to point at.
+#[test]
+fn every_decision_reaches_the_log_whether_or_not_it_is_synced() {
+    let dir = temp_dir("durable");
+    let path = dir.join("decisions.jsonl");
+
+    // A reading call the mode allows outright: written, not synced.
+    let mut g = Gate::default();
+    let v = g
+        .decide_logged(&req("read_file", "a.rs"), None, Some(&path))
+        .unwrap();
+    assert_eq!(v.decision, Decision::Allow);
+
+    // A write the mode allows: written and synced.
+    let mut full = Gate::default().with_mode(Mode::FullAccess);
+    let v = full
+        .decide_logged(&req("write_file", "a.rs"), None, Some(&path))
+        .unwrap();
+    assert_eq!(v.decision, Decision::Allow);
+
+    // A command refused because nobody is there to approve it: written and
+    // synced, and still readable afterwards.
+    let mut asked = Gate::default();
+    asked.set_approver_available(false);
+    let (v, error) = asked.decide_audited(&req("shell", "rm -rf build"), None, Some(&path));
+    assert_eq!(v.decision, Decision::Deny);
+    assert!(error.is_none(), "{error:?}");
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert_eq!(lines[0]["tool"], serde_json::json!("read_file"));
+    assert_eq!(lines[0]["decision"], serde_json::json!("allow"));
+    assert_eq!(lines[1]["tool"], serde_json::json!("write_file"));
+    assert_eq!(lines[2]["decision"], serde_json::json!("deny"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Nothing to append means no file, and no file means no directory either: an
+/// empty audit path must not appear as an empty trail.
+#[test]
+fn an_empty_append_creates_nothing() {
+    let dir = temp_dir("durable-empty");
+    for durable in [false, true] {
+        let path = dir.join("nested").join("decisions.jsonl");
+        append_records_jsonl(&path, &[], durable).unwrap();
+        assert!(!dir.join("nested").exists(), "durable={durable}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn legacy_check_and_record_still_work() {
     let mut g = Gate::default();

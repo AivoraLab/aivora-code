@@ -1247,7 +1247,10 @@ impl Gate {
             reason: verdict.reason.clone(),
         };
         if let Some(path) = log_path {
-            if let Err(error) = append_record_jsonl(path, &record) {
+            // Only a reading call that was allowed is a line worth flushing
+            // rather than syncing; see `audit_must_sync`.
+            let durable = audit_must_sync(verdict.decision, req.kind());
+            if let Err(error) = append_record_jsonl(path, &record, durable) {
                 return (verdict, Some(error));
             }
         }
@@ -1296,7 +1299,10 @@ impl Gate {
             reason: verdict.reason.clone(),
         };
         if let Some(path) = log_path {
-            if let Err(error) = append_record_jsonl(path, &record) {
+            // Only a reading call that was allowed is a line worth flushing
+            // rather than syncing; see `audit_must_sync`.
+            let durable = audit_must_sync(verdict.decision, req.kind());
+            if let Err(error) = append_record_jsonl(path, &record, durable) {
                 return (verdict, Some(error));
             }
         }
@@ -1353,7 +1359,9 @@ impl Gate {
     /// to avoid writing the same records twice. A write error must be
     /// treated as a denial for any call not yet executed.
     pub fn append_log_jsonl(&self, path: &Path) -> std::io::Result<()> {
-        append_records_jsonl(path, &self.log)
+        // An explicit export is asked for once and read as a file, so it is
+        // written through to the disk whoever asked for it.
+        append_records_jsonl(path, &self.log, true)
     }
 }
 
@@ -2043,11 +2051,35 @@ fn sanitize_summary(text: &str) -> String {
 /// Append one decision record as a JSON line, creating parent
 /// directories if needed. Callers must treat an error as a denial
 /// for any call that has not run yet (fail-closed audit).
-pub fn append_record_jsonl(path: &Path, record: &DecisionRecord) -> std::io::Result<()> {
-    append_records_jsonl(path, std::slice::from_ref(record))
+///
+/// `durable` asks for the line to reach the disk, not just the kernel;
+/// see [`append_records_jsonl`].
+pub fn append_record_jsonl(
+    path: &Path,
+    record: &DecisionRecord,
+    durable: bool,
+) -> std::io::Result<()> {
+    append_records_jsonl(path, std::slice::from_ref(record), durable)
 }
 
-pub fn append_records_jsonl(path: &Path, records: &[DecisionRecord]) -> std::io::Result<()> {
+/// Append decision records as JSON lines, creating parent directories if
+/// needed, and answer once they are handed over.
+///
+/// `durable` decides how far they have to travel. A read-only call that the
+/// gate allowed is recorded and flushed into the kernel's cache, which is all a
+/// trail of reads needs: losing the last few of them to a power cut changes
+/// nothing anyone acted on. A call that changed something, or one that was
+/// asked about or refused, is additionally `sync_data`d, because the record of
+/// why is the only thing that explains what the file system is about to show.
+///
+/// The error, when there is one, means the line was not written at all — the
+/// fail-closed rule for a call that has not run yet — and is unchanged by this
+/// flag.
+pub fn append_records_jsonl(
+    path: &Path,
+    records: &[DecisionRecord],
+    durable: bool,
+) -> std::io::Result<()> {
     if records.is_empty() {
         return Ok(());
     }
@@ -2065,7 +2097,81 @@ pub fn append_records_jsonl(path: &Path, records: &[DecisionRecord]) -> std::io:
         file.write_all(b"\n")?;
     }
     file.flush()?;
-    file.sync_data()
+    if durable {
+        file.sync_data()?;
+    }
+    Ok(())
+}
+
+/// Whether a decision has to be on the disk before the call it describes
+/// touches anything.
+///
+/// Anything but a plain allow of a reading tool is recorded durably: a refusal,
+/// an approval or a `plan`-mode veto is a decision someone may have to defend,
+/// and a write is a change the file system will show even if the record of it
+/// evaporated.
+fn audit_must_sync(decision: Decision, kind: ToolKind) -> bool {
+    if decision != Decision::Allow {
+        return true;
+    }
+    !matches!(
+        kind,
+        ToolKind::Read | ToolKind::Search | ToolKind::List | ToolKind::Todo
+    )
+}
+
+/// Which decisions have to be on the disk before their call runs.
+///
+/// The trail is read after the fact and, for a read, says nothing about what
+/// the machine now holds; syncing it buys nothing. Everything else is the record
+/// of a change, a refusal or a question, and is worth the round trip.
+#[cfg(test)]
+mod audit_durability {
+    use super::*;
+
+    /// Only a reading tool the gate allowed is written through to the buffer: it
+    /// is the one case where the line explains nothing that outlives a crash.
+    #[test]
+    fn only_an_allowed_read_is_recorded_without_a_sync() {
+        for kind in [
+            ToolKind::Read,
+            ToolKind::Search,
+            ToolKind::List,
+            ToolKind::Todo,
+        ] {
+            assert!(
+                !audit_must_sync(Decision::Allow, kind),
+                "{kind:?} allowed is a read"
+            );
+        }
+        for kind in [
+            ToolKind::Write,
+            ToolKind::Delete,
+            ToolKind::Move,
+            ToolKind::Bash,
+            ToolKind::Web,
+            ToolKind::Unknown,
+        ] {
+            assert!(
+                audit_must_sync(Decision::Allow, kind),
+                "{kind:?} allowed still changes something"
+            );
+        }
+    }
+
+    /// A decision that is not a plain allow is always synced, whatever the tool
+    /// does: a refusal or an approval is what a reader comes looking for.
+    #[test]
+    fn any_other_decision_is_synced() {
+        for decision in [Decision::Deny, Decision::Ask] {
+            for kind in [ToolKind::Read, ToolKind::Write, ToolKind::Bash] {
+                assert!(
+                    audit_must_sync(decision, kind),
+                    "{decision:?} of {kind:?} is synced"
+                );
+            }
+        }
+    }
 }
 
 /// The rename must not open a hole in the rule layer: a config written under
