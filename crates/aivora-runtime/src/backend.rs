@@ -101,15 +101,19 @@ impl Recorder {
                 self.last_heartbeat = std::time::Instant::now();
             }
         }
-        // A streaming frame is gathered for the trail; every other event is a
-        // durable boundary, so whatever has gathered is handed over first.
-        match &envelope.event {
-            Event::MessageChunk { .. } | Event::ThoughtChunk { .. } => {
-                self.gather_frame(envelope.clone())
-            }
-            _ => {
-                self.flush_frames();
-                self.record_telemetry(&envelope);
+        // Nothing gathers when there is no trail to write: a run without a sink
+        // would otherwise copy every frame of every reply for nothing.
+        if self.telemetry.is_some() {
+            // A streaming frame is gathered for the trail; every other event is a
+            // durable boundary, so whatever has gathered is handed over first.
+            match &envelope.event {
+                Event::MessageChunk { .. } | Event::ThoughtChunk { .. } => {
+                    self.gather_frame(envelope.clone())
+                }
+                _ => {
+                    self.flush_frames();
+                    self.record_telemetry(&envelope);
+                }
             }
         }
         envelope
