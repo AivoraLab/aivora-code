@@ -71,7 +71,12 @@ it is; a finished answer with a missing file is a failed run.";
 /// One-word markers of a turn that left work with the user, matched against the
 /// lowercased final text. A headless run has nobody to answer them, so the turn
 /// is continued instead of ending.
-const ASK_OR_GIVE_UP_MARKERS: [&str; 12] = [
+///
+/// The second half is the speech of a turn that is handing a decision back
+/// rather than making it — approval, a policy the model will not set itself, a
+/// question about how to proceed. In a headless run every one of those is a
+/// stall, and the nudge exists to say nobody is coming.
+const ASK_OR_GIVE_UP_MARKERS: [&str; 17] = [
     "would you like me to",
     "should i ",
     "shall i ",
@@ -84,7 +89,54 @@ const ASK_OR_GIVE_UP_MARKERS: [&str; 12] = [
     "i can't proceed",
     "unable to proceed",
     "i cannot continue",
+    "requires your approval",
+    "needs your decision",
+    "policy change",
+    "up to you",
+    "waiting for",
 ];
+
+/// Words in a request that ask for the work to be checked afterwards. A request
+/// without one is a request to change something and stop, which is exactly the
+/// turn that must not be nudged: it was never asked to run anything.
+///
+/// The Vietnamese pair is what the same instruction looks like in the user's own
+/// language, and it is matched as a whole word so `kiểm tra` cannot be found
+/// inside a longer one.
+const VERIFICATION_WORDS: [&str; 11] = [
+    "test",
+    "tests",
+    "build",
+    "run",
+    "verify",
+    "check",
+    "lint",
+    "chạy",
+    "kiểm tra",
+    "thử",
+    "biên dịch",
+];
+
+/// Whether `prompt` asks for the work to be checked: a word that names running
+/// something, anywhere in it.
+fn asks_for_verification(prompt: &str) -> bool {
+    let lowered = prompt.to_lowercase();
+    VERIFICATION_WORDS
+        .iter()
+        .any(|word| contains_word(&lowered, word))
+}
+
+/// Whether `text` holds `word` as a word of its own: `run` is one in "run the
+/// tests" and not one in "truncated", and `kiểm tra` is one in a Vietnamese
+/// sentence because the space inside it is part of the word.
+fn contains_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(index, _)| {
+        let before = text[..index].chars().next_back();
+        let after = text[index + word.len()..].chars().next();
+        let joins = |character: char| character.is_alphanumeric() || character == '_';
+        !before.is_some_and(joins) && !after.is_some_and(joins)
+    })
+}
 
 /// Left after a turn that stopped on the round cap. The model never got to
 /// finish, so the partial answer must not read like the whole one.
@@ -720,11 +772,19 @@ async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
         // script. Capped at two per run.
         let mut nudge = ContinueNudge::new();
         let mut content = prompt;
+        // The request the run was started with, kept for the whole run: a nudge
+        // asks for a check in its own words, and once it has replaced the
+        // request, judging the nudge would make every turn look like it was
+        // asked to verify something.
+        let asked_for_verification = asks_for_verification(&content);
         let outcome = loop {
             // This turn's own answer and calls; the run's tallies live on in
             // `stats`, but the nudge judges one turn at a time.
             text.lock().unwrap().clear();
-            let signals = Arc::new(Mutex::new(TurnSignals::default()));
+            let signals = Arc::new(Mutex::new(TurnSignals {
+                asked_for_verification,
+                ..TurnSignals::default()
+            }));
             let observe_signals = signals.clone();
             let text_emit = text.clone();
             let stats_emit = stats_emit.clone();
@@ -1398,11 +1458,34 @@ const CONTINUE_NUDGE: &str =
     task is done or every reasonable approach has been tried, and say what you tried.";
 
 /// What one turn left behind, as far as the continue nudge cares: its final
-/// text and the tool calls it made, in call order.
+/// text, the tool calls it made in call order with what each answered, and
+/// whether the request that started the run asked for a check.
 #[derive(Debug, Default, Clone)]
 struct TurnSignals {
     text: String,
-    calls: Vec<String>,
+    calls: Vec<CallRecord>,
+    /// The request the *run* was started with, not the nudge that may have
+    /// replaced it: a nudge says "run the command that proves it works", and
+    /// reading that back would make every turn look like it asked for a check.
+    asked_for_verification: bool,
+}
+
+/// One tool call of the turn, and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CallRecord {
+    name: String,
+    /// `None` while the call is unanswered, which is how a turn that ended
+    /// between a call and its result reads.
+    outcome: Option<CallOutcome>,
+}
+
+/// How a call ended, as far as a nudge is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallOutcome {
+    /// Answered, and nothing in the answer says it failed.
+    Passed,
+    /// A command whose own status was not success, or one that ran out of time.
+    Failed,
 }
 
 impl TurnSignals {
@@ -1410,7 +1493,23 @@ impl TurnSignals {
     fn observe(&mut self, event: &Event) {
         match event {
             Event::AssistantMessage { text } => self.text = text.clone(),
-            Event::ToolCall { name, .. } => self.calls.push(name.clone()),
+            Event::ToolCall { name, .. } => self.calls.push(CallRecord {
+                name: name.clone(),
+                outcome: None,
+            }),
+            Event::ToolResult {
+                name, ok, output, ..
+            } => {
+                // Results are reported in call order, so the first call of that
+                // name still waiting is the one this answers.
+                let waiting = self
+                    .calls
+                    .iter_mut()
+                    .find(|call| call.outcome.is_none() && call.name == *name);
+                if let Some(call) = waiting {
+                    call.outcome = Some(outcome_of_result(name, *ok, output));
+                }
+            }
             _ => {}
         }
     }
@@ -1431,21 +1530,117 @@ impl TurnSignals {
             .any(|marker| lowered.contains(marker))
     }
 
+    /// Whether the last command of the turn failed and nothing ran after it.
+    ///
+    /// A command that failed is the clearest sign of a turn that stopped on a
+    /// problem rather than finishing: the failure is right there in the output
+    /// the model read, and a turn that ends there has left the fix undone.
+    fn last_command_failed(&self) -> bool {
+        let Some(index) = self
+            .calls
+            .iter()
+            .rposition(|call| is_verification_call(&call.name))
+        else {
+            return false;
+        };
+        matches!(self.calls[index].outcome, Some(CallOutcome::Failed))
+    }
+
+    /// Whether the last write of the turn failed and nothing succeeded after it.
+    fn last_write_failed(&self) -> bool {
+        let Some(index) = self
+            .calls
+            .iter()
+            .rposition(|call| is_write_tool(&call.name))
+        else {
+            return false;
+        };
+        // Only the last write counts: a failure the turn then fixed is a turn
+        // that worked, and it is not worth another model call to say so.
+        matches!(self.calls[index].outcome, Some(CallOutcome::Failed))
+    }
+
     /// Whether the turn changed something on disk and then ran nothing that
     /// could show the change works: no command after the last write.
     fn wrote_without_verifying(&self) -> bool {
-        let Some(last_write) = self.calls.iter().rposition(|name| is_write_tool(name)) else {
+        let Some(last_write) = self
+            .calls
+            .iter()
+            .rposition(|call| is_write_tool(&call.name))
+        else {
             return false;
         };
         match self
             .calls
             .iter()
-            .rposition(|name| is_verification_call(name))
+            .rposition(|call| is_verification_call(&call.name))
         {
             Some(last_check) => last_check < last_write,
             None => true,
         }
     }
+
+    /// Why this turn is worth one more, or `None` when it finished.
+    ///
+    /// Four reasons, and they are all signs of a turn that stopped with
+    /// something open. A `write`/`edit` followed by "done" is not one of them:
+    /// that turn did what it was asked and using a model call to re-read its own
+    /// answer costs the user tokens for nothing — which is why the third
+    /// condition also requires that the request asked for a check in the first
+    /// place.
+    fn needs_another_turn(&self) -> Option<&'static str> {
+        if self.asks_or_gives_up() {
+            return Some("the turn asked the user something, and nobody is there to answer");
+        }
+        if self.last_command_failed() {
+            return Some("the turn's last command exited non-zero, and nothing ran after it");
+        }
+        if self.last_write_failed() {
+            return Some("the turn's last write failed, and nothing was written after it");
+        }
+        if self.asked_for_verification && self.wrote_without_verifying() {
+            return Some(
+                "the request asked for a check, and no command has run since the last write",
+            );
+        }
+        None
+    }
+}
+
+/// How one tool result reads: a command's own status is the truth for `shell`,
+/// and everything else has to be taken at its `ok`.
+fn outcome_of_result(name: &str, ok: bool, output: &str) -> CallOutcome {
+    if is_verification_call(name) {
+        if shell_timed_out(output) {
+            return CallOutcome::Failed;
+        }
+        if let Some(code) = shell_exit_code(output) {
+            return if code == 0 {
+                CallOutcome::Passed
+            } else {
+                CallOutcome::Failed
+            };
+        }
+    }
+    if ok {
+        CallOutcome::Passed
+    } else {
+        CallOutcome::Failed
+    }
+}
+
+/// The status a `shell` result ends with, when it carries one.
+fn shell_exit_code(output: &str) -> Option<i32> {
+    let tail = output.trim_end();
+    let start = tail.rfind("[exit ")?;
+    let rest = tail[start + "[exit ".len()..].strip_suffix(']')?;
+    rest.trim().parse().ok()
+}
+
+/// Whether a `shell` result is the notice a run that outlived its timeout leaves
+/// behind. Such a command is still running, which is not a check that passed.
+fn shell_timed_out(output: &str) -> bool {
+    output.trim_start().starts_with("[timeout after ")
 }
 
 /// Whether a call changes something on disk. The gate's classification is used
@@ -1485,13 +1680,7 @@ impl ContinueNudge {
         if self.used >= MAX_CONTINUE_NUDGES {
             return None;
         }
-        let reason = if signals.asks_or_gives_up() {
-            "the turn asked the user something, and nobody is there to answer"
-        } else if signals.wrote_without_verifying() {
-            "the turn changed files and ran no check afterwards"
-        } else {
-            return None;
-        };
+        let reason = signals.needs_another_turn()?;
         self.used += 1;
         self.reason = Some(reason);
         Some(CONTINUE_NUDGE)
@@ -2702,29 +2891,61 @@ mod tests {
     // Continue nudge (issue #15, item 2)
     // -----------------------------------------------------------------
 
-    /// The signals a turn leaves behind, built from the events it emitted.
-    fn signals_of(text: &str, calls: &[&str]) -> TurnSignals {
-        let mut signals = TurnSignals::default();
-        for name in calls {
-            signals.observe(&Event::ToolCall {
-                id: "c1".to_string(),
-                name: (*name).to_string(),
-                arguments: serde_json::json!({}),
-            });
+    /// The event one tool call produces.
+    fn called(name: &str) -> Event {
+        Event::ToolCall {
+            id: format!("{name}-call"),
+            name: name.to_string(),
+            arguments: serde_json::json!({}),
         }
-        signals.observe(&Event::AssistantMessage {
+    }
+
+    /// The answer to [`called`]: whether the tool reported success, and the text
+    /// the model reads.
+    fn answered(name: &str, ok: bool, output: &str) -> Event {
+        Event::ToolResult {
+            id: format!("{name}-call"),
+            name: name.to_string(),
+            ok,
+            output: output.to_string(),
+        }
+    }
+
+    /// A command's result, in the shape the `shell` tool writes it.
+    fn ran(code: i32) -> Event {
+        answered("shell", code == 0, &format!("output\n[exit {code}]"))
+    }
+
+    /// A final answer, as the last event of a turn.
+    fn said(text: &str) -> Event {
+        Event::AssistantMessage {
             text: text.to_string(),
-        });
+        }
+    }
+
+    /// What one turn left behind: its events in order, and whether the request
+    /// the run started with asked for a check.
+    fn signals(prompt: &str, events: &[Event]) -> TurnSignals {
+        let mut signals = TurnSignals {
+            asked_for_verification: asks_for_verification(prompt),
+            ..TurnSignals::default()
+        };
+        for event in events {
+            signals.observe(event);
+        }
         signals
     }
 
-    /// Trigger (a): the turn asked the user something, or said it cannot go on.
+    /// Reason one: the turn asked the user something, or said it cannot go on,
+    /// or handed the decision back in the words of a policy it will not set.
     #[test]
     fn a_turn_that_asks_or_gives_up_is_nudged_on() {
         let mut nudge = ContinueNudge::new();
-        let asked = signals_of(
-            "Which crate should I change, and shall I update the docs?",
-            &[],
+        let asked = signals(
+            "go",
+            &[said(
+                "Which crate should I change, and shall I update the docs?",
+            )],
         );
         assert_eq!(nudge.next_message(&asked), Some(CONTINUE_NUDGE));
         assert!(
@@ -2733,54 +2954,210 @@ mod tests {
             nudge.reason()
         );
 
-        let mut nudge = ContinueNudge::new();
-        let gave_up = signals_of("I cannot proceed without the schema dump.", &[]);
-        assert_eq!(nudge.next_message(&gave_up), Some(CONTINUE_NUDGE));
+        for text in [
+            "I cannot proceed without the schema dump.",
+            "Applying that rule requires your approval.",
+            "This needs your decision before I go on.",
+            "Rewriting the module is a policy change.",
+            "The next step is up to you.",
+            "Waiting for your answer on the layout.",
+        ] {
+            let mut nudge = ContinueNudge::new();
+            let turn = signals("go", &[said(text)]);
+            assert_eq!(nudge.next_message(&turn), Some(CONTINUE_NUDGE), "{text}");
+        }
     }
 
     /// A question mark inside a fence is prose, not a question to the user: only
     /// the end of the answer counts, plus the plain give-up phrasings.
     #[test]
     fn a_question_mark_mid_answer_is_not_a_question_to_the_user() {
-        let finished = signals_of(
-            "Renamed `is_ok?` to `is_ok` and the tests pass.",
-            &["shell"],
+        let finished = signals(
+            "rename it",
+            &[
+                called("shell"),
+                ran(0),
+                said("Renamed `is_ok?` to `is_ok` and the tests pass."),
+            ],
         );
         assert!(
             ContinueNudge::new().next_message(&finished).is_none(),
-            "nothing was asked and nothing was changed without a check"
+            "nothing was asked and nothing failed"
         );
     }
 
-    /// Trigger (b): a write with no `shell` after it. A check after the write is
-    /// what the nudge is asking for, so it is not repeated.
+    /// The turn this package is about: a `write`/`edit` that worked, then a plain
+    /// "done". Nothing is open, so the run ends here and the turn costs the two
+    /// requests it already spent. The old rule spent a third on every one of these.
     #[test]
-    fn a_write_with_no_check_after_it_is_nudged_on() {
+    fn a_plain_write_and_a_done_answer_is_not_nudged_on() {
+        let turn = signals(
+            "add a section to README.md",
+            &[
+                called("read_file"),
+                answered("read_file", true, "the file"),
+                called("edit_file"),
+                answered("edit_file", true, "edited README.md"),
+                said("DONE: the section is there."),
+            ],
+        );
+        assert!(
+            ContinueNudge::new().next_message(&turn).is_none(),
+            "a finished turn is not a stalled one"
+        );
+    }
+
+    /// Reason two: the last command of the turn exited non-zero, or ran out of
+    /// time and is still running, and nothing ran after it.
+    #[test]
+    fn a_last_command_that_failed_is_nudged_on() {
         let mut nudge = ContinueNudge::new();
-        let unchecked = signals_of(
-            "Done: the file now has the new section.",
-            &["read_file", "edit_file"],
+        let failed = signals("go", &[called("shell"), ran(1), said("DONE")]);
+        assert_eq!(nudge.next_message(&failed), Some(CONTINUE_NUDGE));
+        assert!(
+            nudge.reason().contains("exited non-zero"),
+            "{}",
+            nudge.reason()
+        );
+
+        // A command that passed is a check that passed.
+        let passed = signals("go", &[called("shell"), ran(0), said("DONE")]);
+        assert!(ContinueNudge::new().next_message(&passed).is_none());
+
+        // A failure the turn then fixed leaves nothing open.
+        let fixed = signals(
+            "go",
+            &[
+                called("shell"),
+                ran(1),
+                called("shell"),
+                ran(0),
+                said("DONE"),
+            ],
+        );
+        assert!(ContinueNudge::new().next_message(&fixed).is_none());
+
+        // A command that outlived its timeout is still running, which is not a
+        // check that passed.
+        let timed_out = signals(
+            "go",
+            &[
+                called("shell"),
+                answered(
+                    "shell",
+                    true,
+                    "[timeout after 120000 ms: the command is still running as job 1; it was \
+                     not killed]\npartial output",
+                ),
+                said("DONE"),
+            ],
+        );
+        assert!(ContinueNudge::new().next_message(&timed_out).is_some());
+    }
+
+    /// Reason three: the turn's last write failed and nothing was written after
+    /// it, so the change the user asked for never landed.
+    #[test]
+    fn a_last_write_that_failed_is_nudged_on() {
+        let mut nudge = ContinueNudge::new();
+        let failed = signals(
+            "edit it",
+            &[
+                called("edit_file"),
+                answered("edit_file", false, "oldText was not found in the file"),
+                said("DONE"),
+            ],
+        );
+        assert_eq!(nudge.next_message(&failed), Some(CONTINUE_NUDGE));
+        assert!(
+            nudge.reason().contains("last write failed"),
+            "{}",
+            nudge.reason()
+        );
+
+        // A failed write the turn then made work is a change that landed.
+        let fixed = signals(
+            "edit it",
+            &[
+                called("edit_file"),
+                answered("edit_file", false, "oldText was not found"),
+                called("edit_file"),
+                answered("edit_file", true, "edited"),
+                said("DONE"),
+            ],
+        );
+        assert!(ContinueNudge::new().next_message(&fixed).is_none());
+    }
+
+    /// Reason four: the request asked for a check, the turn wrote, and no command
+    /// ran afterwards. The request is what makes this a stall rather than a
+    /// finished turn.
+    #[test]
+    fn a_request_that_asked_for_a_check_is_nudged_when_none_ran() {
+        let mut nudge = ContinueNudge::new();
+        let unchecked = signals(
+            "add the flag and run the tests",
+            &[
+                called("edit_file"),
+                answered("edit_file", true, "edited"),
+                said("Wrote the flag."),
+            ],
         );
         assert_eq!(nudge.next_message(&unchecked), Some(CONTINUE_NUDGE));
-        assert!(nudge.reason().contains("no check"), "{}", nudge.reason());
-
-        // Verified: a command after the last write.
-        let verified = signals_of(
-            "Done, and `cargo test -p aivora-agent` passed.",
-            &["edit_file", "shell"],
+        assert!(
+            nudge.reason().contains("asked for a check"),
+            "{}",
+            nudge.reason()
         );
-        assert!(ContinueNudge::new().next_message(&verified).is_none());
 
-        // A write *after* the check is unverified again: the check was about the
-        // older version of the file.
-        let checked_then_edited = signals_of("Fixed it.", &["edit_file", "shell", "edit_file"]);
-        assert!(ContinueNudge::new()
-            .next_message(&checked_then_edited)
-            .is_some());
+        // The same turn with the check it was asked for.
+        let checked = signals(
+            "add the flag and run the tests",
+            &[
+                called("edit_file"),
+                answered("edit_file", true, "edited"),
+                called("shell"),
+                ran(0),
+                said("The tests pass."),
+            ],
+        );
+        assert!(ContinueNudge::new().next_message(&checked).is_none());
 
-        // Nothing written, nothing to check.
-        let read_only = signals_of("The file already does what you asked.", &["read_file"]);
-        assert!(ContinueNudge::new().next_message(&read_only).is_none());
+        // The same events, from a request that asked for no check: the write is
+        // the whole task, and the turn finished it.
+        let quiet = signals(
+            "rename the function",
+            &[
+                called("edit_file"),
+                answered("edit_file", true, "edited"),
+                said("Renamed."),
+            ],
+        );
+        assert!(ContinueNudge::new().next_message(&quiet).is_none());
+    }
+
+    /// The words that turn a turn into a stall are whole words: `run` is one in
+    /// "run the tests" and not one in "truncate".
+    #[test]
+    fn the_words_that_ask_for_a_check_are_whole_words() {
+        for prompt in [
+            "run the tests",
+            "Build it and verify",
+            "please check the output",
+            "lint the crate",
+            "chạy cargo test giúp anh",
+            "kiểm tra lại giúp anh",
+        ] {
+            assert!(asks_for_verification(prompt), "{prompt}");
+        }
+        for prompt in [
+            "rename the function",
+            "truncate the log file",
+            "review the diff",
+            "update the README",
+        ] {
+            assert!(!asks_for_verification(prompt), "{prompt}");
+        }
     }
 
     /// The cap: two nudges per run, and the third turn is left alone however it
@@ -2788,7 +3165,7 @@ mod tests {
     #[test]
     fn the_continue_nudge_is_capped_at_two_per_run() {
         let mut nudge = ContinueNudge::new();
-        let asking = signals_of("Should I run the full suite?", &[]);
+        let asking = signals("go", &[said("Should I run the full suite?")]);
         assert!(nudge.next_message(&asking).is_some(), "1st");
         assert_eq!(nudge.used(), 1);
         assert!(nudge.next_message(&asking).is_some(), "2nd");
@@ -2798,17 +3175,24 @@ mod tests {
             "a third nudge is one too many"
         );
         assert_eq!(nudge.used(), MAX_CONTINUE_NUDGES);
-        // The cap holds for the other trigger too: one counter, one run.
-        let unchecked = signals_of("Done.", &["edit_file"]);
-        assert!(nudge.next_message(&unchecked).is_none());
+        // The cap holds for the other reasons too: one counter, one run.
+        let failed = signals("go", &[called("shell"), ran(1), said("DONE")]);
+        assert!(nudge.next_message(&failed).is_none());
     }
 
-    /// A turn that failed or was cancelled is never continued, and a run that
-    /// needs nothing is never nudged.
+    /// A turn that needs nothing is never nudged, and a run that was never nudged
+    /// leaves no stale reason behind.
     #[test]
     fn a_nudge_is_never_spent_on_a_plain_finish() {
         let mut nudge = ContinueNudge::new();
-        let quiet = signals_of("All done: `cargo fmt --check` prints nothing.", &["shell"]);
+        let quiet = signals(
+            "go",
+            &[
+                called("shell"),
+                ran(0),
+                said("All done: `cargo fmt --check` prints nothing."),
+            ],
+        );
         assert!(nudge.next_message(&quiet).is_none());
         assert_eq!(nudge.used(), 0);
         assert_eq!(nudge.reason(), "", "no stale reason survives a None");
