@@ -49,29 +49,38 @@ fn listed(out: &str) -> Vec<&str> {
 }
 
 #[test]
-fn a_tree_bigger_than_the_result_ceiling_comes_back_at_exactly_the_ceiling_with_a_cut_note() {
-    // Given a tree with one more matching file than one call returns.
+fn a_tree_bigger_than_one_answer_comes_back_cut_announced_and_saved() {
+    // Given a tree with more matching files than one call returns.
     let root = tree("results", RETURNED + 1);
     let path = root.to_string_lossy().to_string();
 
     // When it is searched.
     let out = execute("find_files", &json!({"pattern": "*.txt", "path": path})).unwrap();
 
-    // Then exactly the ceiling of paths comes back: not one more, and not fewer.
-    assert_eq!(
-        listed(&out).len(),
-        RETURNED,
-        "the answer holds exactly the ceiling"
+    // Then the answer is bounded by the shared output budget, not by the tool's
+    // own ceiling: five hundred paths are about thirty kilobytes and one result
+    // is sixteen, so the budget is what the model sees.
+    assert!(
+        out.len() <= 16 * 1024 + 1_024,
+        "one answer stays inside the budget, got {} bytes",
+        out.len()
+    );
+    let shown = listed(&out).len();
+    assert!(
+        (100..RETURNED).contains(&shown),
+        "a run of paths comes back, and not all of them: {shown}"
     );
 
-    // And the answer says the search was cut, and what to do about it.
+    // And the cut is announced, with the whole answer in a file the next call can
+    // read, and with the hint that asks a smaller question.
+    assert!(out.contains("[truncated:"), "the cut is announced: {out}");
     assert!(
-        out.contains(&format!("[stopped at {RETURNED} paths")),
-        "the cut is announced: {out}"
+        out.contains("read_lines tool reads any range"),
+        "the whole answer is reachable: {out}"
     );
     assert!(
-        out.contains("narrow the pattern"),
-        "the note says how to ask a smaller question: {out}"
+        out.contains("narrow the pattern") || out.contains("Narrow the pattern"),
+        "the notice says how to ask a smaller question: {out}"
     );
 
     let _ = std::fs::remove_dir_all(&root);

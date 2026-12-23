@@ -200,8 +200,9 @@ fn a_jobs_output_is_bounded() {
         );
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
+    // Sixteen kibibytes of content, plus the notice that says where the rest is.
     assert!(
-        read.len() <= 50_000,
+        read.len() <= 16 * 1024 + 1_024,
         "one read must stay inside the shared budget, got {} bytes",
         read.len()
     );

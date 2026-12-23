@@ -684,7 +684,9 @@ mod tests {
         assert!(out.contains("ệ"), "the start of the line survives");
         assert!(!out.contains('\u{FFFD}'), "no half character was decoded");
         let shown = out.matches('ệ').count();
-        assert!(shown > 10_000, "a real prefix of the line: {shown} chars");
+        // As much of the line as the 16 KiB budget holds, three bytes per
+        // character: a real prefix, not an empty answer.
+        assert!(shown > 5_000, "a real prefix of the line: {shown} chars");
         assert!(
             out.contains(&format!("[line cut: {} of 90000 bytes]", shown * 3)),
             "the cut is measured in bytes, on a boundary: {:.300}",
@@ -711,14 +713,16 @@ mod tests {
             "{:?}",
             &out[..120]
         );
-        // 1998 content lines fit (2000 budget lines less the banner and
-        // the notice); the two numbers are file text only — no `N: `
-        // prefixes, no markers — so the second is the 3000 selected
-        // lines of text and not 3001 or 3013.
+        // The bytes bind before the 2,000-line cap at a 16 KiB budget: 1,130
+        // content lines fit, and their file text is 9,063 bytes. The two numbers
+        // are file text only — no `N: ` prefixes, no markers — so the second is
+        // the 3,000 selected lines of text and not 3,001 or 3,013.
         assert!(
-            out.contains("showed 1998 of 3000 selected lines (16875 of 25893 text bytes)"),
-            "{:.400}",
-            out
+            out.contains("showed 1130 of 3000 selected lines (9063 of 25893 text bytes)"),
+            "NOTICE={:?}",
+            out.lines()
+                .find(|line| line.contains("selected lines"))
+                .unwrap_or("")
         );
         assert!(!out.contains("of 3001 selected lines"));
         assert!(!out.contains("(of 1998)"), "a banner never counts content");
