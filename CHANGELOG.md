@@ -27,6 +27,9 @@ has a queue for "after this turn" as well as "into this turn".
 - `/compact` in the REPL and the TUI, on the same path, reporting how many
   messages went or why there was nothing to cut. The summary is stored with
   the transcript, so a resume continues from it.
+- `StopReason::RepeatLoop` (`repeat_loop` on the wire): the turn ended because
+  the model kept making one identical tool call. It exits a print-mode run with
+  code 1, like every other stop that is not a normal finish.
 - `ClientCommand::FollowUp` and `AgentBackend::follow_up`: a message that
   becomes its own turn once the running one has ended, with its own
   `turn_started`. A cancelled, failed or budget-ended turn drops the queue and
@@ -160,8 +163,22 @@ has a queue for "after this turn" as well as "into this turn".
 - A `shell` call that runs out of time reports a job instead of an error: a
   command that would have failed with "timed out after N ms and the command was
   killed" now returns normally, with the partial output and the job id. A line
-  the in-process runner answers itself has no child process to keep, so its
-  timeout still fails with the old error.
+  that runs out of time while the in-process runner is still working hands back
+  to the shell instead of failing, so a host slow enough to spend the budget
+  before reaching a command still gets the job.
+- Every reading tool answers within 16 KiB, the same budget `shell` has, instead
+  of 50 000 bytes: `read_file`, the line readers, `list_symbols`, the discovery
+  tools and the job output. What did not fit is written to a file under the state
+  directory and the notice names it, next to the instruction to read a range of it
+  with `read_lines`. A line longer than 2000 characters is clipped, so a minified
+  file cannot spend the whole budget on one line.
+- `--print` offers the reduced tool set by default: with neither `--toolset` nor
+  the config key set, a headless run advertises `core` and an interactive one
+  keeps `full`. Both flags still override, in either direction.
+- One tool call repeated with the same arguments and the same answer is stopped
+  rather than repeated: the third answer carries a hint, the fifth attempt is
+  refused without running, and the eighth ends the turn. A successful write, a
+  different call in between, a new turn or a different answer clears the count.
 
 - The banner, the TUI `/help` and the REPL `/help` read one command list
   (`aivora-tui::commands`), which now includes `/compact` and `/quit`; the
