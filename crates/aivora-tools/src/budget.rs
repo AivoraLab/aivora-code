@@ -29,6 +29,99 @@ pub const MAX_LINE_CHARS: usize = 2_000;
 /// rest of its output is.
 const NOTICE_RESERVE: usize = 400;
 
+/// Where a file stops being read and starts being previewed.
+///
+/// Below this, a reader gets the head of the file, which is what a source file is
+/// read for. At or above it the file is a log, a data dump or a bundle: the answer
+/// is a shape, a size and how to read the part that matters.
+pub const PREVIEW_FROM_BYTES: u64 = 256 * 1024;
+/// What a preview costs the context, header and instruction included.
+pub const PREVIEW_BUDGET: usize = 4 * 1024;
+/// Lines shown from each end of a big file.
+const PREVIEW_HEAD_LINES: usize = 40;
+const PREVIEW_TAIL_LINES: usize = 18;
+/// The most one previewed line is worth. The per-line share is usually smaller:
+/// this is the ceiling for a file whose lines are long and few.
+const PREVIEW_LINE_MAX_BYTES: usize = 200;
+
+/// A stand-in for a file too large to show.
+///
+/// The file is on disk already, at the path in the header, so nothing is copied
+/// aside: a megabyte of source is read by scrolling to a line range, not by being
+/// sent through the context — and whatever is sent is charged again with every
+/// request that follows it. What is sent is the shape: where the file is, how big
+/// it is, how many lines it has, the first and last few of them, and how to read
+/// the rest. `bytes` is the size on disk, which for a UTF-16 file is not the size
+/// of the text; `text` is the decoded file, and the line count comes from it.
+pub fn file_preview(path: &str, text: &str, bytes: u64) -> String {
+    let total_lines = count_lines(text);
+    let mut lines: Vec<&str> = text.split('\n').map(strip_cr).collect();
+    if text.ends_with('\n') {
+        // `split` leaves an empty last piece for a file that ends in a newline.
+        lines.pop();
+    }
+    let head_count = PREVIEW_HEAD_LINES.min(lines.len());
+    let tail_count = PREVIEW_TAIL_LINES.min(lines.len().saturating_sub(head_count));
+    let shown = head_count + tail_count;
+    let skipped = total_lines.saturating_sub(shown);
+
+    let header = format!("{path} ({bytes} bytes, {total_lines} lines)");
+    let separator = if skipped == 0 {
+        String::new()
+    } else {
+        format!(
+            "[... {skipped} lines between the first {head_count} and the last \
+             {tail_count} are not shown ...]"
+        )
+    };
+    // The room left for the lines themselves, and so how much of each one fits.
+    // Composed once with the widest number this line can carry, so measuring it
+    // cannot make the final answer longer than the budget.
+    let instruction = |per_line: usize| {
+        format!(
+            "Preview: the first {head_count} and last {tail_count} lines, each cut to \
+             {per_line} bytes. Read a line range with the read_lines tool (path and line \
+             numbers), or find a pattern with search_text."
+        )
+    };
+    let fixed = header.len() + separator.len() + instruction(PREVIEW_LINE_MAX_BYTES).len() + 4; // one newline between each of the four parts
+    let content = PREVIEW_BUDGET.saturating_sub(fixed);
+    let per_line = (content / shown.max(1)).clamp(16, PREVIEW_LINE_MAX_BYTES);
+
+    let mut out = String::with_capacity(PREVIEW_BUDGET);
+    out.push_str(&header);
+    out.push('\n');
+    for line in lines.iter().take(head_count) {
+        push_preview_line(&mut out, line, per_line);
+    }
+    if !separator.is_empty() {
+        out.push_str(&separator);
+        out.push('\n');
+    }
+    for line in lines.iter().skip(lines.len().saturating_sub(tail_count)) {
+        push_preview_line(&mut out, line, per_line);
+    }
+    out.push_str(&instruction(per_line));
+    // Nothing above can exceed the budget, but a byte is cheaper than a promise
+    // nobody checks: the answer is a preview, so it fits even if a header or a
+    // path is longer than the reserve allowed for.
+    if out.len() > PREVIEW_BUDGET {
+        let cut = cut_bytes(&out, PREVIEW_BUDGET - 2).to_string();
+        out = format!("{cut}\n]");
+    }
+    out
+}
+
+/// One previewed line: at most `per_line` bytes, on a character boundary.
+fn push_preview_line(out: &mut String, line: &str, per_line: usize) {
+    out.push_str(cut_bytes(line, per_line));
+    out.push('\n');
+}
+
+fn strip_cr(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
 /// Keep the head of `text` within budget (used by the line readers and the job
 /// output: everything whose useful part is the start).
 ///

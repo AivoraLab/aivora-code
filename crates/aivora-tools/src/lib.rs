@@ -303,7 +303,7 @@ pub fn definitions() -> Vec<Value> {
     vec![
         json!({"type":"function","function":{
             "name":"read_file",
-            "description":"Read a whole text file. Output is capped at 16384 bytes / 2000 lines (head kept, truncation announced); for a specific line range of a large file use read_lines, with read_numbered or search_text first if you do not know the line number.",
+            "description":"Read a whole text file. Output is capped at 16384 bytes / 2000 lines (head kept, truncation announced), and the whole file is saved beside the answer so read_lines can read a range of it. A file of 256 KiB or more is not shown at all: the answer is a preview under 4 KiB with the path, the size, the line count, the first 40 and last 18 lines and how to read the rest, so no copy is made of a file that is already on disk. For a specific line range of a large file use read_lines, with read_numbered or search_text first if you do not know the line number.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
                 "required":["path"]}}}),
@@ -1504,11 +1504,24 @@ fn read_file(path: &str) -> Result<String> {
     // The crate reads, decodes and refuses a binary sample, so this tool shows
     // a file the way the six readers show it: one cached read, replacement
     // characters where the bytes were not UTF-8, a UTF-16 body behind its mark
-    // as its own text. What is left here is the empty-file courtesy and the
-    // budget.
+    // as its own text. What is left here is the empty-file courtesy, the preview
+    // for a file too large to read here, and the budget.
     let text = text::read_text(path, "read_file")?;
     if text.is_empty() {
         return Ok(format!("{path} is empty"));
+    }
+    // A file this large is previewed rather than cut. The original is on disk
+    // already — at the path in the preview — so copying it into the state
+    // directory would spend two I/O passes to duplicate something the next call
+    // can read directly, and a head of sixteen kibibytes of a megabyte file is
+    // not the part anyone wanted.
+    let on_disk = std::fs::metadata(path).map(|meta| meta.len()).ok();
+    if on_disk.is_some_and(|bytes| bytes >= budget::PREVIEW_FROM_BYTES) {
+        return Ok(budget::file_preview(
+            path,
+            &text,
+            on_disk.unwrap_or(text.len() as u64),
+        ));
     }
     Ok(budget::truncate_head_clipped(
         &text,
