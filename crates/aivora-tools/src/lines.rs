@@ -713,16 +713,33 @@ mod tests {
             "{:?}",
             &out[..120]
         );
-        // The bytes bind before the 2,000-line cap at a 16 KiB budget: 1,130
-        // content lines fit, and their file text is 9,063 bytes. The two numbers
-        // are file text only — no `N: ` prefixes, no markers — so the second is
-        // the 3,000 selected lines of text and not 3,001 or 3,013.
+        // The notice counts content lines only. How many fit depends on the
+        // budget and on the length of the spill path it names, which is a fact
+        // about the host rather than about the counting, so what is asserted is
+        // the accounting: the line count is the numbered lines printed, and the
+        // byte count is the file text of exactly those lines — no `N: `
+        // prefixes, no markers, no banners — against the file's own 25,893
+        // bytes of text.
+        let notice = out
+            .lines()
+            .find(|line| line.contains("selected lines"))
+            .expect("the notice");
+        let content: Vec<&str> = out
+            .lines()
+            .filter(|line| !line.starts_with('[') && !line.starts_with("==>"))
+            .collect();
+        let text_bytes: usize = content
+            .iter()
+            .filter_map(|line| line.split_once(": ").map(|(_, text)| text.len()))
+            .sum();
         assert!(
-            out.contains("showed 1130 of 3000 selected lines (9063 of 25893 text bytes)"),
-            "NOTICE={:?}",
-            out.lines()
-                .find(|line| line.contains("selected lines"))
-                .unwrap_or("")
+            notice.contains(&format!("showed {} of 3000 selected lines", content.len())),
+            "{} content lines printed, notice says {notice}",
+            content.len()
+        );
+        assert!(
+            notice.contains(&format!("({text_bytes} of 25893 text bytes)")),
+            "the byte figure is the file text of those lines: {notice}"
         );
         assert!(!out.contains("of 3001 selected lines"));
         assert!(!out.contains("(of 1998)"), "a banner never counts content");
