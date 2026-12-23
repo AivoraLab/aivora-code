@@ -6946,17 +6946,35 @@ mod tests {
     #[test]
     fn which_finds_a_builtin_and_a_program() {
         let dir = fixture();
-        write(&dir, "bin/tool.exe", "");
+        // A bare name becomes a program by its extension on Windows and by its
+        // execute bit on Unix, so each host gets the fixture it would recognise.
+        #[cfg(windows)]
+        let (program, extensions) = ("tool.exe", ".exe;.cmd");
+        #[cfg(not(windows))]
+        let (program, extensions) = ("tool", "");
+        let placed = dir.path().join("bin").join(program);
+        fs::create_dir_all(placed.parent().expect("a fixture directory"))
+            .expect("fixture directory");
+        fs::write(&placed, "").expect("fixture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&placed, fs::Permissions::from_mode(0o755))
+                .expect("an executable fixture");
+        }
         let table = env_of(&[
             ("PATH", &slashify(&dir.path().join("bin"))),
-            ("PATHEXT", ".exe;.cmd"),
+            ("PATHEXT", extensions),
         ]);
         assert_eq!(
             run_with(dir.path(), "which echo", &table).stdout,
             "echo: built-in\n"
         );
         let found = run_with(dir.path(), "which tool", &table).stdout;
-        assert!(found.trim_end().ends_with("/tool.exe"), "{found:?}");
+        assert!(
+            found.trim_end().ends_with(&format!("/{program}")),
+            "{found:?}"
+        );
         let missing = run_with(dir.path(), "which absent", &table);
         assert_eq!(missing.code, 1);
         assert!(missing.stderr.contains("not found"));

@@ -1884,13 +1884,14 @@ mod tests {
         let dir = temp_dir();
         let folder = dir.path().join("folder");
         fs::create_dir(&folder).expect("a fixture directory");
-        assert_eq!(
-            place(&folder, Path::new("C:\\src\\notes.txt")),
-            folder.join("notes.txt")
-        );
+        // Written with the platform's own separator, because it is the file
+        // name of a path that has to be read here, not a Windows path spelled on
+        // a machine that has one.
+        let source = Path::new("src").join("notes.txt");
+        assert_eq!(place(&folder, &source), folder.join("notes.txt"));
         let missing = dir.path().join("absent");
         assert_eq!(
-            place(&missing, Path::new("C:\\src\\notes.txt")),
+            place(&missing, &source),
             missing,
             "a destination that is not a directory is taken as written"
         );

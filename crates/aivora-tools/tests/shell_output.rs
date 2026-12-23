@@ -186,14 +186,14 @@ fn a_binary_output_is_a_notice_with_its_size_and_none_of_its_bytes() {
     let binary = home.join("payload.bin");
     std::fs::write(&binary, vec![0u8; 4_000]).unwrap();
 
-    // When a command prints it: `type` hands the bytes over untouched, and `dd`
-    // reads them off the null device where `type` does not exist. The command runs
-    // in the directory the file is in, so no quoting of a path has to survive the
-    // shell it is given to.
+    // When a command prints it: `type` hands the bytes over untouched, and `cat`
+    // does the same where `type` does not exist. The command runs in the
+    // directory the file is in, so no quoting of a path has to survive the shell
+    // it is given to.
     #[cfg(windows)]
     let command = "type payload.bin";
     #[cfg(not(windows))]
-    let command = "dd if=/dev/zero bs=4000 count=1";
+    let command = "cat payload.bin";
     let out = execute(
         "shell",
         &json!({"command": command, "cwd": home.to_string_lossy()}),
