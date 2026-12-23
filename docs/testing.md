@@ -65,6 +65,11 @@ when the question is "did the parser do the right thing".
 | `a_steered_message_is_marked_as_one` | a prompt steered into a running turn draws `↳` where a question draws `>` |
 | `the_footer_leads_with_sessions_and_measures_the_window` | the footer opens with `← sessions`, carries the path and the branch, and closes with `ctx 23k/131k`; the session id and the token total are gone |
 | `an_unknown_window_paints_no_gauge` | no `context_limit` in the profile means no gauge at all |
+| `the_panel_draws_the_title_the_mark_and_the_six_parts` | `/context` draws the title's share, the `▼` the reserve puts on the bar, all six parts and `Esc close`, over the page rather than in place of it |
+| `an_unknown_window_panels_without_a_bar` | with no window the panel keeps the token counts it knows and draws neither a bar nor a mark |
+| `the_panel_closes_on_esc_and_claims_no_key_before_it_opens` | `Esc` closes the panel, and no key is claimed while it is down |
+| `a_click_on_the_gauge_asks_for_the_panel` | a click on the footer's `ctx` gauge asks for `/context` the way typing it does, and a click on the path beside it asks for nothing |
+| `an_unknown_window_arms_no_gauge_link` | no window, no gauge, no link — a click where a gauge would have been opens nothing |
 | `the_composer_names_the_model_and_the_mode` | the model and the approval mode sit on the composer's top border without eating its corner |
 | `the_sessions_page_opens_and_closes_over_the_conversation` | `/sessions` puts the page up and `Esc` takes it down with the conversation untouched |
 | `a_turn_keeps_arriving_while_the_page_is_open` | a reply and a note written while the page is up are in the transcript once it closes |
@@ -106,6 +111,22 @@ pure module (`sticky.rs`) with its own tests, which is where the row
 arithmetic, the cell-width cut of a Vietnamese prompt and the reach of the
 configuration flag are pinned. The frame tests above only prove the pin
 reaches the screen.
+
+`/context`'s numbers are the same kind of module. `context_panel.rs` owns the
+six parts, the title, the threshold and the two forms of the bar — styled rows
+for the TUI, plain rows for the REPL — and its tests take no terminal: the
+cells always add up to the width they were given, the threshold's `▼` never
+leaves the row it marks, the threshold follows a reserve that is clamped to the
+window rather than one fixed percentage, and a window nobody resolved draws no
+bar and no mark. The footer's two click targets are pinned the same way, in
+`bottom_bar.rs`'s own tests, because the columns they report are what the
+caller arms a rect from:
+`the_sessions_hint_is_reported_only_while_it_is_painted`, and for the gauge
+`the_gauge_reports_the_columns_it_paints_in_every_form` — 19, 9 and 5 columns
+for `ctx ███ 23k/131k`, `ctx ▁ 18%` and `ctx ▁` — plus
+`an_unknown_window_reports_no_columns_to_click` and
+`the_gauge_never_reports_more_columns_than_the_row_has`. A count one cell off
+would put the link on the path beside it, or leave the gauge's last cell dead.
 
 A text snapshot cannot see colour, which is why the style assertions
 read `cell_at` rather than the string. The model-side equivalents
