@@ -5,7 +5,11 @@
 //! (an explicit name, else the first user prompt, truncated), cwd,
 //! model, created/updated timestamps, message count, the last turn
 //! state, an opaque permission-grants blob, and a simple lease so two
-//! processes do not drive one session at the same time.
+//! processes do not drive one session at the same time. It also carries
+//! what the sessions page draws: an archive stamp, a read stamp, the git
+//! branch the working directory was on, provider token totals, and the
+//! session that started this one. Those five are nullable by design, so
+//! "never recorded" never has to be guessed from a zero.
 //!
 //! Crash marker: starting a turn records `running`; ending it records
 //! `completed` (or `interrupted`). If a process dies mid-turn the row
@@ -13,9 +17,10 @@
 //! once no fresh lease protects it. Interrupted sessions are only
 //! reported, never auto-retried: resuming is the caller's decision.
 //!
-//! Deferred, deliberately not built yet: entry-tree branching /
-//! fork / clone, full-text search over sessions, and a separate
-//! daemon-owned event database.
+//! Deferred, deliberately not built yet: creating a child session (only
+//! the parent link is stored), entry-tree branching / fork / clone,
+//! full-text search over sessions, and a separate daemon-owned event
+//! database.
 
 use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -86,6 +91,29 @@ pub struct SessionInfo {
     pub permission_grants: Option<String>,
     pub lease_pid: Option<i64>,
     pub lease_heartbeat: Option<i64>,
+    /// Unix seconds when the session was archived; `None` means live.
+    /// The sessions page hides archived rows by default and shows them
+    /// only when its `. archived` filter is on.
+    pub archived_at: Option<i64>,
+    /// Unix seconds when the reader last saw this session after its
+    /// latest turn ended; `None` means unread, which the page draws as
+    /// `●`. The store never flips this by itself — only the binary
+    /// knows whether the user was looking when a turn finished.
+    pub read_at: Option<i64>,
+    /// Git branch of `cwd` when the session was recorded; `None` when
+    /// the directory was not in a repository or nothing was recorded.
+    pub branch: Option<String>,
+    /// Provider-reported input tokens summed over the session's turns.
+    /// `None` means never recorded, which the page must show as "no
+    /// `Tokens` line" rather than "0", so a real zero report from the
+    /// provider stays visible as zero.
+    pub tokens_in: Option<u64>,
+    /// Output counterpart of `tokens_in`, with the same `None` meaning.
+    pub tokens_out: Option<u64>,
+    /// Session that started this one, if any. Stored even though no
+    /// Aivora command creates a child session yet, so the page can
+    /// indent `├` / `└` as soon as the binary starts recording edges.
+    pub parent_id: Option<String>,
 }
 
 impl SessionInfo {
@@ -135,8 +163,22 @@ pub enum LeaseOutcome {
     HeldBy(LeaseInfo),
 }
 
+// The sessions page columns are appended after the original ones so
+// the positional reads in `info_from_row` keep their existing indices;
+// `SessionInfo` is the only place these indices are interpreted, and
+// every read of them is optional, so an old database with NULLs in the
+// new columns loads exactly like a fresh one.
 const SESSION_COLUMNS: &str = "id, title, cwd, model, created_at, updated_at, \
-    message_count, last_turn_state, permission_grants, lease_pid, lease_heartbeat";
+    message_count, last_turn_state, permission_grants, lease_pid, lease_heartbeat, \
+    archived_at, read_at, branch, tokens_in, tokens_out, parent_id";
+
+/// Read a token counter. SQLite stores these as signed integers, but a
+/// token count is never negative, so anything below zero (which no code
+/// path writes) reads back as zero instead of an absurd number.
+fn opt_counter(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<u64>> {
+    let raw: Option<i64> = row.get(idx)?;
+    Ok(raw.map(|v| v.max(0) as u64))
+}
 
 fn info_from_row(row: &Row<'_>) -> rusqlite::Result<SessionInfo> {
     let created_at: i64 = row.get(4)?;
@@ -165,15 +207,32 @@ fn info_from_row(row: &Row<'_>) -> rusqlite::Result<SessionInfo> {
         permission_grants: row.get(8)?,
         lease_pid: row.get(9)?,
         lease_heartbeat,
+        archived_at: row.get(11)?,
+        read_at: row.get(12)?,
+        branch: row.get(13)?,
+        tokens_in: opt_counter(row, 14)?,
+        tokens_out: opt_counter(row, 15)?,
+        parent_id: row.get(16)?,
     })
 }
 
-/// Collapse whitespace and truncate to `TITLE_MAX_CHARS` characters.
+/// First non-empty line of `text`, whitespace collapsed and truncated to
+/// `TITLE_MAX_CHARS` characters.
+///
+/// Only one line may name a session. A prompt typed over several lines is
+/// a paragraph, and joining it back into one line turns the sessions list
+/// into a run-on sentence that is clipped before it says anything useful;
+/// the first line is the part the user would have written as a title. The
+/// rest of the prompt is not lost, because the transcript still shows the
+/// message in full. Blank leading lines are skipped so a message that
+/// opens with a stray newline still gets a title, and a message with no
+/// text at all yields `None` so the page can keep saying `Untitled
+/// session` rather than being handed an invented one.
 fn make_title(text: &str) -> Option<String> {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return None;
-    }
+    let line = text.lines().find(|line| !line.trim().is_empty())?;
+    // `find` only accepted a line whose `trim` is non-empty, so there is at
+    // least one token here and no empty-title case left to guard.
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= TITLE_MAX_CHARS {
         return Some(collapsed);
     }
@@ -204,18 +263,20 @@ fn derive_title_in(conn: &Connection, session: &str, title: &str) -> Result<()> 
     Ok(())
 }
 
+/// Title a single stored message supplies, when it is the user's own
+/// words. Shared by the first-prompt title and the migration backfill
+/// so both treat a prompt exactly the same way.
+fn user_message_title(line: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    if value.get("role").and_then(|r| r.as_str()) != Some("user") {
+        return None;
+    }
+    make_title(value.get("content").and_then(|c| c.as_str())?)
+}
+
 /// First user-message text in a slice of message JSON strings.
 fn first_user_text(messages: &[String]) -> Option<String> {
-    for line in messages {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-            if v.get("role").and_then(|r| r.as_str()) == Some("user") {
-                if let Some(text) = v.get("content").and_then(|c| c.as_str()) {
-                    return make_title(text);
-                }
-            }
-        }
-    }
-    None
+    messages.iter().find_map(|line| user_message_title(line))
 }
 
 /// Add `column` to `table` if a pre-existing database lacks it.
@@ -240,6 +301,47 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Re
     Ok(())
 }
 
+/// Fill in a missing title from the first stored user message.
+/// Rows with no stored messages are skipped: they have no prompt to
+/// derive from, and leaving them out keeps every open from re-scanning
+/// sessions that will never gain a title.
+fn backfill_derived_titles(conn: &Connection) -> Result<()> {
+    let untitled: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM sessions
+             WHERE title IS NULL AND title_explicit = 0
+               AND EXISTS (SELECT 1 FROM messages WHERE messages.session = sessions.id)",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for id in rows {
+            out.push(id?);
+        }
+        out
+    };
+    for id in untitled {
+        // Rows stream in `idx` order, so this stops at the first user
+        // message instead of loading a long history into memory.
+        let mut stmt = conn.prepare("SELECT json FROM messages WHERE session = ?1 ORDER BY idx")?;
+        let mut rows = stmt.query(params![id])?;
+        let mut title = None;
+        while let Some(row) = rows.next()? {
+            let line: String = row.get(0)?;
+            if let Some(found) = user_message_title(&line) {
+                title = Some(found);
+                break;
+            }
+        }
+        if let Some(title) = title {
+            conn.execute(
+                "UPDATE sessions SET title = ?2 WHERE id = ?1 AND title IS NULL",
+                params![id, title],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub struct SessionStore {
     conn: Connection,
 }
@@ -251,7 +353,7 @@ impl SessionStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         // Two processes may share the store (lease holder + a lister);
         // WAL plus a busy timeout keeps that from erroring out.
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
@@ -262,7 +364,15 @@ impl SessionStore {
         // log on every single event, and a streaming turn records hundreds.
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        conn.execute_batch(
+        // One connection migrates at a time. A run opens this store more than
+        // once — the lease heartbeat thread, a listing — and a deferred
+        // migration let two of them read the same empty `PRAGMA table_info`,
+        // then both try to add a column the other had just added, which SQLite
+        // refuses as `duplicate column name` on whichever lost. `BEGIN
+        // IMMEDIATE` takes the write lock before the first read, so the second
+        // opener waits out its busy timeout and finds every column there.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY, cwd TEXT NOT NULL, created_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS events (
@@ -273,54 +383,74 @@ impl SessionStore {
                 PRIMARY KEY (session, idx));",
         )?;
         // Additive migration for databases created by older builds.
-        ensure_column(&conn, "sessions", "title", "TEXT")?;
+        ensure_column(&tx, "sessions", "title", "TEXT")?;
         ensure_column(
-            &conn,
+            &tx,
             "sessions",
             "title_explicit",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
-        ensure_column(&conn, "sessions", "updated_at", "INTEGER")?;
-        ensure_column(&conn, "sessions", "model", "TEXT")?;
+        ensure_column(&tx, "sessions", "updated_at", "INTEGER")?;
+        ensure_column(&tx, "sessions", "model", "TEXT")?;
         ensure_column(
-            &conn,
+            &tx,
             "sessions",
             "message_count",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(
-            &conn,
+            &tx,
             "sessions",
             "last_turn_state",
             "TEXT NOT NULL DEFAULT 'completed'",
         )?;
-        ensure_column(&conn, "sessions", "permission_grants", "TEXT")?;
-        ensure_column(&conn, "sessions", "lease_pid", "INTEGER")?;
-        ensure_column(&conn, "sessions", "lease_heartbeat", "INTEGER")?;
-        conn.execute_batch(
+        ensure_column(&tx, "sessions", "permission_grants", "TEXT")?;
+        ensure_column(&tx, "sessions", "lease_pid", "INTEGER")?;
+        ensure_column(&tx, "sessions", "lease_heartbeat", "INTEGER")?;
+        // Sessions-page state. Every column is nullable on purpose: no
+        // backfill can invent an archive stamp, a read stamp, a branch,
+        // a token count or a parent, and a default of 0 would make
+        // "never recorded" look like a measured zero for token counts.
+        ensure_column(&tx, "sessions", "archived_at", "INTEGER")?;
+        ensure_column(&tx, "sessions", "read_at", "INTEGER")?;
+        ensure_column(&tx, "sessions", "branch", "TEXT")?;
+        ensure_column(&tx, "sessions", "tokens_in", "INTEGER")?;
+        ensure_column(&tx, "sessions", "tokens_out", "INTEGER")?;
+        ensure_column(&tx, "sessions", "parent_id", "TEXT")?;
+        tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions (updated_at DESC);
              CREATE INDEX IF NOT EXISTS idx_sessions_cwd ON sessions (cwd, updated_at DESC);",
         )?;
         // Backfill rows that predate the new columns.
-        conn.execute(
+        tx.execute(
             "UPDATE sessions SET updated_at = created_at WHERE updated_at IS NULL",
             [],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE sessions SET message_count =
                 (SELECT COUNT(*) FROM messages WHERE messages.session = sessions.id)
              WHERE message_count = 0",
             [],
         )?;
+        // A database written before titles were derived, or one whose
+        // history was imported without its events, can hold a user
+        // prompt with no title on the row. The sessions page can only
+        // fall back to `Untitled session` for those, which hides a
+        // prompt the user did write, so derive the missing title here.
+        // Explicit renames are never touched, and a session with no
+        // stored messages is left alone rather than scanned on every
+        // open.
+        backfill_derived_titles(&tx)?;
         // Crash marker: a turn left `running` with no fresh lease
         // belonged to a process that is gone. Report it interrupted;
         // never retry it automatically.
-        conn.execute(
+        tx.execute(
             "UPDATE sessions SET last_turn_state = 'interrupted'
              WHERE last_turn_state = 'running'
                AND (lease_heartbeat IS NULL OR lease_heartbeat < ?1)",
             params![now_secs() - LEASE_STALE_SECS],
         )?;
+        tx.commit()?;
         Ok(Self { conn })
     }
 
@@ -577,6 +707,139 @@ impl SessionStore {
             "UPDATE sessions SET permission_grants = ?2 WHERE id = ?1",
             params![session, grants],
         )?;
+        Ok(())
+    }
+
+    // ---- sessions-page state ---------------------------------------
+    //
+    // The sessions page shows what the store did not keep before:
+    // whether a row is archived, whether the reader has seen its latest
+    // turn, the branch its directory was on, the provider's token
+    // totals, and which session started it. All of it lives in nullable
+    // columns, so "nothing recorded" stays distinguishable from a real
+    // zero, and every setter resolves an id or unique prefix the way
+    // `rename_session` does: an unknown session is an error rather than
+    // a silent no-op that leaves the page showing stale state.
+
+    /// Re-read a session after writing to it, so a caller gets the
+    /// stored row back instead of the values it just supplied.
+    fn reload(&self, id: &str) -> Result<SessionInfo> {
+        self.session_info(id)?
+            .ok_or_else(|| anyhow!("session '{}' vanished during update", id))
+    }
+
+    /// Archive the session, or restore it with `archived: false`.
+    /// Archiving only stamps a moment; it never touches the messages,
+    /// the events or the lease, so an archived session stays resumable
+    /// and shows up again once the page's archived filter is on.
+    pub fn set_archived(&self, id: &str, archived: bool) -> Result<SessionInfo> {
+        let info = self.resolve_prefix(id)?;
+        let stamp = if archived { Some(now_secs()) } else { None };
+        self.conn.execute(
+            "UPDATE sessions SET archived_at = ?2 WHERE id = ?1",
+            params![info.id, stamp],
+        )?;
+        self.reload(&info.id)
+    }
+
+    /// Mark the session read, or unread with `read: false`. The store
+    /// cannot decide this on its own: a finished turn is unread only if
+    /// the user was looking somewhere else at the time, which only the
+    /// binary knows, so it calls this when the reader arrives or leaves.
+    pub fn set_read(&self, id: &str, read: bool) -> Result<SessionInfo> {
+        let info = self.resolve_prefix(id)?;
+        let stamp = if read { Some(now_secs()) } else { None };
+        self.conn.execute(
+            "UPDATE sessions SET read_at = ?2 WHERE id = ?1",
+            params![info.id, stamp],
+        )?;
+        self.reload(&info.id)
+    }
+
+    /// Record the git branch of the session's working directory.
+    /// `None` clears it, and so does a blank name: a directory outside
+    /// a repository has no branch, and the page must hide `Branch`
+    /// rather than print an empty one.
+    pub fn set_branch(&self, id: &str, branch: Option<&str>) -> Result<()> {
+        let info = self.resolve_prefix(id)?;
+        let branch = branch.map(str::trim).filter(|b| !b.is_empty());
+        self.conn.execute(
+            "UPDATE sessions SET branch = ?2 WHERE id = ?1",
+            params![info.id, branch],
+        )?;
+        Ok(())
+    }
+
+    /// Add one turn's provider-reported token counts to the session's
+    /// running totals, starting from zero the first time. A report of
+    /// zero is real data and is stored as zero, which is why the
+    /// columns begin NULL: only NULL means the provider never told us,
+    /// and only that hides the page's `Tokens` line.
+    pub fn add_tokens(&self, id: &str, input: u64, output: u64) -> Result<()> {
+        let info = self.resolve_prefix(id)?;
+        // SQLite integers are signed 64-bit, so saturate here instead of
+        // letting an implausible count wrap into a negative total.
+        let input = i64::try_from(input).unwrap_or(i64::MAX);
+        let output = i64::try_from(output).unwrap_or(i64::MAX);
+        self.conn.execute(
+            "UPDATE sessions SET
+                tokens_in = COALESCE(tokens_in, 0) + ?2,
+                tokens_out = COALESCE(tokens_out, 0) + ?3
+             WHERE id = ?1",
+            params![info.id, input, output],
+        )?;
+        Ok(())
+    }
+
+    /// Record which session started this one, or clear the relation
+    /// with `None`. The parent must already exist and must not close a
+    /// loop: the page draws children by walking this chain, and a
+    /// dangling or circular edge would either lose the child or nest it
+    /// inside itself forever. Nothing enforces this at the SQL level
+    /// because the column has to stay nullable and free of foreign-key
+    /// constraints that older databases do not declare.
+    pub fn set_parent(&self, id: &str, parent: Option<&str>) -> Result<()> {
+        let info = self.resolve_prefix(id)?;
+        let parent = match parent {
+            Some(p) => Some(self.resolve_prefix(p)?.id),
+            None => None,
+        };
+        if let Some(parent) = &parent {
+            self.ensure_no_parent_cycle(&info.id, parent)?;
+        }
+        self.conn.execute(
+            "UPDATE sessions SET parent_id = ?2 WHERE id = ?1",
+            params![info.id, parent],
+        )?;
+        Ok(())
+    }
+
+    /// Walk up from `parent` to prove that reparenting `child` under it
+    /// cannot form a cycle. The hop cap stops an already-broken chain in
+    /// a very old database from spinning here instead of reporting that
+    /// the chain is unusable.
+    fn ensure_no_parent_cycle(&self, child: &str, parent: &str) -> Result<()> {
+        const MAX_HOPS: usize = 256;
+        let mut cursor = Some(parent.to_string());
+        let mut hops = 0;
+        while let Some(id) = cursor {
+            if id == child {
+                bail!("session '{}' cannot be its own ancestor", child);
+            }
+            hops += 1;
+            if hops > MAX_HOPS {
+                bail!("session parent chain above '{}' is cyclic", parent);
+            }
+            let stored: Option<Option<String>> = self
+                .conn
+                .query_row(
+                    "SELECT parent_id FROM sessions WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            cursor = stored.flatten();
+        }
         Ok(())
     }
 

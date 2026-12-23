@@ -7,6 +7,89 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The page names the question you are reading, and the line at the bottom says
+how full the model's window is.
+
+### Added
+
+- A Sessions page in the TUI, opened by `/sessions`, by the footer's
+  `← sessions` or by `←` on an empty input: the 200 most recent stored sessions
+  across every directory, each with the directory it belongs to
+  with a count, what it is doing (`◉` here, `◐` in another Aivora process, `⊗`
+  after a process died mid-turn, `○` otherwise) and the conversation of the row
+  under the cursor, with search, folder filtering, a preview scroll, `n` for a
+  new session and `Esc` to close. Opening, searching and previewing never touch
+  the running turn — it keeps streaming behind the page, and closing the page
+  shows everything it wrote. Opening another session while a turn runs is
+  refused with a notice; so is a session another process holds a lease on.
+- The Sessions page now carries each folder's own state mark before its count
+  (`All ◐ 4`, `aivora-code ○ 2`), groups the list under a folder header under
+  `All` — the header stays on the top row while its sessions scroll under it —
+  and names a session by its title, else by the first line of its first message,
+  else `Untitled session`, never by its id. The filter line above the list names
+  four filters and the keys that toggle them: `s` activity or name, `.` archived,
+  `c` this folder, `g` gone folders. A session whose directory is no longer on
+  disk is hidden until `g` is on; nothing is deleted from the store.
+- The page answers the mouse: a click on a folder filters the list, a click on a
+  session selects it and loads its preview, a second click opens it, and the
+  wheel scrolls the preview when it is over the preview.
+- The preview opens with the session's name and a status line — `Đang chạy`,
+  `Đang mở ở tiến trình Aivora khác`, `Lượt trước bị dừng`, `Không có gì mới` —
+  and its conversation draws prompts with `>`, the answer plainly, and a run of
+  tool steps as one summary row that a click opens and folds. A drag over the
+  conversation selects and copies it.
+- Every session row shows a status glyph first, and no row is ever left without
+  a name: past the forty rows the list reads for a name, the row falls back to
+  `Untitled session` rather than its id.
+- The Sessions page now finishes what Vibe's has: `a` archives a session into
+  the drawer and takes it back out, `r` renames it, `u` marks it read or
+  unread, `Space` folds the group of sessions a session started (the folded row
+  says `+N`), and `?` lists the keys and the marks. The store gained the columns
+  behind them — `archived_at`, `read_at`, `branch`, `tokens_in`/`tokens_out`,
+  `parent_id` — as additive migrations, so an old database still opens.
+- The list's marks now run `◐ ◎ ◉ ⊗ ● ○`: a session with an unread turn is
+  `●`, and the session the reader is in is `◎` while it waits for an answer.
+- The preview shows `Branch` and `Tokens` when the store holds them, and leaves
+  them out when it does not — an old session has no token count until one of its
+  turns runs after the counters started.
+- Switching to a session now shows its stored conversation instead of an empty
+  page: the prompts, the answers, and each tool step with the answer it got.
+- A session's unread mark is the reader's: a turn that ends while the Sessions
+  page is open keeps its session `●` until that session is opened. Closing the
+  page no longer clears it.
+- A family of sessions starts folded, the way the reference page opens, except
+  the family that holds the session being read, which starts open.
+- A session's derived title is the first line of its first prompt, not the whole
+  prompt joined onto one line.
+- The REPL and `--print` now record a session's token counts and branch too, on
+  the same helper the TUI uses, so a session driven outside the TUI has real
+  numbers in the preview.
+- A sticky prompt in the TUI: scrolled up, the user message that opens the
+  section at the top stays on the first row, drawn over the page so nothing
+  below it moves. It appears once the prompt's own text has left the screen,
+  follows the section under the top edge, is cut to one row with `…`, and
+  clicks back to the message it names. A steering message joins it on a second
+  row on a page of 24 rows or more; a page under 15 rows never pins. Off with
+  `enable_sticky_prompt = false`.
+- The TUI's footer carries a `ctx` gauge: `ctx <bar> 23k/131k`, narrowing to
+  `ctx ▁ 18%` and then `ctx ▁`. It measures the last request against the
+  profile's `context_limit`; a run with no profile at all has no window to
+  measure, and gets no gauge rather than a bar over a guessed limit.
+- The footer opens with a `← sessions` link, and `/sessions` prints no line
+  list any more: both open the page.
+
+### Changed
+
+- The model name and the approval mode moved off the footer and onto the top
+  edge of the composer, where they still fit on a narrow terminal by dropping
+  the model first. A `/model` switch now updates that line: it used to keep
+  the model it started with.
+- A steering message is drawn as `↳` where a question is drawn as `>`, so the
+  page shows where the conversation turned without calling a correction a new
+  question.
+- The footer no longer carries the session id or the session's token total;
+  the gauge takes that room, and the Sessions page names a run.
+
 A long session stops dying: the conversation is compacted when it approaches
 the window or when the endpoint refuses it, and a message typed mid-turn now
 has a queue for "after this turn" as well as "into this turn".

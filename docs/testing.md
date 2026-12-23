@@ -56,6 +56,56 @@ when the question is "did the parser do the right thing".
 | `a_heading_is_bold_and_never_underlined` | a heading takes the accent colour and `BOLD`, with no underline, and keeps a row of air either side |
 | `a_heading_parses_its_inline_markdown` | a code span inside a heading is parsed, so no backtick reaches the page |
 | `a_gfm_table_keeps_its_frame_and_its_columns` | a table draws `┌` / `┬` / `┼` / `└` with every row's rails in the same columns, wrapped cells inside their own column, no raw `|`, no background, a bold header and cyan inline code |
+| `the_prompt_pins_only_while_the_reader_is_scrolled_up` | scrolled up, the prompt that opens the section sits on the first row; at the tail nothing is pinned |
+| `the_pin_follows_the_section_under_the_top_edge` | the pin changes to the prompt of the section at the top edge, and never names a prompt still on screen |
+| `the_next_prompt_pushes_the_pin_out_of_the_way` | one row above the next prompt only the pin's rule is left, and on that row the prompt itself speaks |
+| `a_short_page_never_pins` | a page of 13 rows keeps every row for the transcript |
+| `a_long_prompt_is_one_row_and_says_it_was_cut` | the pin is one row ending in `…`, no character is torn in half, and the rule closes the pin off from the answer |
+| `a_click_on_the_pin_scrolls_back_to_its_prompt` | a click scrolls to the prompt's own first row, where the pin is gone and the message is whole |
+| `a_steered_message_is_marked_as_one` | a prompt steered into a running turn draws `↳` where a question draws `>` |
+| `the_footer_leads_with_sessions_and_measures_the_window` | the footer opens with `← sessions`, carries the path and the branch, and closes with `ctx 23k/131k`; the session id and the token total are gone |
+| `an_unknown_window_paints_no_gauge` | no `context_limit` in the profile means no gauge at all |
+| `the_composer_names_the_model_and_the_mode` | the model and the approval mode sit on the composer's top border without eating its corner |
+| `the_sessions_page_opens_and_closes_over_the_conversation` | `/sessions` puts the page up and `Esc` takes it down with the conversation untouched |
+| `a_turn_keeps_arriving_while_the_page_is_open` | a reply and a note written while the page is up are in the transcript once it closes |
+| `the_page_takes_the_keys_it_is_open_for` | a `/` and a letter on the page are a search, and the composer never sees them |
+| `opening_the_current_session_closes_the_page` | `Enter` on the row the reader came from closes the page instead of asking for a switch |
+| `a_click_on_a_folder_filters_the_list` | a click on a folder row cuts the middle column to it, and `All` brings the list back |
+| `a_second_click_on_the_selected_session_opens_it` | the first click selects, the second opens, and the current session's own row closes the page |
+| `the_wheel_scrolls_what_is_under_it` | over the preview the wheel scrolls the conversation; over the list it moves the selection |
+| `a_click_on_the_folded_steps_opens_and_folds_them` | clicking the summary row of a run of tool steps in the preview opens it, and clicking again folds it |
+| `a_drag_over_the_conversation_copies_it` | a drag over the preview ends in a copy or says why not, and a drag over a column that is not the conversation selects nothing |
+| `the_copied_text_matches_the_rows_the_frame_draws` | what a drag copies is what the frame shows, folded rows and indents included |
+| `a_run_of_tool_steps_folds_and_the_click_opens_it` | three steps are one summary row, the click opens it, and a row that is not a fold does nothing |
+| `a_call_and_its_result_count_as_one_step` | a step and its answer count once, so the summary does not double the work |
+| `every_row_is_named_from_its_own_first_message` | 45 titleless sessions: none is blank, none is named by its id, and the store names them on the way in |
+| `a_row_carries_the_read_archive_branch_token_and_parent_bits` | a row shows what the store holds, and a session that never reported tokens stays `None` rather than `0` |
+| `the_page_archive_rename_and_read_reach_the_store_and_come_back_as_rows` | `a`, `r` and `u` write through and the list reflects it |
+| `a_finished_turn_stores_its_tokens_and_the_branch_it_ran_on` | a turn's usage is summed into the session, and a detached head writes no branch |
+| `a_child_is_drawn_under_its_parent_behind_a_branch_mark` | a session that names a parent is drawn `├` or `└` under it, and a name that points nowhere is not invented |
+| `a_folded_group_says_how_many_rows_it_is_holding` | `Space` folds a family and the parent row says `+N` |
+| `the_help_screen_lists_every_working_key_and_every_mark` | `?` lists the keys that work and the six marks, in their tones |
+| `the_rename_field_takes_the_search_line_while_it_is_open` | `r` opens the field where the search line sits, with a caret |
+| `an_unread_row_is_a_filled_circle_and_a_waiting_one_names_itself` | `●` for an unread session, `◎` for the one waiting on the reader |
+| `the_preview_prints_the_stored_branch_and_token_pair` | `Branch` and `Tokens` appear when the store has them, and stay away when it does not |
+| `a_renamed_tool_shows_the_same_argument_under_either_name` | `shell`/`bash` show the command and `search_text`/`grep`, `find_files`/`glob` show the pattern |
+| `the_read_tools_show_the_path_they_were_given` | every read tool, new name and old, shows the path it was given |
+
+The Sessions page has two more layers of its own. Its model
+(`crates/aivora-tui/src/sessions.rs`) owns the folders, the search, the
+selection and the preview contract with eleven tests that need no terminal; its
+frame (`sessions_view.rs`) is read back from a `TestBackend` at 120, 80, 79, 60,
+100, 99, 80, 79, 40 and 1 columns, with the degenerate frames that used to
+panic. The binary's half — the store query, the preview flattening, the row
+states, the date stamp and the clipping — is tested in `src/main.rs`'s
+`mod tests`; the switch guards (the waiting notice, the lease refusal, the
+lease release) are not, and are the first thing to cover next.
+
+The pin's arithmetic is not a frame concern and does not live here: it is a
+pure module (`sticky.rs`) with its own tests, which is where the row
+arithmetic, the cell-width cut of a Vietnamese prompt and the reach of the
+configuration flag are pinned. The frame tests above only prove the pin
+reaches the screen.
 
 A text snapshot cannot see colour, which is why the style assertions
 read `cell_at` rather than the string. The model-side equivalents
