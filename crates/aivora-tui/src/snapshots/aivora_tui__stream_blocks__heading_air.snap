@@ -4,10 +4,10 @@ expression: "rows.join(\"\\n\")"
 ---
        ▄▀▀          AIVORA CODE v
    ▄▄▀▀▀▀▀▄▄   ▄▀   Chào cậu. Kaiyo Shark đang trông chừng p
- ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  /help · /model · /sessions · /skills
+ ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  /help · /model · /sessions · /context
   ▀▀▀▀▀▀▀▀▀▀▀▀   ▀
     ▀▀▀▀▀▀▀
-/compact · /quit
+/skills · /compact · /quit
 > giải thích đi
 ────────────────────────────────────────────────────────────
 
