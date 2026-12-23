@@ -1257,4 +1257,4 @@ fn clip_lines(text: &str, max_lines: usize) -> String {
 
 mod backend;
 
-pub use backend::{InProcessBackend, Recorder};
+pub use backend::{count_window, InProcessBackend, Recorder, WindowFacts};
