@@ -2,46 +2,138 @@
 //! large passes through here so one call cannot flood the context.
 //! Truncation is always announced in-band, with a hint on how to
 //! narrow the next call.
+//!
+//! The budget is the same sixteen kibibytes `shell` gives a command, for the same
+//! reason: whatever a tool shows is sent again with every request that follows,
+//! so a result the model did not need costs tokens for the rest of the session.
+//! What does not fit is not lost — it is written to the state directory and the
+//! notice says where, so the next call can read the part it wants.
+
+use crate::state;
 
 /// Hard caps for a single tool result sent back to the model.
-pub const MAX_BYTES: usize = 50_000;
+///
+/// The same size as `shell`'s output budget, so one rule covers every tool that
+/// can answer with a lot of text.
+pub const MAX_BYTES: usize = 16 * 1024;
 pub const MAX_LINES: usize = 2_000;
+/// The longest line a result carries. A file of one long line — a minified
+/// bundle, a single JSON dump — would otherwise spend the whole budget on text
+/// nobody reads line by line.
+pub const MAX_LINE_CHARS: usize = 2_000;
+/// Room inside [`MAX_BYTES`] for the notice that reports the cut. A spill path is
+/// about a hundred characters and the sentence around it another two hundred, so
+/// this is a comfortable ceiling rather than a measured one: a state directory
+/// whose path is longer than the reserve lets a cut result pass the budget by the
+/// difference, which is the right way round — the model should learn where the
+/// rest of its output is.
+const NOTICE_RESERVE: usize = 400;
 
-/// Keep the head of `text` within budget (used by `read_file`, the line
-/// readers, `list_symbols`, the discovery tools and `update_todos`:
-/// everything whose useful part is the start).
-/// `hint` tells the model how to ask for less next time.
+/// Keep the head of `text` within budget (used by the line readers and the job
+/// output: everything whose useful part is the start).
+///
+/// What does not fit is cut at the head, and the whole of the original is written
+/// to a spill file whose path goes in the notice, next to the tool that reads a
+/// range of it. `hint` tells the model how to ask for less next time.
 pub fn truncate_head(text: &str, hint: &str) -> String {
-    if fits(text) {
+    bounded_head(text, hint, None)
+}
+
+/// [`truncate_head`] with every line longer than [`MAX_LINE_CHARS`] clipped
+/// first.
+///
+/// The pass a tool uses when it shows what it found rather than answering a
+/// question: `read_file`, a listing, a search result. One minified line must not
+/// be able to spend the whole budget on text nobody reads line by line, and a
+/// tool that legitimately shows one long line on purpose — `read_lines`, asked
+/// for that line — keeps [`truncate_head`] and its own per-line cut.
+pub fn truncate_head_clipped(text: &str, hint: &str) -> String {
+    bounded_head(text, hint, clip_long_lines(text))
+}
+
+fn bounded_head(text: &str, hint: &str, clipped: Option<(String, usize)>) -> String {
+    if clipped.is_none() && fits(text) {
         return text.to_string();
     }
+    let (bounded, clipped_lines) = match clipped {
+        Some((bounded, clipped_lines)) => (bounded, clipped_lines),
+        None => (text.to_string(), 0usize),
+    };
     let total_lines = count_lines(text);
+    let room = MAX_BYTES.saturating_sub(NOTICE_RESERVE);
     let mut kept = String::new();
     let mut kept_lines = 0usize;
-    for line in text.split_inclusive('\n') {
-        if kept_lines >= MAX_LINES || kept.len() + line.len() > MAX_BYTES {
+    for line in bounded.split_inclusive('\n') {
+        if kept_lines >= MAX_LINES || kept.len() + line.len() > room {
             break;
         }
         kept.push_str(line);
         kept_lines += 1;
     }
     if kept.is_empty() {
-        // A single line longer than the whole budget: cut it by bytes.
-        kept = cut_bytes(text, MAX_BYTES).to_string();
+        // A single line longer than the whole budget, after clipping: cut it by
+        // bytes.
+        kept = cut_bytes(&bounded, room).to_string();
         kept_lines = 1;
     }
     if !kept.ends_with('\n') {
         kept.push('\n');
     }
-    kept.push_str(&format!(
-        "[truncated: showing first {} of {} lines ({} of {} bytes). {}]",
+
+    let mut notice = format!(
+        "[truncated: showing first {} of {} lines ({} of {} bytes).",
         kept_lines,
         total_lines,
         kept.len(),
-        text.len(),
-        hint
-    ));
+        text.len()
+    );
+    if clipped_lines > 0 {
+        notice.push_str(&format!(
+            " {clipped_lines} line(s) longer than {MAX_LINE_CHARS} characters were clipped."
+        ));
+    }
+    if let Some(path) = state::spill(text.as_bytes()) {
+        notice.push_str(&format!(
+            " The whole of it is saved to {}; the read_lines tool reads any range of it, \
+             given that path and the line numbers.",
+            path.display()
+        ));
+    }
+    notice.push(' ');
+    notice.push_str(hint);
+    notice.push(']');
+    kept.push_str(&notice);
     kept
+}
+
+/// Clip every line longer than [`MAX_LINE_CHARS`], and answer how many were
+/// clipped. `None` means the text has no such line and does not need copying at
+/// all, which is the common case.
+fn clip_long_lines(text: &str) -> Option<(String, usize)> {
+    if !text
+        .split('\n')
+        .any(|line| line.chars().count() > MAX_LINE_CHARS)
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut clipped = 0usize;
+    for line in text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        if body.chars().count() <= MAX_LINE_CHARS {
+            out.push_str(line);
+            continue;
+        }
+        // Counted in characters, so a Vietnamese line or one with an emoji is cut
+        // where a reader would cut it and never inside a character.
+        out.extend(body.chars().take(MAX_LINE_CHARS));
+        out.push_str(" ... [line clipped]");
+        if line.ends_with('\n') {
+            out.push('\n');
+        }
+        clipped += 1;
+    }
+    Some((out, clipped))
 }
 
 /// A text too long for the budget, cut into the two parts of it a caller keeps.
