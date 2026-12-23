@@ -277,6 +277,11 @@ pub(crate) fn adopt(
 /// sees `Finished` there is nothing of the group left to outlive it.
 fn monitor(shared: Arc<Shared>, child: Child, confinement: Confinement, pipes: Receiver<Vec<u8>>) {
     let status = watch(&shared, child, &pipes);
+    // On Windows this drop is what closes the job object and reaps whatever the
+    // command left behind, and it has to happen before `Finished` is published.
+    // On Unix there is nothing to hand over, so the value is a unit struct and
+    // the same `drop` is only there to keep one code path.
+    #[cfg_attr(not(windows), allow(dropping_copy_types, clippy::drop_non_drop))]
     drop(confinement);
     *lock(&shared.status) = status;
 }
@@ -560,7 +565,9 @@ unsafe fn libc_kill(pid: i32, sig: i32) {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    unsafe { kill(pid, sig) }
+    // The answer is the syscall's, and a signal that could not be sent is not
+    // something a kill-the-group path can do anything about.
+    unsafe { kill(pid, sig) };
 }
 
 /// Put a suspended child in a Job Object with
