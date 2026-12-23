@@ -84,9 +84,18 @@ pub fn file_preview(path: &str, text: &str, bytes: u64) -> String {
              numbers), or find a pattern with search_text."
         )
     };
-    let fixed = header.len() + separator.len() + instruction(PREVIEW_LINE_MAX_BYTES).len() + 4; // one newline between each of the four parts
+    // Every part is closed by a newline: the header, the separator, and each
+    // previewed line. Counting only the parts and not the lines was a byte short
+    // per line, which is enough for a preview of long lines to pass the budget —
+    // and for the hard cut at the end below to take the instruction with it.
+    let newlines = shown + 1 + usize::from(!separator.is_empty());
+    let fixed =
+        header.len() + separator.len() + instruction(PREVIEW_LINE_MAX_BYTES).len() + newlines;
     let content = PREVIEW_BUDGET.saturating_sub(fixed);
-    let per_line = (content / shown.max(1)).clamp(16, PREVIEW_LINE_MAX_BYTES);
+    // A line costs its own bytes plus the newline that ends it.
+    let per_line = (content / shown.max(1))
+        .saturating_sub(1)
+        .clamp(1, PREVIEW_LINE_MAX_BYTES);
 
     let mut out = String::with_capacity(PREVIEW_BUDGET);
     out.push_str(&header);
@@ -101,14 +110,19 @@ pub fn file_preview(path: &str, text: &str, bytes: u64) -> String {
     for line in lines.iter().skip(lines.len().saturating_sub(tail_count)) {
         push_preview_line(&mut out, line, per_line);
     }
-    out.push_str(&instruction(per_line));
-    // Nothing above can exceed the budget, but a byte is cheaper than a promise
-    // nobody checks: the answer is a preview, so it fits even if a header or a
-    // path is longer than the reserve allowed for.
-    if out.len() > PREVIEW_BUDGET {
-        let cut = cut_bytes(&out, PREVIEW_BUDGET - 2).to_string();
-        out = format!("{cut}\n]");
+    let instruction = instruction(per_line);
+    // With the newlines counted the parts above fit, whatever the path is; a byte
+    // is still cheaper than a promise nobody checks. What gives is the last
+    // previewed line, never the sentence that says how to read the rest.
+    let room = PREVIEW_BUDGET.saturating_sub(instruction.len());
+    if out.len() > room {
+        let end = cut_bytes(&out, room)
+            .rfind('\n')
+            .map(|end| end + 1)
+            .unwrap_or(0);
+        out.truncate(end);
     }
+    out.push_str(&instruction);
     out
 }
 

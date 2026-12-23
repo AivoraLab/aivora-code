@@ -192,6 +192,67 @@ fn a_megabyte_file_is_a_preview_of_its_two_ends_and_spills_nothing() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The case the newline accounting is for: long lines, a full preview of them, and
+/// a budget that only holds if every line carries its newline in the count. Getting
+/// that wrong by one byte a line used to push the whole preview past 4 KiB, and the
+/// hard cut then took the sentence that says how to read the rest.
+#[test]
+fn a_preview_of_long_lines_keeps_the_whole_instruction() {
+    let home = temp_dir("home-long");
+    let _state = StateHome::at(&home);
+    let dir = temp_dir("long");
+    // About 1 MiB of lines just under 150 bytes, numbered so the first and the
+    // last can be recognised.
+    let mut body = String::from("FIRST-LONG-LINE ");
+    body.push_str(&"a".repeat(130));
+    body.push('\n');
+    while body.len() < 1024 * 1024 {
+        let n = body.len();
+        body.push_str(&format!("line {n} "));
+        body.push_str(&"b".repeat(140 - format!("line {n} ").len()));
+        body.push('\n');
+    }
+    body.push_str("LAST-LONG-LINE ");
+    body.push_str(&"c".repeat(130));
+    body.push('\n');
+    std::fs::write(dir.join("long.log"), &body).unwrap();
+
+    let out = run("read_file", json!({ "path": p(&dir, "long.log") }));
+
+    assert!(
+        out.len() <= 4_096,
+        "the preview stays inside 4 KiB whatever the line length, got {} bytes",
+        out.len()
+    );
+    assert!(out.contains("FIRST-LONG-LINE"), "the start is shown");
+    assert!(out.contains("LAST-LONG-LINE"), "the end is shown");
+    // The whole instruction survives at the end, which is what the old arithmetic
+    // cut off.
+    assert!(
+        out.trim_end()
+            .ends_with("numbers), or find a pattern with search_text."),
+        "the last bytes are the instruction, not a cut line: {:?}",
+        &out[out.len().saturating_sub(120)..]
+    );
+    assert!(
+        out.contains("Read a line range with the read_lines tool"),
+        "it names read_lines: {:?}",
+        &out[out.len().saturating_sub(300)..]
+    );
+    assert!(
+        out.contains("search_text"),
+        "and search_text: {:?}",
+        &out[out.len().saturating_sub(300)..]
+    );
+    assert_eq!(
+        out.matches("Preview: the first").count(),
+        1,
+        "one instruction, whole"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn a_minified_megabyte_file_is_still_a_preview() {
     let home = temp_dir("home-minified");
