@@ -166,6 +166,12 @@ has a queue for "after this turn" as well as "into this turn".
   that runs out of time while the in-process runner is still working hands back
   to the shell instead of failing, so a host slow enough to spend the budget
   before reaching a command still gets the job.
+- `read_file` previews a file of 256 KiB or more instead of cutting it: the
+  answer is under 4 KiB, holding the path, the size on disk, the line count, the
+  first 40 and last 18 lines each cut to a short line, the number of lines not
+  shown, and how to read them with `read_lines` or find them with `search_text`.
+  Nothing is copied into the state directory on that path — the original is
+  already on disk, and a duplicate would be two I/O passes for nothing.
 - Every reading tool answers within 16 KiB, the same budget `shell` has, instead
   of 50 000 bytes: `read_file`, the line readers, `list_symbols`, the discovery
   tools and the job output. What did not fit is written to a file under the state
