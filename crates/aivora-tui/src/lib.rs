@@ -23,7 +23,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+        Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation,
+        ScrollbarState,
     },
     Frame,
 };
@@ -37,6 +38,7 @@ use tui_big_text::{BigText, PixelSize};
 
 mod bottom_bar;
 pub mod commands;
+mod composer_title;
 mod console;
 mod layout;
 // The mouse geography and the drag selection are written in parallel with this
@@ -51,9 +53,12 @@ mod mouse;
 pub mod palette;
 mod palette_view;
 mod selection;
+pub mod sessions;
+mod sessions_view;
+mod sticky;
 mod transcript;
 
-use bottom_bar::FooterInput;
+use bottom_bar::{FooterInput, Window};
 use mouse::{Regions, Target, WHEEL_STEP};
 use selection::Selection;
 use transcript::{Entry, ToolResult};
@@ -704,6 +709,26 @@ pub enum ApprovalChoice {
     Deny,
 }
 
+/// What the surface asks the binary for while the Sessions page is open.
+///
+/// The TUI is the last crate in the chain and reads no store, so everything the
+/// page shows travels one way and every question travels the other.
+pub enum UiRequest {
+    /// Send the stored sessions: the page was opened, or refreshed.
+    List,
+    /// Send the stored conversation of `id` for the page's right column.
+    Preview(String),
+    /// Open `id` here, or start a fresh session when the id is empty.
+    Open(String),
+    /// Put `id` in the drawer, or take it out: the store keeps the timestamp.
+    Archive { id: String, archived: bool },
+    /// Give `id` the reader's own name, which the store must remember so a
+    /// title taken from its first message cannot win over it later.
+    Rename { id: String, name: String },
+    /// Mark `id` read or unread, for the `●` the list shows.
+    Read { id: String, read: bool },
+}
+
 pub enum UiEvent {
     /// A user message, as the agent received it: the prompt that opened the
     /// turn, or one steered in while it ran.
@@ -728,6 +753,31 @@ pub enum UiEvent {
         arguments: String,
         reply: Sender<ApprovalChoice>,
     },
+    /// The model answering changed, so the title over the composer can say
+    /// which one it is now: `/model` used to leave the old name on screen.
+    Model(String),
+    /// The stored sessions, newest first, for the page's folder and list
+    /// columns.
+    Sessions(Vec<sessions::Row>),
+    /// The stored conversation of one session, for the page's right column.
+    SessionPreview(sessions::Preview),
+    /// A line the page says back, such as why an open was refused.
+    PageNotice(String),
+    /// One session's name, read after the list was sent: the page opens
+    /// naming only the rows it could afford to read, and fills in the rest as
+    /// they land.
+    SessionName {
+        id: String,
+        name: String,
+    },
+    /// The agent moved to another session: the surface starts its page over
+    /// with this header, because the conversation it was showing is not this
+    /// session's any more.
+    Session(HeaderInfo),
+    /// The stored conversation of the session that just opened, so the reader
+    /// sees where they are instead of an empty page. Sent right after
+    /// [`UiEvent::Session`], in the same kinds the preview uses.
+    SessionReplay(Vec<sessions::PreviewLine>),
     TurnDone,
 }
 
@@ -740,13 +790,39 @@ pub struct HeaderInfo {
     pub worktree: String,
     pub branch: String,
     pub issue_pr: String,
-    /// Session id, shown in the bottom-right corner so a run can be named
-    /// without asking the store for it.
+    /// The session this surface is driving: the row the page marks `◉`, and the
+    /// one an open is a no-op for.
     pub session: String,
+}
+
+/// What the surface needs from config, beyond the header.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// Pin the prompt that opens the section over the top of the page while the
+    /// reader is scrolled up. On unless `enable_sticky_prompt = false`.
+    pub sticky_prompt: bool,
+    /// The model's window in tokens, as the binary settled it: zero means
+    /// nobody knows it, which hides the context gauge instead of inventing a
+    /// limit. The binary resolves the window from four tiers before the screen
+    /// opens, so this is the number compaction measures against.
+    pub context_limit: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        // A surface that was handed nothing still pins and still says nothing
+        // about a window it was not told about.
+        Options {
+            sticky_prompt: true,
+            context_limit: 0,
+        }
+    }
 }
 
 struct App {
     header: HeaderInfo,
+    /// What config asked for: the pin, and the window the gauge measures.
+    options: Options,
     /// The transcript in arrival order. Wrapping happens at draw time, so
     /// the scroll arithmetic and the wrapping agree on the line count.
     entries: Vec<Entry>,
@@ -798,6 +874,42 @@ struct App {
     commands: Vec<palette::Item>,
     /// The popup, while the composer holds a command being typed.
     palette: Option<palette::Palette>,
+    /// The last request's usage, which is what the context gauge measures: the
+    /// totals beside it are the session's, and a window is not filled by them.
+    last_usage: Option<(u64, u64)>,
+    /// Whether the turn in progress has already shown the prompt that opened
+    /// it. A user message after that was steered into the turn, not asked
+    /// before it.
+    turn_opened: bool,
+    /// The pin drawn over the last frame: the entry it stands for and where it
+    /// landed, so a click can act on what the reader pointed at.
+    sticky: Option<(usize, Rect)>,
+    /// Page row of each prompt on the last frame, so a click on the pin scrolls
+    /// to the question it names.
+    prompt_rows: Vec<(usize, usize)>,
+    /// The `← sessions` hint on the last frame, when it was painted.
+    sessions_link: Option<Rect>,
+    /// A command the surface itself asked for — a click on a link — waiting for
+    /// the event loop to hand it over as if it had been typed.
+    pending_line: Option<String>,
+    /// The Sessions page, while it is open over the conversation.
+    page: Option<sessions::Page>,
+    /// What the page painted last frame: the session rows and the folder rows
+    /// a click can land on, and where the preview stood.
+    page_rows: Vec<(u16, usize)>,
+    page_folders: Vec<(u16, usize)>,
+    page_folders_area: Rect,
+    page_list: Rect,
+    page_preview: Rect,
+    /// The preview's conversation rows: the only part of the page a drag can
+    /// select, and the only part whose rows are a click target.
+    page_preview_text: Rect,
+    /// The way back to the binary: the page's questions travel this channel,
+    /// because the surface reads no store.
+    requests: Option<Sender<UiRequest>>,
+    /// The preview the surface last asked for, so a held key on one row cannot
+    /// queue the same question twice.
+    preview_asked: Option<String>,
 }
 
 /// Which stream a run of deltas belongs to.
@@ -837,7 +949,7 @@ impl App {
     fn turn_start(&self) -> Option<usize> {
         self.entries
             .iter()
-            .rposition(|entry| matches!(entry, Entry::User(_)))
+            .rposition(|entry| matches!(entry, Entry::User { .. }))
             .map(|index| index + 1)
     }
 
@@ -850,7 +962,7 @@ impl App {
         let turn_from = self
             .entries
             .iter()
-            .rposition(|entry| matches!(entry, Entry::User(_)))
+            .rposition(|entry| matches!(entry, Entry::User { .. }))
             .map(|index| index + 1)
             .unwrap_or(0);
         let entry = match self.entries.last() {
@@ -921,6 +1033,15 @@ impl App {
     /// turns that into a copy or, if the hand never moved, a click on a block
     /// header.
     fn press(&mut self, x: u16, y: u16) {
+        if self.page.is_some() {
+            // On the page, only the conversation in the preview is text to
+            // select; the columns are places to click, and a press there is a
+            // click waiting for its release.
+            self.pressed = Some((x, y));
+            self.selection =
+                mouse::contains(self.page_preview_text, x, y).then(|| Selection::new(x, y));
+            return;
+        }
         // The popup is painted over the page, so a press there must not start a
         // selection or reach the block underneath it.
         if self.palette.is_some() {
@@ -929,14 +1050,24 @@ impl App {
             return;
         }
         self.pressed = Some((x, y));
-        let in_chat = matches!(self.regions.hit(x, y), Some(Target::Chat));
+        // The pin is painted over the page's first rows, so a press on it is a
+        // click on the question it names, never the start of a selection over
+        // text it covers.
+        let on_pin = self
+            .sticky
+            .is_some_and(|(_, rect)| mouse::contains(rect, x, y));
+        let in_chat = !on_pin && matches!(self.regions.hit(x, y), Some(Target::Chat));
         self.selection = in_chat.then(|| Selection::new(x, y));
     }
 
     /// A drag, clamped to the transcript so the highlight cannot spill over
     /// the composer or the footer.
     fn drag_to(&mut self, x: u16, y: u16) {
-        let area = self.chat_area;
+        let area = if self.page.is_some() {
+            self.page_preview_text
+        } else {
+            self.chat_area
+        };
         let Some(selection) = &mut self.selection else {
             return;
         };
@@ -952,8 +1083,37 @@ impl App {
         let pressed = self.pressed.take();
         let moved = pressed.is_some_and(|(px, py)| px.abs_diff(x) > 2 || py != y);
         let selection = self.selection.take();
+        if self.page.is_some() {
+            if !moved {
+                if let Some((px, py)) = pressed {
+                    self.page_click(px, py);
+                }
+                return;
+            }
+            let Some(selection) = selection else {
+                return;
+            };
+            let rows = self.page_preview_lines();
+            let text = selection.text(&rows, self.page_preview_text.y);
+            if text.trim().is_empty() {
+                return;
+            }
+            let lines = text.lines().count();
+            let notice = if selection::copy(&text) {
+                format!("đã copy {lines} dòng")
+            } else {
+                "chưa copy được: không có clipboard".to_string()
+            };
+            if let Some(page) = self.page.as_mut() {
+                page.set_notice(Some(notice));
+            }
+            return;
+        }
         if !moved {
-            if let Some((_, py)) = pressed {
+            if let Some((px, py)) = pressed {
+                if self.click_link(px, py) {
+                    return;
+                }
                 self.toggle_header_at(py);
             }
             return;
@@ -1001,6 +1161,453 @@ impl App {
         };
         if !set.remove(&header.key) {
             set.insert(header.key);
+        }
+    }
+
+    /// Put a stored conversation back on the page.
+    ///
+    /// A session that is switched to is one the reader asked to be in, and an
+    /// empty page would be a lie about a conversation that exists: the prompt,
+    /// the answer and the steps are drawn the way they were drawn when they
+    /// were live. A step and the answer to it arrive as two lines and become
+    /// one tool block, because that is what they were.
+    fn replay(&mut self, lines: Vec<sessions::PreviewLine>) {
+        use sessions::Kind;
+        self.entries.clear();
+        self.durations.clear();
+        self.folded.clear();
+        self.folded_items.clear();
+        self.open_block = None;
+        let mut at = 0;
+        while at < lines.len() {
+            let line = &lines[at];
+            at += 1;
+            match line.kind {
+                Kind::User => self.entries.push(Entry::user(line.text.clone())),
+                Kind::Agent => self.entries.push(Entry::Assistant(line.text.clone())),
+                Kind::Note => self.entries.push(Entry::Note(line.text.clone())),
+                Kind::Tool => {
+                    // The line after a step is its answer, when it has one.
+                    let answer = lines
+                        .get(at)
+                        .filter(|next| next.kind == Kind::ToolResult)
+                        .map(|next| {
+                            at += 1;
+                            next.text.clone()
+                        });
+                    self.entries.push(Entry::Tool {
+                        name: line.text.clone(),
+                        detail: String::new(),
+                        result: Some(transcript::ToolResult {
+                            // The store keeps what a tool answered, not whether
+                            // it failed: a replay shows the output plainly
+                            // rather than inventing a verdict.
+                            ok: true,
+                            text: answer.unwrap_or_default(),
+                        }),
+                    });
+                }
+                Kind::ToolResult => self.entries.push(Entry::Tool {
+                    name: String::new(),
+                    detail: String::new(),
+                    result: Some(transcript::ToolResult {
+                        ok: true,
+                        text: line.text.clone(),
+                    }),
+                }),
+            }
+        }
+        self.top = 0;
+        self.scroll_to_end();
+    }
+
+    /// Open the Sessions page over the conversation.
+    ///
+    /// Nothing about the turn in progress is touched: the page is another view
+    /// of the same app, so every event that arrives while it is up still lands
+    /// in the transcript underneath, and coming back shows all of it.
+    fn open_page(&mut self) {
+        self.page = Some(sessions::Page::new(Vec::new(), &self.header.session));
+        self.preview_asked = None;
+        self.ask(UiRequest::List);
+    }
+
+    /// Close the page and put the reader back at the tail of the conversation.
+    fn close_page(&mut self) {
+        self.page = None;
+        self.page_rows.clear();
+        self.preview_asked = None;
+        self.scroll_to_end();
+    }
+
+    /// A question for the binary: the surface reads no store, so the list, the
+    /// previews and a switch all leave this way.
+    fn ask(&mut self, request: UiRequest) {
+        if let Some(requests) = &self.requests {
+            let _ = requests.send(request);
+        }
+    }
+
+    /// Ask for the preview of the row under the cursor, once per row: a held
+    /// key must not queue the same question on every repeat.
+    fn ask_preview(&mut self) {
+        let wanted = self
+            .page
+            .as_ref()
+            .and_then(sessions::Page::wants_preview)
+            .map(str::to_string);
+        if wanted.is_none() || wanted == self.preview_asked {
+            return;
+        }
+        self.preview_asked = wanted.clone();
+        if let Some(id) = wanted {
+            self.ask(UiRequest::Preview(id));
+        }
+    }
+
+    /// One key for the page, which has all of them while it is open.
+    fn page_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
+        // Whatever the page last said back was about the action before this
+        // one: a refusal the reader has moved on from must not stay on screen.
+        if let Some(page) = self.page.as_mut() {
+            page.set_notice(None);
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let searching = self.page.as_ref().is_some_and(sessions::Page::searching);
+        if searching {
+            match key.code {
+                KeyCode::Esc => {
+                    if let Some(page) = self.page.as_mut() {
+                        page.end_search();
+                    }
+                    self.ask_preview();
+                }
+                KeyCode::Backspace => {
+                    if let Some(page) = self.page.as_mut() {
+                        page.backspace_search();
+                    }
+                    self.ask_preview();
+                }
+                KeyCode::Enter => {
+                    if let Some(page) = self.page.as_mut() {
+                        page.end_search();
+                    }
+                    self.ask_preview();
+                }
+                KeyCode::Char(character) if !ctrl => {
+                    if let Some(page) = self.page.as_mut() {
+                        page.type_search(character);
+                    }
+                    self.ask_preview();
+                }
+                _ => {}
+            }
+            return;
+        }
+        // The help screen and the rename field take the keys while they are
+        // up: the page behind them is not being driven.
+        if self.page.as_ref().is_some_and(sessions::Page::help) {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+                if let Some(page) = self.page.as_mut() {
+                    page.toggle_help();
+                }
+            }
+            return;
+        }
+        if self
+            .page
+            .as_ref()
+            .is_some_and(|page| page.rename_input().is_some())
+        {
+            match key.code {
+                KeyCode::Enter => {
+                    if let Some((id, name)) =
+                        self.page.as_mut().and_then(sessions::Page::take_rename)
+                    {
+                        if let Some(page) = self.page.as_mut() {
+                            page.apply_rename(&id, name.clone());
+                        }
+                        self.ask(UiRequest::Rename { id, name });
+                    }
+                }
+                KeyCode::Esc => {
+                    if let Some(page) = self.page.as_mut() {
+                        page.cancel_rename();
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(page) = self.page.as_mut() {
+                        page.backspace_rename();
+                    }
+                }
+                KeyCode::Char(character) if !ctrl => {
+                    if let Some(page) = self.page.as_mut() {
+                        page.type_rename(character);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.close_page(),
+            KeyCode::Up | KeyCode::Char('k') => self.page_step(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.page_step(1),
+            KeyCode::PageUp => self.page_scroll_preview(-5),
+            KeyCode::PageDown => self.page_scroll_preview(5),
+            KeyCode::Left => {
+                if let Some(page) = self.page.as_mut() {
+                    page.to_folders();
+                }
+            }
+            KeyCode::Right => {
+                let folders = self
+                    .page
+                    .as_ref()
+                    .is_some_and(|page| page.column() == sessions::Column::Folders);
+                if folders {
+                    if let Some(page) = self.page.as_mut() {
+                        page.enter_folder();
+                    }
+                    self.ask_preview();
+                } else {
+                    self.open_selected();
+                }
+            }
+            KeyCode::Enter => {
+                let folders = self
+                    .page
+                    .as_ref()
+                    .is_some_and(|page| page.column() == sessions::Column::Folders);
+                if folders {
+                    if let Some(page) = self.page.as_mut() {
+                        page.enter_folder();
+                    }
+                    self.ask_preview();
+                } else {
+                    self.open_selected();
+                }
+            }
+            KeyCode::Char('/') => {
+                if let Some(page) = self.page.as_mut() {
+                    page.begin_search();
+                }
+            }
+            KeyCode::Char('s') => self.filter_page(|page| page.toggle_sort()),
+            KeyCode::Char('.') => self.filter_page(|page| page.toggle_archived()),
+            KeyCode::Char('c') => self.filter_page(|page| page.toggle_this_folder()),
+            KeyCode::Char('g') => self.filter_page(|page| page.toggle_gone()),
+            KeyCode::Char('n') => self.ask(UiRequest::Open(String::new())),
+            KeyCode::Char('?') => {
+                if let Some(page) = self.page.as_mut() {
+                    page.toggle_help();
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(page) = self.page.as_mut() {
+                    page.fold_children();
+                }
+            }
+            // The model refuses what cannot be acted on — the session this
+            // process is driving, and one another process holds — and says why;
+            // only what it allows reaches the store.
+            KeyCode::Char('a') => {
+                let waiting = self.approval.is_some();
+                if let Some((id, archived)) = self
+                    .page
+                    .as_mut()
+                    .and_then(|page| page.toggle_archive(waiting))
+                {
+                    self.ask(UiRequest::Archive { id, archived });
+                }
+            }
+            KeyCode::Char('r') => {
+                if let Some(page) = self.page.as_mut() {
+                    page.begin_rename();
+                }
+            }
+            KeyCode::Char('u') => {
+                if let Some((id, unread)) =
+                    self.page.as_mut().and_then(sessions::Page::toggle_unread)
+                {
+                    self.ask(UiRequest::Read { id, read: !unread });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Change a filter and follow it with the consequences: the list is cut
+    /// differently, so the row under the cursor is a different session and its
+    /// conversation has to be asked for again.
+    fn filter_page(&mut self, change: impl FnOnce(&mut sessions::Page)) {
+        if let Some(page) = self.page.as_mut() {
+            change(page);
+        }
+        self.preview_asked = None;
+        self.ask_preview();
+    }
+
+    /// Move the selection in whichever column has the keys.
+    fn page_step(&mut self, by: isize) {
+        if let Some(page) = self.page.as_mut() {
+            page.step(by);
+        }
+        self.ask_preview();
+    }
+
+    /// Scroll the preview, which is the one part of the page the selection does
+    /// not move.
+    fn page_scroll_preview(&mut self, by: isize) {
+        if let Some(page) = self.page.as_mut() {
+            page.scroll_preview(by);
+        }
+    }
+
+    /// Open the row under the cursor. The session already being driven here
+    /// just closes the page; anything else is a question for the binary, which
+    /// knows whether a turn is running and whether another process holds the
+    /// lease.
+    fn open_selected(&mut self) {
+        let Some(page) = self.page.as_ref() else {
+            return;
+        };
+        let Some(row) = page.selected_row() else {
+            return;
+        };
+        if row.id == self.header.session {
+            self.close_page();
+            return;
+        }
+        let id = row.id.clone();
+        self.ask(UiRequest::Open(id));
+    }
+
+    /// A wheel over the page: over the preview it scrolls the conversation, over
+    /// the list it moves the selection, and neither touches the turn behind it.
+    fn page_wheel(&mut self, x: u16, y: u16, by: isize) {
+        if mouse::contains(self.page_preview, x, y) {
+            self.page_scroll_preview(by);
+            return;
+        }
+        self.page_step(by.signum());
+    }
+
+    /// The preview's conversation as plain text, from the row it is scrolled to:
+    /// what a drag over it copies. A folded run of steps copies as its summary,
+    /// which is what the frame shows.
+    fn page_preview_lines(&self) -> Vec<String> {
+        let Some(page) = self.page.as_ref() else {
+            return Vec::new();
+        };
+        page.preview_rows()
+            .into_iter()
+            .skip(page.preview_top())
+            .map(|row| match row {
+                sessions::PreviewRow::Line { kind, text } => match kind {
+                    sessions::Kind::User => format!("> {text}"),
+                    // The frame indents the two tones that are not somebody
+                    // speaking; a copy must carry the same text it shows.
+                    sessions::Kind::Tool | sessions::Kind::Note => format!("  {text}"),
+                    _ => text,
+                },
+                sessions::PreviewRow::Steps { count, open, .. } => {
+                    let mark = if open { '▾' } else { '▸' };
+                    format!("{mark} Đã chạy {count} bước")
+                }
+            })
+            .collect()
+    }
+
+    /// A click on the page: a folder row filters the list, a session row
+    /// selects it, and a second click on the selected row opens it.
+    fn page_click(&mut self, x: u16, y: u16) -> bool {
+        // The columns share screen rows, so the click is placed by its column
+        // before its row is looked up: row 4 is a folder on the left and a
+        // session in the middle at the same time.
+        if mouse::contains(self.page_folders_area, x, y) {
+            let Some(at) = self
+                .page_folders
+                .iter()
+                .find(|(row, _)| *row == y)
+                .map(|(_, at)| *at)
+            else {
+                return false;
+            };
+            if let Some(page) = self.page.as_mut() {
+                page.click_folder(at);
+            }
+            self.preview_asked = None;
+            self.ask_preview();
+            return true;
+        }
+        if mouse::contains(self.page_preview_text, x, y) {
+            // The conversation's rows are where a click folds a run of steps.
+            let row = usize::from(y.saturating_sub(self.page_preview_text.y))
+                + self
+                    .page
+                    .as_ref()
+                    .map(sessions::Page::preview_top)
+                    .unwrap_or(0);
+            return self
+                .page
+                .as_mut()
+                .is_some_and(|page| page.click_preview(row));
+        }
+        if !mouse::contains(self.page_list, x, y) {
+            return false;
+        }
+        let Some(index) = self
+            .page_rows
+            .iter()
+            .find(|(row, _)| *row == y)
+            .map(|(_, at)| *at)
+        else {
+            return false;
+        };
+        // A click selects the row; a second click on the row that is already
+        // selected goes in, the way it does in Vibe.
+        let again = self
+            .page
+            .as_mut()
+            .is_some_and(|page| page.click_session(index));
+        if again {
+            self.open_selected();
+            return true;
+        }
+        self.ask_preview();
+        true
+    }
+
+    /// A click on something the frame painted that is not a block of the page:
+    /// the pin, or the `← sessions` hint. Answers whether it took the click, so
+    /// a plain press does not also fold whatever sits under it.
+    fn click_link(&mut self, x: u16, y: u16) -> bool {
+        if let Some((index, rect)) = self.sticky {
+            if mouse::contains(rect, x, y) {
+                self.scroll_to_prompt(index);
+                return true;
+            }
+        }
+        if self
+            .sessions_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            self.open_page();
+            return true;
+        }
+        false
+    }
+
+    /// Bring a prompt back under the top edge.
+    ///
+    /// The scroll lands on the prompt's own first row, where the pin has
+    /// nothing left to cover — so the message comes back whole instead of
+    /// hidden behind the line that stands for it.
+    fn scroll_to_prompt(&mut self, index: usize) {
+        if let Some((_, row)) = self.prompt_rows.iter().find(|(at, _)| *at == index) {
+            self.follow = false;
+            self.top = *row;
         }
     }
 
@@ -1179,6 +1786,8 @@ impl App {
 /// the only path a tool call can take.
 pub fn run(
     header: HeaderInfo,
+    options: Options,
+    request_tx: Sender<UiRequest>,
     input_tx: Sender<String>,
     event_rx: Receiver<UiEvent>,
     cancel_tx: Sender<()>,
@@ -1208,6 +1817,8 @@ pub fn run(
     let result = run_inner(
         &mut terminal,
         header,
+        options,
+        request_tx,
         input_tx,
         event_rx,
         cancel_tx,
@@ -1276,9 +1887,15 @@ fn trace_mouse(app: &App, mouse: &ratatui::crossterm::event::MouseEvent) {
         .and_then(|mut file| io::Write::write_all(&mut file, line.as_bytes()));
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the surface is handed its channels once, at start-up"
+)]
 fn run_inner(
     terminal: &mut ratatui::DefaultTerminal,
     header: HeaderInfo,
+    options: Options,
+    request_tx: Sender<UiRequest>,
     input_tx: Sender<String>,
     event_rx: Receiver<UiEvent>,
     cancel_tx: Sender<()>,
@@ -1293,6 +1910,7 @@ fn run_inner(
     let mut last = Instant::now();
     let mut app = App {
         header,
+        options,
         entries: Vec::new(),
         input: String::new(),
         busy: false,
@@ -1318,9 +1936,31 @@ fn run_inner(
         pressed: None,
         commands,
         palette: None,
+        last_usage: None,
+        turn_opened: false,
+        sticky: None,
+        prompt_rows: Vec::new(),
+        sessions_link: None,
+        pending_line: None,
+        page: None,
+        page_rows: Vec::new(),
+        page_folders: Vec::new(),
+        page_folders_area: Rect::default(),
+        page_list: Rect::default(),
+        page_preview: Rect::default(),
+        page_preview_text: Rect::default(),
+        requests: Some(request_tx),
+        preview_asked: None,
     };
 
     loop {
+        // A click on a link asks for a command. It leaves the surface the same
+        // way a typed line does, so there is one path out.
+        if let Some(line) = app.pending_line.take() {
+            if input_tx.send(line).is_err() {
+                return Ok(());
+            }
+        }
         let ms = start.elapsed().as_millis();
         let t = start.elapsed().as_secs_f32();
         let delta = last.elapsed();
@@ -1333,7 +1973,17 @@ fn run_inner(
         while let Ok(ev) = event_rx.try_recv() {
             match ev {
                 UiEvent::User(text) => {
-                    app.push_entry(Entry::User(text));
+                    // The first prompt of a turn asks the question; anything
+                    // after it was steered into the turn that question opened.
+                    // The agent sends both as user messages, in the order they
+                    // reached the conversation.
+                    let entry = if app.turn_opened {
+                        Entry::steer(text)
+                    } else {
+                        app.turn_opened = true;
+                        Entry::user(text)
+                    };
+                    app.push_entry(entry);
                     app.scroll_to_end();
                 }
                 UiEvent::Line(text) => app.push_entry(Entry::Note(text)),
@@ -1358,8 +2008,70 @@ fn run_inner(
                 UiEvent::Usage { input, output } => {
                     app.tokens_in += input;
                     app.tokens_out += output;
+                    // The window is filled by the last request, not by the
+                    // session: summing every turn would report a context
+                    // several times the size of the one being sent.
+                    app.last_usage = Some((input, output));
                 }
                 UiEvent::Status(s) => app.status = s,
+                UiEvent::Model(model) => app.header.model = model,
+                UiEvent::Sessions(rows) => {
+                    if let Some(page) = app.page.as_mut() {
+                        page.set_rows(rows, &app.header.session);
+                    }
+                    // The list arrived: the row under the cursor still needs
+                    // its conversation.
+                    app.ask_preview();
+                }
+                UiEvent::SessionPreview(preview) => {
+                    if let Some(page) = app.page.as_mut() {
+                        page.set_preview(preview);
+                    }
+                }
+                UiEvent::SessionName { id, name } => {
+                    if let Some(page) = app.page.as_mut() {
+                        page.rename(&id, name);
+                    }
+                }
+                UiEvent::PageNotice(text) => {
+                    if let Some(page) = app.page.as_mut() {
+                        page.set_notice(Some(text));
+                    }
+                    // The answer that never came was a preview as often as not:
+                    // let the next frame ask again instead of leaving the right
+                    // column empty for good.
+                    app.preview_asked = None;
+                }
+                UiEvent::SessionReplay(lines) => {
+                    app.replay(lines);
+                }
+                UiEvent::Session(header) => {
+                    // A different conversation: the page closes, because the
+                    // reader asked to be in that session and the point of being
+                    // there is its conversation, and everything that described
+                    // the old one goes with it.
+                    app.page = None;
+                    app.page_rows.clear();
+                    app.preview_asked = None;
+                    app.header = header;
+                    app.entries.clear();
+                    app.durations.clear();
+                    app.folded.clear();
+                    app.folded_items.clear();
+                    app.open_block = None;
+                    app.approval = None;
+                    app.selection = None;
+                    app.sticky = None;
+                    app.prompt_rows.clear();
+                    app.busy = false;
+                    app.busy_since = None;
+                    app.tokens_in = 0;
+                    app.tokens_out = 0;
+                    app.last_usage = None;
+                    app.turn_opened = false;
+                    app.top = 0;
+                    app.scroll_to_end();
+                }
                 UiEvent::Approval {
                     tool,
                     arguments,
@@ -1379,6 +2091,17 @@ fn run_inner(
                     // for its answer any more.
                     app.approval = None;
                     cancel_sent = false;
+                    // The next prompt opens a turn of its own.
+                    app.turn_opened = false;
+                    // The turn ended while the Sessions page was up: the reader
+                    // was looking somewhere else, so its session has news they
+                    // have not seen. Opening it again marks it read.
+                    if app.page.is_some() && !app.header.session.is_empty() {
+                        app.ask(UiRequest::Read {
+                            id: app.header.session.clone(),
+                            read: false,
+                        });
+                    }
                     // Nothing folds here: what it did is already one line per
                     // item, and the reader closes it with a click if they want.
                     app.status = "ready".into();
@@ -1402,6 +2125,25 @@ fn run_inner(
         if event::poll(Duration::from_millis(16))? {
             let ev = event::read()?;
             if let Event::Mouse(mouse) = ev {
+                if app.page.is_some() {
+                    // On the page the wheel moves the list and a click picks a
+                    // row; the conversation underneath takes no mouse at all.
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => app.page_wheel(mouse.column, mouse.row, -3),
+                        MouseEventKind::ScrollDown => app.page_wheel(mouse.column, mouse.row, 3),
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            app.press(mouse.column, mouse.row)
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) => {
+                            app.drag_to(mouse.column, mouse.row);
+                        }
+                        MouseEventKind::Up(MouseButton::Left) => {
+                            app.release(mouse.column, mouse.row);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 trace_mouse(&app, &mouse);
                 match mouse.kind {
                     MouseEventKind::ScrollUp => app.scroll_by(WHEEL_STEP),
@@ -1427,6 +2169,8 @@ fn run_inner(
                     }
                     continue;
                 }
+                // The page has every key while it is open: nothing meant for
+                // it may reach the composer underneath, and Esc is the way out.
                 // Scrollback: positive is older. End returns to the tail.
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -1479,6 +2223,13 @@ fn run_inner(
                     }
                     continue;
                 }
+                // The page has the keys while it is open — after the gate's
+                // question, never before it: a tool waiting on an approval must
+                // not be buried under a page the reader is browsing.
+                if app.page.is_some() {
+                    app.page_key(key);
+                    continue;
+                }
                 // The palette owns the keys that steer it, before the page
                 // sees them: Up/Down (and Ctrl+P/Ctrl+N) move the highlight,
                 // Tab types the entry, Esc closes the popup without touching
@@ -1512,10 +2263,22 @@ fn run_inner(
                     }
                 }
                 match key.code {
+                    // The footer says `← sessions`, so the key does what it
+                    // says — the same page the link opens, and only while the
+                    // composer is empty: with text in it, `←` belongs to the
+                    // cursor.
+                    KeyCode::Left if app.input.is_empty() => app.open_page(),
                     KeyCode::Enter => {
                         let text = app.input.trim().to_string();
                         if text == "/quit" || text == "/exit" {
                             return Ok(());
+                        }
+                        // `/sessions` is a page now, not a printed list: the
+                        // command and the footer's link open the same thing.
+                        if text == "/sessions" {
+                            app.input.clear();
+                            app.open_page();
+                            continue;
                         }
                         if let Some(text) = app.submit() {
                             if input_tx.send(text).is_err() {
@@ -1626,10 +2389,16 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) {
     // scrolling the box back to the line the reader has moved on from.
     let visible = area.height.saturating_sub(layout::COMPOSER_BORDER) as usize;
     let scroll = lines.len().saturating_sub(visible) as u16;
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Rgb(14, 116, 144).color()));
+    // Which model answers and how the gate is set, on the box's own edge, so
+    // the footer below it can be spent on where you are and how full the
+    // window is.
+    if let Some(title) = composer_title::title(&app.header.model, &app.header.mode, area.width) {
+        block = block.title(title).title_alignment(Alignment::Right);
+    }
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(block), area);
 }
 
@@ -1721,6 +2490,62 @@ fn approval_lines(
 fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     let area = frame.area();
 
+    // The page covers the whole screen. The conversation underneath is still
+    // arriving — events land in `entries` whatever is on top — so closing the
+    // page shows everything that happened while it was open.
+    if app.page.is_some() {
+        let current = app.header.session.clone();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_secs() as i64)
+            .unwrap_or(0);
+        let busy = app.busy;
+        if let Some(page) = app.page.as_mut() {
+            // A question the gate is waiting on is the reader's to answer, and
+            // the page says so with `◎` on the session that asked it.
+            page.set_waiting(app.approval.is_some());
+            let here = sessions_view::Here { id: &current, busy };
+            let layout = sessions_view::draw(frame, area, page, here, now);
+            app.page_rows = layout.rows;
+            app.page_folders = layout.folders;
+            app.page_folders_area = layout.folders_area;
+            app.page_list = layout.list;
+            app.page_preview = layout.preview;
+            app.page_preview_text = layout.preview_text;
+        }
+        // The gate's question is drawn over the page, because a tool blocked on
+        // an approval is the one thing on screen that cannot wait: answering it
+        // is how the turn the page is browsing around keeps going.
+        if let Some((tool, arguments, _, selected)) = app.approval.as_ref() {
+            let rows = layout::APPROVAL_ROWS.min(area.height);
+            let rect = Rect {
+                y: area.bottom().saturating_sub(rows),
+                height: rows,
+                ..area
+            };
+            frame.render_widget(Clear, rect);
+            frame.render_widget(
+                Paragraph::new(approval_lines(
+                    tool,
+                    arguments,
+                    *selected,
+                    rect.width as usize,
+                ))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(Rgb(251, 191, 36).color()))
+                        .title(" ? Agent hỏi cậu "),
+                ),
+                rect,
+            );
+        }
+        app.sessions_link = None;
+        app.sticky = None;
+        return;
+    }
+
     // Four tiers, top to bottom: the transcript, what is running, the composer
     // it feeds, and one line of where you are. The approval panel borrows the
     // composer's slot, so the two never share a frame.
@@ -1766,8 +2591,19 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     let transcript::Rendered {
         lines: body,
         headers,
+        prompts,
     } = page;
+    // The pin is chosen from page rows, and the page opens with the banner, so
+    // the transcript's own rows move down by however tall it is.
     let banner_len = banner.len();
+    let prompts: Vec<transcript::Prompt> = prompts
+        .into_iter()
+        .map(|prompt| transcript::Prompt {
+            first: prompt.first + banner_len,
+            last: prompt.last + banner_len,
+            ..prompt
+        })
+        .collect();
     let mut lines = banner;
     lines.extend(body);
     let overflow = lines.len() > tiers.chat.height as usize;
@@ -1802,6 +2638,37 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             ))
         })
         .collect();
+    // The question over the top of the page, once its own text has gone: only
+    // while the reader is scrolled up, and only on a page tall enough to spare
+    // the rows it takes.
+    let pin = sticky::measure(
+        &prompts,
+        sticky::Viewport {
+            top: app.top,
+            height: tiers.chat.height,
+            at_tail: app.follow,
+            enabled: app.options.sticky_prompt,
+        },
+    );
+    app.prompt_rows = prompts
+        .iter()
+        .map(|prompt| (prompt.index, prompt.first))
+        .collect();
+    let pin_lines = pin.map(|pin| {
+        let text = app
+            .entries
+            .get(pin.index)
+            .and_then(transcript::Entry::prompt_text)
+            .unwrap_or("");
+        let steer = pin
+            .steer
+            .and_then(|at| app.entries.get(at))
+            .and_then(transcript::Entry::prompt_text);
+        // The page gave up its last column to the scrollbar when it overflowed,
+        // which is the only state a pin exists in: the pin takes the same
+        // width, or it would paint over the bar the reader is using.
+        sticky::lines(text, steer, width as u16)
+    });
     let offset = app.top.min(u16::MAX as usize) as u16;
     app.chat_area = tiers.chat;
     app.chat_rows = lines
@@ -1832,6 +2699,36 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             tiers.chat,
             &mut bar,
         );
+    }
+
+    // The pin is painted over the page, never inserted into it: opening and
+    // closing it must not move the answer underneath. It is cleared first, so a
+    // shorter pin row cannot let the text behind it through.
+    app.sticky = None;
+    if let (Some(pin), Some(pin_lines)) = (pin, pin_lines) {
+        let shown = usize::from(pin.shown).min(pin_lines.len());
+        let hidden = pin_lines.len().saturating_sub(shown);
+        let rect = Rect {
+            width: width as u16,
+            height: shown as u16,
+            ..tiers.chat
+        };
+        if rect.height > 0 {
+            frame.render_widget(Clear, rect);
+            let visible: Vec<Line<'static>> = pin_lines.into_iter().skip(hidden).collect();
+            frame.render_widget(
+                Paragraph::new(visible.clone()).style(Style::default().bg(Color::Reset)),
+                rect,
+            );
+            // A drag copies what the frame shows, so the pin's own rows stand
+            // in for the ones it covers.
+            for (row, line) in visible.iter().enumerate() {
+                if let Some(slot) = app.chat_rows.get_mut(row) {
+                    *slot = line_text(line);
+                }
+            }
+            app.sticky = Some((pin.index, rect));
+        }
     }
 
     // The palette sits over the bottom of the page, so opening it never
@@ -1875,25 +2772,43 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
 
     // Footer: the right half first, because it is the part that must not be
     // clipped; the left takes whatever is left of the row.
+    // The gauge measures the last request against the window the binary
+    // settled on — four tiers, most reliable first — because that is the window
+    // compaction measures the conversation against too. A run whose window
+    // nobody knows has no window to measure, and a bar over a guessed limit
+    // would read like a measurement.
+    let window = match (app.options.context_limit, app.last_usage) {
+        (0, _) => Window::Unknown,
+        (limit, None) => Window::Unmeasured(limit),
+        (limit, Some((input, output))) => Window::Measured {
+            used: input + output,
+            limit,
+        },
+    };
     let footer = bottom_bar::footer(
         &FooterInput {
             cwd: &app.header.cwd,
             branch: &app.header.branch,
-            model: &app.header.model,
-            mode: &app.header.mode,
-            tokens: app.tokens_in + app.tokens_out,
-            session: &app.header.session,
+            window,
+            sessions: true,
         },
         tiers.bottom.width,
     );
-    let right_width = bottom_bar::width_of(&footer.right.spans) as u16;
+    let right_width =
+        bottom_bar::width_of(&footer.right.spans).min(tiers.bottom.width as usize) as u16;
     frame.render_widget(
-        Paragraph::new(footer.right)
+        Paragraph::new(bottom_bar::clip_line(&footer.right, right_width as usize))
             .alignment(Alignment::Right)
             .style(Style::default().bg(Color::Reset)),
         tiers.bottom,
     );
-    let left_width = tiers.bottom.width.saturating_sub(right_width + 1);
+    // The cell between the halves only exists while both carry something, so a
+    // footer with no gauge gets the whole row for its path instead of losing a
+    // column and an ellipsis to a separator nobody paints.
+    let left_width = tiers
+        .bottom
+        .width
+        .saturating_sub(right_width + u16::from(right_width > 0));
     frame.render_widget(
         Paragraph::new(bottom_bar::clip_line(&footer.left, left_width as usize))
             .style(Style::default().bg(Color::Reset)),
@@ -1902,6 +2817,13 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             ..tiers.bottom
         },
     );
+    // The hint is a link, and only the columns it was given are: a click
+    // anywhere else on the row is not a click on sessions.
+    app.sessions_link = (footer.sessions_width > 0 && footer.sessions_width <= tiers.bottom.width)
+        .then_some(Rect {
+            width: footer.sessions_width,
+            ..tiers.bottom
+        });
 
     // What a click is answered against. The regions are filled from the frame
     // that was just drawn, so they can never describe a stale layout, and the
@@ -1951,6 +2873,7 @@ mod stream_blocks {
     fn app() -> App {
         App {
             header: HeaderInfo::default(),
+            options: Options::default(),
             entries: Vec::new(),
             input: String::new(),
             busy: false,
@@ -1976,6 +2899,21 @@ mod stream_blocks {
             pressed: None,
             commands: Vec::new(),
             palette: None,
+            last_usage: None,
+            turn_opened: false,
+            sticky: None,
+            prompt_rows: Vec::new(),
+            sessions_link: None,
+            pending_line: None,
+            page: None,
+            page_rows: Vec::new(),
+            page_folders: Vec::new(),
+            page_folders_area: Rect::default(),
+            page_list: Rect::default(),
+            page_preview: Rect::default(),
+            page_preview_text: Rect::default(),
+            requests: None,
+            preview_asked: None,
         }
     }
 
@@ -2113,40 +3051,47 @@ mod stream_blocks {
         assert!(top >= 1, "the transcript still has the rows above it");
     }
 
-    /// The footer's two halves on a real frame: the path and the branch on the
-    /// left, the model, mode and tokens on the right, the id at the far right.
+    /// The state that used to crowd the footer now sits on the top edge of the
+    /// box the reader types into, which leaves the footer for where you are and
+    /// how full the model's window is.
     #[test]
-    fn the_footer_puts_places_on_the_left_and_state_on_the_right() {
+    fn the_footer_carries_places_and_the_composer_carries_state() {
         let mut a = app();
         a.header.cwd = "/d/Kaiyo/Project/aivora-code".into();
         a.header.branch = "main".into();
         a.header.model = "agnes-3.0-flash".into();
         a.header.mode = "ask".into();
-        a.header.session = "s1797581500622-21292".into();
         a.tokens_in = 900;
         a.tokens_out = 300;
 
         let rows = drawn(&mut a, 100, 24);
         let footer = rows.last().expect("a footer").clone();
-        assert!(footer.starts_with("Project/aivora-code"), "{footer:?}");
+        assert!(footer.starts_with("← sessions"), "{footer:?}");
+        assert!(footer.contains("Project/aivora-code"), "{footer:?}");
         assert!(footer.contains("nhánh main"), "{footer:?}");
-        assert!(footer.contains("agnes-3.0-flash"), "{footer:?}");
-        assert!(footer.contains("mode ask"), "{footer:?}");
-        assert!(footer.contains("tokens 1.2k"), "{footer:?}");
-        assert!(
-            footer.trim_end().ends_with("s1797581500622-21292"),
-            "the id sits at the far right: {footer:?}"
-        );
+        for moved in [
+            "agnes-3.0-flash",
+            "mode ask",
+            "tokens",
+            "s1797581500622-21292",
+        ] {
+            assert!(
+                !footer.contains(moved),
+                "{moved} is still in the footer: {footer:?}"
+            );
+        }
         // Keys belong in /help; a footer that lists them is a manual.
         for gone in ["PgUp", "Ctrl+E", "kéo chuột", "q/Esc"] {
             assert!(!footer.contains(gone), "{gone} still in {footer:?}");
         }
 
-        // A narrow frame drops the id before it crowds out the state.
-        let rows = drawn(&mut a, 44, 24);
-        let footer = rows.last().expect("a footer").clone();
-        assert!(!footer.contains("s1797581500622-21292"), "{footer:?}");
-        assert!(footer.contains("tokens 1.2k"), "{footer:?}");
+        // The model and the mode are on the border of the composer.
+        let top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer border is on screen");
+        assert!(rows[top].contains("agnes-3.0-flash"), "{:?}", rows[top]);
+        assert!(rows[top].contains("ask"), "{:?}", rows[top]);
     }
 
     /// The frame side of the mouse work: an active drag is painted over the
@@ -2192,35 +3137,11 @@ mod stream_blocks {
     #[test]
     fn a_tiny_frame_still_draws() {
         let mut a = app();
-        a.header.session = "s-1".into();
         a.input = "một hai ba".into();
         for (width, height) in [(1u16, 1u16), (4, 3), (10, 6), (30, 8)] {
             let rows = drawn(&mut a, width, height);
             assert_eq!(rows.len(), height as usize, "{width}x{height}");
         }
-    }
-
-    /// The session id sits in the bottom-right corner, so a run can be named
-    /// without asking the store.
-    #[test]
-    fn the_drawn_frame_puts_the_session_in_the_corner() {
-        let mut a = app();
-        a.header.session = "s1797581500622-21292".into();
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24))
-            .expect("test terminal");
-        terminal
-            .draw(|frame| draw_app(frame, &mut a, 1.0))
-            .expect("draw");
-        let backend = terminal.backend();
-        let buffer = backend.buffer();
-        let last_row = buffer.area.height - 1;
-        let row: String = (0..buffer.area.width)
-            .map(|x| buffer[(x, last_row)].symbol())
-            .collect();
-        assert!(
-            row.trim_end().ends_with("s1797581500622-21292"),
-            "footer row: {row:?}"
-        );
     }
 
     /// The approval question takes the composer's slot at the composer's
@@ -2335,7 +3256,7 @@ mod stream_blocks {
     #[test]
     fn a_click_opens_a_single_item_turn() {
         let mut app = app();
-        app.push_entry(Entry::User("hi bạn".into()));
+        app.push_entry(Entry::user("hi bạn"));
         app.push_entry(Entry::Thought("The user said hi.".into()));
 
         let rows = drawn(&mut app, 80, 24);
@@ -2362,7 +3283,7 @@ mod stream_blocks {
     #[test]
     fn block_rows_point_at_the_rows_they_are_drawn_on() {
         let mut app = app();
-        app.push_entry(Entry::User("quét".into()));
+        app.push_entry(Entry::user("quét"));
         app.push_streamed(OpenBlock::Assistant, "để xem\n\n");
         app.push_entry(Entry::Thought("cần ls".into()));
         app.push_entry(Entry::Tool {
@@ -2534,7 +3455,7 @@ mod stream_blocks {
     #[test]
     fn an_open_group_draws_a_bar_and_its_duration() {
         let mut app = app();
-        app.push_entry(Entry::User("quét".into()));
+        app.push_entry(Entry::user("quét"));
         app.push_entry(Entry::Thought("nghĩ".into()));
         app.push_entry(Entry::Tool {
             name: "bash".into(),
@@ -2634,6 +3555,121 @@ mod stream_blocks {
             transcript::compact_args("bash", r#"{"command":"echo a\n echo b"}"#),
             "echo a echo b"
         );
+    }
+
+    /// The tools were renamed, and a session stored before the rename still
+    /// holds the old names: both spellings have to show the argument a reader
+    /// cares about, not the raw JSON for one and the command for the other.
+    #[test]
+    fn a_renamed_tool_shows_the_same_argument_under_either_name() {
+        // shell / bash: the command.
+        assert_eq!(
+            transcript::compact_args("shell", r#"{"command":"git status"}"#),
+            "git status"
+        );
+        assert_eq!(
+            transcript::compact_args("bash", r#"{"command":"git status"}"#),
+            "git status"
+        );
+        // search_text / grep and find_files / glob: the pattern.
+        assert_eq!(
+            transcript::compact_args("search_text", r#"{"pattern":"fn main","path":"src"}"#),
+            "fn main"
+        );
+        assert_eq!(
+            transcript::compact_args("grep", r#"{"pattern":"fn main","path":"src"}"#),
+            "fn main"
+        );
+        assert_eq!(
+            transcript::compact_args("find_files", r#"{"pattern":"**/Cargo.toml"}"#),
+            "**/Cargo.toml"
+        );
+        assert_eq!(
+            transcript::compact_args("glob", r#"{"pattern":"**/Cargo.toml"}"#),
+            "**/Cargo.toml"
+        );
+    }
+
+    /// Every tool that names a file first — the new reads and the old names —
+    /// shows its path.
+    #[test]
+    fn the_read_tools_show_the_path_they_were_given() {
+        for name in [
+            "read_file",
+            "write_file",
+            "edit_file",
+            "list_dir",
+            "read_lines",
+            "read_start",
+            "read_end",
+            "read_numbered",
+            "count_file",
+            "list_symbols",
+            "read",
+            "write",
+            "edit",
+            "ls",
+            "file_info",
+            "query_json",
+            "process_fields",
+            "convert_encoding",
+            "sort_lines",
+            "unique_lines",
+            "select_columns",
+            "translate_chars",
+            "hash_file",
+            "dir_size",
+            "make_dir",
+            "delete_path",
+            "stamp_path",
+            "path_file_name",
+            "path_dir_name",
+            "resolve_path",
+        ] {
+            assert_eq!(
+                transcript::compact_args(name, r#"{"path":"src/main.rs"}"#),
+                "src/main.rs",
+                "{name} must show its path"
+            );
+        }
+    }
+
+    /// The tools the harness gained after the page was written: a job tool
+    /// names a job, a program lookup names a program, and the tools that take
+    /// two paths name the side the reader is asking about.
+    #[test]
+    fn the_job_and_program_tools_show_the_name_they_were_given() {
+        assert_eq!(
+            transcript::compact_args("job_output", r#"{"id":"job-1","sinceByte":0}"#),
+            "job-1"
+        );
+        assert_eq!(
+            transcript::compact_args("job_stop", r#"{"id":"job-2"}"#),
+            "job-2"
+        );
+        assert_eq!(
+            transcript::compact_args("find_program", r#"{"name":"cargo"}"#),
+            "cargo"
+        );
+        assert_eq!(
+            transcript::compact_args("compare_files", r#"{"left":"a.txt","right":"b.txt"}"#),
+            "a.txt"
+        );
+        assert_eq!(
+            transcript::compact_args("copy_path", r#"{"from":"src","to":"dst","recursive":true}"#),
+            "src"
+        );
+        assert_eq!(
+            transcript::compact_args("move_path", r#"{"from":"src","to":"dst"}"#),
+            "src"
+        );
+        // A list of paths shows the first one, not the whole array.
+        assert_eq!(
+            transcript::compact_args("write_many_files", r#"{"paths":["one.rs","two.rs"]}"#),
+            "one.rs"
+        );
+        // A call with nothing to show stays empty rather than showing braces.
+        assert_eq!(transcript::compact_args("job_list", "{}"), "");
     }
 
     /// Opening an output shows all of it: no line cap, no hidden count, and the
@@ -2767,7 +3803,7 @@ second line"
     #[test]
     fn a_running_turn_pulses_its_block() {
         let mut app = app();
-        app.push_entry(Entry::User("quét dự án".into()));
+        app.push_entry(Entry::user("quét dự án"));
         app.push_entry(Entry::Thought("đang nghĩ".into()));
         app.push_entry(Entry::Tool {
             name: "bash".into(),
@@ -2827,9 +3863,8 @@ second line"
         let mut app = app();
         app.header.model = "agnes-3.0-flash".into();
         app.header.mode = "ask".into();
-        app.header.session = "s-test".into();
 
-        app.push_entry(Entry::User("quét dự án".into()));
+        app.push_entry(Entry::user("quét dự án"));
         app.push_streamed(OpenBlock::Thought, "Cần xem cấu trúc trước.");
         app.push_entry(Entry::Tool {
             name: "ls".into(),
@@ -3128,7 +4163,7 @@ second line"
     #[test]
     fn the_prompt_is_marked_and_ruled() {
         let mut app = app();
-        app.push_entry(Entry::User("sửa hello.txt".into()));
+        app.push_entry(Entry::user("sửa hello.txt"));
         let lines = text(&app, 40);
         assert_eq!(lines[0], "> sửa hello.txt");
         assert_eq!(lines[1], "─".repeat(40));
@@ -3140,7 +4175,7 @@ second line"
     #[test]
     fn one_turn_is_one_group_even_with_narration() {
         let mut app = app();
-        app.push_entry(Entry::User("quét dự án".into()));
+        app.push_entry(Entry::user("quét dự án"));
         app.push_entry(Entry::Tool {
             name: "ls".into(),
             detail: ".".into(),
@@ -3266,7 +4301,7 @@ hai",
     #[test]
     fn lines_fit_the_width() {
         let mut app = app();
-        app.push_entry(Entry::User("hãy đọc file này và tóm tắt nội dung".into()));
+        app.push_entry(Entry::user("hãy đọc file này và tóm tắt nội dung"));
         app.push_streamed(
             OpenBlock::Assistant,
             "Đây là một câu trả lời dài để kiểm tra việc xuống dòng theo chiều rộng.",
@@ -3352,7 +4387,7 @@ hai",
     /// A turn that ran one tool and thought once, with a recorded duration, so
     /// the summary line has both things it reports.
     fn turn(a: &mut App) {
-        a.push_entry(Entry::User("dọn build đi".into()));
+        a.push_entry(Entry::user("dọn build đi"));
         a.push_entry(Entry::Thought("xem thư mục trước đã".into()));
         a.push_entry(Entry::Tool {
             name: "bash".into(),
@@ -3420,7 +4455,7 @@ hai",
     #[test]
     fn a_long_thought_is_never_cut() {
         let mut a = app();
-        a.push_entry(Entry::User("nghĩ kỹ rồi làm".into()));
+        a.push_entry(Entry::user("nghĩ kỹ rồi làm"));
         let thought: Vec<String> = (1..=30).map(|n| format!("dòng suy nghĩ số {n}")).collect();
         a.push_entry(Entry::Thought(thought.join("\n")));
         a.toggle_all_groups();
@@ -3448,7 +4483,7 @@ hai",
     #[test]
     fn markdown_markers_never_reach_the_page() {
         let mut a = app();
-        a.push_entry(Entry::User("giải thích giúp".into()));
+        a.push_entry(Entry::user("giải thích giúp"));
         a.push_entry(Entry::Assistant(
             "Đây là **chữ đậm** cùng `cargo test` trong một câu đủ dài để phải xuống dòng, và **đậm có `code` bên trong** cũng vậy.\n- gạch đầu dòng có **đậm**\n* sao cũng là bullet với `code`\n1. mục số một có **đậm**\n"
                 .into(),
@@ -3475,7 +4510,7 @@ hai",
     #[test]
     fn inline_code_is_cyan_and_never_highlighted() {
         let mut a = app();
-        a.push_entry(Entry::User("chạy test đi".into()));
+        a.push_entry(Entry::user("chạy test đi"));
         a.push_entry(Entry::Assistant(
             "gõ `cargo test` rồi **đậm `--all` luôn**".into(),
         ));
@@ -3558,7 +4593,7 @@ hai",
     #[test]
     fn a_fenced_block_is_a_frame_with_nothing_painted_behind_it() {
         let mut a = app();
-        a.push_entry(Entry::User("xem đi".into()));
+        a.push_entry(Entry::user("xem đi"));
         a.push_entry(Entry::Assistant(
             "```\nfn main() {}\nlet x = 1;\n```".into(),
         ));
@@ -3592,7 +4627,7 @@ hai",
     #[test]
     fn a_heading_is_bold_and_never_underlined() {
         let mut a = app();
-        a.push_entry(Entry::User("giải thích đi".into()));
+        a.push_entry(Entry::user("giải thích đi"));
         a.push_entry(Entry::Assistant("Mở đầu.\n## Phần hai\nNội dung.".into()));
         let terminal = frame(&mut a, 60, 24);
         let rows = screen(&terminal);
@@ -3623,7 +4658,7 @@ hai",
     #[test]
     fn a_heading_parses_its_inline_markdown() {
         let mut a = app();
-        a.push_entry(Entry::User("tra cứu đi".into()));
+        a.push_entry(Entry::user("tra cứu đi"));
         a.push_entry(Entry::Assistant(
             "### Chi tiết trong `.aivora/events.sqlite`".into(),
         ));
@@ -3651,7 +4686,7 @@ hai",
     #[test]
     fn a_gfm_table_keeps_its_frame_and_its_columns() {
         let mut a = app();
-        a.push_entry(Entry::User("bảng đi".into()));
+        a.push_entry(Entry::user("bảng đi"));
         a.push_entry(Entry::Assistant(
             "| Mục | Chi tiết |\n|---|---|\n| Sự kiện | `events.sqlite` giữ mọi envelope, truy vấn được bằng SQL thường |\n| Phiên | `sessions.db` nằm trong thư mục agent, có lease chống hai tiến trình |\n| Cấu hình | `aivora.toml` hoặc `config.toml` trong thư mục agent |".into(),
         ));
@@ -3777,5 +4812,663 @@ hai",
         assert!(a.palette_enter(), "Enter falls through to the composer");
         assert!(a.palette.is_none(), "and the popup is closed");
         assert_eq!(a.input, "/zzz", "the line goes out as it was typed");
+    }
+
+    // ---------------------------------------------------------------------
+    // The pin over the top of the page, and the line at the bottom of it.
+    // ---------------------------------------------------------------------
+
+    /// Two turns with long answers: a page with something to scroll, and two
+    /// sections to name.
+    fn scrolled_app() -> App {
+        let mut a = app();
+        a.push_entry(Entry::user("câu hỏi đầu tiên"));
+        for line in 0..20 {
+            a.push_entry(Entry::Assistant(format!("dòng {line}")));
+        }
+        a.push_entry(Entry::user("câu hỏi thứ hai"));
+        for line in 0..20 {
+            a.push_entry(Entry::Assistant(format!("dòng {line}")));
+        }
+        a.follow = false;
+        a
+    }
+
+    /// Scrolled up, the prompt that opens the section stays on the first row of
+    /// the page; at the tail there is no pin, because nothing has scrolled away
+    /// and the prompt is the message being answered.
+    #[test]
+    fn the_prompt_pins_only_while_the_reader_is_scrolled_up() {
+        let mut a = scrolled_app();
+        // At the tail of a page that does overflow: the first prompt is far
+        // above the top edge and its section is still what the reader is
+        // reading, so the only thing that keeps the pin away is being at the
+        // tail.
+        a.scroll_to_end();
+        assert!(a.follow, "this is the tail");
+        let rows = drawn(&mut a, 80, 30);
+        assert!(a.sticky.is_none(), "the tail pins nothing: {rows:?}");
+
+        let (index, row) = a.prompt_rows[1];
+        a.follow = false;
+        a.top = row + 8;
+        let rows = drawn(&mut a, 80, 30);
+        assert!(
+            rows[0].starts_with("> câu hỏi thứ hai"),
+            "the pin names the section under the top edge: {rows:?}"
+        );
+        assert_eq!(a.sticky.map(|(at, _)| at), Some(index));
+    }
+
+    /// Crossing into the next section swaps the pin: the reader is reading a
+    /// different question now.
+    #[test]
+    fn the_pin_follows_the_section_under_the_top_edge() {
+        let mut a = scrolled_app();
+        drawn(&mut a, 80, 30);
+        let first = a.prompt_rows[0].1;
+        let second = a.prompt_rows[1].1;
+
+        a.follow = false;
+        a.top = first + 6;
+        let rows = drawn(&mut a, 80, 30);
+        assert!(rows[0].contains("câu hỏi đầu tiên"), "{rows:?}");
+
+        a.top = second + 6;
+        let rows = drawn(&mut a, 80, 30);
+        assert!(rows[0].contains("câu hỏi thứ hai"), "{rows:?}");
+        assert!(!rows[0].contains("câu hỏi đầu tiên"), "{rows:?}");
+    }
+
+    /// The next section's prompt pushes the pin up and out row by row, and the
+    /// last row to go is its rule.
+    #[test]
+    fn the_next_prompt_pushes_the_pin_out_of_the_way() {
+        let mut a = scrolled_app();
+        drawn(&mut a, 80, 30);
+        let first = a.prompt_rows[0].0;
+        let row = a.prompt_rows[1].1;
+
+        // One row above the next prompt, the pin of the section being read has
+        // one row left — its rule — and the next prompt is already speaking on
+        // the row below it.
+        a.follow = false;
+        a.top = row - 1;
+        let rows = drawn(&mut a, 80, 30);
+        assert_eq!(
+            a.sticky.map(|(at, rect)| (at, rect.height)),
+            Some((first, 1)),
+            "{rows:?}"
+        );
+        assert!(rows[0].starts_with('─'), "{rows:?}");
+        assert!(rows[1].starts_with("> câu hỏi thứ hai"), "{rows:?}");
+
+        // On its own row the prompt says what it says: the pin has nothing left
+        // to stand in for and is gone.
+        a.top = row;
+        let rows = drawn(&mut a, 80, 30);
+        assert!(a.sticky.is_none(), "{rows:?}");
+        assert!(rows[0].starts_with("> câu hỏi thứ hai"), "{rows:?}");
+    }
+
+    /// A page too short to spare the rows keeps all of them for the transcript:
+    /// thirteen rows of answer beat two rows of context over them.
+    #[test]
+    fn a_short_page_never_pins() {
+        let mut a = scrolled_app();
+        drawn(&mut a, 80, 24);
+        let second = a.prompt_rows[1].1;
+        a.follow = false;
+        a.top = second + 4;
+
+        let rows = drawn(&mut a, 80, 18);
+        assert!(a.viewport < usize::from(sticky::MIN_HEIGHT), "{rows:?}");
+        assert!(a.sticky.is_none(), "{rows:?}");
+    }
+
+    /// `enable_sticky_prompt = false` leaves the page alone.
+    #[test]
+    fn the_config_flag_turns_the_pin_off() {
+        let mut a = scrolled_app();
+        a.options.sticky_prompt = false;
+        drawn(&mut a, 80, 30);
+        let second = a.prompt_rows[1].1;
+        a.follow = false;
+        a.top = second + 8;
+
+        let rows = drawn(&mut a, 80, 30);
+        assert!(a.sticky.is_none(), "{rows:?}");
+        assert!(!rows[0].contains("câu hỏi thứ hai"), "{rows:?}");
+    }
+
+    /// A long prompt is one row that says it was cut, and the rule under it
+    /// closes the pin off from the answer the reader came back for.
+    #[test]
+    fn a_long_prompt_is_one_row_and_says_it_was_cut() {
+        let mut a = app();
+        a.push_entry(Entry::user(
+            "đọc dự án và đảm nhận phần TUI của bạn, giữ nguyên tông màu xanh biển của Kaiyo Shark",
+        ));
+        for line in 0..40 {
+            a.push_entry(Entry::Assistant(format!("dòng {line}")));
+        }
+        a.follow = false;
+        drawn(&mut a, 60, 30);
+        a.top = 30;
+
+        let rows = drawn(&mut a, 60, 30);
+        assert!(rows[0].starts_with("> đọc dự án"), "{rows:?}");
+        // The page gave a column to the scrollbar, so the pin stops short of it
+        // and the cut is marked inside that width.
+        assert!(rows[0].contains('…'), "the cut is announced: {rows:?}");
+        assert!(
+            !rows[0].contains("Kaiyo Shark"),
+            "the pin is one row, not the whole message: {rows:?}"
+        );
+        assert!(
+            rows[0].ends_with('│'),
+            "the scrollbar keeps its column: {rows:?}"
+        );
+        assert!(
+            !rows[0].contains('\u{fffd}'),
+            "no character was torn in half: {rows:?}"
+        );
+        assert!(
+            rows[1].starts_with('─'),
+            "the pin closes on its own rule: {:?}",
+            rows[1]
+        );
+    }
+
+    /// A click on the pin scrolls back to the question it names, and lands the
+    /// question under the pin rather than behind it.
+    #[test]
+    fn a_click_on_the_pin_scrolls_back_to_its_prompt() {
+        let mut a = scrolled_app();
+        drawn(&mut a, 80, 30);
+        let (index, row) = a.prompt_rows[1];
+        a.follow = false;
+        a.top = row + 8;
+        drawn(&mut a, 80, 30);
+        let (at, rect) = a.sticky.expect("the pin is on screen");
+        assert_eq!(at, index);
+
+        assert!(a.click_link(2, rect.y), "the pin takes the click");
+        assert_eq!(a.top, row, "the scroll lands on the prompt itself");
+        assert!(!a.follow, "the page stays where it was put");
+
+        // At its own first row the prompt is whole, so nothing is drawn over
+        // it: the pin exists to stand in, not to hide.
+        let rows = drawn(&mut a, 80, 30);
+        assert!(a.sticky.is_none(), "{rows:?}");
+        assert!(rows[0].starts_with("> câu hỏi thứ hai"), "{rows:?}");
+    }
+
+    /// A steering message keeps the shape of a prompt and changes only its
+    /// marker, so a reader can see where the conversation turned without
+    /// mistaking a correction for a new question.
+    #[test]
+    fn a_steered_message_is_marked_as_one() {
+        let mut a = app();
+        a.push_entry(Entry::user("quét dự án"));
+        a.push_entry(Entry::steer("và cả tests nữa"));
+        let page = text(&a, 40);
+        assert!(page[0].starts_with("> quét dự án"), "{page:?}");
+        assert!(
+            page.iter()
+                .any(|line| line.starts_with("↳ và cả tests nữa")),
+            "{page:?}"
+        );
+    }
+
+    /// The footer leads with the sessions link and the working directory, and
+    /// closes with the context gauge measured against the profile's window.
+    #[test]
+    fn the_footer_leads_with_sessions_and_measures_the_window() {
+        let mut a = app();
+        a.header.cwd = r"D:\Kaiyo\Project\aivora-code".into();
+        a.header.branch = "aivora-tui".into();
+        a.options.context_limit = 131_072;
+        a.last_usage = Some((23_000, 0));
+
+        let rows = drawn(&mut a, 120, 24);
+        let footer = rows.last().expect("a footer").clone();
+        assert!(footer.starts_with("← sessions"), "{footer:?}");
+        assert!(footer.contains("aivora-code"), "{footer:?}");
+        assert!(footer.contains("nhánh aivora-tui"), "{footer:?}");
+        assert!(footer.contains("ctx"), "{footer:?}");
+        assert!(footer.contains("23k/131k"), "{footer:?}");
+        // The session id and the token total are gone: the gauge is the number
+        // that says how much room is left, and it sits where they used to.
+        assert!(!footer.contains("tokens"), "{footer:?}");
+    }
+
+    /// No window named means no gauge: a bar over a guessed limit would read
+    /// like a measurement.
+    #[test]
+    fn an_unknown_window_paints_no_gauge() {
+        let mut a = app();
+        a.header.cwd = "/d/Kaiyo/Project/aivora-code".into();
+        let rows = drawn(&mut a, 100, 24);
+        let footer = rows.last().expect("a footer").clone();
+        assert!(!footer.contains("ctx"), "no window, no bar: {footer:?}");
+        assert!(footer.contains("aivora-code"), "{footer:?}");
+    }
+
+    /// The composer's top edge says which model answers and how the gate is
+    /// set, so the footer below it can be spent on where you are.
+    #[test]
+    fn the_composer_names_the_model_and_the_mode() {
+        let mut a = app();
+        a.header.model = "agnes-3.0-flash".into();
+        a.header.mode = "ask".into();
+        let rows = drawn(&mut a, 80, 24);
+        let top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the composer border is on screen");
+        assert!(rows[top].contains("agnes-3.0-flash"), "{:?}", rows[top]);
+        assert!(rows[top].contains("ask"), "{:?}", rows[top]);
+        assert!(
+            rows[top].contains('╮'),
+            "the title does not eat the corner: {:?}",
+            rows[top]
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // The Sessions page: an overlay, so the turn underneath keeps running.
+    // ---------------------------------------------------------------------
+
+    /// `/sessions` opens the page, `Esc` closes it, and the conversation is
+    /// exactly where it was: the page is a view, not another session.
+    #[test]
+    fn the_sessions_page_opens_and_closes_over_the_conversation() {
+        let mut a = app();
+        a.push_entry(Entry::user("quét dự án"));
+        a.push_entry(Entry::Assistant("xong".into()));
+        a.input = "/sessions".into();
+        a.open_page();
+        assert!(a.page.is_some(), "the page is up");
+        assert_eq!(a.entries.len(), 2, "and the conversation is untouched");
+
+        a.page_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Esc,
+        ));
+        assert!(a.page.is_none(), "Esc closes it");
+        assert_eq!(a.entries.len(), 2);
+    }
+
+    /// A turn that runs while the page is open keeps writing into the
+    /// transcript, so closing the page shows everything it did.
+    #[test]
+    fn a_turn_keeps_arriving_while_the_page_is_open() {
+        let mut a = app();
+        a.push_entry(Entry::user("quét dự án"));
+        a.open_page();
+        a.push_streamed(OpenBlock::Assistant, "đang quét");
+        a.push_entry(Entry::Note("dòng sinh ra trong lúc trang mở".into()));
+        a.close_page();
+
+        let page = text(&a, 60);
+        assert!(
+            page.iter().any(|line| line.contains("đang quét")),
+            "{page:?}"
+        );
+        assert!(
+            page.iter()
+                .any(|line| line.contains("dòng sinh ra trong lúc trang mở")),
+            "{page:?}"
+        );
+    }
+
+    /// The page takes the keys while it is open: a typed letter is a search,
+    /// not a prompt, and the composer does not see it.
+    #[test]
+    fn the_page_takes_the_keys_it_is_open_for() {
+        let mut a = app();
+        a.open_page();
+        a.page_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Char('/'),
+        ));
+        a.page_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Char('a'),
+        ));
+        let page = a.page.as_ref().expect("the page is open");
+        assert!(page.searching(), "the slash started a search");
+        assert_eq!(page.query(), "a");
+        assert!(a.input.is_empty(), "the composer never saw the letters");
+    }
+
+    /// Opening the row the reader came from closes the page instead of asking
+    /// the binary for a session it is already in.
+    #[test]
+    fn opening_the_current_session_closes_the_page() {
+        let mut a = app();
+        a.header.session = "s1".into();
+        let mut page = sessions::Page::new(
+            vec![sessions::Row {
+                id: "s1".into(),
+                title: "quét dự án".into(),
+                cwd: "/d/Kaiyo/Project/aivora-code".into(),
+                ..sessions::Row::default()
+            }],
+            "s1",
+        );
+        sessions::Page::clamp_to(&mut page, 10);
+        a.page = Some(page);
+        a.open_selected();
+        assert!(a.page.is_none(), "the page got out of the way");
+    }
+
+    // ---------------------------------------------------------------------
+    // §4.1: the page answers the mouse, and never the turn behind it.
+    // ---------------------------------------------------------------------
+
+    /// Two folders, one session each, with the first session selected.
+    fn page_of_two_folders() -> App {
+        let mut a = app();
+        a.header.session = "s1".into();
+        a.page = Some(sessions::Page::new(
+            vec![
+                sessions::Row {
+                    id: "s1".into(),
+                    title: "quét dự án".into(),
+                    cwd: "/d/Kaiyo/Project/aivora-code".into(),
+                    updated: 20,
+                    ..sessions::Row::default()
+                },
+                sessions::Row {
+                    id: "s2".into(),
+                    title: "thử router".into(),
+                    cwd: "/d/Kaiyo/Project/aivora-router".into(),
+                    updated: 10,
+                    ..sessions::Row::default()
+                },
+            ],
+            "s1",
+        ));
+        a
+    }
+
+    /// A click on a folder row filters the middle column to it, and `All`
+    /// brings the list back.
+    #[test]
+    fn a_click_on_a_folder_filters_the_list() {
+        let mut a = page_of_two_folders();
+        drawn(&mut a, 120, 30);
+        assert_eq!(a.page_folders.len(), 3, "All and two folders are clickable");
+
+        let (row, at) = a.page_folders[1];
+        let folder_x = a.page_folders_area.x + 1;
+        assert!(
+            a.page_click(folder_x, row),
+            "the folder row takes the click"
+        );
+        let page = a.page.as_ref().expect("the page is open");
+        assert_eq!(at, 1, "the second row is the first folder");
+        assert_eq!(page.visible().len(), 1, "only its sessions are listed");
+        assert_eq!(page.selected_row().map(|row| row.id.as_str()), Some("s1"));
+
+        let (row, _) = a.page_folders[0];
+        assert!(a.page_click(folder_x, row), "All takes it back");
+        assert_eq!(
+            a.page.as_ref().expect("open").visible().len(),
+            2,
+            "everything is listed again"
+        );
+    }
+
+    /// A click picks a session; a second click on the one already selected goes
+    /// in. The current session's own row just closes the page.
+    #[test]
+    fn a_second_click_on_the_selected_session_opens_it() {
+        let mut a = page_of_two_folders();
+        drawn(&mut a, 120, 30);
+        let (row, at) = a.page_rows[1];
+        let list_x = a.page_list.x + 1;
+        assert_eq!(at, 1);
+
+        assert!(a.page_click(list_x, row), "the first click only selects");
+        assert_eq!(
+            a.page
+                .as_ref()
+                .expect("open")
+                .selected_row()
+                .map(|row| row.id.as_str()),
+            Some("s2")
+        );
+        assert!(a.page_click(list_x, row), "the second click opens s2");
+
+        // s2 is not the session this process drives, so the page stays up and
+        // the open is a question for the binary. The current session's own row
+        // is the one that closes it.
+        let mut a = page_of_two_folders();
+        drawn(&mut a, 120, 30);
+        let (row, _) = a.page_rows[0];
+        let list_x = a.page_list.x + 1;
+        a.page_click(list_x, row);
+        a.page_click(list_x, row);
+        assert!(
+            a.page.is_none(),
+            "clicking the current session closes the page"
+        );
+    }
+
+    /// The wheel scrolls the preview when it is over the preview, and moves the
+    /// list when it is over the list.
+    #[test]
+    fn the_wheel_scrolls_what_is_under_it() {
+        let mut a = page_of_two_folders();
+        drawn(&mut a, 120, 30);
+        let preview = a.page_preview;
+        assert!(preview.width > 0, "the preview column is on screen");
+
+        a.page
+            .as_mut()
+            .expect("open")
+            .set_preview(sessions::Preview {
+                id: "s1".into(),
+                facts: Vec::new(),
+                lines: (0..40)
+                    .map(|line| sessions::PreviewLine {
+                        kind: sessions::Kind::Agent,
+                        text: format!("dòng {line}"),
+                    })
+                    .collect(),
+            });
+        let x = preview.x + 2;
+        let y = preview.y + 1;
+        a.page_wheel(x, y, 3);
+        assert_eq!(
+            a.page.as_ref().expect("open").preview_top(),
+            3,
+            "the preview scrolled"
+        );
+        assert_eq!(
+            a.page.as_ref().expect("open").selected(),
+            0,
+            "and the list did not move"
+        );
+
+        a.page_wheel(0, 3, 1);
+        assert_eq!(
+            a.page.as_ref().expect("open").selected(),
+            1,
+            "over the list the wheel moves the selection"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // §4.3: the preview answers the mouse, and folds its steps.
+    // ---------------------------------------------------------------------
+
+    /// A page with a conversation whose three tool steps fold into one row.
+    fn page_with_steps() -> App {
+        let mut a = page_of_two_folders();
+        a.page
+            .as_mut()
+            .expect("the page is open")
+            .set_preview(sessions::Preview {
+                id: "s1".into(),
+                facts: vec![("Id".into(), "s1".into())],
+                lines: vec![
+                    sessions::PreviewLine {
+                        kind: sessions::Kind::User,
+                        text: "quét dự án".into(),
+                    },
+                    sessions::PreviewLine {
+                        kind: sessions::Kind::Tool,
+                        text: "read_file src/main.rs".into(),
+                    },
+                    sessions::PreviewLine {
+                        kind: sessions::Kind::Tool,
+                        text: "shell cargo test".into(),
+                    },
+                    sessions::PreviewLine {
+                        kind: sessions::Kind::Tool,
+                        text: "shell cargo clippy".into(),
+                    },
+                    sessions::PreviewLine {
+                        kind: sessions::Kind::Agent,
+                        text: "xong".into(),
+                    },
+                ],
+            });
+        a
+    }
+
+    /// A click on a folded run of steps in the preview opens it, and a second
+    /// click folds it again.
+    #[test]
+    fn a_click_on_the_folded_steps_opens_and_folds_them() {
+        let mut a = page_with_steps();
+        drawn(&mut a, 120, 30);
+        let text = a.page_preview_text;
+        assert!(text.width > 0, "the conversation is on screen");
+
+        // The summary row is the second drawn row of the conversation.
+        let row = text.y + 1;
+        let x = text.x + 1;
+        assert!(a.page_click(x, row), "the summary row takes the click");
+        assert_eq!(
+            a.page.as_ref().expect("open").preview_rows().len(),
+            6,
+            "the three steps are drawn now"
+        );
+        assert!(a.page_click(x, row), "and the click folds them again");
+        assert_eq!(a.page.as_ref().expect("open").preview_rows().len(), 3);
+    }
+
+    /// A drag over the conversation copies what it covered, and says so; a drag
+    /// over a column that is not the conversation selects nothing.
+    #[test]
+    fn a_drag_over_the_conversation_copies_it() {
+        let mut a = page_with_steps();
+        drawn(&mut a, 120, 30);
+        let text = a.page_preview_text;
+        let x = text.x + 2;
+        let y = text.y;
+
+        a.press(x, y);
+        a.drag_to(x + 10, y + 1);
+        a.release(x + 10, y + 1);
+        let notice = a
+            .page
+            .as_ref()
+            .expect("open")
+            .notice()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            notice.starts_with("đã copy") || notice.contains("clipboard"),
+            "a drag ends in a copy or says why not: {notice:?}"
+        );
+
+        // The list column is not text: a drag there selects nothing.
+        let mut a = page_with_steps();
+        drawn(&mut a, 120, 30);
+        let list = a.page_list;
+        a.press(list.x + 1, list.y);
+        a.drag_to(list.x + 20, list.y + 1);
+        a.release(list.x + 20, list.y + 1);
+        assert!(
+            a.page.as_ref().expect("open").notice().is_none(),
+            "nothing was selected outside the conversation"
+        );
+    }
+
+    /// What a drag copies is what the frame draws, folded rows included.
+    #[test]
+    fn the_copied_text_matches_the_rows_the_frame_draws() {
+        let mut a = page_with_steps();
+        drawn(&mut a, 120, 30);
+        let rows = a.page_preview_lines();
+        assert_eq!(rows[0], "> quét dự án");
+        assert_eq!(rows[1], "▸ Đã chạy 3 bước");
+        assert_eq!(rows[2], "xong", "the answer is not indented");
+    }
+
+    // ---------------------------------------------------------------------
+    // §4.4: the conversation comes back, and an unread mark is the reader's.
+    // ---------------------------------------------------------------------
+
+    /// A session switched to shows its stored conversation, in the shapes it
+    /// was written in: a prompt, a step with the answer it got, the reply.
+    #[test]
+    fn a_switch_replays_the_stored_conversation() {
+        let mut a = app();
+        a.entries.push(Entry::Assistant("của phiên cũ".into()));
+        a.replay(vec![
+            sessions::PreviewLine {
+                kind: sessions::Kind::User,
+                text: "quét dự án".into(),
+            },
+            sessions::PreviewLine {
+                kind: sessions::Kind::Tool,
+                text: "read_file".into(),
+            },
+            sessions::PreviewLine {
+                kind: sessions::Kind::ToolResult,
+                text: "42 dòng".into(),
+            },
+            sessions::PreviewLine {
+                kind: sessions::Kind::Agent,
+                text: "xong".into(),
+            },
+        ]);
+
+        let lines = text(&a, 60);
+        assert!(
+            lines.iter().any(|line| line.contains("quét dự án")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line.contains("xong")), "{lines:?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("của phiên cũ")),
+            "the old conversation is gone: {lines:?}"
+        );
+        // The step and its answer came back as one tool block, which is what
+        // they were.
+        assert!(
+            matches!(&a.entries[1], Entry::Tool { name, result: Some(result), .. }
+            if name == "read_file" && result.text == "42 dòng")
+        );
+    }
+
+    /// Closing the page is not opening a session: the unread mark the store
+    /// keeps is the reader's, and only opening a session clears it.
+    #[test]
+    fn closing_the_page_does_not_mark_the_session_read() {
+        let mut a = page_of_two_folders();
+        let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+        a.requests = Some(tx);
+
+        a.close_page();
+
+        assert!(
+            rx.try_recv().is_err(),
+            "closing asked the store for nothing: the mark is the reader's"
+        );
     }
 }

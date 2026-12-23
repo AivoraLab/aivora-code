@@ -248,6 +248,19 @@ pub struct AivoraConfig {
     /// reduced one.
     #[serde(default)]
     pub toolset: Option<String>,
+    /// Pin the user message that opens the section over the top of the
+    /// transcript while the reader is scrolled up. Omitted means on; a written
+    /// `false` turns it off.
+    ///
+    /// On-by-default is the opposite of what this struct's own doc promises,
+    /// namely that no field defaults to anything but its type default, so the
+    /// key cannot be a plain `bool`: that would default to `false` and silently
+    /// turn the pin off for every config that never mentions it. It is an
+    /// `Option` instead, whose type default is "absent", and
+    /// [`AivoraConfig::sticky_prompt`] resolves that absence to on. Only a key
+    /// somebody actually wrote can turn the pin off.
+    #[serde(default)]
+    pub enable_sticky_prompt: Option<bool>,
     /// Default permission mode and gate rules (`[permissions]`).
     #[serde(default)]
     pub permissions: PermissionsConfig,
@@ -425,6 +438,17 @@ impl AivoraConfig {
     pub fn api_key(&self) -> Result<String> {
         let profile = self.profile(None)?;
         self.api_key_for(profile)
+    }
+
+    /// Whether the TUI pins the prompt that opens the section at the top of the
+    /// page. On unless `enable_sticky_prompt = false` was written.
+    ///
+    /// The key is absent from nearly every config, and an absent key has to mean
+    /// something, so the meaning is decided here rather than in the file: a
+    /// reader scrolling back through a long answer expects the question to stay
+    /// above it without configuring anything first.
+    pub fn sticky_prompt(&self) -> bool {
+        self.enable_sticky_prompt.unwrap_or(true)
     }
 }
 
