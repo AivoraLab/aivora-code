@@ -353,7 +353,7 @@ impl SessionStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         // Two processes may share the store (lease holder + a lister);
         // WAL plus a busy timeout keeps that from erroring out.
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
@@ -364,7 +364,15 @@ impl SessionStore {
         // log on every single event, and a streaming turn records hundreds.
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        conn.execute_batch(
+        // One connection migrates at a time. A run opens this store more than
+        // once — the lease heartbeat thread, a listing — and a deferred
+        // migration let two of them read the same empty `PRAGMA table_info`,
+        // then both try to add a column the other had just added, which SQLite
+        // refuses as `duplicate column name` on whichever lost. `BEGIN
+        // IMMEDIATE` takes the write lock before the first read, so the second
+        // opener waits out its busy timeout and finds every column there.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY, cwd TEXT NOT NULL, created_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS events (
@@ -375,50 +383,50 @@ impl SessionStore {
                 PRIMARY KEY (session, idx));",
         )?;
         // Additive migration for databases created by older builds.
-        ensure_column(&conn, "sessions", "title", "TEXT")?;
+        ensure_column(&tx, "sessions", "title", "TEXT")?;
         ensure_column(
-            &conn,
+            &tx,
             "sessions",
             "title_explicit",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
-        ensure_column(&conn, "sessions", "updated_at", "INTEGER")?;
-        ensure_column(&conn, "sessions", "model", "TEXT")?;
+        ensure_column(&tx, "sessions", "updated_at", "INTEGER")?;
+        ensure_column(&tx, "sessions", "model", "TEXT")?;
         ensure_column(
-            &conn,
+            &tx,
             "sessions",
             "message_count",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(
-            &conn,
+            &tx,
             "sessions",
             "last_turn_state",
             "TEXT NOT NULL DEFAULT 'completed'",
         )?;
-        ensure_column(&conn, "sessions", "permission_grants", "TEXT")?;
-        ensure_column(&conn, "sessions", "lease_pid", "INTEGER")?;
-        ensure_column(&conn, "sessions", "lease_heartbeat", "INTEGER")?;
+        ensure_column(&tx, "sessions", "permission_grants", "TEXT")?;
+        ensure_column(&tx, "sessions", "lease_pid", "INTEGER")?;
+        ensure_column(&tx, "sessions", "lease_heartbeat", "INTEGER")?;
         // Sessions-page state. Every column is nullable on purpose: no
         // backfill can invent an archive stamp, a read stamp, a branch,
         // a token count or a parent, and a default of 0 would make
         // "never recorded" look like a measured zero for token counts.
-        ensure_column(&conn, "sessions", "archived_at", "INTEGER")?;
-        ensure_column(&conn, "sessions", "read_at", "INTEGER")?;
-        ensure_column(&conn, "sessions", "branch", "TEXT")?;
-        ensure_column(&conn, "sessions", "tokens_in", "INTEGER")?;
-        ensure_column(&conn, "sessions", "tokens_out", "INTEGER")?;
-        ensure_column(&conn, "sessions", "parent_id", "TEXT")?;
-        conn.execute_batch(
+        ensure_column(&tx, "sessions", "archived_at", "INTEGER")?;
+        ensure_column(&tx, "sessions", "read_at", "INTEGER")?;
+        ensure_column(&tx, "sessions", "branch", "TEXT")?;
+        ensure_column(&tx, "sessions", "tokens_in", "INTEGER")?;
+        ensure_column(&tx, "sessions", "tokens_out", "INTEGER")?;
+        ensure_column(&tx, "sessions", "parent_id", "TEXT")?;
+        tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions (updated_at DESC);
              CREATE INDEX IF NOT EXISTS idx_sessions_cwd ON sessions (cwd, updated_at DESC);",
         )?;
         // Backfill rows that predate the new columns.
-        conn.execute(
+        tx.execute(
             "UPDATE sessions SET updated_at = created_at WHERE updated_at IS NULL",
             [],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE sessions SET message_count =
                 (SELECT COUNT(*) FROM messages WHERE messages.session = sessions.id)
              WHERE message_count = 0",
@@ -432,16 +440,17 @@ impl SessionStore {
         // Explicit renames are never touched, and a session with no
         // stored messages is left alone rather than scanned on every
         // open.
-        backfill_derived_titles(&conn)?;
+        backfill_derived_titles(&tx)?;
         // Crash marker: a turn left `running` with no fresh lease
         // belonged to a process that is gone. Report it interrupted;
         // never retry it automatically.
-        conn.execute(
+        tx.execute(
             "UPDATE sessions SET last_turn_state = 'interrupted'
              WHERE last_turn_state = 'running'
                AND (lease_heartbeat IS NULL OR lease_heartbeat < ?1)",
             params![now_secs() - LEASE_STALE_SECS],
         )?;
+        tx.commit()?;
         Ok(Self { conn })
     }
 
