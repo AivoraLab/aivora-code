@@ -648,8 +648,10 @@ async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
     // Which tools this run offers. The flag wins over the config key, and
     // neither is allowed to be a word this build does not know: a typo that
     // quietly advertised the full surface would make a comparison against the
-    // reduced one meaningless.
-    let tool_set = resolve_tool_set(args.toolset.as_deref(), cfg.toolset.as_deref())?;
+    // reduced one meaningless. With neither set, `--print` gets the reduced set
+    // and the terminal keeps the whole surface.
+    let headless = args.print.is_some();
+    let tool_set = resolve_tool_set(args.toolset.as_deref(), cfg.toolset.as_deref(), headless)?;
     agent.tool_set = tool_set;
     // The window compaction measures the conversation against, in four tiers:
     // what the user said, then what the endpoint reports for this model, then
@@ -1324,15 +1326,28 @@ fn audit_log_path(cwd: &Path) -> PathBuf {
 /// A word neither of them may be is a usage error rather than a fallback: a run
 /// that asked for `core` and silently got `full` would produce numbers that look
 /// like a comparison and are not one.
-fn resolve_tool_set(flag: Option<&str>, config: Option<&str>) -> Result<aivora_tools::ToolSet> {
+fn resolve_tool_set(
+    flag: Option<&str>,
+    config: Option<&str>,
+    headless: bool,
+) -> Result<aivora_tools::ToolSet> {
     match flag.or(config) {
-        None => Ok(aivora_tools::ToolSet::Full),
+        // A `--print` run is one request and no conversation, so the schema of
+        // every tool is paid for in that one request: the tools a headless run
+        // cannot use are pure cost there. The reduced set is the default for
+        // that mode and only that mode — an interactive session keeps the whole
+        // surface.
+        None => Ok(if headless {
+            aivora_tools::ToolSet::Core
+        } else {
+            aivora_tools::ToolSet::Full
+        }),
         Some(word) => aivora_tools::ToolSet::parse(word).ok_or_else(|| {
             exit_error(
                 2,
                 format!(
-                    "unknown tool set {word:?}: use \"full\" (every tool, the default) or \
-                     \"core\" (reading, editing and searching only)"
+                    "unknown tool set {word:?}: use \"full\" (every tool) or \"core\" \
+                     (reading, editing and searching only)"
                 ),
             )
         }),
@@ -3346,27 +3361,38 @@ mod window_and_tool_set {
     /// surface, and a word neither of them may be is a usage error rather than a
     /// silent fallback.
     #[test]
-    fn the_tool_set_is_the_flag_then_the_config_then_full() {
+    fn the_tool_set_is_the_flag_then_the_config_then_the_mode() {
         assert_eq!(
-            resolve_tool_set(None, None).unwrap(),
+            resolve_tool_set(None, None, false).unwrap(),
             aivora_tools::ToolSet::Full,
-            "the default is what it always was"
+            "a terminal session offers every tool"
         );
         assert_eq!(
-            resolve_tool_set(None, Some("core")).unwrap(),
+            resolve_tool_set(None, None, true).unwrap(),
+            aivora_tools::ToolSet::Core,
+            "a headless run offers the reduced set"
+        );
+        assert_eq!(
+            resolve_tool_set(None, Some("core"), false).unwrap(),
             aivora_tools::ToolSet::Core
         );
         assert_eq!(
-            resolve_tool_set(Some("core"), Some("full")).unwrap(),
+            resolve_tool_set(None, Some("full"), true).unwrap(),
+            aivora_tools::ToolSet::Full,
+            "the config wins over the headless default"
+        );
+        assert_eq!(
+            resolve_tool_set(Some("core"), Some("full"), false).unwrap(),
             aivora_tools::ToolSet::Core,
             "the flag wins"
         );
         assert_eq!(
-            resolve_tool_set(Some("full"), Some("core")).unwrap(),
-            aivora_tools::ToolSet::Full
+            resolve_tool_set(Some("full"), Some("core"), true).unwrap(),
+            aivora_tools::ToolSet::Full,
+            "and the flag wins in a headless run too"
         );
 
-        let error = resolve_tool_set(Some("minimal"), None).expect_err("not a set");
+        let error = resolve_tool_set(Some("minimal"), None, true).expect_err("not a set");
         let text = format!("{error:#}");
         assert!(text.contains("minimal"), "{text}");
         assert!(text.contains("full") && text.contains("core"), "{text}");
