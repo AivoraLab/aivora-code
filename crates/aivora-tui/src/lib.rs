@@ -801,8 +801,10 @@ pub struct Options {
     /// Pin the prompt that opens the section over the top of the page while the
     /// reader is scrolled up. On unless `enable_sticky_prompt = false`.
     pub sticky_prompt: bool,
-    /// The model's window in tokens, from the profile. Zero means nobody knows
-    /// it, which hides the context gauge instead of inventing a limit.
+    /// The model's window in tokens, as the binary settled it: zero means
+    /// nobody knows it, which hides the context gauge instead of inventing a
+    /// limit. The binary resolves the window from four tiers before the screen
+    /// opens, so this is the number compaction measures against.
     pub context_limit: u64,
 }
 
@@ -2770,10 +2772,10 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
 
     // Footer: the right half first, because it is the part that must not be
     // clipped; the left takes whatever is left of the row.
-    // The gauge measures the last request against the window the profile
-    // gives — the profile's own `context_limit`, default included, because that
-    // is the window compaction measures the conversation against. A run with no
-    // profile at all has no window to measure, and a bar over a guessed limit
+    // The gauge measures the last request against the window the binary
+    // settled on — four tiers, most reliable first — because that is the window
+    // compaction measures the conversation against too. A run whose window
+    // nobody knows has no window to measure, and a bar over a guessed limit
     // would read like a measurement.
     let window = match (app.options.context_limit, app.last_usage) {
         (0, _) => Window::Unknown,
@@ -3607,6 +3609,22 @@ mod stream_blocks {
             "write",
             "edit",
             "ls",
+            "file_info",
+            "query_json",
+            "process_fields",
+            "convert_encoding",
+            "sort_lines",
+            "unique_lines",
+            "select_columns",
+            "translate_chars",
+            "hash_file",
+            "dir_size",
+            "make_dir",
+            "delete_path",
+            "stamp_path",
+            "path_file_name",
+            "path_dir_name",
+            "resolve_path",
         ] {
             assert_eq!(
                 transcript::compact_args(name, r#"{"path":"src/main.rs"}"#),
@@ -3614,6 +3632,44 @@ mod stream_blocks {
                 "{name} must show its path"
             );
         }
+    }
+
+    /// The tools the harness gained after the page was written: a job tool
+    /// names a job, a program lookup names a program, and the tools that take
+    /// two paths name the side the reader is asking about.
+    #[test]
+    fn the_job_and_program_tools_show_the_name_they_were_given() {
+        assert_eq!(
+            transcript::compact_args("job_output", r#"{"id":"job-1","sinceByte":0}"#),
+            "job-1"
+        );
+        assert_eq!(
+            transcript::compact_args("job_stop", r#"{"id":"job-2"}"#),
+            "job-2"
+        );
+        assert_eq!(
+            transcript::compact_args("find_program", r#"{"name":"cargo"}"#),
+            "cargo"
+        );
+        assert_eq!(
+            transcript::compact_args("compare_files", r#"{"left":"a.txt","right":"b.txt"}"#),
+            "a.txt"
+        );
+        assert_eq!(
+            transcript::compact_args("copy_path", r#"{"from":"src","to":"dst","recursive":true}"#),
+            "src"
+        );
+        assert_eq!(
+            transcript::compact_args("move_path", r#"{"from":"src","to":"dst"}"#),
+            "src"
+        );
+        // A list of paths shows the first one, not the whole array.
+        assert_eq!(
+            transcript::compact_args("write_many_files", r#"{"paths":["one.rs","two.rs"]}"#),
+            "one.rs"
+        );
+        // A call with nothing to show stays empty rather than showing braces.
+        assert_eq!(transcript::compact_args("job_list", "{}"), "");
     }
 
     /// Opening an output shows all of it: no line cap, no hidden count, and the
