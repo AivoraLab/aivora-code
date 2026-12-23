@@ -33,6 +33,13 @@
 //! `message_started` / `message_ended`, one message id per provider
 //! call. Surfaces that only want the final text turn it off and get
 //! the plain assembled response instead.
+//!
+//! Repetition: a tool called again with identical arguments on the 3rd,
+//! 5th and 8th consecutive time has a short hint appended to *that*
+//! call's result (see [`repeat`]). The call still runs and its real
+//! output stays first — the note asks for a different approach, it never
+//! refuses or blocks. Poll-style tools, whose work *is* asking again, are
+//! skipped, and an earlier result is never rewritten.
 
 use aivora_backend::{BackendFuture, CancellationToken, Host, TurnOutcome};
 use aivora_gate::{
@@ -47,11 +54,24 @@ use aivora_tools as tools;
 use anyhow::Result;
 
 pub mod compaction;
+pub mod repeat;
 
 pub use compaction::{
     CompactionError, CompactionReport, CompactionSettings, CompactionState, CompactionTrigger,
     SUMMARY_MAX_TOKENS,
 };
+
+/// What one compaction did, and where the running turn's request ended up.
+///
+/// The index travels with the report because a turn that compacts more than once
+/// cannot carry the one it started with: the history is shorter, and a second cut
+/// through the old index would land past the request — or on the summary that now
+/// stands where the request used to be.
+struct Compacted {
+    report: CompactionReport,
+    /// The request's index in the history as the cut left it.
+    turn_start: usize,
+}
 
 /// How many times a length-truncated reply is auto-continued.
 const MAX_CONTINUATIONS: usize = 3;
@@ -284,8 +304,17 @@ pub struct Agent {
     pub follow_up_mode: QueueMode,
     /// The model's context window, in tokens. `None` (default) means unknown,
     /// and unknown means no automatic compaction: guessing a window is how a
-    /// conversation gets summarised for no reason.
+    /// conversation gets summarised for no reason. A surface that resolved a
+    /// window from the flags, the endpoint's `/models` listing or a table sets
+    /// it here, and the compaction threshold follows it.
     pub context_window: Option<u32>,
+    /// How much of the tool surface this turn advertises. [`tools::ToolSet::Full`]
+    /// (the default) is every tool this build has; `Core` is the reading,
+    /// editing and searching subset, for comparing the two on real work.
+    ///
+    /// It is read in two places that must agree: the definitions sent with every
+    /// request, and the check that refuses a call the surface does not offer.
+    pub tool_set: tools::ToolSet,
     /// When and how much to compact.
     pub compaction: CompactionSettings,
     /// Session id copied onto gate decision records, when the
@@ -310,6 +339,8 @@ pub struct Agent {
     pub cancel: CancellationToken,
     turn: u64,
     message_seq: u64,
+    /// Identical calls in a row within the current turn; see [`repeat`].
+    repeat: repeat::RepeatCounter,
 }
 
 impl Agent {
@@ -329,6 +360,7 @@ impl Agent {
             follow_up: SteeringQueue::new(),
             follow_up_mode: QueueMode::default(),
             context_window: None,
+            tool_set: tools::ToolSet::default(),
             compaction: CompactionSettings::default(),
             session_id: None,
             pre_tool_hook: None,
@@ -339,6 +371,7 @@ impl Agent {
             cancel: CancellationToken::new(),
             turn: 0,
             message_seq: 0,
+            repeat: repeat::RepeatCounter::new(),
         }
     }
 
@@ -556,6 +589,9 @@ impl Agent {
     ) -> Result<TurnReport> {
         self.turn += 1;
         let turn = self.turn;
+        // A repeat is a repeat within this run: the previous turn's last call
+        // may have been identical without anything looping.
+        self.repeat.reset();
         emit(Event::TurnStarted { turn });
         emit(Event::UserMessage {
             text: user_input.to_string(),
@@ -564,7 +600,7 @@ impl Agent {
         // Where this turn began, exactly: a steered message arrives later as a
         // user message too, so recomputing this from the history would drift
         // onto the steering and let a compaction summarise the real request.
-        let turn_start = history.len() - 1;
+        let mut turn_start = history.len() - 1;
 
         let mut tools_run = 0usize;
         let mut tools_denied = 0usize;
@@ -573,8 +609,10 @@ impl Agent {
         // This turn's compaction budget and token-estimate anchor.
         let mut compaction = CompactionState::default();
 
-        let tool_defs = tools::definitions();
-        let tool_tokens = compaction::estimate_tool_tokens(&tool_defs);
+        // The surface this turn advertises. A call to anything outside it is
+        // refused as an unknown tool, so the advertisements and the refusals are
+        // one decision made in one place.
+        let tool_defs = self.tool_set.definitions();
         // One turn runs as long as the model keeps calling tools. A cap, when
         // the user set one, ends it early and the final call below lets the
         // model summarize with no tools. With no cap the only exits are the
@@ -600,12 +638,18 @@ impl Agent {
             }
             // Compact before asking when the conversation has reached the
             // window's reserve, the way loop's threshold check runs first.
-            self.compact_before_request(history, emit, &mut compaction, tool_tokens, turn_start)
-                .await;
+            self.compact_before_request(
+                history,
+                emit,
+                &mut compaction,
+                &tool_defs,
+                &mut turn_start,
+            )
+            .await;
             // A cancel during the request drops the connection, so this
             // returns immediately with nothing to record.
             let answered = match self
-                .chat_recovering(history, &tool_defs, emit, &mut compaction, turn_start)
+                .chat_recovering(history, &tool_defs, emit, &mut compaction, &mut turn_start)
                 .await
             {
                 Ok(value) => value,
@@ -760,6 +804,20 @@ impl Agent {
                     continuations,
                 ));
             }
+            // A call ended the batch on its own: the turn stops with the reason
+            // that call named, and the model is not asked again.
+            if let Some((stop, notice)) = batch.stop {
+                return Ok(self.finish_stopped(
+                    emit,
+                    turn,
+                    stop,
+                    notice,
+                    tools_run,
+                    tools_denied,
+                    tool_errors,
+                    continuations,
+                ));
+            }
             // Every call in the batch asked for the turn to stop: do not ask
             // the model again. loop reports this as an ordinary turn end.
             if should_terminate_tool_batch(&batch.outcomes) {
@@ -775,11 +833,13 @@ impl Agent {
         }
 
         // The cap was asked for and reached: one last call without tools so
-        // the model can summarize instead of being cut off mid-task.
-        self.compact_before_request(history, emit, &mut compaction, 0, turn_start)
+        // the model can summarize instead of being cut off mid-task. It carries
+        // no tool schema, and a compaction here sends the same empty one, so the
+        // summary request stays the cache-friendly copy of that call.
+        self.compact_before_request(history, emit, &mut compaction, &[], &mut turn_start)
             .await;
         let answered = match self
-            .chat_recovering(history, &[], emit, &mut compaction, turn_start)
+            .chat_recovering(history, &[], emit, &mut compaction, &mut turn_start)
             .await
         {
             Ok(value) => value,
@@ -826,23 +886,60 @@ impl Agent {
     /// Compact before a request when the estimate has reached the window's
     /// reserve. A failure here is reported and the request still goes out: a
     /// conversation that cannot be summarised is better than no answer at all.
+    ///
+    /// Two phases, and the cheap one goes first.
+    ///
+    /// Older tool output is pulled down in place, which asks nobody anything and
+    /// costs no tokens, so it neither counts against the turn's compaction budget
+    /// nor can fail. It is also usually the whole answer: the file contents a
+    /// turn has finished with are what makes it grow, not the conversation.
+    ///
+    /// Only when that is not enough does the model write a summary. That one is
+    /// bounded by [`compaction::MAX_COMPACTIONS_PER_RUN`], and a failed attempt
+    /// is remembered as the estimate it failed at rather than as a flag for the
+    /// rest of the turn: once the conversation has grown by half a reserve there
+    /// is new material — another round of output, another answer — and the
+    /// question deserves asking again.
     async fn compact_before_request(
         &mut self,
         history: &mut Vec<Message>,
         emit: &mut (dyn FnMut(Event) + Send),
         state: &mut CompactionState,
-        tool_tokens: u64,
-        turn_start: usize,
+        tool_defs: &[serde_json::Value],
+        turn_start: &mut usize,
     ) {
         let Some(window) = self.context_window else {
             return;
         };
-        if state.threshold_failed || state.compactions >= compaction::MAX_COMPACTIONS_PER_RUN {
-            return;
-        }
-        let estimated = state.estimate(history, tool_tokens);
+        // The tool schema is part of the prompt, so the estimate without it
+        // would quietly overshoot the window.
+        let tool_tokens = compaction::estimate_tool_tokens(tool_defs);
+        let mut estimated = state.estimate(history, tool_tokens);
         if !compaction::should_compact(estimated, window, &self.compaction) {
             return;
+        }
+        let shortened = compaction::shorten_old_tool_output(
+            history,
+            u64::from(self.compaction.keep_recent_tokens),
+        );
+        if shortened > 0 {
+            emit(Event::notice(format!(
+                "context is near its limit (about {estimated} of {window} tokens); shortened \
+                 {shortened} older tool result(s) in place"
+            )));
+            estimated = state.estimate(history, tool_tokens);
+            if !compaction::should_compact(estimated, window, &self.compaction) {
+                return;
+            }
+        }
+        if state.compactions >= compaction::MAX_COMPACTIONS_PER_RUN {
+            return;
+        }
+        if let Some(failed_at) = state.threshold_failed_at {
+            let retry_at = failed_at + compaction::effective_reserve(window, &self.compaction) / 2;
+            if estimated < retry_at {
+                return;
+            }
         }
         emit(Event::notice(format!(
             "context is near its limit (about {estimated} of {window} tokens); compacting first"
@@ -853,13 +950,20 @@ impl Agent {
                 CompactionTrigger::Threshold,
                 state,
                 emit,
-                turn_start,
+                *turn_start,
+                tool_defs,
             )
             .await
         {
-            Ok(report) => emit(Event::notice(report.describe())),
+            Ok(compacted) => {
+                // The history is shorter and the request has moved: the index
+                // this turn started with now points past it, so the next cut in
+                // this same turn has to be given the new one.
+                *turn_start = compacted.turn_start;
+                emit(Event::notice(compacted.report.describe()));
+            }
             Err(error) => {
-                state.threshold_failed = true;
+                state.threshold_failed_at = Some(estimated);
                 emit(Event::notice(format!(
                     "warning: compaction failed, sending the context as-is: {error:#}"
                 )));
@@ -867,13 +971,17 @@ impl Agent {
         }
     }
 
-    /// One request, with an overflow recovery around it.
+    /// One request, with a bounded overflow recovery around it.
     ///
     /// A provider error that reads as "the prompt did not fit" is not the end
-    /// of the turn: the conversation is compacted once and the request is
-    /// retried exactly once, the way loop does. Any other error, or an
-    /// overflow when the turn has already used its compaction budget, is
-    /// passed up so the caller ends the turn with the real reason.
+    /// of the turn: the conversation is compacted and the request is asked
+    /// again, up to [`compaction::MAX_OVERFLOW_RETRIES`] times and never past
+    /// the turn's compaction budget. One recovery is not always enough — a
+    /// summary can replace very little when the cut had to be narrow — so the
+    /// retry is a loop, and the bound is what keeps a conversation that cannot
+    /// be made to fit from spending the user's tokens on it. Any other error,
+    /// or an overflow with the budget used up, is passed up so the caller ends
+    /// the turn with the real reason.
     #[allow(clippy::type_complexity)]
     async fn chat_recovering(
         &mut self,
@@ -881,49 +989,78 @@ impl Agent {
         tool_defs: &[serde_json::Value],
         emit: &mut (dyn FnMut(Event) + Send),
         state: &mut CompactionState,
-        turn_start: usize,
+        turn_start: &mut usize,
     ) -> Result<Option<(ChatResponse, String, usize, bool)>> {
-        let error = match self.chat_with_continuation(history, tool_defs, emit).await {
-            Ok(value) => return Ok(value),
-            Err(error) => error,
-        };
-        if !is_context_overflow_text(&format!("{error:#}")) {
-            return Err(error);
-        }
-        if state.compactions >= compaction::MAX_COMPACTIONS_PER_RUN {
-            return Err(error.context(format!(
-                "context overflow after {} compaction(s) in this turn",
-                state.compactions
-            )));
-        }
-        emit(Event::notice(format!(
-            "the provider refused the request as too long ({error:#}); compacting and retrying once"
-        )));
-        let report = match self
-            .compact(
-                history,
-                CompactionTrigger::Overflow,
-                state,
-                emit,
-                turn_start,
-            )
-            .await
-        {
-            Ok(report) => report,
-            // "Nothing to compact" on an overflow is not the useful answer: say
-            // both what the provider refused and that there was nothing safe to
-            // cut, or the reader is left guessing which half went wrong.
-            Err(error) if error.downcast_ref::<CompactionError>().is_some() => {
-                let detail = format!("{error:#}");
+        let mut recoveries = 0u32;
+        loop {
+            let error = match self.chat_with_continuation(history, tool_defs, emit).await {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            };
+            if !is_context_overflow_text(&format!("{error:#}")) {
+                return Err(error);
+            }
+            if recoveries >= compaction::MAX_OVERFLOW_RETRIES
+                || state.compactions >= compaction::MAX_COMPACTIONS_PER_RUN
+            {
                 return Err(error.context(format!(
-                    "the provider refused the request as too long, and the conversation \
-                     could not be compacted ({detail})"
+                    "the provider refused the request as too long, and {} compaction(s) in \
+                     this turn did not fix it",
+                    state.compactions
                 )));
             }
-            Err(error) => return Err(error),
-        };
-        emit(Event::notice(report.describe()));
-        self.chat_with_continuation(history, tool_defs, emit).await
+            recoveries += 1;
+            emit(Event::notice(format!(
+                "the provider refused the request as too long ({error:#}); compacting and \
+                 retrying ({recoveries}/{})",
+                compaction::MAX_OVERFLOW_RETRIES
+            )));
+            // The same cheap pass a threshold compaction starts with: a refusal
+            // means the request was too large, and old tool output is the likeliest
+            // reason. Doing it here as well is what lets the recovery work in a
+            // single turn, where there is no older history to summarise.
+            let shortened = compaction::shorten_old_tool_output(
+                history,
+                u64::from(self.compaction.keep_recent_tokens),
+            );
+            if shortened > 0 {
+                emit(Event::notice(format!(
+                    "shortened {shortened} older tool result(s) in place before summarising"
+                )));
+            }
+            let compacted = match self
+                .compact(
+                    history,
+                    CompactionTrigger::Overflow,
+                    state,
+                    emit,
+                    *turn_start,
+                    tool_defs,
+                )
+                .await
+            {
+                Ok(compacted) => compacted,
+                // "Nothing to compact" on an overflow is not the useful answer:
+                // the provider's own refusal stays the error, and this says why
+                // it was not answered, or the reader is left guessing which half
+                // went wrong. Asking again would be refused the same way, so the
+                // turn ends here instead of retrying.
+                Err(compaction_error)
+                    if compaction_error.downcast_ref::<CompactionError>().is_some() =>
+                {
+                    return Err(error.context(format!(
+                        "the provider refused the request as too long, and the conversation \
+                         could not be compacted ({compaction_error:#}), so the request was \
+                         not made again"
+                    )));
+                }
+                Err(failure) => return Err(failure),
+            };
+            // Same reason as the threshold path: the retry asks again with a
+            // shorter history, and the request inside it has moved.
+            *turn_start = compacted.turn_start;
+            emit(Event::notice(compacted.report.describe()));
+        }
     }
 
     /// Replace the older part of the conversation with a summary the model
@@ -934,6 +1071,12 @@ impl Agent {
     /// count and the call/result pairing valid. Nothing is emitted as
     /// applied unless it actually happened: a failure leaves `history` as it
     /// was.
+    ///
+    /// `tool_defs` is the schema the running turn sends with every request, and
+    /// it goes out with the summary request unchanged: the schema is rendered
+    /// into the prompt ahead of the messages, so the provider's prompt cache
+    /// only serves the copied head of the conversation when the schema matches
+    /// too. A summary call that offered no tools would miss on every byte.
     async fn compact(
         &mut self,
         history: &mut Vec<Message>,
@@ -941,7 +1084,8 @@ impl Agent {
         state: &mut CompactionState,
         emit: &mut (dyn FnMut(Event) + Send),
         protect_from: usize,
-    ) -> Result<CompactionReport> {
+        tool_defs: &[serde_json::Value],
+    ) -> Result<Compacted> {
         let keep = u64::from(self.compaction.keep_recent_tokens);
         let mut shortened = 0usize;
         let cut = match compaction::cut_point(history, keep, protect_from) {
@@ -961,16 +1105,30 @@ impl Agent {
                     }
                 }
                 state.after_compaction(history.len());
-                return Ok(CompactionReport {
-                    trigger,
-                    removed: 0,
-                    shortened,
-                    summary: String::new(),
+                // Nothing moved: only the content of old results changed.
+                return Ok(Compacted {
+                    report: CompactionReport {
+                        trigger,
+                        removed: 0,
+                        shortened,
+                        summary: String::new(),
+                    },
+                    turn_start: protect_from,
                 });
             }
         };
 
-        let request = compaction::summary_request(&history[1..cut]);
+        // A cut that would replace nothing but the summary standing there is not a
+        // compaction: it would ask the model to paraphrase its own paraphrase.
+        if compaction::replaces_only_summaries(history, cut) {
+            return Err(CompactionError::NothingToCompact.into());
+        }
+
+        let budget = compaction::summary_budget_chars(self.context_window);
+        // The whole history up to the cut, system prompt included: this is how
+        // the summary request starts with the same bytes every other request of
+        // the session started with.
+        let request = compaction::summary_request(&history[..cut.tail_from], budget);
         let options = ChatOptions {
             max_tokens: Some(SUMMARY_MAX_TOKENS),
             temperature: Some(0.0),
@@ -978,25 +1136,36 @@ impl Agent {
             reasoning_effort: Some(None),
         };
         let response = tokio::select! {
-            result = self.provider.chat_with_options(&request, &[], &options) => result?,
+            // Only the text of the answer is read, so a call the schema invites
+            // cannot turn a summary into a tool round; the instruction asks for
+            // prose, and an answer without text is refused just below.
+            result = self.provider.chat_with_options(&request, tool_defs, &options) => result?,
             _ = self.cancel.cancelled() => anyhow::bail!("cancelled while compacting"),
         };
         let summary = response.content.unwrap_or_default().trim().to_string();
         if summary.is_empty() {
             anyhow::bail!("the summariser returned no text; the context was left alone");
         }
+        let turn_start = compaction::request_after_cut(cut, protect_from);
         let removed = compaction::apply_summary(history, cut, &summary);
         state.after_compaction(history.len());
-        Ok(CompactionReport {
-            trigger,
-            removed,
-            shortened,
-            summary,
+        Ok(Compacted {
+            report: CompactionReport {
+                trigger,
+                removed,
+                shortened,
+                summary,
+            },
+            turn_start,
         })
     }
 
     /// Compact on demand, for `/compact`: the same core path as an automatic
     /// compaction, but it runs whenever the caller holds the history.
+    ///
+    /// The tool schema is the one a turn sends, read from the same place a turn
+    /// reads it: the summary request repeats the conversation's head, and the
+    /// head is only cache-friendly when the schema is identical.
     pub async fn compact_now(
         &mut self,
         history: &mut Vec<Message>,
@@ -1004,14 +1173,17 @@ impl Agent {
     ) -> Result<CompactionReport> {
         let mut state = CompactionState::default();
         let protect_from = compaction::current_turn_start(history);
+        let tool_defs = self.tool_set.definitions();
         self.compact(
             history,
             CompactionTrigger::Manual,
             &mut state,
             emit,
             protect_from,
+            &tool_defs,
         )
         .await
+        .map(|compacted| compacted.report)
     }
 
     /// One provider call, auto-continuing up to `MAX_CONTINUATIONS`
@@ -1150,6 +1322,11 @@ impl Agent {
         // Steering queued for a turn that is ending belongs to no one: drop it
         // here so it cannot surface in the next turn instead.
         self.steering.clear();
+        // A cancel ends the work this session started, and a background job is
+        // work: its process group goes with the turn, or it would outlive the
+        // reason it was started. A `shell` still waiting on a job-free command
+        // stops through its own flag; this is the other half.
+        tools::stop_all_jobs();
         emit(Event::TurnEnded {
             turn,
             stop: "cancelled".to_string(),
@@ -1218,6 +1395,9 @@ struct BatchReport {
     tools_denied: usize,
     tool_errors: usize,
     cancelled: bool,
+    /// Set when a call stopped the batch: the turn ends with this reason and
+    /// this notice instead of asking the model again.
+    stop: Option<(StopReason, String)>,
 }
 
 /// What the preflight decided for one call.
@@ -1230,6 +1410,12 @@ enum Prepared {
     },
     /// The gate allowed it, so it still has to run.
     Allowed,
+    /// Answered *and* the turn ends here: the model has repeated this one call
+    /// past the point where another attempt could tell it anything new.
+    Stopped {
+        outcome: ToolCallOutcome,
+        notice: String,
+    },
 }
 
 /// One call's outcome, before any after-tool hook patches it.
@@ -1280,6 +1466,8 @@ impl Agent {
         let mut cancelled = false;
         // How many leading calls have already been reported, in order.
         let mut reported = 0usize;
+        // Set when a call asks for the turn to end; the batch runs nothing more.
+        let mut stop: Option<(StopReason, String)> = None;
 
         // Parallel only when the mode allows it, every call is read-only and
         // no tool in the batch declares itself sequential: one effectful or
@@ -1315,7 +1503,18 @@ impl Agent {
                         outcomes[index] = Some(outcome);
                     }
                     Prepared::Allowed => to_run.push(index),
+                    Prepared::Stopped { outcome, notice } => {
+                        tool_errors += 1;
+                        outcomes[index] = Some(outcome);
+                        stop = Some((repeat::stop_reason(), notice));
+                        break;
+                    }
                 }
+            }
+            // A stopped batch runs nothing else: the turn is over, and the
+            // calls that were allowed are answered below.
+            if stop.is_some() {
+                to_run.clear();
             }
 
             let mut set = tokio::task::JoinSet::new();
@@ -1345,6 +1544,14 @@ impl Agent {
                     }
                 });
             }
+            // Notes are attached in call order, not in the order the tasks
+            // happened to finish, so a batch reads the same however its calls
+            // were scheduled.
+            for index in to_run.iter().copied() {
+                if let Some(outcome) = outcomes[index].as_mut() {
+                    self.note_repeat(&calls[index], outcome);
+                }
+            }
         } else {
             for call in calls {
                 if self.cancel.is_cancelled() {
@@ -1366,9 +1573,20 @@ impl Agent {
                         tool_errors += usize::from(error);
                         outcome
                     }
+                    Prepared::Stopped {
+                        mut outcome,
+                        notice,
+                    } => {
+                        tool_errors += 1;
+                        stop = Some((repeat::stop_reason(), notice));
+                        self.report(&mut outcome, history, emit);
+                        ordered.push(outcome);
+                        reported += 1;
+                        break;
+                    }
                     Prepared::Allowed => {
                         tools_run += 1;
-                        match execute_guarded_in(
+                        let mut outcome = match execute_guarded_in(
                             &call.name,
                             &call.arguments,
                             &self.cwd,
@@ -1381,7 +1599,11 @@ impl Agent {
                                 tool_errors += 1;
                                 outcome_of(&call.id, &call.name, false, format!("tool error: {e}"))
                             }
-                        }
+                        };
+                        // A repeat that keeps failing is exactly the loop the
+                        // note is for, so a failed call counts like any other.
+                        self.note_repeat(call, &mut outcome);
+                        outcome
                     }
                 };
                 self.report(&mut outcome, history, emit);
@@ -1390,17 +1612,19 @@ impl Agent {
             }
         }
 
-        // Calls the cancel cut off are still answered, one by one, in order.
+        // Calls the cancel or the stop cut off are still answered, one by one,
+        // in order: an unanswered call would leave the pairing broken.
         for (call, slot) in calls.iter().zip(outcomes.iter_mut()).skip(reported) {
             if slot.is_none() {
                 tool_errors += 1;
-                cancelled = true;
-                *slot = Some(outcome_of(
-                    &call.id,
-                    &call.name,
-                    false,
-                    "cancelled before this call could run".to_string(),
-                ));
+                let why = match &stop {
+                    Some(_) => "not run: the turn ended at this call".to_string(),
+                    None => {
+                        cancelled = true;
+                        "cancelled before this call could run".to_string()
+                    }
+                };
+                *slot = Some(outcome_of(&call.id, &call.name, false, why));
             }
         }
         for slot in outcomes.iter_mut().skip(reported) {
@@ -1417,7 +1641,26 @@ impl Agent {
             tools_denied,
             tool_errors,
             cancelled,
+            stop,
         })
+    }
+
+    /// Note one executed call and the answer it gave, and append the hint when
+    /// this is the third identical answer in a row.
+    ///
+    /// The note is appended, never substituted and never a refusal: the call
+    /// already ran through the gate, so its real output stays first and the
+    /// hint only follows it. Only calls that actually executed are noted, which
+    /// is also why a call that never runs cannot pull its model towards the hard
+    /// block: a denied or malformed call produced nothing to repeat.
+    fn note_repeat(&mut self, call: &ToolCall, outcome: &mut ToolCallOutcome) {
+        if let Some(hint) =
+            self.repeat
+                .note_result(&call.name, &call.arguments, outcome.ok, &outcome.output)
+        {
+            outcome.output.push_str("\n\n");
+            outcome.output.push_str(&hint);
+        }
     }
 
     /// Emit one call's result and record it, after the after-tool hook has had
@@ -1453,6 +1696,43 @@ impl Agent {
         emit: &mut (dyn FnMut(Event) + Send),
         host: &dyn Host,
     ) -> Prepared {
+        // A tool this run never advertised is not a tool this run has. The answer
+        // is the one an unknown name gets, because that is what it is from the
+        // model's side: the reduced set is the whole surface, and a name outside
+        // it is a guess about a build this one is not. Checked before validation
+        // so the refusal never depends on what arguments were invented.
+        if !self.tool_set.contains(&call.name) {
+            return Prepared::Answered {
+                outcome: outcome_of(
+                    &call.id,
+                    &call.name,
+                    false,
+                    tools::unknown_tool_message(&call.name),
+                ),
+                denied: false,
+                error: true,
+            };
+        }
+        // A call the model has already made four times, with the same answer
+        // every time, is refused before it runs; the eighth ends the turn. This
+        // sits ahead of everything else so no path can execute a call the
+        // counter has already answered.
+        match self.repeat.before(&call.name, &call.arguments) {
+            repeat::Repeat::Run => {}
+            repeat::Repeat::Blocked(reason) => {
+                return Prepared::Answered {
+                    outcome: outcome_of(&call.id, &call.name, false, reason),
+                    denied: false,
+                    error: true,
+                };
+            }
+            repeat::Repeat::Stop(reason) => {
+                return Prepared::Stopped {
+                    outcome: outcome_of(&call.id, &call.name, false, reason.clone()),
+                    notice: reason,
+                };
+            }
+        }
         // Malformed calls bounce straight back to the model; the user is
         // never asked to approve one.
         if let Err(e) = tools::validate(&call.name, &call.arguments) {
@@ -1604,16 +1884,40 @@ impl Agent {
         tool_errors: usize,
         continuations: usize,
     ) -> TurnReport {
-        emit(Event::notice(
+        self.finish_stopped(
+            emit,
+            turn,
+            StopReason::EndTurn,
             "every tool call in the batch asked to stop; ending the turn here".to_string(),
-        ));
+            tools_run,
+            tools_denied,
+            tool_errors,
+            continuations,
+        )
+    }
+
+    /// End a turn the batch stopped, with the reason it gave. The notice says
+    /// why in the same words the model was told, so a surface and a log agree.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_stopped(
+        &mut self,
+        emit: &mut (dyn FnMut(Event) + Send),
+        turn: u64,
+        stop: StopReason,
+        notice: String,
+        tools_run: usize,
+        tools_denied: usize,
+        tool_errors: usize,
+        continuations: usize,
+    ) -> TurnReport {
+        emit(Event::notice(notice));
         self.steering.clear();
         emit(Event::TurnEnded {
             turn,
-            stop: "end_turn".to_string(),
+            stop: stop.as_str().to_string(),
         });
         let report = TurnReport {
-            outcome: TurnOutcome::Completed(StopReason::EndTurn),
+            outcome: TurnOutcome::Completed(stop),
             text: String::new(),
             stats: TurnStats {
                 tools_run,
@@ -1863,11 +2167,57 @@ mod tests {
     /// unknown is treated as effectful.
     #[test]
     fn only_read_only_tools_may_run_in_parallel() {
-        for name in ["read", "grep", "glob", "ls"] {
+        for name in [
+            "read_file",
+            "search_text",
+            "find_files",
+            "list_dir",
+            "read_lines",
+            "read_start",
+            "read_end",
+            "read_numbered",
+            "count_file",
+            "list_symbols",
+            "file_info",
+            "compare_files",
+            "sort_lines",
+            "unique_lines",
+            "select_columns",
+            "translate_chars",
+            "query_json",
+            "process_fields",
+            "convert_encoding",
+            "path_file_name",
+            "path_dir_name",
+            "resolve_path",
+            "dir_size",
+            "find_program",
+            "hash_file",
+        ] {
             assert!(is_read_only(name), "{name} reads");
         }
-        for name in ["write", "edit", "bash", "todo", "mcp_thing"] {
+        for name in [
+            "write_file",
+            "edit_file",
+            "shell",
+            "update_todos",
+            "mcp_thing",
+        ] {
             assert!(!is_read_only(name), "{name} does not read");
+        }
+        // An alias is classified exactly like the name it stands for, so an
+        // old transcript and a new call are batched the same way.
+        for (old, current) in [
+            ("read", "read_file"),
+            ("write", "write_file"),
+            ("edit", "edit_file"),
+            ("bash", "shell"),
+            ("grep", "search_text"),
+            ("glob", "find_files"),
+            ("ls", "list_dir"),
+            ("todo", "update_todos"),
+        ] {
+            assert_eq!(is_read_only(old), is_read_only(current), "{old}/{current}");
         }
     }
 

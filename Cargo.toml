@@ -10,6 +10,7 @@ members = [
   "crates/aivora-telemetry",
   "crates/aivora-config",
   "crates/aivora-tui",
+  "crates/aivora-exec",
   "crates/aivora-backend",
 ]
 resolver = "2"
@@ -29,17 +30,21 @@ clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.29"
 dirs = "5"
 font8x8 = "0.3"
+md-5 = "0.10"
 ratatui = "0.30"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
 tachyonfx = "0.25"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 toml = "0.8"
 tui-big-text = "0.8"
+unicode-width = "0.2"
 
 [package]
 name = "aivora-code"
@@ -57,6 +62,10 @@ aivora-runtime = { path = "crates/aivora-runtime" }
 aivora-telemetry = { path = "crates/aivora-telemetry" }
 aivora-config = { path = "crates/aivora-config" }
 aivora-gate = { path = "crates/aivora-gate" }
+# Direct, not only through aivora-agent: the run ending has to end the
+# background jobs the session started, and `main` is the only place that knows
+# the run is over.
+aivora-tools = { path = "crates/aivora-tools" }
 aivora-tui = { path = "crates/aivora-tui" }
 tokio.workspace = true
 anyhow.workspace = true
@@ -72,3 +81,18 @@ path = "src/main.rs"
 [dev-dependencies]
 tempfile = "3"
 termlens = "0.11"
+
+# Release binaries are what a user downloads, so they are built for size and for
+# speed at once: one codegen unit per crate and link-time optimisation across
+# the whole workspace, symbols stripped because nothing reads a backtrace out of
+# a shipped binary. It also slightly speeds startup: fewer copies of the same
+# generic code to page in.
+#
+# `panic = "abort"` is deliberately NOT set. `aivora-agent`'s `execute_guarded`
+# wraps every tool call in `std::panic::catch_unwind`, so a panicking tool is
+# reported as a failed tool call and the turn goes on; with abort, one bad tool
+# would take the session with it.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

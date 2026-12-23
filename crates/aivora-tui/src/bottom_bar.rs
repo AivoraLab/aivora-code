@@ -7,10 +7,11 @@
 
 use std::time::Duration;
 
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::{ASSIST_TEXT, CYAN, NOTE, PROMPT, THOUGHT_TEXT};
+use crate::{ASSIST_TEXT, CYAN, NOTE, PROMPT, RULE};
 
 /// Frames of the busy spinner. Four cells read as motion without the line
 /// flickering at the speed the frame timer redraws.
@@ -57,15 +58,28 @@ pub(crate) fn loading_lines(
     out
 }
 
-/// What the footer needs from the app: where you are, and which session you
-/// are in.
+/// How full the model's window is, as the footer knows it.
+///
+/// A gauge is only worth drawing against a limit somebody knows, so an unknown
+/// window paints nothing instead of a bar over a guessed number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Window {
+    /// The profile names no window: no gauge at all.
+    Unknown,
+    /// A window, with nothing read from the provider yet.
+    Unmeasured(u64),
+    /// A window, and what the last request left in it.
+    Measured { used: u64, limit: u64 },
+}
+
+/// What the footer needs from the app: where you are, and how full the window
+/// is.
 pub(crate) struct FooterInput<'a> {
     pub cwd: &'a str,
     pub branch: &'a str,
-    pub model: &'a str,
-    pub mode: &'a str,
-    pub tokens: u64,
-    pub session: &'a str,
+    pub window: Window,
+    /// Whether the `← sessions` hint still fits on the left.
+    pub sessions: bool,
 }
 
 /// The footer's two halves. The caller right-aligns `right` and gives `left`
@@ -73,67 +87,273 @@ pub(crate) struct FooterInput<'a> {
 pub(crate) struct Footer {
     pub left: Line<'static>,
     pub right: Line<'static>,
+    /// Columns of `left` taken by the `← sessions` hint, or 0 when it did not
+    /// fit. The caller makes those columns a click target.
+    pub sessions_width: u16,
 }
 
-/// The one line at the bottom: the path and branch on the left, what the
-/// answer is coming from on the right, and the session id when it still fits.
+/// Cells of the wide gauge; each holds eight steps.
+const BAR_CELLS: usize = 6;
+/// A bar cell, from an eighth full to full.
+const EIGHTHS: [&str; 8] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
+/// The one cell a narrowed gauge keeps, from a sliver to full.
+const LEVELS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+/// The way to the session list, with the separator that ties it to the path
+/// behind it: it is painted whole or not at all, because half a link is not a
+/// link and half a separator is a stray dot.
+const HINT: &str = "← sessions · ";
+/// Between the path and the branch.
+const SEP: &str = " · ";
+/// One form of the gauge: the spans that paint it, widest form first.
+type Gauge = Vec<Span<'static>>;
+
+/// The one line at the bottom: where you are on the left, how full the model's
+/// window is on the right.
+///
+/// The halves are fitted together rather than one after the other, because they
+/// share one row. The gauge loses its detail first, then the path gives up its
+/// head, then the branch goes, then the hint; the gauge itself never goes, and
+/// at no width does the left need clipping. A window nobody measured says so
+/// with a dash, and one nobody knows paints nothing at all: a bar over a
+/// guessed limit reads as a measurement.
 pub(crate) fn footer(input: &FooterInput, width: u16) -> Footer {
     let width = width as usize;
-    let mut left = Vec::new();
-    let tail = short_cwd(input.cwd);
-    if !tail.is_empty() {
-        left.push(Span::styled(tail, Style::default().fg(PROMPT.color())));
-    }
-    if let Some(branch) = branch_label(input.branch) {
-        left.push(Span::styled(
-            format!(" {branch}"),
-            Style::default().fg(CYAN.color()),
-        ));
-    }
-    let left_width = width_of(&left);
+    let gauges = gauge_forms(input.window);
+    let gauge_cells: Vec<usize> = gauges.iter().map(|form| width_of(form)).collect();
+    let branch = branch_label(input.branch);
+    let branch_cells = branch
+        .as_ref()
+        .map_or(0, |label| SEP.width() + label.width());
+    let full = input.cwd.width();
+    // The narrowest the path gets while it still names something: `…` and the
+    // last component. Below that the cut is inside a name, which is the row's
+    // last resort rather than one of its steps.
+    let floor = input
+        .cwd
+        .rfind(['/', '\\'])
+        .map_or(full, |at| 1 + input.cwd[at..].width());
 
-    let meta = format!(
-        "{} · mode {} · tokens {:.1}k",
-        input.model,
-        input.mode,
-        input.tokens as f32 / 1000.0
-    );
-    let mut right = vec![Span::styled(
-        meta.clone(),
-        Style::default().fg(NOTE.color()),
-    )];
-    // The id is the least useful thing on the line, so it goes first: it only
-    // appears when everything else still fits beside it. Two columns of gap is
-    // what keeps it from touching the token count.
-    if !input.session.is_empty() {
-        let need = left_width + 2 + meta.chars().count() + 2 + input.session.chars().count();
-        if need <= width {
-            right.push(Span::raw("  "));
-            right.push(Span::styled(
-                input.session.to_string(),
-                Style::default()
-                    .fg(THOUGHT_TEXT.color())
-                    .add_modifier(Modifier::BOLD),
-            ));
+    // How wide the row is with a given gauge, path, branch and hint. The cell
+    // between the halves only exists while both halves carry something, which
+    // is the same arithmetic the caller lays the two lines out with.
+    let row = |gauge: usize, path: usize, with_branch: bool, with_hint: bool| {
+        let mut left = path;
+        if path > 0 && input.sessions && with_hint {
+            left += HINT.width();
+        }
+        if path > 0 && with_branch {
+            left += branch_cells;
+        }
+        let right = gauge_cells.get(gauge).copied().unwrap_or_default();
+        left + right + usize::from(left > 0 && right > 0)
+    };
+    // The widest path that fits, searched from the whole path down to `low`:
+    // widest first, so a row that has the columns spends them on the path.
+    let widest_path = |gauge: usize, with_branch: bool, with_hint: bool, low: usize| {
+        (low..=full)
+            .rev()
+            .find(|path| row(gauge, *path, with_branch, with_hint) <= width)
+    };
+
+    // First rung, twice over: the bar becomes a level with the share, and the
+    // share goes too. A row one cell short should lose a bar, not the name of
+    // the project.
+    let mut gauge = 0;
+    for _ in 0..2 {
+        if row(gauge, full, true, true) <= width {
+            break;
+        }
+        gauge = (gauge + 1).min(gauge_cells.len().saturating_sub(1));
+    }
+
+    // Then the path gives up its head, then the branch goes, then the hint, and
+    // only then is the path itself cut below its last named form.
+    let (path_cells, with_branch, with_hint) = widest_path(gauge, true, true, floor)
+        .map(|path| (path, true, true))
+        .or_else(|| widest_path(gauge, false, true, floor).map(|path| (path, false, true)))
+        .or_else(|| widest_path(gauge, false, false, floor).map(|path| (path, false, false)))
+        .or_else(|| widest_path(gauge, false, false, 0).map(|path| (path, false, false)))
+        .unwrap_or((0, false, false));
+
+    let path = if path_cells == 0 {
+        String::new()
+    } else {
+        path_within(input.cwd, path_cells)
+    };
+    // The hint ends on a separator, so it needs a path behind it: alone it is a
+    // dangling arrow, and the caller would arm a click target over nothing.
+    let hint_painted = with_hint && input.sessions && !path.is_empty();
+    let mut left = Vec::new();
+    if hint_painted {
+        left.push(Span::styled(HINT, Style::default().fg(NOTE.color())));
+    }
+    if !path.is_empty() {
+        left.push(Span::styled(path, Style::default().fg(PROMPT.color())));
+        if with_branch {
+            if let Some(label) = branch {
+                left.push(Span::styled(
+                    format!("{SEP}{label}"),
+                    Style::default().fg(CYAN.color()),
+                ));
+            }
         }
     }
     Footer {
         left: Line::from(left),
-        right: Line::from(right),
+        right: Line::from(gauges.into_iter().nth(gauge).unwrap_or_default()),
+        sessions_width: if hint_painted { HINT.width() as u16 } else { 0 },
     }
 }
 
-/// The last two components of the working directory: enough to say where you
-/// are, without spending the line on how you got there.
-pub(crate) fn short_cwd(cwd: &str) -> String {
-    let parts: Vec<&str> = cwd
-        .split(['/', '\\'])
-        .filter(|part| !part.is_empty())
-        .collect();
-    match parts.as_slice() {
-        [] => String::new(),
-        [only] => (*only).to_string(),
-        [.., parent, leaf] => format!("{parent}/{leaf}"),
+/// The gauge's forms, widest first; nothing at all while the window is unknown,
+/// because a gauge needs a limit somebody knows.
+fn gauge_forms(window: Window) -> Vec<Gauge> {
+    let label = || muted("ctx ");
+    match window {
+        Window::Unknown => Vec::new(),
+        Window::Unmeasured(limit) => {
+            let dash = muted(format!("–/{}", compact(limit)));
+            vec![
+                vec![label(), dash],
+                vec![muted("ctx –")],
+                vec![muted("ctx –")],
+            ]
+        }
+        Window::Measured { used, limit } => {
+            let percent = percent_of(used, limit);
+            vec![
+                vec![
+                    label(),
+                    bar(percent),
+                    muted(format!(" {}/{}", compact(used), compact(limit))),
+                ],
+                vec![
+                    label(),
+                    level(percent),
+                    muted(format!(" {}%", percent.round() as u64)),
+                ],
+                vec![label(), level(percent)],
+            ]
+        }
+    }
+}
+
+/// Text in the tone the footer uses for everything it is saying rather than
+/// showing.
+fn muted(text: impl Into<String>) -> Span<'static> {
+    Span::styled(text.into(), Style::default().fg(NOTE.color()))
+}
+
+/// How full the window is, as a share of a hundred.
+///
+/// A window of zero is empty rather than a division by zero: the caller hides
+/// the gauge in that case, and a footer built by hand must not panic.
+fn percent_of(used: u64, limit: u64) -> f64 {
+    if limit == 0 {
+        return 0.0;
+    }
+    (used as f64 / limit as f64 * 100.0).clamp(0.0, 100.0)
+}
+
+/// Six cells of bar, eighth-cell precise, fill and track in one span: the track
+/// is spaces on the rule colour, so the gauge reads as a bar waiting to fill
+/// instead of a word floating on the row.
+fn bar(percent: f64) -> Span<'static> {
+    // Eight steps make one cell, so the bar is precise to an eighth of a cell.
+    let steps = filled(percent, BAR_CELLS * EIGHTHS.len());
+    let full = steps / EIGHTHS.len();
+    let part = steps % EIGHTHS.len();
+    let mut text = EIGHTHS[EIGHTHS.len() - 1].repeat(full);
+    if part > 0 {
+        text.push_str(EIGHTHS[part - 1]);
+    }
+    // The rest of the six cells is track, so the gauge keeps its width.
+    text.push_str(&" ".repeat(BAR_CELLS.saturating_sub(text.width())));
+    Span::styled(text, Style::default().fg(CYAN.color()).bg(RULE.color()))
+}
+
+/// The one cell a narrowed gauge keeps: empty only at zero, a full cell only at
+/// a hundred.
+fn level(percent: f64) -> Span<'static> {
+    let step = filled(percent, LEVELS.len());
+    let cell = if step == 0 { " " } else { LEVELS[step - 1] };
+    Span::styled(cell, Style::default().fg(CYAN.color()))
+}
+
+/// How many of `steps` a share fills: rounded, but never full before a hundred
+/// and never empty above zero, so the bar cannot claim a window is spent while
+/// there are still tokens in it.
+fn filled(percent: f64, steps: usize) -> usize {
+    let percent = percent.clamp(0.0, 100.0);
+    if steps == 0 || percent <= 0.0 {
+        return 0;
+    }
+    if percent >= 100.0 {
+        return steps;
+    }
+    ((percent / 100.0 * steps as f64).round() as usize).clamp(1, steps - 1)
+}
+
+/// The working directory at its widest that fits in `cells`.
+///
+/// The whole path while it fits, then its tail from a component boundary, then
+/// the tail cut at character boundaries: what a narrow row loses is the head of
+/// the path, never the name of the project at the end of it. Widths are display
+/// cells, so a Vietnamese letter and a block glyph are each the one cell they
+/// are drawn in, and a cut never lands inside a character.
+fn path_within(cwd: &str, cells: usize) -> String {
+    if cells == 0 || cwd.is_empty() {
+        return String::new();
+    }
+    if cwd.width() <= cells {
+        return cwd.to_owned();
+    }
+    // Each separator opens a tail, the longest first: `…\Project\aivora-code`.
+    // The last one takes the shape a reader of either platform recognises as a
+    // truncated path, `…/aivora-code`, and that form is the shortest one that
+    // still names the folder.
+    for (at, ch) in cwd.char_indices() {
+        if !matches!(ch, '/' | '\\') {
+            continue;
+        }
+        let rest = &cwd[at + 1..];
+        let tail = if rest.contains(['/', '\\']) {
+            format!("…{ch}{rest}")
+        } else {
+            format!("…/{rest}")
+        };
+        if tail.width() <= cells {
+            return tail;
+        }
+    }
+    // No whole component fits, so the name itself is cut: the last characters
+    // the row can afford. One surviving character is not a name, so a row with
+    // no room for two gets the mark alone rather than a stray letter.
+    let budget = cells - 1;
+    if budget < 2 {
+        return "…".to_string();
+    }
+    let mut kept: Vec<char> = Vec::new();
+    let mut used = 0;
+    for ch in cwd.chars().rev() {
+        let step = ch.width().unwrap_or_default();
+        if used + step > budget {
+            break;
+        }
+        used += step;
+        kept.push(ch);
+    }
+    kept.reverse();
+    format!("…{}", kept.into_iter().collect::<String>())
+}
+
+/// A token count as the footer writes it: `0`, `980`, `23k`, `1.2M`.
+pub(crate) fn compact(tokens: u64) -> String {
+    match tokens {
+        0..=999 => tokens.to_string(),
+        // The k range stops where rounding would spell `1000k`.
+        1_000..=999_499 => format!("{}k", (tokens + 500) / 1000),
+        _ => format!("{:.1}M", tokens as f64 / 1_000_000.0),
     }
 }
 
@@ -147,14 +367,18 @@ fn branch_label(branch: &str) -> Option<String> {
     }
 }
 
-/// How many columns a run of spans occupies.
+/// How many columns a run of spans occupies: display cells, so a wide glyph is
+/// charged the two cells it is drawn in and not the one character it is stored
+/// as.
 pub(crate) fn width_of(spans: &[Span<'_>]) -> usize {
-    spans.iter().map(|span| span.content.chars().count()).sum()
+    spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum()
 }
 
 /// Fit a line into `width` columns, marking the cut: a footer that stops
-/// mid-word against the session id reads as a bug rather than as a narrow
-/// terminal.
+/// mid-word against the gauge reads as a bug rather than as a narrow terminal.
 pub(crate) fn clip_line(line: &Line<'static>, width: usize) -> Line<'static> {
     if width_of(&line.spans) <= width {
         return line.clone();
@@ -162,22 +386,27 @@ pub(crate) fn clip_line(line: &Line<'static>, width: usize) -> Line<'static> {
     if width == 0 {
         return Line::default();
     }
+    // One column goes to the ellipsis, so a cut always announces itself.
+    let budget = width - 1;
     let mut out: Vec<Span<'static>> = Vec::new();
     let mut used = 0;
     for span in &line.spans {
-        let len = span.content.chars().count();
-        if used + len < width {
+        let cells = UnicodeWidthStr::width(span.content.as_ref());
+        if used + cells <= budget {
             out.push(span.clone());
-            used += len;
+            used += cells;
             continue;
         }
-        // One column goes to the ellipsis, so a cut always announces itself.
-        let keep: String = span
-            .content
-            .chars()
-            .take(width.saturating_sub(used + 1))
-            .collect();
-        out.push(Span::styled(format!("{keep}…"), span.style));
+        let mut kept = String::new();
+        for ch in span.content.chars() {
+            let cells = ch.width().unwrap_or_default();
+            if used + cells > budget {
+                break;
+            }
+            used += cells;
+            kept.push(ch);
+        }
+        out.push(Span::styled(format!("{kept}…"), span.style));
         return Line::from(out);
     }
     Line::from(out)
@@ -188,20 +417,42 @@ mod tests {
     use super::*;
 
     fn flat(line: &Line<'static>) -> String {
-        line.spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect()
+        joined(&line.spans)
     }
 
-    fn input<'a>() -> FooterInput<'a> {
+    fn joined(spans: &[Span<'static>]) -> String {
+        spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+    }
+
+    /// The row the two halves are laid out on: the left, the cell between them
+    /// while both carry something, and the right.
+    fn row_width(footer: &Footer) -> usize {
+        let left = width_of(&footer.left.spans);
+        let right = width_of(&footer.right.spans);
+        left + right + usize::from(left > 0 && right > 0)
+    }
+
+    /// The path this file is developed in, in the shape Windows hands it over.
+    const CWD: &str = r"D:\Kaiyo\Project\aivora-code";
+
+    /// A window like the one a 131k profile reports after one turn.
+    fn measured() -> Window {
+        Window::Measured {
+            used: 23_000,
+            limit: 131_072,
+        }
+    }
+
+    /// Everything the footer needs, so a test names only what it is about.
+    fn input<'a>(cwd: &'a str, branch: &'a str, window: Window, sessions: bool) -> FooterInput<'a> {
         FooterInput {
-            cwd: "/d/Kaiyo/Project/aivora-code",
-            branch: "main",
-            model: "agnes-3.0-flash",
-            mode: "ask",
-            tokens: 1234,
-            session: "s1797581500622-21292",
+            cwd,
+            branch,
+            window,
+            sessions,
         }
     }
 
@@ -258,89 +509,347 @@ mod tests {
         assert!(flat(&busy[1]).contains("End về cuối"));
     }
 
-    /// The footer's halves: the tail of the path and the branch on the left,
-    /// the model, the mode, the tokens and the id on the right.
+    /// A token count reads at a glance: no long digit runs on a one-line bar.
     #[test]
-    fn the_footer_carries_the_path_branch_and_session() {
-        let bar = footer(&input(), 120);
-        let left = flat(&bar.left);
-        assert!(left.contains("Project/aivora-code"), "{left:?}");
-        assert!(!left.contains("Kaiyo"), "two components only: {left:?}");
-        assert!(left.contains("nhánh main"), "{left:?}");
-
-        let right = flat(&bar.right);
-        assert!(right.contains("agnes-3.0-flash"), "{right:?}");
-        assert!(right.contains("mode ask"), "{right:?}");
-        assert!(right.contains("tokens 1.2k"), "{right:?}");
-        assert!(right.ends_with("s1797581500622-21292"), "{right:?}");
-    }
-
-    /// The id is the first thing to go when the line is tight; the state it
-    /// sits beside is the reason the line exists.
-    #[test]
-    fn a_narrow_footer_drops_the_session_first() {
-        let bar = footer(&input(), 50);
-        let right = flat(&bar.right);
-        assert!(!right.contains("s1797581500622-21292"), "{right:?}");
-        assert!(right.contains("tokens 1.2k"), "{right:?}");
-        assert!(flat(&bar.left).contains("Project/aivora-code"));
-    }
-
-    /// The keys are in /help; the footer is state, not a manual.
-    #[test]
-    fn the_footer_lists_no_keys() {
-        let bar = footer(&input(), 120);
-        let line = format!("{}{}", flat(&bar.left), flat(&bar.right));
-        for gone in ["PgUp", "Ctrl+E", "kéo chuột", "q/Esc", "↑↓"] {
-            assert!(!line.contains(gone), "{gone} still in {line:?}");
-        }
-    }
-
-    /// A placeholder branch or an unknown directory must not draw punctuation
-    /// on its own.
-    #[test]
-    fn empty_places_leave_the_footer_alone() {
-        let empty = FooterInput {
-            cwd: "",
-            branch: "—",
-            model: "m",
-            mode: "ask",
-            tokens: 0,
-            session: "",
-        };
-        let bar = footer(&empty, 120);
-        assert_eq!(flat(&bar.left), "", "nothing to say, nothing drawn");
-        assert_eq!(flat(&bar.right), "m · mode ask · tokens 0.0k");
-    }
-
-    /// The path shortens to its last two components, whichever slash the
-    /// platform uses.
-    #[test]
-    fn the_path_keeps_its_last_two_components() {
+    fn a_token_count_stays_short() {
+        assert_eq!(compact(0), "0");
+        assert_eq!(compact(980), "980");
+        assert_eq!(compact(23_000), "23k");
+        assert_eq!(compact(131_072), "131k");
         assert_eq!(
-            short_cwd("/d/Kaiyo/Project/aivora-code"),
-            "Project/aivora-code"
+            compact(999_000),
+            "999k",
+            "no `1000k` at the top of the range"
         );
-        assert_eq!(
-            short_cwd("D:\\Kaiyo\\Project\\aivora-code"),
-            "Project/aivora-code"
-        );
-        assert_eq!(short_cwd("aivora-code"), "aivora-code");
-        assert_eq!(short_cwd(""), "");
-        assert_eq!(short_cwd("/"), "");
+        assert_eq!(compact(999_500), "1.0M");
+        assert_eq!(compact(999_999), "1.0M");
+        assert_eq!(compact(1_250_000), "1.2M");
     }
 
     /// A footer wider than the frame is cut once, with a mark, rather than
-    /// wrapped or overrun into the session id.
+    /// wrapped or overrun into the gauge.
     #[test]
     fn a_long_footer_is_cut_with_a_mark() {
-        let bar = footer(&input(), 120);
-        let clipped = clip_line(&bar.left, 8);
+        let line = Line::from(Span::raw("Project/aivora-code"));
+        let clipped = clip_line(&line, 8);
         let text = flat(&clipped);
         assert_eq!(text.chars().count(), 8, "{text:?}");
         assert!(text.ends_with('…'), "{text:?}");
-        // A line that already fits is returned untouched.
-        assert_eq!(flat(&clip_line(&bar.right, 120)), flat(&bar.right));
-        assert_eq!(flat(&clip_line(&bar.left, 0)), "");
+        assert_eq!(flat(&clip_line(&line, 120)), flat(&line));
+        assert_eq!(flat(&clip_line(&line, 0)), "");
+    }
+
+    /// The widest gauge: six cells of bar with both counts beside them, which
+    /// is the form that says how much is used and of what.
+    #[test]
+    fn the_wide_gauge_is_a_bar_beside_both_counts() {
+        let forms = gauge_forms(measured());
+        assert_eq!(forms.len(), 3, "a wide form and two narrowing ones");
+        let share = percent_of(23_000, 131_072);
+        assert_eq!(
+            joined(&forms[0]),
+            format!("ctx {} 23k/131k", joined(&[bar(share)])),
+            "{:?}",
+            joined(&forms[0])
+        );
+        // The bar is the second span, six cells wide, its fill and its track on
+        // one span: the track has to be visible or the gauge is a floating word.
+        let painted = &forms[0][1];
+        assert_eq!(painted.content.width(), BAR_CELLS, "{:?}", painted);
+        assert_eq!(painted.style.fg, Some(CYAN.color()));
+        assert_eq!(painted.style.bg, Some(RULE.color()));
+    }
+
+    /// The bar is eighth-cell precise, empty only at zero and full only at a
+    /// hundred: a sliver of track always shows while tokens remain.
+    #[test]
+    fn the_bar_fills_its_last_cell_only_at_a_hundred() {
+        assert_eq!(bar(0.0).content, "      ", "no fill, six cells of track");
+        assert_eq!(bar(0.1).content, "▏     ", "any use lights one step");
+        assert_eq!(bar(25.0).content, "█▌    ");
+        assert_eq!(bar(50.0).content, "███   ");
+        assert_eq!(bar(99.9).content, "█████▉");
+        assert_eq!(bar(100.0).content, "██████");
+    }
+
+    /// The level a narrowed gauge keeps rises one cell, so the shape of the
+    /// gauge still tells how full the window is without any digits.
+    #[test]
+    fn the_level_rises_from_empty_to_a_full_cell() {
+        assert_eq!(level(0.0).content, " ", "an empty window paints nothing");
+        assert_eq!(level(12.5).content, "▁");
+        assert_eq!(level(50.0).content, "▄");
+        assert_eq!(level(87.5).content, "▇");
+        assert_eq!(level(100.0).content, "█");
+    }
+
+    /// The share is rounded for the reader, and rounds up at half a percent so
+    /// a window in use never reads as untouched.
+    #[test]
+    fn the_measured_share_reads_zero_half_and_all_of_it() {
+        for (used, shown) in [(0, "0%"), (65_536, "50%"), (131_072, "100%")] {
+            let forms = gauge_forms(Window::Measured {
+                used,
+                limit: 131_072,
+            });
+            let text = joined(&forms[1]);
+            assert!(text.ends_with(shown), "{used}: {text:?}");
+        }
+        // A request that overshot the window is full, not past full.
+        let forms = gauge_forms(Window::Measured {
+            used: 200_000,
+            limit: 131_072,
+        });
+        assert!(
+            joined(&forms[1]).ends_with("100%"),
+            "{:?}",
+            joined(&forms[1])
+        );
+    }
+
+    /// A window with no reading yet shows its limit and a dash, then the dash
+    /// alone: the number of forms the ladder has to spend.
+    #[test]
+    fn an_unmeasured_window_shows_its_limit_then_only_a_dash() {
+        let forms = gauge_forms(Window::Unmeasured(131_072));
+        assert_eq!(joined(&forms[0]), "ctx –/131k");
+        assert_eq!(joined(&forms[1]), "ctx –");
+        assert_eq!(joined(&forms[2]), "ctx –");
+        assert!(width_of(&forms[0]) > width_of(&forms[1]));
+    }
+
+    /// No limit known is no gauge: an invented window would read as a
+    /// measurement nobody took.
+    #[test]
+    fn an_unknown_window_paints_no_gauge_at_all() {
+        assert!(gauge_forms(Window::Unknown).is_empty());
+        for width in [0u16, 1, 2, 30, 200] {
+            let footer = footer(&input(CWD, "main", Window::Unknown, true), width);
+            assert!(footer.right.spans.is_empty(), "{width}");
+            assert_eq!(flat(&footer.right), "", "{width}");
+        }
+    }
+
+    /// The ladder's order: the gauge loses its bar, then its share, and only
+    /// then does the path give up a column. A row that is one cell short should
+    /// lose a bar, not the name of the project.
+    #[test]
+    fn the_gauge_narrows_twice_before_the_path_loses_anything() {
+        let footer_input = input(CWD, "main", measured(), true);
+        let widest = footer(&footer_input, 200);
+        let share = percent_of(23_000, 131_072);
+        assert_eq!(
+            flat(&widest.right),
+            format!("ctx {} 23k/131k", bar(share).content)
+        );
+        let whole = flat(&widest.left);
+        assert!(whole.starts_with(HINT), "{whole:?}");
+        assert!(whole.ends_with("nhánh main"), "{whole:?}");
+
+        // One cell short of the bar: the level with the share takes its place
+        // and the left keeps every column it had.
+        let levelled = footer(&footer_input, (row_width(&widest) - 1) as u16);
+        assert_eq!(
+            flat(&levelled.right),
+            format!("ctx {} 18%", level(share).content),
+            "{:?}",
+            flat(&levelled.right)
+        );
+        assert_eq!(flat(&levelled.left), whole, "the left gave up nothing");
+
+        // One cell short of that: the share goes too.
+        let bare = footer(&footer_input, (row_width(&levelled) - 1) as u16);
+        assert_eq!(flat(&bare.right), format!("ctx {}", level(share).content));
+        assert_eq!(flat(&bare.left), whole, "still the whole path");
+
+        // Now the path is what shortens, and the gauge keeps its level.
+        let cut = footer(&footer_input, (row_width(&bare) - 1) as u16);
+        assert_eq!(flat(&cut.right), flat(&bare.right), "the gauge never goes");
+        assert_ne!(flat(&cut.left), whole);
+        assert!(flat(&cut.left).starts_with(HINT), "{:?}", flat(&cut.left));
+        assert!(flat(&cut.left).contains('…'), "the head is what is cut");
+        assert!(flat(&cut.left).contains("aivora-code"), "the tail is kept");
+        assert!(flat(&cut.left).ends_with("nhánh main"));
+    }
+
+    /// The directory gives up its head, not its name: every step of the way the
+    /// path still ends where the reader is standing.
+    #[test]
+    fn the_path_keeps_its_tail_as_the_row_narrows() {
+        assert_eq!(CWD.width(), 28, "the path, in display cells");
+        assert_eq!(path_within(CWD, 40), CWD);
+        assert_eq!(
+            path_within(CWD, 27),
+            r"…\Kaiyo\Project\aivora-code",
+            "the widest tail that fits"
+        );
+        assert_eq!(path_within(CWD, 26), r"…\Project\aivora-code");
+        assert_eq!(path_within(CWD, 20), "…/aivora-code");
+        assert_eq!(path_within(CWD, 13), "…/aivora-code");
+        assert_eq!(
+            path_within(CWD, 12),
+            "…aivora-code",
+            "the name is cut last, and only when no tail of whole components fits"
+        );
+        assert_eq!(path_within(CWD, 1), "…");
+        assert_eq!(
+            path_within(CWD, 2),
+            "…",
+            "one letter is not a name, so the mark stands alone"
+        );
+        assert_eq!(path_within(CWD, 0), "");
+        assert_eq!(path_within("", 40), "");
+    }
+
+    /// A cut never lands inside a character: a Vietnamese path stays a path,
+    /// and never takes more cells than it was given.
+    #[test]
+    fn a_narrow_row_never_cuts_inside_a_character() {
+        let cwd = r"D:\Kaiyo\Dự án\đường-dẫn-tới-dự-án";
+        for cells in 0..=cwd.width() + 4 {
+            let shown = path_within(cwd, cells);
+            assert!(
+                shown.width() <= cells,
+                "{cells} cells drew {} of {shown:?}",
+                shown.width()
+            );
+            assert!(
+                shown
+                    .chars()
+                    .all(|ch| ch == '…' || ch == '/' || cwd.contains(ch)),
+                "{shown:?}"
+            );
+        }
+    }
+
+    /// The branch outlives the hint: a row too narrow for both still says which
+    /// branch it is on, and the link is what goes first.
+    #[test]
+    fn the_branch_drops_before_the_sessions_hint_does() {
+        let footer_input = input(CWD, "main", measured(), true);
+        let branch_from = (0..=200u16)
+            .find(|width| flat(&footer(&footer_input, *width).left).contains("nhánh"))
+            .expect("some row is wide enough for the branch");
+        let hint_from = (0..=200u16)
+            .find(|width| footer(&footer_input, *width).sessions_width > 0)
+            .expect("some row is wide enough for the hint");
+        assert!(branch_from > hint_from, "the hint is given up later");
+
+        // One cell below the branch's last row: the hint is still there, and
+        // the path has taken the branch's columns for itself.
+        let without = footer(&footer_input, branch_from - 1);
+        assert!(
+            !flat(&without.left).contains("nhánh"),
+            "{:?}",
+            flat(&without.left)
+        );
+        assert!(flat(&without.left).starts_with(HINT));
+        // One cell below the hint's last row: both are gone, and the path is
+        // still on the row.
+        let bare = footer(&footer_input, hint_from - 1);
+        assert_eq!(bare.sessions_width, 0);
+        assert!(
+            !flat(&bare.left).contains("nhánh"),
+            "{:?}",
+            flat(&bare.left)
+        );
+        assert!(!flat(&bare.left).is_empty(), "{:?}", flat(&bare.left));
+    }
+
+    /// The hint's columns are reported exactly while it is painted, so the
+    /// caller never arms a click target over the path or over nothing.
+    #[test]
+    fn the_sessions_hint_is_reported_only_while_it_is_painted() {
+        let footer_input = input(CWD, "main", measured(), true);
+        for width in 0..=200u16 {
+            let footer = footer(&footer_input, width);
+            assert!(
+                footer.sessions_width == 0 || footer.sessions_width == HINT.width() as u16,
+                "{width}: {:?}",
+                footer.sessions_width
+            );
+            assert_eq!(
+                footer.sessions_width > 0,
+                flat(&footer.left).starts_with(HINT),
+                "{width}: {:?}",
+                flat(&footer.left)
+            );
+        }
+        // Nothing to point at, so nothing to click: the hint needs a path.
+        let no_path = footer(&input("", "main", measured(), true), 200);
+        assert_eq!(no_path.sessions_width, 0);
+        assert_eq!(flat(&no_path.left), "");
+        // And a caller that does not want the hint never gets its columns.
+        let no_hint = footer(&input(CWD, "main", measured(), false), 200);
+        assert_eq!(no_hint.sessions_width, 0);
+        assert!(!flat(&no_hint.left).starts_with(HINT));
+    }
+
+    /// The hard part of a shared row: at every width a terminal can have, the
+    /// two halves sit on it with the one cell between them, and the left never
+    /// needs clipping into the gauge.
+    #[test]
+    fn the_two_halves_fit_the_row_at_every_width() {
+        let inputs = [
+            input(CWD, "main", measured(), true),
+            input(
+                "/d/Kaiyo/Project/aivora-code",
+                "feature/footer-ladder-with-a-long-name",
+                Window::Measured {
+                    used: 131_072,
+                    limit: 131_072,
+                },
+                true,
+            ),
+            input("aivora-code", "", Window::Unmeasured(131_072), false),
+            input("", "main", Window::Unknown, true),
+            input("/", "main", measured(), true),
+            input(
+                "/数据/プロジェクト名/aivora-code",
+                "main",
+                Window::Measured { used: 0, limit: 0 },
+                true,
+            ),
+        ];
+        for footer_input in &inputs {
+            for width in 0..=200u16 {
+                let footer = footer(footer_input, width);
+                let left = width_of(&footer.left.spans);
+                let right = width_of(&footer.right.spans);
+                if left > 0 && right > 0 {
+                    assert!(
+                        left + 1 + right <= width as usize,
+                        "{width}: {left} + 1 + {right} on {:?}",
+                        flat(&footer.left)
+                    );
+                }
+                assert_eq!(
+                    footer.sessions_width > 0,
+                    flat(&footer.left).starts_with(HINT),
+                    "{width}: {:?}",
+                    flat(&footer.left)
+                );
+            }
+        }
+    }
+
+    /// A frame narrower than a gauge still builds: nothing here may panic on a
+    /// terminal that is being dragged down to nothing.
+    #[test]
+    fn a_row_of_zero_one_or_two_cells_does_not_panic() {
+        let footer_input = input(CWD, "main", measured(), true);
+        let share = percent_of(23_000, 131_072);
+        for width in 0..=2u16 {
+            let footer = footer(&footer_input, width);
+            // Nothing of the left fits beside a gauge that never goes away, so
+            // the left is empty and the caller's clip of the gauge stands alone.
+            assert_eq!(width_of(&footer.left.spans), 0, "{width}");
+            assert_eq!(footer.sessions_width, 0, "{width}");
+            assert_eq!(
+                flat(&footer.right),
+                format!("ctx {}", level(share).content),
+                "{width}"
+            );
+        }
     }
 }

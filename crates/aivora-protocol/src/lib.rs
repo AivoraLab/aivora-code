@@ -125,8 +125,9 @@ impl Role {
 
 /// Why a turn stopped. Serialized snake_case: `end_turn`,
 /// `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`,
-/// `error`, `other`. Unknown values parse into `Other` instead of
-/// failing, so newer stop reasons degrade gracefully.
+/// `error`, `repeat_loop`, `other`. Unknown values parse into
+/// `Other` instead of failing, so newer stop reasons degrade
+/// gracefully.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
@@ -142,6 +143,10 @@ pub enum StopReason {
     /// The user interrupted the turn.
     #[serde(alias = "canceled")]
     Cancelled,
+    /// The turn was ended because the model kept making one identical tool call:
+    /// the same call, the same arguments, the same answer, past the point where
+    /// another attempt could tell it anything new.
+    RepeatLoop,
     /// The turn failed (provider, tool, or internal error).
     Error,
     #[default]
@@ -157,6 +162,7 @@ impl StopReason {
             StopReason::MaxTurnRequests => "max_turn_requests",
             StopReason::Refusal => "refusal",
             StopReason::Cancelled => "cancelled",
+            StopReason::RepeatLoop => "repeat_loop",
             StopReason::Error => "error",
             StopReason::Other => "other",
         }
@@ -171,6 +177,7 @@ impl StopReason {
             "max_turn_requests" | "max_rounds" => StopReason::MaxTurnRequests,
             "refusal" => StopReason::Refusal,
             "cancelled" | "canceled" => StopReason::Cancelled,
+            "repeat_loop" => StopReason::RepeatLoop,
             "error" => StopReason::Error,
             _ => StopReason::Other,
         }
@@ -257,8 +264,55 @@ impl ToolKind {
     /// per name token (split on non-alphanumerics), first recognized
     /// token wins, so `thread` does not read as `read`.
     pub fn from_tool_name(name: &str) -> Self {
+        let name = name.to_ascii_lowercase();
+        // The read-only readers aivora-tools ships are reads on the wire too,
+        // not `other`: this crate cannot call the gate (the dependency points
+        // the other way), so the names live here as well as in
+        // `classify_tool`. They are matched as a WHOLE name, before the token
+        // loop, because that loop returns on the first recognised token, which
+        // would file a name like `read_lines_write` as a read. The names this
+        // build renamed keep their token mapping (`read`, `write`, `bash`,
+        // `grep`, `glob`, `ls`), because stored sessions still carry them.
+        if matches!(
+            name.as_str(),
+            "read_lines"
+                | "read_start"
+                | "read_end"
+                | "read_numbered"
+                | "count_file"
+                | "list_symbols"
+                | "file_info"
+                | "compare_files"
+                | "sort_lines"
+                | "unique_lines"
+                | "select_columns"
+                | "translate_chars"
+                | "query_json"
+                | "process_fields"
+                | "convert_encoding"
+                | "path_file_name"
+                | "path_dir_name"
+                | "resolve_path"
+                | "dir_size"
+                | "find_program"
+                | "hash_file"
+        ) {
+            return ToolKind::Read;
+        }
+        // The tools that change the file system are matched the same way: a
+        // whole name, before the token loop, to the kind the stream already has
+        // for it.
+        match name.as_str() {
+            "make_dir" | "copy_path" | "stamp_path" | "write_many_files" => return ToolKind::Edit,
+            "delete_path" => return ToolKind::Delete,
+            "move_path" => return ToolKind::Move,
+            // Job control runs no command but acts on one that is running, so it
+            // is an execute on the wire. Whole names, because `job_list` would
+            // otherwise land in `Read` on its `list` token.
+            "job_output" | "job_list" | "job_stop" => return ToolKind::Execute,
+            _ => {}
+        }
         for token in name
-            .to_ascii_lowercase()
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|t| !t.is_empty())
         {

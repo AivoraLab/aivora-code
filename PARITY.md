@@ -12,7 +12,7 @@ code that builds and passes its tests. Rows still flip to demonstrated
 only when a milestone's pass criteria are actually run; see the status
 section of `BUILD-PLAN.md`.
 
-**Counts: 177 behaviors — 92 done, 30 partial, 55 missing.**
+**Counts: 205 behaviors — 120 done, 30 partial, 55 missing.**
 
 Status key: `done` = implemented in the user-facing surface,
 `partial` = partly implemented or library-only, `missing` = not
@@ -81,7 +81,7 @@ items it is the milestone that delivered them.
 | `tool_result` with ok/is_error, output, truncated preview | done | M0 | Preview capped at 512 chars with ellipsis. |
 | `usage` event with input/output/cached tokens | partial | M1 | Reasoning tokens and non-sum totals are dropped on the wire. |
 | `notice` events | partial | M1 | Continuation notices emit; hook and gate warnings go to stderr instead. |
-| `plan` event with entries and statuses | partial | M1 | Event type exists; the `todo` tool does not emit it. |
+| `plan` event with entries and statuses | partial | M1 | Event type exists; the `update_todos` tool does not emit it. |
 | Unknown event types preserved verbatim (forward compatibility) | done | M0 | Unknown fields on known events ignored. |
 | Replay origin and re-emitting a stored log | partial | M2 | Envelope supports `origin: replay`; no replay surface. |
 
@@ -150,19 +150,19 @@ items it is the milestone that delivered them.
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| `read` text files | done | M0 | Binary and non-UTF-8 files refused with guidance. |
-| `read` line offset/limit ranges | missing | M1 | Whole file within budget; grep is the narrowing path. |
-| `write` whole file, creating parent folders | done | M0 | Reports created vs overwrote and byte count. |
-| `edit` exact unique-match replacement | done | M0 | Ambiguous matches refused; whitespace-normalized fallback. |
+| `read_file` text files | done | M0 | Binary and non-UTF-8 files refused with guidance. |
+| `read_file` line offset/limit ranges | missing | M1 | Whole file within budget, and `read_file` itself takes no range; `read_lines` is the narrowing path now, with `search_text`. |
+| `write_file` whole file, creating parent folders | done | M0 | Reports created vs overwrote and byte count. |
+| `edit_file` exact unique-match replacement | done | M0 | Ambiguous matches refused; whitespace-normalized fallback. |
 | Multi-edit / patch tool | missing | M2 | One replacement per call. |
-| `bash` shell execution (cmd on Windows, sh elsewhere) | done | M0 | Merged stdout+stderr, exit code, cwd, timeout default 120s max 600s. |
+| `shell` execution, in process where it can be | done | M0 | A line the in-process runner can reproduce is answered without spawning anything; an external program, an unsupported construct or an unmodelled flag is handed to the real shell (cmd on Windows, sh elsewhere), behind the same gate and blocklist. Merged stdout+stderr, exit code, cwd, timeout default 120s max 600s: a timeout leaves the command running as a job instead of killing it. |
 | Shell output spill to a temp file when truncated | done | M0 | Tail kept in context; retained output path named. |
-| API-key environment variables scrubbed from shell commands | done | M0 | `*_API_KEY` removed from the child environment. |
-| Background/long-running shell tasks with poll and kill | missing | M3 | Commands run to completion or timeout. |
-| `grep` regex search with output modes | done | M0 | Content/files/count, glob filter, ignore-case, hidden opt-in; 500-result and 2,000-char line caps. |
-| `glob` path matching | done | M0 | Bare pattern matches basename at any depth. |
-| `ls` directory listing | done | M0 | Directories first, file sizes shown. |
-| `todo` plan tool | partial | M1 | Echoes the plan as text; not persisted, no plan event, no UI. |
+| API-key environment variables scrubbed from shell commands | done | M0 | `*_API_KEY` removed from the child environment, and filtered from the environment the in-process runner reads on the path that spawns nothing. |
+| Background/long-running shell tasks with poll and kill | done | M3 | A command that runs past its `timeoutMs` is no longer killed: it keeps running as a job, in its own process group, and `shell` answers with the output so far and the job id. `job_output` reads what it has written (with `sinceByte` to read on), `job_list` shows live and finished jobs, and `job_stop` ends one and waits until the group is gone. A job's output is capped at 64 KiB of tail in memory and one result stays inside the shared budget; cancelling the turn, or the run ending, stops every job it started. A line the in-process runner answers itself has no child process, so its timeout still fails with the same error. |
+| `search_text` regex search with output modes | done | M0 | Content/files/count, glob filter, ignore-case, hidden opt-in; 500-result and 2,000-char line caps. |
+| `find_files` path matching | done | M0 | Bare pattern matches basename at any depth. |
+| `list_dir` directory listing | done | M0 | Directories first, file sizes shown. |
+| `update_todos` plan tool | partial | M1 | Echoes the plan as text; not persisted, no plan event, no UI. |
 | Shared output budget 50 KB / 2,000 lines | done | M0 | Head kept for reads/search, tail for shell; truncation announced with a narrowing hint. |
 | Hidden-file and `.gitignore` aware walking | partial | M2 | Deliberate subset of gitignore rules; a negation cannot resurrect a file under an excluded directory. |
 | Argument validation before the gate | done | M0 | Malformed calls bounce to the model; user is never asked. |
@@ -172,6 +172,34 @@ items it is the milestone that delivered them.
 | Parallel tool execution | done | M3 | Read-only calls in one message run together after a sequential preflight; a batch holding any effectful call stays sequential, and results are always reported in call order. |
 | Steering queue while a turn runs | done | M3 | A message typed mid-turn is folded into the running turn at its next round, `QueueMode::OneAtATime` (default) or `All`, through `AgentBackend::steer`; a session with no turn is refused with `Idle` rather than queued silently. Leftovers are dropped when the turn ends. |
 | Follow-up queue (the next turn, not this one) | done | M3 | `ClientCommand::FollowUp` and `AgentBackend::follow_up` push onto the agent's follow-up queue; each queued message becomes its own turn after the running one ends, with its own `turn_started`. A cancelled, failed or budget-ended turn drops the queue and says so. |
+| Pre-rename tool names still resolve as aliases | done | M1 | `read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls` and `todo` are accepted for `read_file`, `write_file`, `edit_file`, `shell`, `search_text`, `find_files`, `list_dir` and `update_todos`. An alias reaches the same tool, and the gate decides it as the advertised name, so a stored session or an old transcript replays unchanged. An alias is never advertised, and the six readers were never released under another name, so they have none. |
+| `read_lines` a file by line range, several ranges in one call | done | M1 | Prints `==> path:118-200 (of 300) <==` then `118: text`. An omitted `end` runs to the end of the file, an end past EOF is clamped, a start past EOF prints `(of 300, past EOF)` and no body, and one blank line separates consecutive chunks. The middle of a large file is read without a shell command or a throwaway script. |
+| `read_start` / `read_end` a file's first or last lines | done | M1 | `lines` defaults to 10 and `0` is allowed; plain text, no line numbers. |
+| `read_numbered` numbers every line for picking a range | done | M1 | `{:>6}	` before each line, so the numbers `read_lines` takes are read off the file instead of guessed. |
+| `count_file` lines, words, bytes and characters | done | M1 | One line: `path: N lines, N words, N bytes, N chars`. Characters are Unicode scalars, so Vietnamese text has fewer chars than bytes, which is what shows the model a file's size. |
+| `list_symbols` a file's definitions without reading all of it | done | M1 | `path:LINE: source line` with the source indentation kept; per-extension rules for Rust, Python, JS/TS, Go, C/C++, Lua and a column-0 fallback; `maxLines` defaults to 200 (`0` = all), a cut keeps the head and says `... [truncated at N lines — pass maxLines 0 for all]`, and a file with nothing to list answers `no declarations found in <path>`. |
+| `file_info` a path's facts | done | M1 | One path's kind (file or directory), size and timestamps. It only reads: nothing about the path is changed. |
+| `compare_files` two text files | done | M1 | Prints the lines that differ, keeping a few unchanged lines around each difference so the change has context. Neither file is written. |
+| `sort_lines` a file's lines | done | M1 | Sorted, with reversed, de-duplicated, numeric and case-insensitive options, or `check` to report whether the file is already in order; the sorted text is printed, never written back. |
+| `unique_lines` repeated lines | done | M1 | Repeats collapsed, optionally counted, case-insensitive, or only the repeated ones kept. Nothing is written back. |
+| `select_columns` chosen fields | done | M1 | Prints only the chosen fields of every line, split on a delimiter or on white-space runs. |
+| `translate_chars` characters mapped | done | M1 | Maps the characters in `from` to those in `to` on every line, or deletes them; the file keeps its own characters. |
+| `query_json` one filter over a JSON document | done | M1 | Prints what one filter expression selects, the way a jq-style filter prints it. The supported subset is documented and anything outside it is refused with an error naming the construct, never answered by guesswork. |
+| `process_fields` a field program over records | done | M1 | One `pattern { action }` program over the fields of every line, with `$0`…`$NF`, `NF`, `NR` and `BEGIN`/`END`. The subset is documented and a construct outside it is refused with an error naming it. |
+| `convert_encoding` read in one encoding, print in another | done | M1 | A Latin-1 or UTF-16 file can be read as UTF-8: utf-8, utf-16le, utf-16be and latin1 both ways. The file keeps its own encoding. |
+| `path_file_name` the last part of a path | done | M1 | A shell's basename, without touching the disk. |
+| `path_dir_name` the directory a path sits in | done | M1 | A shell's dirname, without touching the disk. |
+| `resolve_path` an absolute, normalised path | done | M1 | A shell's realpath, without touching the disk. |
+| `dir_size` the bytes a directory tree holds | done | M1 | Adds up the bytes of a tree, hidden entries optional. |
+| `find_program` where a command name would run from | done | M1 | The path a command name would resolve to; nothing is executed. |
+| `hash_file` a file's digest | done | M1 | md5, sha1, sha256, sha384 or sha512; the file is never modified. |
+| `make_dir` a directory | done | M1 | Creates one directory, or the chain with `parents`, reporting `mkdir: created directory 'P'` once per directory created, shallowest first, and `already exists` where `parents` meets one. Classified Write, so it runs alone and the gate decides. |
+| `delete_path` a file or an empty directory | done | M1 | Reports `rm: removed 'P'`; a forced delete of a path that is not there answers nothing. An empty directory goes without `recursive`, one holding anything is refused with a sentence naming the flag. Classified Delete. |
+| `copy_path` a file or tree | done | M1 | Reports `cp: 'FROM' -> 'TO'`, naming where the bytes really landed when the destination was an existing directory. An existing destination is refused unless `overwrite` is set. Classified Write. |
+| `move_path` a file or tree | done | M1 | Reports `mv: renamed` when a rename did it and `mv: 'FROM' -> 'TO'` when the bytes were copied and the source removed; an existing destination needs `overwrite`. Classified Move. |
+| `stamp_path` a modification time | done | M1 | Reports the `touch 'P'` line it performed, and nothing when `create` is false and the path is not there. Classified Write. |
+| `write_many_files` one payload, several files | done | M1 | Writes the same content to every named file and reports that content once, however many files took it. Classified Write, one call at a time. |
+| Twenty-five read-only tools: gate kind, parallel mode, bounded output | done | M1 | `read_file`, `search_text`, `find_files`, `list_dir`, the six readers and the fifteen day-3 readers are `ToolKind::Read`, so `read-only` and `plan` allow them, and `ExecutionMode::Parallel`, so one runs beside another read-only call (see Parallel tool execution, M3); output still passes the shared budget of 50 KB / 2,000 lines with truncation announced in-band. The readers beyond those four run on the in-process core in `crates/aivora-exec` and keep their refusals: a file that is not valid UTF-8, a file that reads as binary, a missing file and bad arguments return an error to the model instead of a panic. The six write tools are the other side of that line: `make_dir`, `delete_path`, `copy_path`, `move_path`, `stamp_path` and `write_many_files` are classified Write, Delete or Move, run `ExecutionMode::Sequential`, and a `read-only` or `plan` mode refuses them before anything runs. |
 
 ## Streaming, reasoning, provider
 
@@ -199,7 +227,7 @@ items it is the milestone that delivered them.
 | Manual `/compact` | done | M2 | In both the REPL and the TUI, on the same path an automatic compaction takes; it reports how many messages went, or why there was nothing to cut. |
 | Automatic compaction near the context limit | done | M2 | Threshold check before each request using `profile.context_limit` (a window under 4096 is rejected) and the latest reported `usage.input_tokens` as the anchor; 16384-token reserve, ~20000 kept. |
 | Recovery from a provider context-overflow error | done | M2 | A refusal that reads as too long compacts once and retries exactly once; quota, timeout and auth errors never trigger it. Bounded at 8 compactions per turn. |
-| Context-usage display / token meter | partial | M2 | The footer shows reported usage per turn, and a compaction announces its estimate; there is no live meter for the whole conversation. |
+| Context-usage display / token meter | done | M2 | The TUI footer measures the last request's reported usage against the profile's `context_limit` (`ctx <bar> 23k/131k`, narrowing to `ctx ▁ 18%` and `ctx ▁`). A run with no provider profile at all has no window and gets no gauge; a profile that omits `context_limit` reports the documented default of 131072, the same window compaction measures against. The REPL still only announces a compaction's estimate. |
 | Summarize-and-resume handoff | done | M2 | The summary is stored with the transcript (one message after the system prompt), so a resume continues from it and refreshes only `history[0]`. |
 | Cutting never splits a tool call from its results | done | M2 | A cut lands only on a user message or a final assistant one; when no clean cut exists, older tool output is shortened in place and the pairing survives. |
 
@@ -213,6 +241,8 @@ items it is the milestone that delivered them.
 | Multiline input, input history, completion | missing | M3 | Line-based stdin. |
 | Keybindings (mode cycling, editor, interrupt) | partial | M3 | Ctrl+C cancels, F2 toggles mouse capture, Ctrl+E toggles tool groups, PgUp/PgDn/Ctrl+U/Ctrl+D/Shift+Arrows/Home/End scroll. No mode cycling and no external editor. |
 | Themes and color schemes | missing | M3 | |
+| Sessions page: folders, list, preview, search | done | M3 | `/sessions`, the footer link and `←` open a full-screen page: a folder column with each folder's own mark and count, a session list grouped under folder headers (the header pins while its group scrolls), names taken from the title or the first message, a preview with the store's facts and conversation, search, and the `s` / `.` / `c` / `g` filters with gone folders hidden by default. Mouse: click a folder to filter, click a session to preview, click again to open, wheel to scroll the preview, click a folded run of tool steps to open it, drag to copy the conversation. Keys: `a` archives into the drawer, `r` renames, `u` marks read or unread, `Space` folds a session's family (`+N`), `?` lists keys and marks. The preview names the session, says what it is doing, and prints `Branch` and `Tokens` when the store holds them. A switched-to session comes back with its stored conversation on screen, a family of sessions starts folded unless it holds the one being read, and every surface records tokens and branch. Divergence: no fork action yet, so `parent_id` is stored and drawn but nothing writes it. A replayed conversation is thinner than a live one — the store keeps messages, not a tool's verdict, a step's arguments or a turn's duration. |
+| Prompt of the section pinned at the top while scrolled up | done | M3 | The user message that opens the section stays on the first row once its own text has left the screen, drawn over the page so nothing below it moves; a steering message joins it on a second row on a page of 24 rows or more, a page under 15 rows never pins, a click scrolls back to the message, and `enable_sticky_prompt = false` turns it off. |
 | Markdown rendering, diff view, tool-call cards, spinner | partial | M3 | Headings, bold, inline code, fenced blocks and lists render (0.2.2), and a tool call shows the argument that matters with its result indented under it. No diff view, no bordered cards, no spinner. |
 | External editor integration | missing | M4 | |
 | Clipboard and image paste | missing | M4 | |
@@ -306,10 +336,17 @@ rows above that they affect are marked accordingly.
   remote collection, no account, and the directory guards itself
   against being committed.
 - **`max_rounds` cap.** A user turn has no round cap by default: it
-  runs as long as the model keeps calling tools, which is the shape
-  soketlabs/loop uses (its turn loop is `while has_more_tool_calls ||
+  runs as long as the model keeps calling tools, which is the shape the
+  reference turn loop uses (`while has_more_tool_calls ||
   !pending_messages.is_empty()`, with no per-turn counter). Setting
   `max_rounds` in config opts into a bound: that many tool rounds,
   then one final tool-less call so the model summarizes instead of
   being cut off mid-task. A written `0` is rejected at load — omit the
   key for no cap.
+- **Read-only file readers.** The line tools (`read_lines`,
+  `read_start`, `read_end`, `read_numbered`, `count_file`,
+  `list_symbols`) never write: each opens a file, reads it and returns
+  text, and no code path in them writes one. A file is treated as binary
+  when a NUL byte appears in its first 8 KiB — a heuristic, on purpose: a
+  NUL past that window passes through, and input that is not valid UTF-8 is
+  refused rather than decoded.

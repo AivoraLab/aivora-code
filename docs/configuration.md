@@ -52,6 +52,14 @@ The key is resolved in this order:
 With `api_key_env = ""` the endpoint needs no key: the profile's
 `api_key` is used when present, otherwise the key is empty.
 
+`api_key_env` holds the *name* of a variable, never the key itself. A
+value that cannot be a name — a pasted `sk-…`, anything with a hyphen,
+a dot or a space, or something far longer than a name — is refused when
+the config is loaded, and the error describes only its shape: the value
+is not repeated, because a secret that has just been written into a file
+does not need printing into a terminal, a log and a transcript as well.
+If that is what happened, rotate the key.
+
 `api_key` is stored in plain text. Keep a config that carries keys at
 `%USERPROFILE%\.aivora\config.toml` (or `~/.aivora/config.toml`) and do
 not commit it: a project-level `aivora.toml` holding a key is one
@@ -83,36 +91,63 @@ rejects `stream_options` with a `400` is asked again without it.
 
 ## Context window and compaction
 
+The window a turn is sized against is chosen in tiers, and the first one
+that answers wins:
+
+1. **What you said** — `--context-window <TOKENS>`, `AIVORA_CONTEXT_WINDOW`,
+   the project's `context_window` key, or `context_limit` on the profile in
+   use. It always wins, even when it disagrees with the endpoint: a proxy can
+   truncate below the window the model advertises, and only you know that.
+2. **What the endpoint reports** — `GET {base_url}/models`, read for this
+   model's `context_length` / `context_window` / `max_context_tokens` /
+   `max_model_len`, on the entry or in its `metadata`. The request is skipped
+   when tier 1 already answered, so a run that states a window pays nothing
+   for this.
+3. **What this build knows** — a short table of the model families Aivora
+   meets (Claude, GPT, Gemini, DeepSeek, Qwen, Llama, Mistral and others),
+   matched on a substring of the id so a dated or versioned id reads the same.
+4. **128000 tokens, said out loud** — with a `warning:` on stderr naming the
+   model, the number and every way to replace it. An assumption is the only
+   tier that warns: the other three are facts.
+
 ```toml
+# The same value written down instead of typed. Applies to every profile.
+context_window = 64000
+
 [providers.deepseek]
 base_url = "https://api.deepseek.com/v1"
 api_key_env = "DEEPSEEK_API_KEY"
 model = "deepseek-chat"
-context_limit = 131072          # tokens; the documented default is 131072
+context_limit = 131072          # this profile's window, when you want to pin it
 ```
 
-`context_limit` is the model's window in tokens, and it is what
-compaction measures the conversation against. A value of `0`, or one
-under 4096, is rejected when the config is loaded: such a window cannot
-hold a system prompt, the tool definitions and one exchange, so it is a
-typo rather than a setting. Omit the key for the default.
+Both keys are numbers of tokens. A value of `0`, or one under 4096, is
+rejected when the config is loaded: such a window cannot hold a system
+prompt, the tool definitions and one exchange, so it is a typo rather
+than a setting. Omit both to let the tiers decide.
 
-With a window known, a turn compacts on its own:
+With a window chosen, a turn compacts on its own:
 
 - before a model request, when the estimated context plus a 16384-token
   reserve reaches the window (the notice says how many tokens it
   thinks the context holds);
-- after a request the endpoint refused as too long, once per turn: the
-  conversation is compacted and the request is retried exactly once.
+- after a request the endpoint refused as too long: the conversation is
+  compacted and the request is asked again, at most twice per turn —
+  a summary can replace very little when the cut had to be narrow, and
+  a third attempt would be guessing with your tokens.
 
 Compaction replaces the older part of the conversation with one summary
 the model writes, keeping the system prompt, the last ~20000 tokens and
 the turn that is running. It never cuts between an assistant message
 carrying tool calls and the results answering it, so the pairing a
 strict endpoint requires survives. A turn may compact at most 8 times;
-past that it fails with the provider's reason instead of looping. With
-no profile — flags or environment only — the window is unknown and
-nothing is compacted automatically.
+past that it fails with the provider's reason instead of looping.
+
+The request that asks for the summary repeats the conversation's own
+head — the same system prompt, the same tool schema, the same leading
+messages — so the endpoint's prompt cache serves it instead of charging
+for the conversation a second time. That is why a summary costs a
+fraction of the conversation it replaces.
 
 `/compact` runs the same path on demand, from the REPL or the TUI, and
 reports what it did. The summary is stored with the transcript, so a
@@ -127,8 +162,8 @@ max_rounds = 8   # optional; omit this key for a turn with no cap
 
 A user turn keeps going as long as the model calls tools, then ends
 when the model answers with no tool call — no round cap by default.
-This is the shape of soketlabs/loop's turn loop, which counts rounds
-only to number spans, never to stop.
+This is the shape of a reference turn loop, which counts rounds only to
+number spans, never to stop.
 
 Set `max_rounds` to opt into a bound: that many tool rounds run and
 then one final call is made with no tools offered, so the model can
@@ -138,6 +173,36 @@ say so.
 
 `max_rounds = 0` is rejected when the config is loaded: `0` is not a
 cap, and omitting the key is how "no cap" is spelled.
+
+## Sticky prompt
+
+```toml
+enable_sticky_prompt = false   # optional; the pin is on when this is absent
+```
+
+While the reader is scrolled up in the TUI, the user message that opens
+the section at the top of the page is pinned on its first row, so the
+answer in front of them cannot be read as the answer to some other
+question. The pin lets go at the tail, and as soon as the opening
+prompt's own text is back on screen: a prompt that can be read needs no
+stand-in, and the pin never repeats a line the page is already showing.
+
+The line is drawn over the transcript and never reflows it. No row
+below the pin moves when it appears, so a scrollback position and the
+text the reader was tracking stay where they were. A page shorter than
+15 rows never pins at all, because there the pin would cover more of
+the transcript than it explains.
+
+Only the TUI draws the pin. `aivora run` and the other one-shot
+surfaces print the transcript and exit, so one config file can carry
+the key and still be scripted. `enable_sticky_prompt = false` turns the
+pin off entirely.
+
+This key is the one place where omitted does not mean the type's
+default: the pin is on unless a file says otherwise, which is the
+behaviour a reader expects without configuring anything. Writing
+`true` is the same as omitting it, and only a written `false` changes
+the page.
 
 ## Tool execution
 
@@ -168,10 +233,49 @@ keeps its `tool_call`/`tool_result` pairing and the next request is
 valid.
 
 A tool also declares its own mode, and that declaration settles the
-batch: `read`, `grep`, `glob` and `ls` say they may run beside another
-call, `write`, `edit`, `bash` and `todo` say they may not, and a tool
-this build does not know is treated as effectful. The declaration can
-never widen what the permission gate allows.
+batch: `read_file`, `search_text`, `find_files`, `list_dir`, the six
+file readers (`read_lines`, `read_start`, `read_end`, `read_numbered`,
+`count_file`, `list_symbols`) and the fifteen day-3 readers say they may
+run beside another call, while `write_file`, `edit_file`, `shell`, its
+three job tools (`job_output`, `job_list`, `job_stop`), `update_todos`
+and the six write tools (`make_dir`, `delete_path`,
+`copy_path`, `move_path`, `stamp_path`, `write_many_files`) say they may
+not, and a tool this build does not know is treated as effectful. The
+declaration can never widen what the permission gate allows.
+
+`job_output`, `job_list` and `job_stop` are `ToolKind::Bash` in the gate,
+because they act on a process rather than on a file, and they change
+nothing on disk. They carry no command for the read-only checker to
+inspect, so `read-only` and `plan` refuse them by name; `ask` and
+`accept-edits` ask, and `full-access` allows them.
+
+## Tool set
+
+```toml
+toolset = "full"   # or "core"; full is the default
+```
+
+Which tools a run advertises. `full` is every tool this build has, and it
+is the default. `core` is the reading, editing and searching subset:
+`read_file`, `read_lines`, `write_file`, `edit_file`, `shell`,
+`search_text`, `find_files`, `list_dir`, and the two job readers
+`job_output` and `job_list`. The flag is `--toolset core`; it wins over
+the config key.
+
+The set decides two things that must agree, so both are read from one
+place:
+
+- the `definitions()` list sent with every request is that subset, with
+  the same schemas the full surface sends — the two differ in how many
+  tools are offered and in nothing else;
+- a call to a tool outside it is refused as `unknown tool: <name>`, the
+  same wording a name this build never had gets, and the refusal is
+  answered as a failed result so the call/result pairing stays valid.
+
+An unknown word is a usage error, not a fallback: a run that asked for
+`core` and silently got `full` would produce numbers that look like a
+comparison and are not one. `full` stays the default until there are
+measurements from `core` on real tasks.
 
 ## Run budget
 
@@ -241,11 +345,38 @@ allowed by any rule.
 
 ## Data locations
 
+Aivora keeps its own files in a state directory: `AIVORA_HOME` when that
+is set, otherwise `%USERPROFILE%\.aivora` on Windows and `~/.aivora`
+elsewhere. What a *run produced* lives there, split per workspace, so a
+`git status` stays clean and a read-only checkout still works.
+
 | Data | Location |
 |---|---|
-| Sessions and event log | `%USERPROFILE%\.aivora\sessions.db` (`~/.aivora/sessions.db` elsewhere) |
-| Project telemetry | `.aivora/events.sqlite` in the working directory |
+| Sessions | `<state dir>/sessions.db` |
+| A workspace's events | `<state dir>/workspaces/<key>/events.sqlite` |
+| A workspace's audit log | `<state dir>/workspaces/<key>/audit/decisions.jsonl` |
+| Command output cut at the budget | `<state dir>/spill/` |
+| Global config | `<state dir>/config.toml` |
+| Global skills and hooks | `<state dir>/skills`, `<state dir>/hooks` |
 
-Telemetry contains prompts and tool output. Do not commit it; the
-agent drops a `.aivora/.gitignore` guard when it creates the
-directory.
+`<key>` is the workspace's directory name plus a hash of its full path,
+so two checkouts of the same name do not share an event database.
+
+What the *project* configured stays in the project and is reviewed with
+it: `aivora.toml`, `.aivora/config.toml`, `.aivora/hooks` and
+`.aivora/skills`.
+
+A database an older build left at `.aivora/events.sqlite` inside a
+workspace is moved into the state directory the next time that workspace
+runs: it is copied, checked to hold at least as many events as the
+original, and only then removed. If the copy cannot be made, nothing is
+deleted and the sink keeps writing where the rows already are, so a
+failed move never costs a session's history. The three searching tools —
+`list_dir`, `find_files`, `search_text` — skip a `.aivora` directory
+inside a workspace whether or not `hidden` is set, so a leftover one
+never turns up as project content.
+
+Telemetry and the audit log contain prompts and tool output. Off the
+workspace they cannot be committed by accident; the one directory that
+can still be inside a repository, the old in-workspace location a
+failed move falls back to, keeps the `.gitignore` guard holding `*`.

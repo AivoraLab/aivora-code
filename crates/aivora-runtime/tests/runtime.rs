@@ -58,7 +58,8 @@ fn create_title_from_first_user_prompt() {
         )
         .unwrap();
     let info = store.session_info("s1").unwrap().unwrap();
-    assert_eq!(info.title.as_deref(), Some("fix the login bug please"));
+    // The first line names the session, so the second line is not joined on.
+    assert_eq!(info.title.as_deref(), Some("fix the login"));
     assert_eq!(info.message_count, 2);
     assert_eq!(store.load_messages("s1").unwrap().len(), 2);
 
@@ -70,6 +71,55 @@ fn create_title_from_first_user_prompt() {
     let title = store.session_info("s2").unwrap().unwrap().title.unwrap();
     assert_eq!(title.chars().count(), TITLE_MAX_CHARS);
     assert!(title.ends_with('…'));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pins a title taken from the first line alone: a prompt typed over three
+/// lines names the session with its first line, so the sessions list shows a
+/// short readable label instead of the whole paragraph run together. The
+/// stored message keeps all three lines, so nothing the user wrote is lost.
+#[test]
+fn a_three_line_first_prompt_names_the_session_with_its_first_line_only() {
+    let (store, dir) = temp_store("title-first-line");
+    store.create_session("s1", "/proj").unwrap();
+    let prompt = "add a retry to the upload\nkeep the old timeout\nand write a test";
+    store
+        .replace_messages("s1", &[msg("user", prompt)])
+        .unwrap();
+    let info = store.session_info("s1").unwrap().unwrap();
+    assert_eq!(info.title.as_deref(), Some("add a retry to the upload"));
+    let title = info.title.as_deref().unwrap();
+    for rest in ["keep the old timeout", "and write a test", "upload keep"] {
+        assert!(
+            !title.contains(rest),
+            "the rest of the message must stay out of the title: {title:?}"
+        );
+    }
+    assert_eq!(
+        store.load_messages("s1").unwrap(),
+        vec![msg("user", prompt)],
+        "only the title is one line; the stored prompt is untouched"
+    );
+
+    // A prompt with no text at all leaves the row untitled, so the page can
+    // keep printing `Untitled session` instead of a title this crate made up.
+    store.create_session("s2", "/proj").unwrap();
+    store
+        .replace_messages("s2", &[msg("user", "   \n\t\n "), msg("user", "  ")])
+        .unwrap();
+    assert_eq!(store.session_info("s2").unwrap().unwrap().title, None);
+
+    // Clipping happens to the chosen line, so a long first line is still cut
+    // to TITLE_MAX_CHARS and never reaches into the lines below it.
+    store.create_session("s3", "/proj").unwrap();
+    let long_prompt = format!("{}\nthe second line", "y".repeat(200));
+    store
+        .replace_messages("s3", &[msg("user", &long_prompt)])
+        .unwrap();
+    let title = store.session_info("s3").unwrap().unwrap().title.unwrap();
+    assert_eq!(title.chars().count(), TITLE_MAX_CHARS);
+    assert!(title.ends_with('…'));
+    assert!(!title.contains("second"), "{title:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -417,5 +467,48 @@ fn model_and_grants_roundtrip_and_resume() {
     );
     assert_eq!(TurnState::Running.as_str(), "running");
     assert_eq!(TurnState::Interrupted.as_str(), "interrupted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Opening one fresh store from several threads at once: every opener runs the
+/// same migration, and the local build did this for real — the lease heartbeat
+/// thread opens its own handle moments after the surface opens the first one.
+/// A deferred migration let two of them read the same empty `PRAGMA table_info`
+/// and then both add the same column, which SQLite refuses as `duplicate column
+/// name` on whichever lost; one immediate transaction makes the second waiter
+/// find the columns already there.
+#[test]
+fn a_store_opened_from_many_threads_at_once_migrates_once() {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "aivora-runtime-test-race-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sessions.db");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let path = path.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            SessionStore::open(&path)
+        }));
+    }
+    let mut stores = Vec::new();
+    for handle in handles {
+        let store = handle
+            .join()
+            .expect("a thread that only opens a store does not panic")
+            .expect("every opener migrates or waits for the one that did");
+        stores.push(store);
+    }
+    // The store is usable from the handle that waited, not only the winner.
+    stores[0].create_session("s1", "/p").unwrap();
+    assert_eq!(stores[0].session_info("s1").unwrap().unwrap().cwd, "/p");
+    assert_eq!(stores[7].session_info("s1").unwrap().unwrap().cwd, "/p");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -25,7 +25,7 @@ when its pass criteria below are demonstrated and the matching
 
 ## Architecture
 
-Cargo workspace, ten library crates plus the `aivora` binary. The
+Cargo workspace, eleven library crates plus the `aivora` binary. The
 release version and edition live once in the workspace `Cargo.toml`;
 member crates inherit both.
 
@@ -34,7 +34,8 @@ member crates inherit both.
 | `aivora-provider` | Model calls over OpenAI-compatible SSE streaming: text/reasoning/tool-call deltas, assembled response, usage, finish reasons. Knows nothing about tools, sessions, or UI. |
 | `aivora-protocol` | Versioned event model (turn/message/thought/tool/usage/notice/plan) in an envelope with session, sequence, turn, and origin; print-mode result object and exit codes. Unknown events round-trip verbatim. |
 | `aivora-agent` | The turn loop: history, continuation when a reply is truncated, sequential tool dispatch through the gate, protocol event emission. No UI. |
-| `aivora-tools` | The eight tools (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls`, `todo`): definitions, argument validation, execution, 50 KB / 2,000-line output budget. |
+| `aivora-exec` | The in-process core the tools run on: file access with a verified cache, decoding, the line kernels, ranges, symbols, the day-3 filters, paths, hashing, comparison and query modules, the write operations, and the command runner that answers a common command line without spawning a shell. Depends on nothing in the workspace but `anyhow`. |
+| `aivora-tools` | The thirty-eight tools (`read_file`, `write_file`, `edit_file`, `shell`, `job_output`, `job_list`, `job_stop`, `search_text`, `find_files`, `list_dir`, `update_todos`, the six readers `read_lines`, `read_start`, `read_end`, `read_numbered`, `count_file`, `list_symbols`, the fifteen day-3 readers `file_info`, `compare_files`, `sort_lines`, `unique_lines`, `select_columns`, `translate_chars`, `query_json`, `process_fields`, `convert_encoding`, `path_file_name`, `path_dir_name`, `resolve_path`, `dir_size`, `find_program`, `hash_file`, and the six write tools `make_dir`, `delete_path`, `copy_path`, `move_path`, `stamp_path`, `write_many_files`): definitions, argument validation, execution, 50 KB / 2,000-line output budget, and the job registry in `jobs.rs` that keeps a command past its `shell` timeout running. |
 | `aivora-gate` | The single permission gate every tool call passes: five modes, pattern and plain rules, catastrophic-command blocklist, session grants, decision records. |
 | `aivora-backend` | The in-process contract a surface drives: `AgentBackend` (`prompt`, `subscribe`, `cancel`, `resolve_interaction`), `Host`, turn handles and outcomes, and the wake-on-cancel token. Depends on the protocol only, so a daemon client links it without the agent or the store. |
 | `aivora-runtime` | The host layer: owns the agent, transcript and recorder for a turn and runs it, plus durable SQLite sessions under the agent directory — append-only event log, message history, list/prefix-resume, lease, JSONL export/import, Markdown export. |
@@ -46,7 +47,7 @@ Dependency direction is one-way, no cycles:
 
 ```
 aivora (bin) ──> aivora-agent ──> aivora-provider
-      │               ├──────────> aivora-tools
+      │               ├──────────> aivora-tools ──> aivora-exec
       │               ├──────────> aivora-gate
       │               ├──────────> aivora-backend ──> aivora-protocol
       │               └──────────> aivora-protocol
@@ -66,10 +67,11 @@ aivora (bin) ──> aivora-agent ──> aivora-provider
 `aivora-protocol` is wire types only and depends on nothing else in the
 workspace. `aivora-backend` sits directly on it and holds the trait a
 surface drives, so a daemon client can link both without the agent, the
-store or a UI. `aivora-tools`, `aivora-gate`, `aivora-config` and
-`aivora-tui` are leaves. `aivora-runtime` is the host layer and owns the
-agent for the length of a turn, which is why it depends on
-`aivora-agent`. Surfaces never touch the agent: they drive
+store or a UI. `aivora-tools` sits on `aivora-exec`, which depends on
+nothing in the workspace but `anyhow`; `aivora-exec`, `aivora-gate`,
+`aivora-config` and `aivora-tui` are leaves. `aivora-runtime` is the
+host layer and owns the agent for the length of a turn, which is why it
+depends on `aivora-agent`. Surfaces never touch the agent: they drive
 `AgentBackend`, render the envelopes they subscribe to, and answer
 `InteractionRequested` through `resolve_interaction`. No tool runs
 except through the gate in `aivora-agent`.
@@ -83,8 +85,8 @@ closed apart from recorded divergences.
 
 - **M0 — first real run (0.1.0).** Scope in code: streaming provider
   with reasoning and usage, versioned protocol events and the print
-  result object, agent loop with continuation on truncation, the eight
-  tools with the shared output budget, the gate (five modes, pattern
+  result object, agent loop with continuation on truncation, the original
+  eight tools with the shared output budget, the gate (five modes, pattern
   rules, blocklist, session grants, decision records), SQLite sessions
   with list/continue/prefix-resume/lease/export-import, project-local
   telemetry, TOML config with provider profiles, context files, skills
@@ -100,11 +102,11 @@ closed apart from recorded divergences.
   partial rows M0 leaves behind: session export/import/rename/delete
   as CLI subcommands, decision records persisted and auditable from
   the CLI, `tool_gate` events carrying layer/rule/reason, plan events
-  emitted by the `todo` tool, tool-call status transitions, hooks
+  emitted by the `update_todos` tool, tool-call status transitions, hooks
   observing every tool call (not only ask-tier), hook context injected
   mid-turn, usage/cost reporting in the result object and a usage
   command, provider retries with backoff and a stream idle timeout,
-  `read` line ranges. Pass: each item demonstrated end to end, not
+  `read_file` line ranges. Pass: each item demonstrated end to end, not
   just present as a library API.
 - **M2 — context and extensibility (0.3.0).** Compaction (manual
   `/compact` and automatic near the configured context limit, with a

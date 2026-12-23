@@ -63,8 +63,10 @@ impl Regions {
     }
 }
 
-/// Rect::contains wants a `Position`; this keeps the call sites terse.
-fn contains(area: Rect, x: u16, y: u16) -> bool {
+/// Rect::contains wants a `Position`; this keeps the call sites terse. The
+/// surface also asks it about the two panels it paints over the page — the pin
+/// and the footer's link — which are not registered regions.
+pub(crate) fn contains(area: Rect, x: u16, y: u16) -> bool {
     x >= area.x && x < area.right() && y >= area.y && y < area.bottom()
 }
 

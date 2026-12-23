@@ -15,10 +15,21 @@ every tool call, and durable sessions you can resume.
 - **Streaming replies** — text and reasoning/thinking deltas stream as
   they arrive; reasoning is kept separate from the visible reply.
   Replies cut off by the output limit are continued automatically.
-- **Eight tools** — `read`, `write`, `edit`, `bash`, `grep`, `glob`,
-  `ls`, and `todo`. Tool results are bounded to 50 KB / 2,000 lines
-  with truncation announced in-band; search respects hidden-file and
-  `.gitignore` rules.
+- **Thirty-eight tools** — `read_file`, `write_file`, `edit_file`, `shell`,
+  `search_text`, `find_files`, `list_dir`, `update_todos`, and twenty-one
+  more read-only tools: the six line readers (`read_lines`, `read_start`,
+  `read_end`, `read_numbered`, `count_file`, `list_symbols`) that take part
+  of a file without a shell, and fifteen single-purpose ones (file facts,
+  file comparison, sorting, unique lines, column selection, character
+  translation, JSON queries, field programs, encoding conversion, path
+  parts, tree size, program lookup, digests). Six further tools (`make_dir`,
+  `delete_path`, `copy_path`, `move_path`, `stamp_path`,
+  `write_many_files`) change the filesystem and run alone, and `shell`
+  answers a common command line in process instead of starting a shell.
+  A command that outlives its timeout is not killed: it keeps running as a
+  background job, which `job_output`, `job_list` and `job_stop` read, list
+  and end. Tool results are bounded to 50 KB / 2,000 lines with truncation
+  announced in-band; search respects hidden-file and `.gitignore` rules.
 - **Permission gate** — every tool call passes one gate with five modes
   (`read-only`, `ask`, `accept-edits`, `full-access`, `plan`),
   pattern rules such as `bash(git status*)`, session grants
@@ -36,9 +47,10 @@ every tool call, and durable sessions you can resume.
   from global and project skill directories and indexed in the system
   prompt. JSON hook files can check, block, or annotate tool calls and
   results by running a command or returning a fixed decision.
-- **Local telemetry** — protocol events are also appended to
-  `.aivora/events.sqlite` inside the project, queryable with plain SQL.
-  Nothing is sent anywhere else.
+- **Local telemetry** — protocol events are also appended to a SQLite
+  database in Aivora's own state directory (`%USERPROFILE%\.aivora`,
+  `~/.aivora`, or `AIVORA_HOME`), queryable with plain SQL. Nothing
+  leaves the machine, and nothing is written into the project.
 
 ## Install / build
 
@@ -198,11 +210,18 @@ search pattern). Decisions are `allow`, `ask`, or `deny`. A
 
 Data locations:
 
-- Sessions and event log: `%USERPROFILE%\.aivora\sessions.db`
-  (`~/.aivora/sessions.db` elsewhere)
-- Project telemetry: `.aivora\events.sqlite` in the working directory.
-  It contains prompts and tool output — do not commit it. The agent
-  drops a `.aivora/.gitignore` guard when it creates the directory.
+- Sessions: `%USERPROFILE%\.aivora\sessions.db` (`~/.aivora/sessions.db`
+  elsewhere)
+- Per workspace, in the same state directory: the event database at
+  `workspaces/<key>/events.sqlite` and the audit log at
+  `workspaces/<key>/audit/decisions.jsonl`. `<key>` is the workspace's
+  directory name plus a hash of its path. The state directory is
+  `AIVORA_HOME` when it is set, so a container can move all of it.
+- A database an older build left at `.aivora\events.sqlite` inside a
+  project is moved into the state directory on the next run, and only
+  after the copy is verified; a move that fails leaves the file where
+  it is. The searching tools skip a `.aivora` directory inside a
+  workspace.
 - Skills: `%USERPROFILE%\.aivora\skills`, `~/.agents/skills`,
   `<cwd>/.aivora/skills`, `<cwd>/.agents/skills`
 - Hooks: `%USERPROFILE%\.aivora\hooks\*.json`,
@@ -210,7 +229,7 @@ Data locations:
 
 ## Architecture
 
-A Cargo workspace: ten library crates plus the `aivora` binary.
+A Cargo workspace: eleven library crates plus the `aivora` binary.
 Surfaces only render protocol events; the turn engine, gate, and
 storage each live in exactly one crate, and dependencies point one way.
 
@@ -220,7 +239,8 @@ storage each live in exactly one crate, and dependencies point one way.
 | `aivora-protocol` | Versioned event model and envelope shared by every surface, plus the print-mode result object and exit codes. |
 | `aivora-backend` | The contract a surface drives: `AgentBackend`, `Host`, turn handles and outcomes, backend errors, and the cancellation token that wakes waiters. Depends on `aivora-protocol` only. |
 | `aivora-agent` | The turn loop: context, continuation on truncation, tool dispatch through the gate, event emission. No UI. |
-| `aivora-tools` | The eight tools: definitions, argument validation, execution, shared output budget. |
+| `aivora-exec` | The in-process core behind the tools: file access with a verified cache, decoding, the line kernels, ranges, symbols, the day-3 filters, paths, hashing, comparison and query modules, the write operations (`make_dir`, `delete_path`, `copy_path`, `move_path`, `stamp_path`, `write_many_files`) and the command runner that answers a common command line without spawning a shell. |
+| `aivora-tools` | The thirty-eight tools: definitions, argument validation, execution, shared output budget — and the background jobs a `shell` timeout leaves running, in `jobs.rs`. |
 | `aivora-gate` | The single permission gate: modes, pattern/plain rules, blocklist, session grants, decision records. |
 | `aivora-runtime` | The host layer: owns the agent, transcript and recorder for a turn and publishes its events, plus durable SQLite sessions — event log, message history, list/resume, lease, export/import. |
 | `aivora-telemetry` | Project-local SQLite event sink with queryable projections and usage summaries. |
