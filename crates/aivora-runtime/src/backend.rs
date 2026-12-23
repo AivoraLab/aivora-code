@@ -39,6 +39,9 @@ pub struct Recorder {
     /// This process holds the session lease; Drop releases it.
     lease_held: bool,
     last_heartbeat: std::time::Instant,
+    /// The streamed text gathered so far, waiting for the next durable
+    /// boundary; see [`Recorder::gather_frame`].
+    pending_frame: Option<Envelope>,
 }
 
 impl Recorder {
@@ -56,6 +59,7 @@ impl Recorder {
             turn: None,
             lease_held: true,
             last_heartbeat: std::time::Instant::now(),
+            pending_frame: None,
         }
     }
 
@@ -97,15 +101,65 @@ impl Recorder {
                 self.last_heartbeat = std::time::Instant::now();
             }
         }
+        // A streaming frame is gathered for the trail; every other event is a
+        // durable boundary, so whatever has gathered is handed over first.
+        match &envelope.event {
+            Event::MessageChunk { .. } | Event::ThoughtChunk { .. } => {
+                self.gather_frame(envelope.clone())
+            }
+            _ => {
+                self.flush_frames();
+                self.record_telemetry(&envelope);
+            }
+        }
+        envelope
+    }
+
+    /// Hand `frame` to telemetry, printing rather than failing: the turn runs on
+    /// whether or not the trail was written.
+    fn record_telemetry(&self, envelope: &Envelope) {
         if let Some(t) = &self.telemetry {
-            if let Err(error) = t.record(&envelope) {
+            if let Err(error) = t.record(envelope) {
                 eprintln!(
                     "warning: session {}: telemetry could not record event {}: {error:#}",
                     self.session, envelope.seq
                 );
             }
         }
-        envelope
+    }
+
+    /// Take in one streaming frame for the telemetry trail.
+    ///
+    /// A reply arrives one frame per token, and the sink used to write a row —
+    /// and a commit — for each of them. The durable store keeps every frame; the
+    /// trail only needs to say what was said, so the frames of one message are
+    /// folded into the envelope of the first and handed over at the next
+    /// boundary. Keeping the first envelope rather than minting a new one is what
+    /// keeps the trail's sequence numbers consistent with the store's: the folded
+    /// record stands in the slot of the first frame it swallowed, and the frames
+    /// after it leave no slot to collide with.
+    fn gather_frame(&mut self, frame: Envelope) {
+        match self.pending_frame.take() {
+            None => self.pending_frame = Some(frame),
+            Some(mut carried) => {
+                if fold_frame(&mut carried.event, &frame.event) {
+                    self.pending_frame = Some(carried);
+                } else {
+                    // A different message, or a thought after a reply: the run
+                    // that was gathering ends here.
+                    self.record_telemetry(&carried);
+                    self.pending_frame = Some(frame);
+                }
+            }
+        }
+    }
+
+    /// Hand over the gathered frames, if any. Called at every durable boundary
+    /// and once more when the recorder goes away, so no text is left behind.
+    fn flush_frames(&mut self) {
+        if let Some(carried) = self.pending_frame.take() {
+            self.record_telemetry(&carried);
+        }
     }
 
     /// Replace the stored transcript with `history`.
@@ -138,8 +192,45 @@ impl Recorder {
     }
 }
 
+/// Fold `frame`'s text onto `carried` when both belong to the same streamed
+/// message, and answer whether it did.
+///
+/// Two frames belong together only when they speak about the same message and
+/// the same stream: a reply's visible text and its reasoning are kept apart on
+/// the wire, so a run of one cannot swallow a run of the other.
+fn fold_frame(carried: &mut Event, frame: &Event) -> bool {
+    match (carried, frame) {
+        (
+            Event::MessageChunk {
+                message_id, text, ..
+            },
+            Event::MessageChunk {
+                message_id: other,
+                text: more,
+                ..
+            },
+        ) if message_id == other => {
+            text.push_str(more);
+            true
+        }
+        (
+            Event::ThoughtChunk { message_id, text },
+            Event::ThoughtChunk {
+                message_id: other,
+                text: more,
+            },
+        ) if message_id == other => {
+            text.push_str(more);
+            true
+        }
+        _ => false,
+    }
+}
+
 impl Drop for Recorder {
     fn drop(&mut self) {
+        // Anything still gathered is text the trail has not seen.
+        self.flush_frames();
         if self.lease_held {
             let store = self.store.lock().unwrap();
             if let Err(error) = store.release_lease(&self.session, std::process::id()) {
