@@ -96,6 +96,13 @@ has a queue for "after this turn" as well as "into this turn".
 
 ### Added
 
+- `--toolset full|core` and the `toolset` config key, for comparing a smaller
+  advertised surface against the whole one. `full` is the default and is exactly
+  today's surface; `core` advertises `read_file`, `read_lines`, `write_file`,
+  `edit_file`, `shell`, `search_text`, `find_files`, `list_dir`, `job_output`
+  and `job_list`, and refuses a call to anything else as `unknown tool`. The
+  argument and result pairing is kept, so a refused call does not break the next
+  request. `full` stays the default until there are numbers from `core`.
 - Compaction: a conversation near the model's window is replaced by a summary
   the model writes, keeping the system prompt, the last ~20000 tokens and the
   running turn. A refusal that reads as too long compacts and retries once; a
@@ -103,6 +110,9 @@ has a queue for "after this turn" as well as "into this turn".
 - `/compact` in the REPL and the TUI, on the same path, reporting how many
   messages went or why there was nothing to cut. The summary is stored with
   the transcript, so a resume continues from it.
+- `StopReason::RepeatLoop` (`repeat_loop` on the wire): the turn ended because
+  the model kept making one identical tool call. It exits a print-mode run with
+  code 1, like every other stop that is not a normal finish.
 - `ClientCommand::FollowUp` and `AgentBackend::follow_up`: a message that
   becomes its own turn once the running one has ended, with its own
   `turn_started`. A cancelled, failed or budget-ended turn drops the queue and
@@ -139,15 +149,140 @@ has a queue for "after this turn" as well as "into this turn".
   — come back as an error instead of a panic.
 - None of the six has a write path: each opens a file, reads it and returns
   text, and the filesystem is otherwise never touched.
+- The six read-only tools, and fifteen more, now run on an in-process core in
+  `crates/aivora-exec` that this project implements itself: the file access
+  with a verified cache, the decoding rules, the line kernels, the ranges, the
+  symbol tables and the day-3 filters, paths, hashing, comparison and query
+  modules live there, and `aivora-tools` is only the tool-facing wrapper over
+  them. Nothing the model sees changes for the six: they keep their refusals,
+  a file that is not valid UTF-8 and one that reads as binary, while the
+  reading, decoding, windowing, counting and symbol rules come from the core.
+- Fifteen more read-only tools, all served by that core: `file_info` (a path's
+  kind, size and timestamps), `compare_files` (the lines that differ, with
+  unchanged lines kept as context), `sort_lines` (sorted, reversed,
+  de-duplicated, numeric or case-insensitive, or `check` for whether the file
+  is already in order), `unique_lines` (repeats collapsed, optionally counted,
+  ignoring case or keeping only the repeated ones), `select_columns` (chosen
+  fields, split on a delimiter or white space), `translate_chars` (characters
+  mapped or deleted line by line), `query_json` (one filter over a JSON
+  document), `process_fields` (a small field program over each line),
+  `convert_encoding` (read as one encoding, printed as another: utf-8,
+  utf-16le, utf-16be, latin1), `path_file_name` (basename), `path_dir_name`
+  (dirname), `resolve_path` (absolute, normalised), `dir_size` (bytes a tree
+  holds), `find_program` (where a command name would run from, nothing
+  executed) and `hash_file` (md5, sha1, sha256, sha384, sha512).
+- `query_json` and `process_fields` implement documented subsets and refuse
+  the rest: a filter or field construct outside the subset comes back as an
+  error that names it, never as an answer guessed at.
+- Six write tools, so the filesystem changes without a shell: `make_dir` (one
+  `mkdir: created directory 'P'` per directory, shallowest first),
+  `delete_path` (`rm: removed 'P'`, an empty directory without `recursive`),
+  `copy_path` (`cp: 'FROM' -> 'TO'`) and `move_path` (`mv: renamed` when a
+  rename did it, `mv: 'FROM' -> 'TO'` when the bytes were copied), both
+  refusing an existing destination unless `overwrite` is set, `stamp_path`
+  (`touch 'P'`) and `write_many_files` (one payload, its content reported once
+  however many files took it). All six change the filesystem, are classified
+  Write, Delete or Move, run `ExecutionMode::Sequential`, are refused outright
+  by `read-only` and `plan` modes, and otherwise pass the gate like every other
+  call.
+- `shell` runs a common command line in process instead of starting a shell:
+  the builtins, `;`, `&&`, `||` and pipelines, the four redirections, and the
+  file commands answered by the kernels the read tools use — `cat`, `head`,
+  `tail`, `wc`, `nl`, `sort`, `uniq`, `cut`, `tr`, `grep`, `ls`, `find`, `du`,
+  `which`, `realpath`, `basename`, `dirname`, `awk`, `jq`, `iconv`, `stat`,
+  `diff`, the checksum names, and the write kernel behind `mkdir`, `rm`, `cp`,
+  `mv` and `touch`. Anything else — an external program, a construct outside
+  the subset, a flag or a pattern it does not model, a pipe where a path is
+  needed — is handed back and still goes the old way, behind the same gate and
+  blocklist, with secret-looking variables filtered on both paths.
+- `read_lines` on a file too large for the cache no longer holds it whole: it
+  reads a block at a time and the decoder runs only as far as the highest line
+  the request names, later blocks counted rather than decoded. Every byte is
+  still read, because the banner's line count has to be exact; what the stream
+  saves is the decoded text.
+- A command that outlives its `shell` timeout is no longer killed. It keeps
+  running as a background job and `shell` answers at once with the output it has
+  written so far, the job's id and how to read more, so a long build, test run or
+  server does not have to fit in one call. Jobs live in `crates/aivora-tools/src/jobs.rs`: a process-wide
+  registry that starts the child in its own process group (a Job Object on
+  Windows, created while the shell is still suspended, resumed after) and keeps a
+  monitor thread as the only thing that kills or reaps it. Three tools read and
+  end them — `job_output{id, sinceByte?}` (what it has written, its status and
+  pid, and the offset to read on from), `job_list{}` (live and finished jobs,
+  newest first) and `job_stop{id}` (ends the whole group and waits until it is
+  gone, so nothing is orphaned). Each is `ToolKind::Bash` — it acts on a process,
+  not on a file — and `ExecutionMode::Sequential`; since a job call carries no
+  command for the read-only checker to inspect, `read-only` and `plan` refuse
+  them by name while `ask` and `accept-edits` ask. A job keeps the last 64 KiB of
+  its output and announces what it dropped, so a command that writes without end
+  cannot grow the process; one read stays inside the shared 50,000-byte budget
+  and names the `sinceByte` that continues it. Cancelling the turn, and the end
+  of the run, stop every job the session started.
 
 ### Changed
+
+- The context window is chosen in tiers instead of coming only from the provider
+  profile: `--context-window` / `AIVORA_CONTEXT_WINDOW`, then the config's
+  `context_window`, then a window the profile declares, then the endpoint's
+  `/models` listing, then a small table of known model families, then 128000
+  tokens with a `warning:` on stderr saying it was assumed. The compaction
+  threshold follows whatever was chosen. A user value always wins, even when it
+  disagrees with the listing, because a proxy can truncate below the window the
+  model advertises. `context_limit` on a profile is now `Option`: omitting it
+  means "ask the tiers" rather than silently meaning 131072.
+- The request that asks for a compaction summary repeats the previous request's
+  head — same model, same tool schema, same leading messages — so the provider's
+  prompt cache serves it instead of charging for the conversation again. An
+  overflow that is still an overflow after one compaction is compacted and asked
+  again, at most twice per turn.
+- A command's output is capped at birth: about 16 KiB of head and tail, the whole
+  of it spilled to a file under the state directory, and a size notice instead of
+  bytes when the output is not text.
+- `find_files` and `search_text` answer in bounded time: at most 500 paths or
+  results, at most 200000 entries walked, the turn's cancel flag honoured, and a
+  note whichever ceiling stopped the search. `list_dir` skips Aivora's own
+  `.aivora` directory inside a workspace, as the two searching tools do, whatever
+  `hidden` says.
+- A `shell` call that runs out of time reports a job instead of an error: a
+  command that would have failed with "timed out after N ms and the command was
+  killed" now returns normally, with the partial output and the job id. A line
+  that runs out of time while the in-process runner is still working hands back
+  to the shell instead of failing, so a host slow enough to spend the budget
+  before reaching a command still gets the job.
+- `read_file` previews a file of 256 KiB or more instead of cutting it: the
+  answer is under 4 KiB, holding the path, the size on disk, the line count, the
+  first 40 and last 18 lines each cut to a short line, the number of lines not
+  shown, and how to read them with `read_lines` or find them with `search_text`.
+  Nothing is copied into the state directory on that path — the original is
+  already on disk, and a duplicate would be two I/O passes for nothing.
+- Every reading tool answers within 16 KiB, the same budget `shell` has, instead
+  of 50 000 bytes: `read_file`, the line readers, `list_symbols`, the discovery
+  tools and the job output. What did not fit is written to a file under the state
+  directory and the notice names it, next to the instruction to read a range of it
+  with `read_lines`. A line longer than 2000 characters is clipped, so a minified
+  file cannot spend the whole budget on one line.
+- `--print` offers the reduced tool set by default: with neither `--toolset` nor
+  the config key set, a headless run advertises `core` and an interactive one
+  keeps `full`. Both flags still override, in either direction.
+- One tool call repeated with the same arguments and the same answer is stopped
+  rather than repeated: the third answer carries a hint, the fifth attempt is
+  refused without running, and the eighth ends the turn. A successful write, a
+  different call in between, a new turn or a different answer clears the count.
 
 - The banner, the TUI `/help` and the REPL `/help` read one command list
   (`aivora-tui::commands`), which now includes `/compact` and `/quit`; the
   banner wraps to the width it is given instead of clipping its tail. A test
   keeps every advertised command matched to a handler in both surfaces.
-- `context_limit` is what compaction measures against, and a value under 4096
-  is rejected when the config is loaded.
+- `context_limit` (and the new `context_window`) is what compaction measures
+  against, and a value under 4096 is rejected when the config is loaded.
+- Aivora's own state moved out of the workspace: the event database, the audit
+  log and the command-output spill files live under the state directory
+  (`AIVORA_HOME`, else `~/.aivora`), in a folder per workspace, while project
+  config, hooks and skills stay where they were. `aivora_home` follows
+  `AIVORA_HOME` like the tools already did. A database an older build left at
+  `.aivora/events.sqlite` inside a workspace is copied out, verified and only
+  then removed; a copy that fails deletes nothing and keeps writing where the
+  rows are, so a failed move never costs a session's history.
 
 ### Fixed
 

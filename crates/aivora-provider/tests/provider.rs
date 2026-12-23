@@ -1048,3 +1048,149 @@ fn quota_timeout_and_auth_errors_are_not_context_overflows() {
     }
     assert!(!is_context_overflow_text(""));
 }
+
+// --------------------------------------------------------- model listings
+
+/// Run the window probe against `stub` for `model`.
+fn window_of(stub: &Stub, model: &str) -> Option<u32> {
+    block_on(model_context_window(
+        &stub.base_url,
+        "sk-test-key-123",
+        model,
+    ))
+}
+
+/// A model listing that reports the window is read, whichever of the four field
+/// names the vendor chose and whether the number sits on the entry or in its
+/// metadata. The probe asks `GET {base}/models`, so what it reads is the listing
+/// the endpoint actually serves.
+#[test]
+fn a_model_listing_reports_the_context_window() {
+    let cases = [
+        // OpenRouter and friends: the field sits on the entry.
+        (
+            json!({"data": [{"id": "big-model", "context_length": 131072}]}),
+            Some(131_072),
+        ),
+        // vLLM: its own name for the same number.
+        (
+            json!({"data": [{"id": "big-model", "max_model_len": 32768}]}),
+            Some(32_768),
+        ),
+        // The same number one level down.
+        (
+            json!({"data": [{"id": "big-model", "metadata": {"context_window": 200000}}]}),
+            Some(200_000),
+        ),
+        // A numeric string is as good as a number.
+        (
+            json!({"data": [{"id": "big-model", "max_context_tokens": "65536"}]}),
+            Some(65_536),
+        ),
+        // A listing without the usual envelope.
+        (
+            json!([{"id": "big-model", "context_length": 8192}]),
+            Some(8192),
+        ),
+    ];
+    for (listing, expected) in cases {
+        let stub = stub(vec![(200, "application/json", listing.to_string())]);
+        assert_eq!(window_of(&stub, "big-model"), expected, "{listing}");
+        let requests = stub.requests.lock().unwrap();
+        assert!(
+            requests[0].starts_with("GET /v1/models HTTP/1.1"),
+            "the probe asks the listing endpoint: {}",
+            requests[0]
+        );
+    }
+}
+
+/// A listing holding several models is read for the one asked about, by id; a
+/// model the endpoint does not list is not given another model's window.
+#[test]
+fn a_listing_is_read_for_the_model_asked_about() {
+    let listing = json!({"data": [
+        {"id": "small-model", "context_length": 8192},
+        {"id": "big-model", "context_length": 131072}
+    ]});
+    let many = stub(vec![(200, "application/json", listing.to_string())]);
+    assert_eq!(window_of(&many, "big-model"), Some(131_072));
+    assert_eq!(
+        window_of(&many, "BIG-MODEL"),
+        Some(131_072),
+        "ids are case-insensitive"
+    );
+    assert_eq!(window_of(&many, "unknown-model"), None);
+
+    // An endpoint serving exactly one model cannot be reporting another's
+    // window, so a mismatched id still answers.
+    let single = json!({"data": [{"id": "served-model", "context_length": 4096}]});
+    let only_one = stub(vec![(200, "application/json", single.to_string())]);
+    assert_eq!(window_of(&only_one, "some-alias"), Some(4096));
+}
+
+/// A listing that carries no window field answers `None`: a model listing is
+/// allowed to be just a list of ids, and guessing a number would be worse than
+/// falling back to the caller's own table.
+#[test]
+fn a_listing_without_a_window_field_is_no_window() {
+    for listing in [
+        json!({"data": [{"id": "big-model", "object": "model"}]}),
+        json!({"data": [{"id": "big-model", "context_length": 0}]}),
+        json!({"data": [{"id": "big-model", "context_length": null}]}),
+        json!({"object": "list"}),
+        json!({"data": []}),
+    ] {
+        let stub = stub(vec![(200, "application/json", listing.to_string())]);
+        assert_eq!(window_of(&stub, "big-model"), None, "{listing}");
+    }
+}
+
+/// A rejected listing is no window and no error: a key the listing endpoint does
+/// not accept must not stop a run that could have started without it.
+#[test]
+fn a_rejected_model_listing_is_no_window() {
+    let stub = stub(vec![(
+        500,
+        "application/json",
+        json!({"error": {"message": "internal error"}}).to_string(),
+    )]);
+    assert_eq!(window_of(&stub, "big-model"), None);
+}
+
+/// A body that is not JSON is no window either — a proxy's HTML error page or a
+/// truncated response must read as "unknown", not as a failure.
+#[test]
+fn a_garbage_model_listing_is_no_window() {
+    for body in [
+        "<html><body>gateway error</body></html>".to_string(),
+        "{\"data\": [{\"id\": \"big-model\", \"context_length\": ".to_string(),
+        String::new(),
+    ] {
+        let stub = stub(vec![(200, "application/json", body)]);
+        assert_eq!(window_of(&stub, "big-model"), None);
+    }
+}
+
+/// An endpoint that is not listening is no window and no panic.
+#[test]
+fn an_unreachable_model_listing_is_no_window() {
+    // A port that was bound and released: nothing answers on it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let base_url = format!("http://127.0.0.1:{port}/v1");
+    assert_eq!(
+        block_on(model_context_window(
+            &base_url,
+            "sk-test-key-123",
+            "big-model"
+        )),
+        None
+    );
+    assert_eq!(
+        block_on(model_context_window("", "sk-test-key-123", "big-model")),
+        None,
+        "an empty base URL is not a request"
+    );
+}

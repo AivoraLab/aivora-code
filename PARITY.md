@@ -12,7 +12,7 @@ code that builds and passes its tests. Rows still flip to demonstrated
 only when a milestone's pass criteria are actually run; see the status
 section of `BUILD-PLAN.md`.
 
-**Counts: 184 behaviors — 99 done, 30 partial, 55 missing.**
+**Counts: 205 behaviors — 120 done, 30 partial, 55 missing.**
 
 Status key: `done` = implemented in the user-facing surface,
 `partial` = partly implemented or library-only, `missing` = not
@@ -155,10 +155,10 @@ items it is the milestone that delivered them.
 | `write_file` whole file, creating parent folders | done | M0 | Reports created vs overwrote and byte count. |
 | `edit_file` exact unique-match replacement | done | M0 | Ambiguous matches refused; whitespace-normalized fallback. |
 | Multi-edit / patch tool | missing | M2 | One replacement per call. |
-| `shell` execution (cmd on Windows, sh elsewhere) | done | M0 | Merged stdout+stderr, exit code, cwd, timeout default 120s max 600s. |
+| `shell` execution, in process where it can be | done | M0 | A line the in-process runner can reproduce is answered without spawning anything; an external program, an unsupported construct or an unmodelled flag is handed to the real shell (cmd on Windows, sh elsewhere), behind the same gate and blocklist. Merged stdout+stderr, exit code, cwd, timeout default 120s max 600s: a timeout leaves the command running as a job instead of killing it. |
 | Shell output spill to a temp file when truncated | done | M0 | Tail kept in context; retained output path named. |
-| API-key environment variables scrubbed from shell commands | done | M0 | `*_API_KEY` removed from the child environment. |
-| Background/long-running shell tasks with poll and kill | missing | M3 | Commands run to completion or timeout. |
+| API-key environment variables scrubbed from shell commands | done | M0 | `*_API_KEY` removed from the child environment, and filtered from the environment the in-process runner reads on the path that spawns nothing. |
+| Background/long-running shell tasks with poll and kill | done | M3 | A command that runs past its `timeoutMs` is no longer killed: it keeps running as a job, in its own process group, and `shell` answers with the output so far and the job id. `job_output` reads what it has written (with `sinceByte` to read on), `job_list` shows live and finished jobs, and `job_stop` ends one and waits until the group is gone. A job's output is capped at 64 KiB of tail in memory and one result stays inside the shared budget; cancelling the turn, or the run ending, stops every job it started. A line the in-process runner answers itself has no child process, so its timeout still fails with the same error. |
 | `search_text` regex search with output modes | done | M0 | Content/files/count, glob filter, ignore-case, hidden opt-in; 500-result and 2,000-char line caps. |
 | `find_files` path matching | done | M0 | Bare pattern matches basename at any depth. |
 | `list_dir` directory listing | done | M0 | Directories first, file sizes shown. |
@@ -178,7 +178,28 @@ items it is the milestone that delivered them.
 | `read_numbered` numbers every line for picking a range | done | M1 | `{:>6}	` before each line, so the numbers `read_lines` takes are read off the file instead of guessed. |
 | `count_file` lines, words, bytes and characters | done | M1 | One line: `path: N lines, N words, N bytes, N chars`. Characters are Unicode scalars, so Vietnamese text has fewer chars than bytes, which is what shows the model a file's size. |
 | `list_symbols` a file's definitions without reading all of it | done | M1 | `path:LINE: source line` with the source indentation kept; per-extension rules for Rust, Python, JS/TS, Go, C/C++, Lua and a column-0 fallback; `maxLines` defaults to 200 (`0` = all), a cut keeps the head and says `... [truncated at N lines — pass maxLines 0 for all]`, and a file with nothing to list answers `no declarations found in <path>`. |
-| Ten read-only tools: gate kind, parallel mode, bounded output | done | M1 | `read_file`, `search_text`, `find_files`, `list_dir` and the six readers are `ToolKind::Read`, so `read-only` and `plan` allow them, and `ExecutionMode::Parallel`, so one runs beside another read-only call (see Parallel tool execution, M3); output still passes the shared budget of 50 KB / 2,000 lines with truncation announced in-band. A file that reads as binary, a non-UTF-8 file, a missing file and bad arguments return an error to the model instead of a panic. |
+| `file_info` a path's facts | done | M1 | One path's kind (file or directory), size and timestamps. It only reads: nothing about the path is changed. |
+| `compare_files` two text files | done | M1 | Prints the lines that differ, keeping a few unchanged lines around each difference so the change has context. Neither file is written. |
+| `sort_lines` a file's lines | done | M1 | Sorted, with reversed, de-duplicated, numeric and case-insensitive options, or `check` to report whether the file is already in order; the sorted text is printed, never written back. |
+| `unique_lines` repeated lines | done | M1 | Repeats collapsed, optionally counted, case-insensitive, or only the repeated ones kept. Nothing is written back. |
+| `select_columns` chosen fields | done | M1 | Prints only the chosen fields of every line, split on a delimiter or on white-space runs. |
+| `translate_chars` characters mapped | done | M1 | Maps the characters in `from` to those in `to` on every line, or deletes them; the file keeps its own characters. |
+| `query_json` one filter over a JSON document | done | M1 | Prints what one filter expression selects, the way a jq-style filter prints it. The supported subset is documented and anything outside it is refused with an error naming the construct, never answered by guesswork. |
+| `process_fields` a field program over records | done | M1 | One `pattern { action }` program over the fields of every line, with `$0`…`$NF`, `NF`, `NR` and `BEGIN`/`END`. The subset is documented and a construct outside it is refused with an error naming it. |
+| `convert_encoding` read in one encoding, print in another | done | M1 | A Latin-1 or UTF-16 file can be read as UTF-8: utf-8, utf-16le, utf-16be and latin1 both ways. The file keeps its own encoding. |
+| `path_file_name` the last part of a path | done | M1 | A shell's basename, without touching the disk. |
+| `path_dir_name` the directory a path sits in | done | M1 | A shell's dirname, without touching the disk. |
+| `resolve_path` an absolute, normalised path | done | M1 | A shell's realpath, without touching the disk. |
+| `dir_size` the bytes a directory tree holds | done | M1 | Adds up the bytes of a tree, hidden entries optional. |
+| `find_program` where a command name would run from | done | M1 | The path a command name would resolve to; nothing is executed. |
+| `hash_file` a file's digest | done | M1 | md5, sha1, sha256, sha384 or sha512; the file is never modified. |
+| `make_dir` a directory | done | M1 | Creates one directory, or the chain with `parents`, reporting `mkdir: created directory 'P'` once per directory created, shallowest first, and `already exists` where `parents` meets one. Classified Write, so it runs alone and the gate decides. |
+| `delete_path` a file or an empty directory | done | M1 | Reports `rm: removed 'P'`; a forced delete of a path that is not there answers nothing. An empty directory goes without `recursive`, one holding anything is refused with a sentence naming the flag. Classified Delete. |
+| `copy_path` a file or tree | done | M1 | Reports `cp: 'FROM' -> 'TO'`, naming where the bytes really landed when the destination was an existing directory. An existing destination is refused unless `overwrite` is set. Classified Write. |
+| `move_path` a file or tree | done | M1 | Reports `mv: renamed` when a rename did it and `mv: 'FROM' -> 'TO'` when the bytes were copied and the source removed; an existing destination needs `overwrite`. Classified Move. |
+| `stamp_path` a modification time | done | M1 | Reports the `touch 'P'` line it performed, and nothing when `create` is false and the path is not there. Classified Write. |
+| `write_many_files` one payload, several files | done | M1 | Writes the same content to every named file and reports that content once, however many files took it. Classified Write, one call at a time. |
+| Twenty-five read-only tools: gate kind, parallel mode, bounded output | done | M1 | `read_file`, `search_text`, `find_files`, `list_dir`, the six readers and the fifteen day-3 readers are `ToolKind::Read`, so `read-only` and `plan` allow them, and `ExecutionMode::Parallel`, so one runs beside another read-only call (see Parallel tool execution, M3); output still passes the shared budget of 50 KB / 2,000 lines with truncation announced in-band. The readers beyond those four run on the in-process core in `crates/aivora-exec` and keep their refusals: a file that is not valid UTF-8, a file that reads as binary, a missing file and bad arguments return an error to the model instead of a panic. The six write tools are the other side of that line: `make_dir`, `delete_path`, `copy_path`, `move_path`, `stamp_path` and `write_many_files` are classified Write, Delete or Move, run `ExecutionMode::Sequential`, and a `read-only` or `plan` mode refuses them before anything runs. |
 
 ## Streaming, reasoning, provider
 
@@ -325,7 +346,7 @@ rows above that they affect are marked accordingly.
 - **Read-only file readers.** The line tools (`read_lines`,
   `read_start`, `read_end`, `read_numbered`, `count_file`,
   `list_symbols`) never write: each opens a file, reads it and returns
-  text, and no code path in them writes one. Non-UTF-8 input is refused
-  outright, and a file is treated as binary when a NUL byte appears in
-  its first 8 KiB — a heuristic, on purpose: a NUL past that window
-  passes through.
+  text, and no code path in them writes one. A file is treated as binary
+  when a NUL byte appears in its first 8 KiB — a heuristic, on purpose: a
+  NUL past that window passes through, and input that is not valid UTF-8 is
+  refused rather than decoded.

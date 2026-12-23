@@ -1,0 +1,15 @@
+[package]
+name = "aivora-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+md-5.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

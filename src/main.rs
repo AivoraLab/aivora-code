@@ -8,10 +8,11 @@ use aivora_agent::{Agent, PreToolVerdict, ToolExecutionMode};
 use aivora_backend::{AgentBackend, BackendError, TurnOutcome};
 use aivora_config::{
     agent_dir, config_candidates, config_path, discover_skills, format_skills_for_prompt,
-    hook_dirs, load_context_files, load_hooks, load_prompt_files, run_hooks_cancellable,
-    sessions_path, skill_dirs, AivoraConfig, Hook, HookEventKind, Skill,
+    hook_dirs, legacy_events_path, load_context_files, load_hooks, load_prompt_files,
+    run_hooks_cancellable, sessions_path, skill_dirs, workspace_state_dir, AivoraConfig, Hook,
+    HookEventKind, Skill,
 };
-use aivora_gate::{Gate, GrantSet, Mode as GateMode};
+use aivora_gate::{classify_tool, Gate, GrantSet, Mode as GateMode, ToolKind};
 use aivora_protocol::{
     ApprovalOutcome, Envelope, Event, PrintResult, PromptRequest, ResultUsage, StopReason,
 };
@@ -26,6 +27,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use std::str::FromStr;
 
@@ -34,6 +36,107 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_SYSTEM_PROMPT: &str = "You are Aivora Code, a coding agent running in the \
     user's project directory. Use the tools to read and edit files instead of guessing. \
     Keep changes small and verify them. Answer in the user's language.";
+
+/// Rules a run needs when nobody can answer back: `--print`, and a REPL reading
+/// a pipe. Appended to the base prompt for those runs only, so the interactive
+/// prompt is exactly what it was.
+///
+/// Every line exists because a headless run has no second chance: a question
+/// typed to the user hangs until a timeout, `impossible` without the attempts
+/// behind it is unverifiable, and "tests pass" without the command's own output
+/// is a claim the reader cannot check.
+const HEADLESS_SYSTEM_PROMPT: &str = "\
+This run is headless: nobody is at the keyboard, so nothing you write is answered and \
+no one is asked to choose. Work as if the answer is already decided and keep going.
+
+- Do not ask the user anything. No questions, no offering options, no \"let me know \
+which you prefer\", no waiting for confirmation: choose the reasonable reading, say in \
+one line which one you took, and continue.
+- Satisfy what the task states first. Constraints stated in the request — files named, \
+commands named, output shape, scope — are met first; optimising or tidying comes after, \
+and never at their expense.
+- Report something as impossible only after every reasonable approach has been tried, \
+and say what you tried and what each attempt produced. \"Cannot be done\" with no list \
+of attempts is never the answer.
+- Never claim a check passed unless you ran it and saw its output. Quote the command and \
+the line that shows the result, or say plainly that it was not run.
+- After two identical failures, change the approach instead of running the same call \
+again: different arguments, a different tool, or a different plan.
+- Prefer edit_file for changes to an existing file; do not write files through a shell \
+heredoc.
+- When the task names an output file, write a draft into it as soon as something runs, \
+then improve it. Before you stop, check that every required file exists and say where \
+it is; a finished answer with a missing file is a failed run.";
+
+/// One-word markers of a turn that left work with the user, matched against the
+/// lowercased final text. A headless run has nobody to answer them, so the turn
+/// is continued instead of ending.
+///
+/// The second half is the speech of a turn that is handing a decision back
+/// rather than making it — approval, a policy the model will not set itself, a
+/// question about how to proceed. In a headless run every one of those is a
+/// stall, and the nudge exists to say nobody is coming.
+const ASK_OR_GIVE_UP_MARKERS: [&str; 17] = [
+    "would you like me to",
+    "should i ",
+    "shall i ",
+    "let me know",
+    "please confirm",
+    "please clarify",
+    "need more information",
+    "need more detail",
+    "i cannot proceed",
+    "i can't proceed",
+    "unable to proceed",
+    "i cannot continue",
+    "requires your approval",
+    "needs your decision",
+    "policy change",
+    "up to you",
+    "waiting for",
+];
+
+/// Words in a request that ask for the work to be checked afterwards. A request
+/// without one is a request to change something and stop, which is exactly the
+/// turn that must not be nudged: it was never asked to run anything.
+///
+/// The Vietnamese pair is what the same instruction looks like in the user's own
+/// language, and it is matched as a whole word so `kiểm tra` cannot be found
+/// inside a longer one.
+const VERIFICATION_WORDS: [&str; 11] = [
+    "test",
+    "tests",
+    "build",
+    "run",
+    "verify",
+    "check",
+    "lint",
+    "chạy",
+    "kiểm tra",
+    "thử",
+    "biên dịch",
+];
+
+/// Whether `prompt` asks for the work to be checked: a word that names running
+/// something, anywhere in it.
+fn asks_for_verification(prompt: &str) -> bool {
+    let lowered = prompt.to_lowercase();
+    VERIFICATION_WORDS
+        .iter()
+        .any(|word| contains_word(&lowered, word))
+}
+
+/// Whether `text` holds `word` as a word of its own: `run` is one in "run the
+/// tests" and not one in "truncated", and `kiểm tra` is one in a Vietnamese
+/// sentence because the space inside it is part of the word.
+fn contains_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(index, _)| {
+        let before = text[..index].chars().next_back();
+        let after = text[index + word.len()..].chars().next();
+        let joins = |character: char| character.is_alphanumeric() || character == '_';
+        !before.is_some_and(joins) && !after.is_some_and(joins)
+    })
+}
 
 /// Left after a turn that stopped on the round cap. The model never got to
 /// finish, so the partial answer must not read like the whole one.
@@ -145,6 +248,17 @@ struct Args {
     /// (full-access behaviour unless --permission-mode says otherwise).
     #[arg(long)]
     yes: bool,
+    /// The model's context window in tokens. Env: AIVORA_CONTEXT_WINDOW.
+    /// Wins over the endpoint's /models listing, the built-in table and the
+    /// assumed window; the config's `context_window` is the same value written
+    /// down instead of typed.
+    #[arg(long, value_name = "TOKENS", env = "AIVORA_CONTEXT_WINDOW")]
+    context_window: Option<u32>,
+    /// Which tools to advertise: `full` (default, every tool) or `core`
+    /// (reading, editing and searching only). A tool outside the chosen set is
+    /// refused as unknown.
+    #[arg(long, value_name = "SET")]
+    toolset: Option<String>,
     /// Print diagnostics (paths, profile, loaded files) to stderr.
     #[arg(long)]
     debug: bool,
@@ -179,6 +293,61 @@ enum SessionCommand {
     },
 }
 
+/// Wall-clock timings of the startup path, printed under `--debug`.
+///
+/// A run spends its first moments on work that is not the model's: parsing
+/// flags, reading the config, discovering skills, loading hooks and context
+/// files, opening the session store and the telemetry sink, building the
+/// provider. None of it is visible unless it is timed, and a change to it — a
+/// deferral, a reuse — cannot be justified without the numbers. One lap per
+/// step, printed as it happens, so a run that fails later still shows the whole
+/// table up to the point it reached.
+///
+/// The clock starts before the flags are parsed: `--debug` is one of those
+/// flags, so a trace that started later could not report its own parsing.
+struct StartupTrace {
+    /// The first line of `main`, before anything this process does.
+    start: Instant,
+    /// The lap before this one.
+    at: Instant,
+    /// Whether `--debug` asked for the table; until the flags are parsed,
+    /// false.
+    enabled: bool,
+}
+
+impl StartupTrace {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            start: now,
+            at: now,
+            enabled: false,
+        }
+    }
+
+    /// The line one lap prints: how long the step took, and how long the
+    /// process has been up.
+    ///
+    /// Split from [`Self::lap`] so the shape of the line can be tested without
+    /// a clock, an stderr or a flag.
+    fn line(&self, step: &str, now: Instant) -> String {
+        format!(
+            "debug: startup {:>7.2} ms (total {:>7.2} ms) {step}",
+            (now - self.at).as_secs_f64() * 1_000.0,
+            (now - self.start).as_secs_f64() * 1_000.0,
+        )
+    }
+
+    /// Report the step that just finished, when `--debug` asked for it.
+    fn lap(&mut self, step: &str) {
+        let now = Instant::now();
+        if self.enabled {
+            eprintln!("{}", self.line(step, now));
+        }
+        self.at = now;
+    }
+}
+
 /// An error that carries its own process exit code (2 for usage
 /// problems clap cannot see, 130 for a cancelled pick, ...).
 #[derive(Debug)]
@@ -205,7 +374,11 @@ fn exit_error(code: u8, message: impl Into<String>) -> anyhow::Error {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Started before the flags are parsed, because `--debug` is one of them.
+    let mut trace = StartupTrace::new();
     let args = Args::parse();
+    trace.enabled = args.debug;
+    trace.lap("flags parsed");
     // Print-mode contract for usage-class failures (bad config,
     // missing endpoint/model/key, ...): json/stream-json still get
     // exactly one result object on stdout (stop `error`,
@@ -216,7 +389,14 @@ async fn main() -> ExitCode {
     } else {
         None
     };
-    match run(args).await {
+    let outcome = run(args, &mut trace).await;
+    // The run is over: nothing it started may outlive it. A command that
+    // outlived its `shell` timeout is a whole process group, and the session
+    // that started it is the only one who knows it is there. This runs on the
+    // way out of every surface — print, repl, tui, a subcommand — and before the
+    // exit code is reported, so a wedged job cannot hold the process open.
+    aivora_tools::stop_all_jobs();
+    match outcome {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             if let Some(x) = e.downcast_ref::<ExitError>() {
@@ -240,7 +420,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(args: Args) -> Result<u8> {
+async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
     if let Some(command) = &args.command {
         if args.print.is_some() || args.resume.is_some() || args.continue_ {
             return Err(exit_error(
@@ -253,6 +433,7 @@ async fn run(args: Args) -> Result<u8> {
 
     let cwd = resolve_cwd(&args)?;
     let cfg = AivoraConfig::load_from(&cwd).map_err(|e| exit_error(2, format!("{e:#}")))?;
+    trace.lap("config loaded");
     let profile = cfg
         .profile(args.provider.as_deref())
         .map_err(|e| exit_error(2, format!("{:#}", e)))?;
@@ -282,6 +463,7 @@ async fn run(args: Args) -> Result<u8> {
             .api_key_for(profile)
             .map_err(|e| exit_error(2, format!("{e:#}")))?,
     };
+    trace.lap("provider endpoint and key resolved");
     // No hardcoded model for arbitrary endpoints: the model comes
     // from --model / AIVORA_MODEL, the profile, or a resumed
     // session (resolved after session selection below). The one
@@ -322,13 +504,19 @@ async fn run(args: Args) -> Result<u8> {
         eprintln!("warning: {warning}");
     }
     let hooks = hook_load.hooks;
+    trace.lap("hooks loaded");
     let skills = discover_skills(&cwd);
-    let (system_prompt, context_paths) = build_system_prompt(&args, &cwd, &skills, mode);
+    trace.lap("skills discovered");
+    let (system_prompt, context_paths) =
+        build_system_prompt(&args, &cwd, &skills, mode, headless_prompt(&args));
+    trace.lap("system prompt built (context files read)");
 
     // Session selection: --continue, --resume [id-or-prefix], or a
     // fresh id, all through the runtime store.
     let store = SessionStore::open(&sessions_path())?;
+    trace.lap("session store opened");
     let (session, resuming, session_info) = select_session(&args, &cwd, interactive, &store)?;
+    trace.lap("session selected");
     match &session_info {
         Some(info) if resuming && info.last_turn_state == TurnState::Interrupted => {
             eprintln!(
@@ -391,6 +579,35 @@ async fn run(args: Args) -> Result<u8> {
         );
     }
 
+    // Which tools this run offers. The flag wins over the config key, and
+    // neither is allowed to be a word this build does not know: a typo that
+    // quietly advertised the full surface would make a comparison against the
+    // reduced one meaningless. With neither set, `--print` gets the reduced set
+    // and the terminal keeps the whole surface.
+    let headless = args.print.is_some();
+    let tool_set = resolve_tool_set(args.toolset.as_deref(), cfg.toolset.as_deref(), headless)?;
+    // The window compaction measures the conversation against, in four tiers:
+    // what the user said, then what the endpoint reports for this model, then
+    // what this build knows, then the documented assumption — said out loud,
+    // because a number nobody chose must not look like a fact.
+    let (context_window, window_source) =
+        resolve_context_window(&args, &cfg, profile, &base_url, &api_key, &model).await;
+    if window_source.needs_warning() {
+        eprintln!(
+            "{}",
+            aivora_provider::assumed_window_warning(&model, context_window)
+        );
+    }
+    if args.debug {
+        eprintln!(
+            "debug: context window {context_window} ({})",
+            window_source.as_str()
+        );
+    }
+    // Its own lap: this tier asks the endpoint, so it is the one step of startup
+    // that waits on the network, and a table that folded it into a neighbour
+    // would hide exactly the figure worth seeing.
+    trace.lap("context window resolved");
     let output_format = args.output_format.unwrap_or(OutputFormat::Text);
     let stats = Arc::new(Mutex::new(TurnStats::default()));
     // Everything one session's runtime is built from, gathered once per
@@ -405,11 +622,13 @@ async fn run(args: Args) -> Result<u8> {
         reasoning_effort: profile
             .map(|p| p.reasoning_effort.clone())
             .unwrap_or_default(),
-        // The profile's window is what compaction measures the conversation
-        // against. No profile (flags or environment only) means no window, and
-        // an unknown window means no automatic compaction: guessing one is how
-        // a conversation gets summarised for no reason.
-        context_window: profile.map(|p| p.context_limit).filter(|limit| *limit > 0),
+        // The window the tier chain settled on, which is what this run's
+        // compaction measures against and what the footer's gauge shows. A
+        // session the page switches to is built from the same number, because
+        // the alternative is two windows in one process.
+        context_window: Some(context_window),
+        // Which tools every session this process drives may offer.
+        tool_set,
         // `None` is a turn with no round cap, the way loop runs a turn.
         max_rounds: cfg.max_rounds,
         // Tool calls of one message may run side by side, but only when the
@@ -437,48 +656,108 @@ async fn run(args: Args) -> Result<u8> {
         cfg,
     };
     let store = Arc::new(Mutex::new(store));
+    // The header is for a screen: branch, worktree and PR for the banner.
+    // Asking for it spawns `git` four times and `gh` once, which a `--print`
+    // run — or a REPL reading a pipe, where the transcript is the only output
+    // — would pay and never draw. So the runtime is told whether a screen is
+    // about to run, and it asks only when one is.
+    let screen = interactive && std::io::stdout().is_terminal();
     // Everything a turn needs is handed to the backend, which owns the agent,
     // the transcript and the recorder from here on. Surfaces only see the
     // `AgentBackend` contract.
-    let (backend, header) = setup.open(&session, &model, &cwd, store, resuming)?;
+    let (backend, header) = setup.open(
+        OpenSession {
+            session: &session,
+            model: &model,
+            cwd: &cwd,
+            resuming,
+            screen,
+        },
+        store,
+        Some(&mut *trace),
+    )?;
+    trace.lap("backend ready (startup done)");
 
     if let Some(prompt) = args.print.clone() {
         let text = Arc::new(Mutex::new(String::new()));
-        let text_emit = text.clone();
         let stats_emit = stats.clone();
         let stream_json = output_format == OutputFormat::StreamJson;
-        let outcome = drive_turn(
-            backend.clone(),
-            &session,
-            prompt,
-            args.yes,
-            Arc::new(|_, _| ApprovalOutcome::Deny),
-            move |envelope| {
-                match &envelope.event {
-                    Event::Usage { usage } => {
-                        let mut s = stats_emit.lock().unwrap();
-                        s.input_tokens += usage.input_tokens;
-                        s.output_tokens += usage.output_tokens;
-                        s.usage_reported = true;
+        let ask: Approver = Arc::new(|_, _| ApprovalOutcome::Deny);
+        // Headless only: nobody can answer a question typed to the user, so a
+        // turn that stopped short gets one more turn instead of hanging the
+        // script. Capped at two per run.
+        let mut nudge = ContinueNudge::new();
+        let mut content = prompt;
+        // The request the run was started with, kept for the whole run: a nudge
+        // asks for a check in its own words, and once it has replaced the
+        // request, judging the nudge would make every turn look like it was
+        // asked to verify something.
+        let asked_for_verification = asks_for_verification(&content);
+        let outcome = loop {
+            // This turn's own answer and calls; the run's tallies live on in
+            // `stats`, but the nudge judges one turn at a time.
+            text.lock().unwrap().clear();
+            let signals = Arc::new(Mutex::new(TurnSignals {
+                asked_for_verification,
+                ..TurnSignals::default()
+            }));
+            let observe_signals = signals.clone();
+            let text_emit = text.clone();
+            let stats_emit = stats_emit.clone();
+            let outcome = drive_turn(
+                backend.clone(),
+                &session,
+                content,
+                args.yes,
+                ask.clone(),
+                move |envelope| {
+                    match &envelope.event {
+                        Event::Usage { usage } => {
+                            let mut s = stats_emit.lock().unwrap();
+                            s.input_tokens += usage.input_tokens;
+                            s.output_tokens += usage.output_tokens;
+                            s.usage_reported = true;
+                        }
+                        Event::MessageChunk { text, .. } if !text.is_empty() => {
+                            stats_emit.lock().unwrap().streamed_text = true;
+                        }
+                        Event::ToolResult { .. } => {
+                            stats_emit.lock().unwrap().tool_results += 1;
+                        }
+                        Event::AssistantMessage { text } => {
+                            *text_emit.lock().unwrap() = text.clone();
+                        }
+                        _ => {}
                     }
-                    Event::MessageChunk { text, .. } if !text.is_empty() => {
-                        stats_emit.lock().unwrap().streamed_text = true;
+                    observe_signals.lock().unwrap().observe(&envelope.event);
+                    if stream_json {
+                        println!("{}", envelope.to_json());
+                        let _ = std::io::stdout().flush();
                     }
-                    Event::ToolResult { .. } => {
-                        stats_emit.lock().unwrap().tool_results += 1;
-                    }
-                    Event::AssistantMessage { text } => {
-                        *text_emit.lock().unwrap() = text.clone();
-                    }
-                    _ => {}
+                },
+            )
+            .await;
+            let turn_signals = signals.lock().unwrap().clone();
+            // A turn that failed, was cancelled, or lost its outcome is not
+            // continued: only a completed turn left work that can be picked up.
+            let next = if matches!(outcome, Ok(TurnOutcome::Completed(_))) {
+                nudge.next_message(&turn_signals)
+            } else {
+                None
+            };
+            match next {
+                Some(message) => {
+                    eprintln!(
+                        "notice: continuing the run ({}/{}): {}",
+                        nudge.used(),
+                        MAX_CONTINUE_NUDGES,
+                        nudge.reason()
+                    );
+                    content = message.to_string();
                 }
-                if stream_json {
-                    println!("{}", envelope.to_json());
-                    let _ = std::io::stdout().flush();
-                }
-            },
-        )
-        .await;
+                None => break outcome,
+            }
+        };
         let text = text.lock().unwrap().clone();
         // A one-shot run is still a turn, and the store is what outlives it:
         // the tokens this turn reported and the branch it ran on are recorded
@@ -494,12 +773,12 @@ async fn run(args: Args) -> Result<u8> {
         ));
     }
 
-    if interactive && std::io::stdout().is_terminal() {
+    if let Some(header) = header {
         // What the surface cannot read for itself: the pin is a config
         // preference, and the window the footer's gauge measures against is the
-        // profile's `context_limit` — the same window compaction measures the
-        // conversation against. No profile at all means no window to show, and
-        // the gauge stays off rather than guessing one.
+        // one compaction measures the conversation against — the tier chain
+        // settled it once, and every session the page switches to is built
+        // from the same number rather than guessing its own.
         let options = aivora_tui::Options {
             sticky_prompt: setup.cfg.sticky_prompt(),
             context_limit: setup.context_window.map(u64::from).unwrap_or(0),
@@ -539,7 +818,12 @@ fn run_subcommand(args: &Args, command: &Command) -> Result<u8> {
             );
             println!("agent dir: {}", agent_dir().display());
             println!("sessions: {}", sessions_path().display());
-            println!("audit log: {}", audit_log_path().display());
+            println!(
+                "state dir: {}",
+                aivora_config::workspace_state_dir(&cwd).display()
+            );
+            println!("events: {}", aivora_config::events_path(&cwd).display());
+            println!("audit log: {}", audit_log_path(&cwd).display());
             for dir in skill_dirs(&cwd) {
                 println!("skills: {}", dir.display());
             }
@@ -782,16 +1066,32 @@ fn spawn_lease_heartbeat(session: String) {
 // System prompt assembly
 // ---------------------------------------------------------------------
 
+/// Whether this run gets the headless rules: `--print`, or a REPL whose stdin
+/// is not a terminal (a pipe, a file, a script driving it).
+///
+/// A REPL driven from a pipe is not a batch mode but it is just as deaf, so it
+/// gets the same rules; the interactive prompt itself is unchanged.
+fn headless_prompt(args: &Args) -> bool {
+    is_headless(args.print.as_deref(), std::io::stdin().is_terminal())
+}
+
+/// The decision behind [`headless_prompt`], with the terminal fact passed in so
+/// a test can exercise both sides without a real terminal.
+fn is_headless(print: Option<&str>, stdin_is_terminal: bool) -> bool {
+    print.is_some() || !stdin_is_terminal
+}
+
 /// Replace channel first (`--system-prompt` > SYSTEM.md > built-in),
-/// then where the session stands, context files (unless `-c`), the
-/// skill index, APPEND_SYSTEM.md files, `--append-system-prompt`, and
-/// the plan-mode note last.
+/// then the headless rules (batch and piped runs only), where the session
+/// stands, context files (unless `-c`), the skill index, APPEND_SYSTEM.md
+/// files, `--append-system-prompt`, and the plan-mode note last.
 /// Returns the prompt plus the context paths used (for `--debug`).
 fn build_system_prompt(
     args: &Args,
     cwd: &Path,
     skills: &[Skill],
     mode: PermissionMode,
+    headless: bool,
 ) -> (String, Vec<PathBuf>) {
     let prompt_files = load_prompt_files(cwd);
     let mut parts: Vec<String> = Vec::new();
@@ -802,6 +1102,11 @@ fn build_system_prompt(
         .or_else(|| prompt_files.replace.as_ref().map(|f| f.content.clone()))
         .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
     parts.push(base.trim().to_string());
+    // Right after the base prompt: it is part of the rules, not something
+    // appended to the project's own instructions.
+    if headless {
+        parts.push(HEADLESS_SYSTEM_PROMPT.to_string());
+    }
     parts.push(working_directory_section(cwd));
 
     let mut context_paths = Vec::new();
@@ -924,10 +1229,78 @@ fn build_gate(
     Ok(gate)
 }
 
-/// Where gate decisions are appended as JSONL, one record per
-/// tool call, under the agent config dir.
-fn audit_log_path() -> PathBuf {
-    agent_dir().join("audit").join("decisions.jsonl")
+/// Where gate decisions are appended as JSONL, one record per tool call.
+///
+/// It sits beside this workspace's events, in the state directory and out of the
+/// repository: a decision record names the tool, its arguments and the reason, so
+/// it is Aivora's own account of the session rather than the project's content.
+/// `aivora_config` owns the rule; this function is only the call the binary makes.
+fn audit_log_path(cwd: &Path) -> PathBuf {
+    aivora_config::audit_log_path(cwd)
+}
+
+/// The tool set a run offers: the flag, else the config key, else the full
+/// surface.
+///
+/// A word neither of them may be is a usage error rather than a fallback: a run
+/// that asked for `core` and silently got `full` would produce numbers that look
+/// like a comparison and are not one.
+fn resolve_tool_set(
+    flag: Option<&str>,
+    config: Option<&str>,
+    headless: bool,
+) -> Result<aivora_tools::ToolSet> {
+    match flag.or(config) {
+        // A `--print` run is one request and no conversation, so the schema of
+        // every tool is paid for in that one request: the tools a headless run
+        // cannot use are pure cost there. The reduced set is the default for
+        // that mode and only that mode — an interactive session keeps the whole
+        // surface.
+        None => Ok(if headless {
+            aivora_tools::ToolSet::Core
+        } else {
+            aivora_tools::ToolSet::Full
+        }),
+        Some(word) => aivora_tools::ToolSet::parse(word).ok_or_else(|| {
+            exit_error(
+                2,
+                format!(
+                    "unknown tool set {word:?}: use \"full\" (every tool) or \"core\" \
+                     (reading, editing and searching only)"
+                ),
+            )
+        }),
+    }
+}
+
+/// The context window this run is sized against, and where it came from.
+///
+/// The tiers, in order: `--context-window` / `AIVORA_CONTEXT_WINDOW`, then the
+/// config's `context_window`, then a window the selected profile actually
+/// declares, then the endpoint's `/models` listing, then the built-in table, then
+/// the assumed window. The first three are the user speaking and all of them win;
+/// only when none of them says anything is the endpoint asked, which costs a
+/// request and a wait, so it is skipped when the answer is already known.
+async fn resolve_context_window(
+    args: &Args,
+    cfg: &AivoraConfig,
+    profile: Option<&aivora_config::ProviderProfile>,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> (u32, aivora_provider::WindowSource) {
+    let user = args
+        .context_window
+        .or(cfg.context_window)
+        .or(profile.and_then(|p| p.context_limit))
+        .filter(|window| *window > 0);
+    let reported = match user {
+        // The user's value wins over the listing, so the listing is not asked
+        // for: a request nobody needs is a request that can only go wrong.
+        Some(_) => None,
+        None => aivora_provider::model_context_window(base_url, api_key, model).await,
+    };
+    aivora_provider::resolve_context_window(model, user, reported)
 }
 
 /// The `tool_call` hooks as the agent's pre-tool hook: runs for
@@ -1004,6 +1377,259 @@ fn stdin_approver() -> Approver {
 // ---------------------------------------------------------------------
 // Turn running, event recording, print-mode contract
 // ---------------------------------------------------------------------
+
+/// How many times one headless run is nudged on. Two: enough to pick up a turn
+/// that stopped to ask and the one after it that stopped without checking, not
+/// enough to keep a model in a loop it cannot leave.
+const MAX_CONTINUE_NUDGES: usize = 2;
+
+/// What a nudged turn is started with: one user message, in the run's own
+/// language, saying what a turn that stopped short forgot.
+const CONTINUE_NUDGE: &str =
+    "Continue: this run is headless, so nothing you write will be answered. \
+    Take the open decision yourself, keep going, and finish the task. If you changed files, run \
+    the command that proves they work and report what it actually printed. Stop only when the \
+    task is done or every reasonable approach has been tried, and say what you tried.";
+
+/// What one turn left behind, as far as the continue nudge cares: its final
+/// text, the tool calls it made in call order with what each answered, and
+/// whether the request that started the run asked for a check.
+#[derive(Debug, Default, Clone)]
+struct TurnSignals {
+    text: String,
+    calls: Vec<CallRecord>,
+    /// The request the *run* was started with, not the nudge that may have
+    /// replaced it: a nudge says "run the command that proves it works", and
+    /// reading that back would make every turn look like it asked for a check.
+    asked_for_verification: bool,
+}
+
+/// One tool call of the turn, and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CallRecord {
+    name: String,
+    /// `None` while the call is unanswered, which is how a turn that ended
+    /// between a call and its result reads.
+    outcome: Option<CallOutcome>,
+}
+
+/// How a call ended, as far as a nudge is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallOutcome {
+    /// Answered, and nothing in the answer says it failed.
+    Passed,
+    /// A command whose own status was not success, or one that ran out of time.
+    Failed,
+}
+
+impl TurnSignals {
+    /// Note one protocol event of the turn being driven.
+    fn observe(&mut self, event: &Event) {
+        match event {
+            Event::AssistantMessage { text } => self.text = text.clone(),
+            Event::ToolCall { name, .. } => self.calls.push(CallRecord {
+                name: name.clone(),
+                outcome: None,
+            }),
+            Event::ToolResult {
+                name, ok, output, ..
+            } => {
+                // Results are reported in call order, so the first call of that
+                // name still waiting is the one this answers.
+                let waiting = self
+                    .calls
+                    .iter_mut()
+                    .find(|call| call.outcome.is_none() && call.name == *name);
+                if let Some(call) = waiting {
+                    call.outcome = Some(outcome_of_result(name, *ok, output));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the final text leaves a decision with the user: a question, or
+    /// the claim that it cannot go on. Headless, nobody answers either one.
+    fn asks_or_gives_up(&self) -> bool {
+        let text = self.text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        if text.ends_with('?') {
+            return true;
+        }
+        let lowered = text.to_lowercase();
+        ASK_OR_GIVE_UP_MARKERS
+            .iter()
+            .any(|marker| lowered.contains(marker))
+    }
+
+    /// Whether the last command of the turn failed and nothing ran after it.
+    ///
+    /// A command that failed is the clearest sign of a turn that stopped on a
+    /// problem rather than finishing: the failure is right there in the output
+    /// the model read, and a turn that ends there has left the fix undone.
+    fn last_command_failed(&self) -> bool {
+        let Some(index) = self
+            .calls
+            .iter()
+            .rposition(|call| is_verification_call(&call.name))
+        else {
+            return false;
+        };
+        matches!(self.calls[index].outcome, Some(CallOutcome::Failed))
+    }
+
+    /// Whether the last write of the turn failed and nothing succeeded after it.
+    fn last_write_failed(&self) -> bool {
+        let Some(index) = self
+            .calls
+            .iter()
+            .rposition(|call| is_write_tool(&call.name))
+        else {
+            return false;
+        };
+        // Only the last write counts: a failure the turn then fixed is a turn
+        // that worked, and it is not worth another model call to say so.
+        matches!(self.calls[index].outcome, Some(CallOutcome::Failed))
+    }
+
+    /// Whether the turn changed something on disk and then ran nothing that
+    /// could show the change works: no command after the last write.
+    fn wrote_without_verifying(&self) -> bool {
+        let Some(last_write) = self
+            .calls
+            .iter()
+            .rposition(|call| is_write_tool(&call.name))
+        else {
+            return false;
+        };
+        match self
+            .calls
+            .iter()
+            .rposition(|call| is_verification_call(&call.name))
+        {
+            Some(last_check) => last_check < last_write,
+            None => true,
+        }
+    }
+
+    /// Why this turn is worth one more, or `None` when it finished.
+    ///
+    /// Four reasons, and they are all signs of a turn that stopped with
+    /// something open. A `write`/`edit` followed by "done" is not one of them:
+    /// that turn did what it was asked and using a model call to re-read its own
+    /// answer costs the user tokens for nothing — which is why the third
+    /// condition also requires that the request asked for a check in the first
+    /// place.
+    fn needs_another_turn(&self) -> Option<&'static str> {
+        if self.asks_or_gives_up() {
+            return Some("the turn asked the user something, and nobody is there to answer");
+        }
+        if self.last_command_failed() {
+            return Some("the turn's last command exited non-zero, and nothing ran after it");
+        }
+        if self.last_write_failed() {
+            return Some("the turn's last write failed, and nothing was written after it");
+        }
+        if self.asked_for_verification && self.wrote_without_verifying() {
+            return Some(
+                "the request asked for a check, and no command has run since the last write",
+            );
+        }
+        None
+    }
+}
+
+/// How one tool result reads: a command's own status is the truth for `shell`,
+/// and everything else has to be taken at its `ok`.
+fn outcome_of_result(name: &str, ok: bool, output: &str) -> CallOutcome {
+    if is_verification_call(name) {
+        if shell_timed_out(output) {
+            return CallOutcome::Failed;
+        }
+        if let Some(code) = shell_exit_code(output) {
+            return if code == 0 {
+                CallOutcome::Passed
+            } else {
+                CallOutcome::Failed
+            };
+        }
+    }
+    if ok {
+        CallOutcome::Passed
+    } else {
+        CallOutcome::Failed
+    }
+}
+
+/// The status a `shell` result ends with, when it carries one.
+fn shell_exit_code(output: &str) -> Option<i32> {
+    let tail = output.trim_end();
+    let start = tail.rfind("[exit ")?;
+    let rest = tail[start + "[exit ".len()..].strip_suffix(']')?;
+    rest.trim().parse().ok()
+}
+
+/// Whether a `shell` result is the notice a run that outlived its timeout leaves
+/// behind. Such a command is still running, which is not a check that passed.
+fn shell_timed_out(output: &str) -> bool {
+    output.trim_start().starts_with("[timeout after ")
+}
+
+/// Whether a call changes something on disk. The gate's classification is used
+/// rather than a list here, so an alias or a tool added later is judged the
+/// same way the gate judges it.
+fn is_write_tool(name: &str) -> bool {
+    matches!(
+        classify_tool(name),
+        ToolKind::Write | ToolKind::Delete | ToolKind::Move
+    )
+}
+
+/// Whether a call can show that a change works. `shell` is the only tool that
+/// runs a command, so it is the only verification a headless run has.
+fn is_verification_call(name: &str) -> bool {
+    matches!(classify_tool(name), ToolKind::Bash)
+}
+
+/// Whether a finished headless turn gets one more turn, and the cap on that.
+#[derive(Debug, Default)]
+struct ContinueNudge {
+    used: usize,
+    reason: Option<&'static str>,
+}
+
+impl ContinueNudge {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// The message for the next turn, or `None` when this run is done.
+    ///
+    /// Only a completed turn is worth continuing; the caller checks that before
+    /// asking, so a failure or a cancel never spends a nudge.
+    fn next_message(&mut self, signals: &TurnSignals) -> Option<&'static str> {
+        self.reason = None;
+        if self.used >= MAX_CONTINUE_NUDGES {
+            return None;
+        }
+        let reason = signals.needs_another_turn()?;
+        self.used += 1;
+        self.reason = Some(reason);
+        Some(CONTINUE_NUDGE)
+    }
+
+    /// Why the run is continuing, for the notice on stderr.
+    fn reason(&self) -> &'static str {
+        self.reason.unwrap_or("")
+    }
+
+    /// How many nudges this run has spent.
+    fn used(&self) -> usize {
+        self.used
+    }
+}
 
 /// Per-turn tallies gathered from protocol events, for the print-mode
 /// result object and the empty-response rule.
@@ -1722,8 +2348,12 @@ struct SessionSetup {
     referer: String,
     title: String,
     reasoning_effort: String,
-    /// The profile's window, which compaction measures against.
+    /// The window compaction measures against, settled once by the tier chain
+    /// so every session this process opens is measured the same way.
     context_window: Option<u32>,
+    /// Which tools a session offers: the whole surface, or the reduced one a
+    /// headless run gets by default.
+    tool_set: aivora_tools::ToolSet,
     max_rounds: Option<usize>,
     tool_execution: ToolExecutionMode,
     run_budget: Option<std::time::Duration>,
@@ -1743,33 +2373,51 @@ struct SessionSetup {
     cfg: AivoraConfig,
 }
 
+/// Which session to build, and where: the things that differ between the
+/// session this process starts in and the one the page switches to.
+struct OpenSession<'a> {
+    /// The session to drive.
+    session: &'a str,
+    /// What it runs with — the caller resolves it, because only it knows
+    /// whether a flag overrode the stored one.
+    model: &'a str,
+    /// The directory *that session* belongs to: a session stored under another
+    /// project must run its turns there, not in the directory this process
+    /// happened to start in, or a file write would land in the wrong tree while
+    /// the page's `Folder` fact says otherwise.
+    cwd: &'a Path,
+    /// Whether the store is expected to hold a conversation for it, which is
+    /// what keeps a new session from being warned about, or loaded with, a
+    /// history it never had.
+    resuming: bool,
+    /// Whether a full-screen surface is about to drive it: the header costs
+    /// four `git` spawns and one `gh`, so it is asked for only when something is
+    /// going to draw it.
+    screen: bool,
+}
+
 impl SessionSetup {
     /// Build one session's runtime: its stored history under a fresh system
     /// prompt, an agent and a gate of its own with the grants it remembers, the
     /// lease, the recorder, and the backend a surface drives.
     ///
-    /// `model` is what this session actually runs with — the caller resolves it,
-    /// because only it knows whether a flag overrode the stored one. `resuming`
-    /// says whether the store is expected to hold a conversation for `session`,
-    /// which is what keeps a new session from being warned about, or loaded
-    /// with, a history it never had.
-    ///
     /// `store` is the one store this process opened: the lease and the recorder
     /// must come from it, or two handles could each believe they drive it.
-    /// Build the runtime for one session.
-    ///
-    /// `cwd` is the directory *that session* belongs to: a session stored under
-    /// another project must run its turns there, not in the directory this
-    /// process happened to start in, or a file write would land in the wrong
-    /// tree while the page's `Folder` fact says otherwise.
+    /// `trace` is the startup table, when a `--debug` run is timing one: the
+    /// steps that moved in here keep their own laps.
     fn open(
         &self,
-        session: &str,
-        model: &str,
-        cwd: &Path,
+        want: OpenSession<'_>,
         store: Arc<Mutex<SessionStore>>,
-        resuming: bool,
-    ) -> Result<(Arc<InProcessBackend>, aivora_tui::HeaderInfo)> {
+        mut trace: Option<&mut StartupTrace>,
+    ) -> Result<(Arc<InProcessBackend>, Option<aivora_tui::HeaderInfo>)> {
+        let OpenSession {
+            session,
+            model,
+            cwd,
+            resuming,
+            screen,
+        } = want;
         let mut history: Vec<Message> = Vec::new();
         let grants_json;
         let seq;
@@ -1800,16 +2448,34 @@ impl SessionSetup {
         } else {
             history.insert(0, Message::system(&self.system_prompt));
         }
+        if let Some(trace) = trace.as_mut() {
+            trace.lap("history loaded");
+        }
 
-        let telemetry = match TelemetrySink::open(cwd) {
-            Ok(sink) => Some(sink),
-            Err(error) => {
-                if self.debug {
-                    eprintln!("debug: telemetry disabled: {error:#}");
+        // The events of this workspace live with the rest of Aivora's state, one
+        // folder per workspace, and never in the repository. A database an older
+        // build left inside the workspace is adopted once, and the notice says
+        // what moved; a copy that could not be made leaves the rows where they
+        // are.
+        let telemetry =
+            match TelemetrySink::open_in(&workspace_state_dir(cwd), Some(&legacy_events_path(cwd)))
+            {
+                Ok((sink, adoption)) => {
+                    if let Some(notice) = adoption.notice() {
+                        eprintln!("{notice}");
+                    }
+                    Some(sink)
                 }
-                None
-            }
-        };
+                Err(error) => {
+                    if self.debug {
+                        eprintln!("debug: telemetry disabled: {error:#}");
+                    }
+                    None
+                }
+            };
+        if let Some(trace) = trace.as_mut() {
+            trace.lap("telemetry sink opened");
+        }
 
         let provider = OpenAiCompatibleProvider::new(&self.base_url, &self.api_key, model)
             .with_app_headers(&self.referer, &self.title)
@@ -1817,12 +2483,13 @@ impl SessionSetup {
         let mut agent = Agent::new(provider, self.max_rounds);
         agent.tool_execution = self.tool_execution;
         agent.run_budget = self.run_budget;
+        agent.tool_set = self.tool_set;
         agent.context_window = self.context_window;
         agent.cwd = cwd.to_path_buf();
         agent.session_id = Some(session.to_string());
         // Every gate decision is appended to the audit log; a write failure
         // refuses effectful calls fail-closed (see aivora-agent).
-        agent.set_audit_log_path(Some(audit_log_path()));
+        agent.set_audit_log_path(Some(audit_log_path(cwd)));
         agent.streaming = self.streaming;
         agent.gate = build_gate(self.mode, self.yes, self.interactive, cwd, &self.cfg)?;
         if let Some(grants_json) = grants_json.as_deref() {
@@ -1830,6 +2497,9 @@ impl SessionSetup {
                 Ok(grants) => agent.gate.set_grants(grants),
                 Err(error) => eprintln!("warning: ignoring stored permission grants: {error}"),
             }
+        }
+        if let Some(trace) = trace.as_mut() {
+            trace.lap("gate built");
         }
 
         // One driver per session: take the lease before the recorder exists (its
@@ -1852,6 +2522,9 @@ impl SessionSetup {
                 ));
             }
         }
+        if let Some(trace) = trace.as_mut() {
+            trace.lap("session lease acquired");
+        }
 
         // tool_call hooks run through the agent's pre-tool hook point, so they
         // fire for every validated call — reads, granted groups, --yes and
@@ -1866,7 +2539,7 @@ impl SessionSetup {
             ));
         }
 
-        let header = header_info(&agent, cwd, self.mode);
+        let header = screen.then(|| header_info(&agent, cwd, self.mode));
         let recorder = Recorder::new(session.to_string(), seq, store.clone(), telemetry);
         let backend = Arc::new(InProcessBackend::new(
             session.to_string(),
@@ -2922,7 +3595,19 @@ fn serve_page(
                 .and_then(|info| info.model)
                 .filter(|model| !model.trim().is_empty())
                 .unwrap_or_else(|| setup.model.clone());
-            match setup.open(&target, &model, &session_cwd, store.clone(), !fresh) {
+            // A screen is driving this switch, so the header it redraws with
+            // is asked for even though nothing here pays for a banner it would
+            // not draw: the page is the one drawing it.
+            // A screen is driving this switch, so the header it redraws with is
+            // asked for: the page is the one drawing it.
+            let want = OpenSession {
+                session: &target,
+                model: &model,
+                cwd: &session_cwd,
+                resuming: !fresh,
+                screen: true,
+            };
+            match setup.open(want, store.clone(), None) {
                 Ok((next, header)) => {
                     // The session being left keeps its lease through the old
                     // runtime, which lives until this loop lets it go: release it
@@ -2943,7 +3628,9 @@ fn serve_page(
                     // The reader is in this session now, so its finished turn has
                     // been seen: the `●` comes off before the list is re-sent.
                     mark_read(event_tx, store, &target);
-                    let _ = event_tx.send(aivora_tui::UiEvent::Session(header));
+                    if let Some(header) = header {
+                        let _ = event_tx.send(aivora_tui::UiEvent::Session(header));
+                    }
                     // Right after the header, because the header is what
                     // cleared the transcript: the stored conversation follows it
                     // into the page the reader is now standing in.
@@ -2969,6 +3656,32 @@ mod tests {
     use std::sync::mpsc;
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    /// A lap names its step and both numbers, so two runs of the same command
+    /// can be compared line by line.
+    #[test]
+    fn a_startup_lap_names_its_step_and_both_numbers() {
+        // Given a trace that started a moment ago and a step that took 2 ms.
+        let mut trace = StartupTrace::new();
+        let started = trace.start;
+        let now = started + std::time::Duration::from_millis(2);
+
+        // When the lap is rendered.
+        let line = trace.line("skills discovered", now);
+
+        // Then it carries the step, the step's own time and the running total,
+        // in the same shape for every lap.
+        assert!(line.starts_with("debug: startup "), "{line}");
+        assert!(line.contains("2.00 ms"), "{line}");
+        assert!(line.contains("(total "), "{line}");
+        assert!(line.ends_with(" skills discovered"), "{line}");
+
+        // And a lap that is taken resets the step clock, so the next line
+        // measures only what came after this one.
+        trace.enabled = false;
+        trace.lap("quiet");
+        assert!(trace.at >= started);
+    }
 
     /// Every advertised command reaches the popup, and a skill carries the
     /// label of the directory it was found under.
@@ -3089,7 +3802,13 @@ mod tests {
 
     fn prompt_at(cwd: &Path) -> String {
         let args = Args::parse_from(["aivora", "--no-context-files"]);
-        build_system_prompt(&args, cwd, &[], PermissionMode::Ask).0
+        build_system_prompt(&args, cwd, &[], PermissionMode::Ask, false).0
+    }
+
+    /// The same prompt for a run nobody can answer, and for a batch run's own
+    /// arguments: the rules only appear when the caller asks for them.
+    fn headless_prompt_at(cwd: &Path, args: &Args) -> String {
+        build_system_prompt(args, cwd, &[], PermissionMode::Ask, true).0
     }
 
     /// The model is told the directory it stands in, and the git root
@@ -4267,6 +4986,7 @@ mod tests {
             title: String::new(),
             reasoning_effort: String::new(),
             context_window: None,
+            tool_set: aivora_tools::ToolSet::Full,
             max_rounds: None,
             tool_execution: ToolExecutionMode::Sequential,
             run_budget: None,
@@ -4293,5 +5013,605 @@ mod tests {
                 _ => continue,
             }
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Headless prompt (issue #15, item 1)
+    // -----------------------------------------------------------------
+
+    /// `--print` gets the headless rules, whatever the terminal says; a REPL on
+    /// a terminal does not; a REPL reading a pipe does.
+    #[test]
+    fn only_a_deaf_run_is_headless() {
+        let print = Args::parse_from(["aivora", "--print", "go"]);
+        assert!(
+            is_headless(print.print.as_deref(), true),
+            "--print has nobody to answer it, terminal or not"
+        );
+        let repl = Args::parse_from(["aivora"]);
+        assert!(
+            !is_headless(repl.print.as_deref(), true),
+            "a REPL on a terminal is interactive"
+        );
+        assert!(
+            is_headless(repl.print.as_deref(), false),
+            "a REPL reading a pipe is as deaf as --print"
+        );
+    }
+
+    /// The rules reach a `--print` run's system prompt and leave the interactive
+    /// prompt exactly as it was — byte for byte, not just in spirit.
+    #[test]
+    fn a_print_run_gets_the_headless_rules_and_the_repl_does_not() {
+        // The tag must not spell the marker: the prompt names its directory.
+        let dir = TempDir::new("batch");
+        let print = Args::parse_from(["aivora", "--no-context-files", "--print", "go"]);
+        let repl = Args::parse_from(["aivora", "--no-context-files"]);
+
+        let interactive = prompt_at(&dir.0);
+        let headless = headless_prompt_at(&dir.0, &print);
+
+        assert!(
+            !interactive.contains("Do not ask the user"),
+            "the interactive prompt says nothing it did not before: {interactive}"
+        );
+        assert!(
+            !interactive.contains(HEADLESS_SYSTEM_PROMPT),
+            "not one line of the rules reaches a REPL: {interactive}"
+        );
+        assert!(
+            headless.contains(HEADLESS_SYSTEM_PROMPT),
+            "the rules are in the prompt: {headless}"
+        );
+        // The rules are the only difference: drop them and the two prompts are
+        // the same string, so nothing else shifted around them.
+        let stripped = headless.replace(&format!("\n\n{HEADLESS_SYSTEM_PROMPT}"), "");
+        assert_eq!(
+            stripped, interactive,
+            "the headless prompt is the interactive one plus the rules"
+        );
+        // The REPL's own arguments get no rules even when the helper is told
+        // this is a headless run: the decision is the caller's, and the REPL
+        // asks for `false`.
+        assert!(
+            !build_system_prompt(&repl, &dir.0, &[], PermissionMode::Ask, false)
+                .0
+                .contains(HEADLESS_SYSTEM_PROMPT)
+        );
+    }
+
+    /// Every rule a headless run needs is in there, including the early draft
+    /// and the final file check (issue #15, item 3).
+    #[test]
+    fn the_headless_rules_say_what_a_deaf_run_needs() {
+        let required = [
+            // Nobody answers.
+            "Do not ask the user anything",
+            // Constraints before polish.
+            "Satisfy what the task states first",
+            // Impossible is a last resort, with the attempts named.
+            "Report something as impossible only after",
+            // A check is only a check when it ran.
+            "Never claim a check passed unless you ran it",
+            // Two identical failures means change approach.
+            "After two identical failures",
+            // No heredocs.
+            "Prefer edit_file",
+            // A draft as soon as something runs.
+            "write a draft into it as soon as something runs",
+            // Every required file exists before stopping.
+            "check that every required file exists",
+        ];
+        for phrase in required {
+            assert!(
+                HEADLESS_SYSTEM_PROMPT.contains(phrase),
+                "the headless rules must say {phrase:?}"
+            );
+        }
+    }
+
+    /// The wording is only useful if the prompt it lands in keeps the model from
+    /// stopping to ask, so the block says how a finished run reports a check it
+    /// did not run.
+    #[test]
+    fn the_headless_rules_say_how_to_report_a_skipped_check() {
+        assert!(HEADLESS_SYSTEM_PROMPT.contains("not run"));
+        assert!(HEADLESS_SYSTEM_PROMPT.contains("heredoc"));
+    }
+
+    // -----------------------------------------------------------------
+    // Continue nudge (issue #15, item 2)
+    // -----------------------------------------------------------------
+
+    /// The event one tool call produces.
+    fn called(name: &str) -> Event {
+        Event::ToolCall {
+            id: format!("{name}-call"),
+            name: name.to_string(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    /// The answer to [`called`]: whether the tool reported success, and the text
+    /// the model reads.
+    fn answered(name: &str, ok: bool, output: &str) -> Event {
+        Event::ToolResult {
+            id: format!("{name}-call"),
+            name: name.to_string(),
+            ok,
+            output: output.to_string(),
+        }
+    }
+
+    /// A command's result, in the shape the `shell` tool writes it.
+    fn ran(code: i32) -> Event {
+        answered("shell", code == 0, &format!("output\n[exit {code}]"))
+    }
+
+    /// A final answer, as the last event of a turn.
+    fn said(text: &str) -> Event {
+        Event::AssistantMessage {
+            text: text.to_string(),
+        }
+    }
+
+    /// What one turn left behind: its events in order, and whether the request
+    /// the run started with asked for a check.
+    fn signals(prompt: &str, events: &[Event]) -> TurnSignals {
+        let mut signals = TurnSignals {
+            asked_for_verification: asks_for_verification(prompt),
+            ..TurnSignals::default()
+        };
+        for event in events {
+            signals.observe(event);
+        }
+        signals
+    }
+
+    /// Reason one: the turn asked the user something, or said it cannot go on,
+    /// or handed the decision back in the words of a policy it will not set.
+    #[test]
+    fn a_turn_that_asks_or_gives_up_is_nudged_on() {
+        let mut nudge = ContinueNudge::new();
+        let asked = signals(
+            "go",
+            &[said(
+                "Which crate should I change, and shall I update the docs?",
+            )],
+        );
+        assert_eq!(nudge.next_message(&asked), Some(CONTINUE_NUDGE));
+        assert!(
+            nudge.reason().contains("asked the user"),
+            "{}",
+            nudge.reason()
+        );
+
+        for text in [
+            "I cannot proceed without the schema dump.",
+            "Applying that rule requires your approval.",
+            "This needs your decision before I go on.",
+            "Rewriting the module is a policy change.",
+            "The next step is up to you.",
+            "Waiting for your answer on the layout.",
+        ] {
+            let mut nudge = ContinueNudge::new();
+            let turn = signals("go", &[said(text)]);
+            assert_eq!(nudge.next_message(&turn), Some(CONTINUE_NUDGE), "{text}");
+        }
+    }
+
+    /// A question mark inside a fence is prose, not a question to the user: only
+    /// the end of the answer counts, plus the plain give-up phrasings.
+    #[test]
+    fn a_question_mark_mid_answer_is_not_a_question_to_the_user() {
+        let finished = signals(
+            "rename it",
+            &[
+                called("shell"),
+                ran(0),
+                said("Renamed `is_ok?` to `is_ok` and the tests pass."),
+            ],
+        );
+        assert!(
+            ContinueNudge::new().next_message(&finished).is_none(),
+            "nothing was asked and nothing failed"
+        );
+    }
+
+    /// The turn this package is about: a `write`/`edit` that worked, then a plain
+    /// "done". Nothing is open, so the run ends here and the turn costs the two
+    /// requests it already spent. The old rule spent a third on every one of these.
+    #[test]
+    fn a_plain_write_and_a_done_answer_is_not_nudged_on() {
+        let turn = signals(
+            "add a section to README.md",
+            &[
+                called("read_file"),
+                answered("read_file", true, "the file"),
+                called("edit_file"),
+                answered("edit_file", true, "edited README.md"),
+                said("DONE: the section is there."),
+            ],
+        );
+        assert!(
+            ContinueNudge::new().next_message(&turn).is_none(),
+            "a finished turn is not a stalled one"
+        );
+    }
+
+    /// Reason two: the last command of the turn exited non-zero, or ran out of
+    /// time and is still running, and nothing ran after it.
+    #[test]
+    fn a_last_command_that_failed_is_nudged_on() {
+        let mut nudge = ContinueNudge::new();
+        let failed = signals("go", &[called("shell"), ran(1), said("DONE")]);
+        assert_eq!(nudge.next_message(&failed), Some(CONTINUE_NUDGE));
+        assert!(
+            nudge.reason().contains("exited non-zero"),
+            "{}",
+            nudge.reason()
+        );
+
+        // A command that passed is a check that passed.
+        let passed = signals("go", &[called("shell"), ran(0), said("DONE")]);
+        assert!(ContinueNudge::new().next_message(&passed).is_none());
+
+        // A failure the turn then fixed leaves nothing open.
+        let fixed = signals(
+            "go",
+            &[
+                called("shell"),
+                ran(1),
+                called("shell"),
+                ran(0),
+                said("DONE"),
+            ],
+        );
+        assert!(ContinueNudge::new().next_message(&fixed).is_none());
+
+        // A command that outlived its timeout is still running, which is not a
+        // check that passed.
+        let timed_out = signals(
+            "go",
+            &[
+                called("shell"),
+                answered(
+                    "shell",
+                    true,
+                    "[timeout after 120000 ms: the command is still running as job 1; it was \
+                     not killed]\npartial output",
+                ),
+                said("DONE"),
+            ],
+        );
+        assert!(ContinueNudge::new().next_message(&timed_out).is_some());
+    }
+
+    /// Reason three: the turn's last write failed and nothing was written after
+    /// it, so the change the user asked for never landed.
+    #[test]
+    fn a_last_write_that_failed_is_nudged_on() {
+        let mut nudge = ContinueNudge::new();
+        let failed = signals(
+            "edit it",
+            &[
+                called("edit_file"),
+                answered("edit_file", false, "oldText was not found in the file"),
+                said("DONE"),
+            ],
+        );
+        assert_eq!(nudge.next_message(&failed), Some(CONTINUE_NUDGE));
+        assert!(
+            nudge.reason().contains("last write failed"),
+            "{}",
+            nudge.reason()
+        );
+
+        // A failed write the turn then made work is a change that landed.
+        let fixed = signals(
+            "edit it",
+            &[
+                called("edit_file"),
+                answered("edit_file", false, "oldText was not found"),
+                called("edit_file"),
+                answered("edit_file", true, "edited"),
+                said("DONE"),
+            ],
+        );
+        assert!(ContinueNudge::new().next_message(&fixed).is_none());
+    }
+
+    /// Reason four: the request asked for a check, the turn wrote, and no command
+    /// ran afterwards. The request is what makes this a stall rather than a
+    /// finished turn.
+    #[test]
+    fn a_request_that_asked_for_a_check_is_nudged_when_none_ran() {
+        let mut nudge = ContinueNudge::new();
+        let unchecked = signals(
+            "add the flag and run the tests",
+            &[
+                called("edit_file"),
+                answered("edit_file", true, "edited"),
+                said("Wrote the flag."),
+            ],
+        );
+        assert_eq!(nudge.next_message(&unchecked), Some(CONTINUE_NUDGE));
+        assert!(
+            nudge.reason().contains("asked for a check"),
+            "{}",
+            nudge.reason()
+        );
+
+        // The same turn with the check it was asked for.
+        let checked = signals(
+            "add the flag and run the tests",
+            &[
+                called("edit_file"),
+                answered("edit_file", true, "edited"),
+                called("shell"),
+                ran(0),
+                said("The tests pass."),
+            ],
+        );
+        assert!(ContinueNudge::new().next_message(&checked).is_none());
+
+        // The same events, from a request that asked for no check: the write is
+        // the whole task, and the turn finished it.
+        let quiet = signals(
+            "rename the function",
+            &[
+                called("edit_file"),
+                answered("edit_file", true, "edited"),
+                said("Renamed."),
+            ],
+        );
+        assert!(ContinueNudge::new().next_message(&quiet).is_none());
+    }
+
+    /// The words that turn a turn into a stall are whole words: `run` is one in
+    /// "run the tests" and not one in "truncate".
+    #[test]
+    fn the_words_that_ask_for_a_check_are_whole_words() {
+        for prompt in [
+            "run the tests",
+            "Build it and verify",
+            "please check the output",
+            "lint the crate",
+            "chạy cargo test giúp anh",
+            "kiểm tra lại giúp anh",
+        ] {
+            assert!(asks_for_verification(prompt), "{prompt}");
+        }
+        for prompt in [
+            "rename the function",
+            "truncate the log file",
+            "review the diff",
+            "update the README",
+        ] {
+            assert!(!asks_for_verification(prompt), "{prompt}");
+        }
+    }
+
+    /// The cap: two nudges per run, and the third turn is left alone however it
+    /// ends.
+    #[test]
+    fn the_continue_nudge_is_capped_at_two_per_run() {
+        let mut nudge = ContinueNudge::new();
+        let asking = signals("go", &[said("Should I run the full suite?")]);
+        assert!(nudge.next_message(&asking).is_some(), "1st");
+        assert_eq!(nudge.used(), 1);
+        assert!(nudge.next_message(&asking).is_some(), "2nd");
+        assert_eq!(nudge.used(), 2);
+        assert!(
+            nudge.next_message(&asking).is_none(),
+            "a third nudge is one too many"
+        );
+        assert_eq!(nudge.used(), MAX_CONTINUE_NUDGES);
+        // The cap holds for the other reasons too: one counter, one run.
+        let failed = signals("go", &[called("shell"), ran(1), said("DONE")]);
+        assert!(nudge.next_message(&failed).is_none());
+    }
+
+    /// A turn that needs nothing is never nudged, and a run that was never nudged
+    /// leaves no stale reason behind.
+    #[test]
+    fn a_nudge_is_never_spent_on_a_plain_finish() {
+        let mut nudge = ContinueNudge::new();
+        let quiet = signals(
+            "go",
+            &[
+                called("shell"),
+                ran(0),
+                said("All done: `cargo fmt --check` prints nothing."),
+            ],
+        );
+        assert!(nudge.next_message(&quiet).is_none());
+        assert_eq!(nudge.used(), 0);
+        assert_eq!(nudge.reason(), "", "no stale reason survives a None");
+    }
+}
+
+/// The two options added for the harness comparison: the context window's tiers
+/// and the tool set. Both are decided here, once, from the flag and the config —
+/// so both are tested here, without a provider, a session or a turn.
+#[cfg(test)]
+mod window_and_tool_set {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn args_with(window: Option<u32>, toolset: Option<&str>) -> Args {
+        let mut args = Args::parse_from(["aivora"]);
+        args.context_window = window;
+        args.toolset = toolset.map(str::to_string);
+        args
+    }
+
+    fn profile_with(window: Option<u32>) -> aivora_config::ProviderProfile {
+        aivora_config::ProviderProfile {
+            id: "local".to_string(),
+            base_url: "http://127.0.0.1:1/v1".to_string(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            model: "m".to_string(),
+            context_limit: window,
+            referer: String::new(),
+            title: String::new(),
+            reasoning_effort: String::new(),
+        }
+    }
+
+    /// Resolve the window against `base_url`, on a runtime of this test's own.
+    fn window_for(
+        args: &Args,
+        cfg: &AivoraConfig,
+        profile: Option<&aivora_config::ProviderProfile>,
+        base_url: &str,
+        model: &str,
+    ) -> (u32, aivora_provider::WindowSource) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(resolve_context_window(
+                args, cfg, profile, base_url, "sk-test", model,
+            ))
+    }
+
+    /// A base URL nothing listens on: the `/models` probe answers "unknown"
+    /// immediately, which is what "the endpoint says nothing" looks like.
+    fn dead_end() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}/v1")
+    }
+
+    /// A value the user set wins, and the listing is not even asked for: a
+    /// request nobody needs is a request that can only go wrong or cost time.
+    #[test]
+    fn a_user_value_wins_and_the_listing_is_not_asked() {
+        // A listener that is never accepted from: if a request were made, it
+        // would be connected here.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!(
+            "http://127.0.0.1:{}/v1",
+            listener.local_addr().unwrap().port()
+        );
+        let args = args_with(Some(48_000), None);
+        let cfg = AivoraConfig::default();
+
+        let (window, source) = window_for(&args, &cfg, None, &base_url, "acme-1");
+
+        assert_eq!(window, 48_000);
+        assert_eq!(source, aivora_provider::WindowSource::User);
+        assert!(
+            listener.accept().is_err(),
+            "the probe must not run when the user already answered"
+        );
+    }
+
+    /// The config key and a window the profile declares are the same value
+    /// written down, so both beat the endpoint's own listing.
+    #[test]
+    fn the_config_key_and_a_declared_profile_window_are_the_users_value() {
+        let args = args_with(None, None);
+        let cfg = AivoraConfig {
+            context_window: Some(64_000),
+            ..AivoraConfig::default()
+        };
+        let (window, source) = window_for(&args, &cfg, None, &dead_end(), "gpt-4o");
+        assert_eq!(
+            (window, source),
+            (64_000, aivora_provider::WindowSource::User)
+        );
+
+        // The flag outranks the config key.
+        let args = args_with(Some(32_000), None);
+        let (window, source) = window_for(&args, &cfg, None, &dead_end(), "gpt-4o");
+        assert_eq!(
+            (window, source),
+            (32_000, aivora_provider::WindowSource::User)
+        );
+
+        // A profile that declares one is the user speaking too; the config key
+        // still outranks it.
+        let args = args_with(None, None);
+        let empty = AivoraConfig::default();
+        let profile = profile_with(Some(16_384));
+        let (window, source) = window_for(&args, &empty, Some(&profile), &dead_end(), "acme-1");
+        assert_eq!(
+            (window, source),
+            (16_384, aivora_provider::WindowSource::User)
+        );
+        let (window, _) = window_for(&args, &cfg, Some(&profile), &dead_end(), "acme-1");
+        assert_eq!(window, 64_000);
+    }
+
+    /// With nobody saying anything, a model this build knows is sized from the
+    /// table — and that is a different tier from an assumption, so the run says
+    /// nothing about it.
+    #[test]
+    fn a_known_model_is_sized_from_the_table() {
+        let args = args_with(None, None);
+        let cfg = AivoraConfig::default();
+        let (window, source) = window_for(&args, &cfg, None, &dead_end(), "claude-sonnet-4-5");
+        assert_eq!(window, 200_000);
+        assert_eq!(source, aivora_provider::WindowSource::Table);
+        assert!(!source.needs_warning(), "a known model is not a guess");
+    }
+
+    /// A model nobody knows, on an endpoint that reports no window, ends in the
+    /// documented assumption — the one case the run warns about.
+    #[test]
+    fn an_unknown_model_ends_in_the_assumed_window() {
+        let args = args_with(None, None);
+        let cfg = AivoraConfig::default();
+        let (window, source) = window_for(&args, &cfg, None, &dead_end(), "acme-1");
+        assert_eq!(window, aivora_provider::ASSUMED_CONTEXT_WINDOW);
+        assert_eq!(window, 128_000);
+        assert_eq!(source, aivora_provider::WindowSource::Assumed);
+        assert!(source.needs_warning());
+    }
+
+    /// The tool set comes from the flag, else the config, else today's full
+    /// surface, and a word neither of them may be is a usage error rather than a
+    /// silent fallback.
+    #[test]
+    fn the_tool_set_is_the_flag_then_the_config_then_the_mode() {
+        assert_eq!(
+            resolve_tool_set(None, None, false).unwrap(),
+            aivora_tools::ToolSet::Full,
+            "a terminal session offers every tool"
+        );
+        assert_eq!(
+            resolve_tool_set(None, None, true).unwrap(),
+            aivora_tools::ToolSet::Core,
+            "a headless run offers the reduced set"
+        );
+        assert_eq!(
+            resolve_tool_set(None, Some("core"), false).unwrap(),
+            aivora_tools::ToolSet::Core
+        );
+        assert_eq!(
+            resolve_tool_set(None, Some("full"), true).unwrap(),
+            aivora_tools::ToolSet::Full,
+            "the config wins over the headless default"
+        );
+        assert_eq!(
+            resolve_tool_set(Some("core"), Some("full"), false).unwrap(),
+            aivora_tools::ToolSet::Core,
+            "the flag wins"
+        );
+        assert_eq!(
+            resolve_tool_set(Some("full"), Some("core"), true).unwrap(),
+            aivora_tools::ToolSet::Full,
+            "and the flag wins in a headless run too"
+        );
+
+        let error = resolve_tool_set(Some("minimal"), None, true).expect_err("not a set");
+        let text = format!("{error:#}");
+        assert!(text.contains("minimal"), "{text}");
+        assert!(text.contains("full") && text.contains("core"), "{text}");
     }
 }

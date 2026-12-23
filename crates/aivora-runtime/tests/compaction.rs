@@ -28,6 +28,45 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// Read one whole HTTP request off `stream`: head, then as much body as the
+/// `content-length` promised.
+///
+/// The whole body matters now that a summary request carries the turn's tool
+/// schema: that is tens of kilobytes, and a stub that reads one 8 KiB chunk and
+/// answers would answer while the client is still writing, which the client sees
+/// as a broken pipe rather than as a reply.
+fn read_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(head_end) = text.find(
+                    "
+
+",
+                ) {
+                    let len = text[..head_end]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= head_end + 4 + len {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    buf
+}
+
 /// A stub answering one SSE text reply per request.
 fn stub_reply(text: &str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -43,8 +82,7 @@ fn stub_reply(text: &str) -> String {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let mut sink = [0u8; 8192];
-            let _ = stream.read(&mut sink);
+            let _request = read_request(&mut stream);
             let head = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                 body.len()

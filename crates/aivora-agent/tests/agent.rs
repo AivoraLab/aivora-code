@@ -575,10 +575,20 @@ fn max_rounds_cap_then_final_tool_less_call() {
 #[test]
 fn no_cap_runs_every_round_the_model_asks_for() {
     let dir = temp_dir("uncapped");
-    let file = dir.join("note.txt");
-    std::fs::write(&file, "x").unwrap();
-    let read = tool_reply("c1", "read_file", json!({"path": file.to_string_lossy()}));
-    let mut bodies = vec![read; 5];
+    // Five different files, because five identical reads would be one call
+    // repeated and the repeat rule would end the turn before the fifth round:
+    // what is under test here is the cap, not the repeat guard.
+    let mut bodies = (0..5)
+        .map(|round| {
+            let file = dir.join(format!("note{round}.txt"));
+            std::fs::write(&file, format!("note {round}\n")).unwrap();
+            tool_reply(
+                &format!("c{round}"),
+                "read_file",
+                json!({"path": file.to_string_lossy()}),
+            )
+        })
+        .collect::<Vec<String>>();
     bodies.push(text_reply("done reading"));
     let stub = stub(bodies);
     let mut h = Harness::new(&stub, None);
@@ -1324,4 +1334,353 @@ fn the_tool_declaration_agrees_with_the_gate_classification() {
             "{name}: the gate and the tool disagree about running beside another call"
         );
     }
+}
+
+/// The same call three times in a row is a loop: its third result carries a
+/// short note asking for a different approach, the fourth does not, and no call
+/// is ever refused or has its real output replaced by the note.
+#[test]
+fn a_third_identical_call_gets_a_repeat_hint_and_the_fourth_does_not() {
+    let dir = temp_dir("repeat-hint");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "banana").unwrap();
+    let read = tool_reply("c1", "read_file", json!({"path": file.to_string_lossy()}));
+    let stub = stub(vec![
+        read.clone(),
+        read.clone(),
+        read.clone(),
+        read,
+        text_reply("done"),
+    ]);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("read it again", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.stats.tools_run, 4, "the repeated call still runs");
+    assert_eq!(outcome.stats.tool_errors, 0, "a note is not an error");
+    let results = h.tool_results();
+    assert_eq!(results.len(), 4);
+    assert!(!results[0].contains("repeat hint"), "1st: {}", results[0]);
+    assert!(!results[1].contains("repeat hint"), "2nd: {}", results[1]);
+    assert!(results[2].contains("repeat hint"), "3rd: {}", results[2]);
+    assert!(
+        results[2].contains("read_file") && results[2].contains("3rd"),
+        "the note says what is repeating: {}",
+        results[2]
+    );
+    assert!(!results[3].contains("repeat hint"), "4th: {}", results[3]);
+    // The note follows the real output; it never stands in for it.
+    assert!(results[2].starts_with("banana"), "{}", results[2]);
+    assert!(results[3].starts_with("banana"), "{}", results[3]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model that changes the arguments is working, not looping, so those calls
+/// never collect the note however many rounds the turn runs.
+#[test]
+fn calls_with_different_arguments_never_earn_the_repeat_hint() {
+    let dir = temp_dir("no-repeat-hint");
+    let mut bodies = Vec::new();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        let path = dir.join(name);
+        std::fs::write(&path, name).unwrap();
+        bodies.push(tool_reply(
+            "c1",
+            "read_file",
+            json!({"path": path.to_string_lossy()}),
+        ));
+    }
+    bodies.push(text_reply("read four files"));
+    let stub = stub(bodies);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("read them all", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.stats.tools_run, 4);
+    for result in h.tool_results() {
+        assert!(!result.contains("repeat hint"), "{result}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A thinking-mode endpoint that requires its reasoning back gets it: the
+/// assistant turn that carried the tool calls keeps `reasoning_content` in the
+/// history, and the next request of the same turn sends it back unchanged, with
+/// the tool calls it belongs to.
+#[test]
+fn reasoning_content_rides_back_on_the_next_tool_round() {
+    let dir = temp_dir("reasoning");
+    let path = dir.to_string_lossy().to_string();
+    let thinking_tool_reply = sse(&[
+        json!({"choices": [{"delta": {"reasoning_content": "look before writing"}}]}),
+        json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "function": {"name": "list_dir", "arguments": json!({"path": path}).to_string()}}
+        ]}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    ]);
+    let stub = stub(vec![thinking_tool_reply, text_reply("nothing to do")]);
+    let mut h = Harness::new(&stub, Some(3));
+
+    let outcome = h.turn("what is here", &mut |_, _| Approval::Once);
+    assert_eq!(outcome.stats.tools_run, 1, "the call ran");
+
+    let echoed = h
+        .history
+        .iter()
+        .find(|message| message.role == "assistant" && message.tool_calls.is_some())
+        .expect("the tool-call turn is in the history");
+    assert_eq!(
+        echoed.reasoning_content.as_deref(),
+        Some("look before writing"),
+        "the thinking text stays on the assistant turn"
+    );
+    assert_eq!(echoed.content.as_deref(), None, "and stays out of the text");
+
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "one tool round, then the answer");
+    let sent = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| {
+            message["role"] == json!("assistant") && message.get("tool_calls").is_some()
+        })
+        .expect("the tool-call turn goes back to the provider");
+    assert_eq!(
+        sent["reasoning_content"],
+        json!("look before writing"),
+        "the provider asked for it back between tool rounds"
+    );
+    assert_eq!(sent["tool_calls"][0]["id"], json!("c1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reduced-surface run advertises exactly the core tools, and a call to a tool
+/// it does not advertise is refused as an unknown tool — the same refusal a name
+/// this build never had gets — with the result still paired to its call, so the
+/// next request stays valid.
+///
+/// The full surface is checked beside it: the default must be what it always was.
+#[test]
+fn a_reduced_tool_set_advertises_its_subset_and_refuses_the_rest() {
+    let dir = temp_dir("toolset");
+    let path = dir.to_string_lossy().to_string();
+    let stub = stub(vec![
+        // A core tool, called normally.
+        tool_reply("c1", "list_dir", json!({"path": path})),
+        // A real tool of this build that the reduced set does not advertise.
+        tool_reply(
+            "c2",
+            "hash_file",
+            json!({"path": path, "algorithm": "sha256"}),
+        ),
+        text_reply("done"),
+    ]);
+    let mut h = Harness::new(&stub, Some(5));
+    h.agent.tool_set = aivora_tools::ToolSet::Core;
+
+    let outcome = h.turn("look around", &mut |_, _| Approval::Once);
+    assert_eq!(outcome.stats.tools_run, 1, "only the core call ran");
+    assert_eq!(h.history.iter().filter(|m| m.role == "tool").count(), 2);
+
+    // The refusal reads like an unknown tool, and says which one.
+    let results = h.tool_results();
+    assert!(
+        results.iter().any(|r| r == "unknown tool: hash_file"),
+        "{results:?}"
+    );
+    let events = h.events.lock().unwrap();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::ToolResult { name, ok, .. } if name == "hash_file" && !ok
+        )),
+        "the refusal is reported as a failed result, not a dropped call"
+    );
+    drop(events);
+
+    // What the provider was offered: the subset, and nothing outside it.
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3, "two tool rounds, then the answer");
+    let offered: Vec<String> = requests[0]["tools"]
+        .as_array()
+        .expect("a tool schema is sent")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        offered,
+        aivora_tools::ToolSet::Core
+            .names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>(),
+        "the advertised list is the core set"
+    );
+    assert!(!offered.contains(&"hash_file".to_string()));
+    assert!(offered.contains(&"read_file".to_string()));
+    assert!(offered.contains(&"shell".to_string()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The default is the whole surface: a run that says nothing about tool sets is
+/// offered every tool this build has, which is what it did before the sets
+/// existed.
+#[test]
+fn the_full_tool_set_is_the_default_and_offers_every_tool() {
+    let stub = stub(vec![text_reply("ok")]);
+    let mut h = Harness::new(&stub, Some(2));
+    assert_eq!(h.agent.tool_set, aivora_tools::ToolSet::Full);
+
+    let _ = h.turn("hi", &mut |_, _| Approval::Deny);
+    let requests = stub.requests.lock().unwrap();
+    let offered: Vec<&str> = requests[0]["tools"]
+        .as_array()
+        .expect("a tool schema is sent")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert_eq!(offered.len(), aivora_tools::TOOL_NAMES.len());
+    for name in aivora_tools::TOOL_NAMES {
+        assert!(offered.contains(&name), "{name} must be offered");
+    }
+    // Everything the reduced set offers, plus the rest.
+    for name in aivora_tools::ToolSet::Core.names() {
+        assert!(offered.contains(name), "{name}");
+    }
+    assert!(offered.len() > aivora_tools::ToolSet::Core.names().len());
+}
+
+// ------------------------------------------------------------------ repeat loop
+
+/// The hard stop, end to end: a model that insists on one call runs it four
+/// times, has the next three refused without running, and ends the turn on the
+/// eighth — with a stop reason a log and a surface can both name.
+#[test]
+fn twelve_identical_calls_run_four_times_and_end_the_turn() {
+    let dir = temp_dir("repeat");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "the same line every time\n").unwrap();
+    let path = file.to_string_lossy().to_string();
+    let mut bodies: Vec<String> = (0..12)
+        .map(|round| tool_reply(&format!("c{round}"), "read_file", json!({ "path": path })))
+        .collect();
+    bodies.push(text_reply("done"));
+    let stub = stub(bodies);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("read it twelve times", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.stop().as_str(), "repeat_loop");
+    assert_eq!(
+        outcome.stats.tools_run, 4,
+        "the call really runs four times, no more"
+    );
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 8, "eight rounds, and the eighth ends it");
+
+    // The third result carries the hint, the next three carry the refusal, and
+    // none of them pretends the call ran.
+    let results = h.tool_results();
+    assert!(results[2].contains("repeat hint"), "third: {}", results[2]);
+    for (offset, result) in results.iter().enumerate().take(7).skip(4) {
+        assert!(
+            result.contains("repeat block"),
+            "result {offset} is a refusal: {result}"
+        );
+    }
+
+    // Every call is answered, in order, so the next request would still be
+    // valid: no tool_call is left without its tool_result.
+    let mut waiting: Vec<String> = Vec::new();
+    for message in &h.history {
+        if let Some(calls) = &message.tool_calls {
+            assert!(
+                waiting.is_empty(),
+                "a call was left unanswered: {waiting:?}"
+            );
+            waiting = calls
+                .as_array()
+                .map(|calls| {
+                    calls
+                        .iter()
+                        .filter_map(|call| call.get("id").and_then(|id| id.as_str()))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        if let Some(id) = &message.tool_call_id {
+            let Some(at) = waiting.iter().position(|open| open == id) else {
+                panic!("orphan tool result {id}");
+            };
+            waiting.remove(at);
+        }
+    }
+    assert!(waiting.is_empty(), "every call is answered");
+    assert_eq!(
+        h.history
+            .iter()
+            .filter(|message| message.role == "tool")
+            .count(),
+        8,
+        "one answer per attempt, refused ones included"
+    );
+    drop(requests);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same call with a different answer is the reason it was called again: a
+/// check re-run after the file changes is not a loop, and a successful write
+/// clears the streak outright.
+#[test]
+fn a_write_between_reads_clears_the_streak() {
+    let dir = temp_dir("repeat-write");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "first\n").unwrap();
+    let path = file.to_string_lossy().to_string();
+    let mut bodies: Vec<String> = Vec::new();
+    // Four reads of the same file, then a write, then three more: without the
+    // reset the first read after the write would be the fifth attempt of one
+    // streak, and it would be refused instead of run.
+    for round in 0..4 {
+        bodies.push(tool_reply(
+            &format!("r{round}"),
+            "read_file",
+            json!({ "path": path }),
+        ));
+    }
+    bodies.push(tool_reply(
+        "w1",
+        "write_file",
+        json!({ "path": path, "content": "second\n" }),
+    ));
+    for round in 0..3 {
+        bodies.push(tool_reply(
+            &format!("s{round}"),
+            "read_file",
+            json!({ "path": path }),
+        ));
+    }
+    bodies.push(text_reply("done"));
+    let stub = stub(bodies);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("read, write, read again", &mut |_, _| Approval::Once);
+
+    assert_eq!(
+        outcome.stop().as_str(),
+        "end_turn",
+        "the write cleared the streak, so no turn ended on a repeat"
+    );
+    assert_eq!(
+        outcome.stats.tools_run, 8,
+        "four reads, a write, and three reads that were not refused"
+    );
+    assert!(h
+        .tool_results()
+        .iter()
+        .all(|result| !result.contains("repeat block")));
+    let _ = std::fs::remove_dir_all(&dir);
 }

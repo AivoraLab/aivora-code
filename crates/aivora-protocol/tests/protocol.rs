@@ -367,6 +367,7 @@ fn stop_reason_parsing_table() {
         ("cancelled", StopReason::Cancelled),
         ("canceled", StopReason::Cancelled),
         ("error", StopReason::Error),
+        ("repeat_loop", StopReason::RepeatLoop),
         ("other", StopReason::Other),
         ("brand_new_reason", StopReason::Other),
         ("", StopReason::Other),
@@ -380,6 +381,7 @@ fn stop_reason_parsing_table() {
         StopReason::MaxTurnRequests,
         StopReason::Refusal,
         StopReason::Cancelled,
+        StopReason::RepeatLoop,
         StopReason::Error,
     ] {
         assert_eq!(StopReason::parse(r.as_str()), r);
@@ -491,6 +493,19 @@ fn tool_kind_from_name_is_token_based() {
         ("edit", ToolKind::Edit),
         ("delete_file", ToolKind::Delete),
         ("rename_file", ToolKind::Move),
+        // The write-side surface, matched as whole names: the edits, the delete
+        // and the move each land in the kind the stream already has for them.
+        ("make_dir", ToolKind::Edit),
+        ("copy_path", ToolKind::Edit),
+        ("stamp_path", ToolKind::Edit),
+        ("write_many_files", ToolKind::Edit),
+        ("delete_path", ToolKind::Delete),
+        ("move_path", ToolKind::Move),
+        // Job control acts on a running command, so it is an execute on the wire
+        // — matched as a whole name, or `job_list` would read as `list`.
+        ("job_output", ToolKind::Execute),
+        ("job_list", ToolKind::Execute),
+        ("job_stop", ToolKind::Execute),
         ("search_text", ToolKind::Search),
         ("grep", ToolKind::Search),
         ("find_files", ToolKind::Search),

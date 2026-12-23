@@ -180,8 +180,9 @@ Every test gets a `tempfile::TempDir` used four ways:
 
 - `USERPROFILE`, `HOME`, `APPDATA`, `LOCALAPPDATA` so sessions, skills
   and hooks land there, not in the real `~/.aivora`;
-- `current_dir`, so project telemetry (`.aivora/events.sqlite`) lands
-  there;
+- `current_dir`, so a run's state is keyed to a workspace of the test's
+  own — and `AIVORA_HOME` where a test needs the state directory itself
+  moved, as the tools' spill tests do;
 - `--base-url http://127.0.0.1:9/v1`, an endpoint on the loopback
   interface that is **never called** because no test starts a turn;
 - `--api-key` / `--model` flags, which beat any `AIVORA_*` variable

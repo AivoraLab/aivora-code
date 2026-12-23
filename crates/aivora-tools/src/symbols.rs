@@ -1,51 +1,23 @@
-//! list_symbols: the definitions of a source file with their line numbers,
-//! so a large file can be read in the parts that matter instead of whole.
+//! list_symbols: a source file's declarations with their line numbers, so a
+//! large file can be read in the parts that matter instead of whole.
 //!
-//! The matching is a heuristic, on purpose: one line at a time, against a
-//! small table per extension. No parser, no brace counting, nothing that
-//! can hang or disagree with the compiler: a wrong entry wastes one call on
-//! the wrong lines, a missing one wastes the search this list was meant to
-//! replace.
+//! `aivora_exec::list_symbols` does the finding: one line at a time, against a
+//! small table per extension, no parser and nothing that can disagree with the
+//! compiler. This module is what the model sees of that list — `path:LINE:
+//! text`, one entry per declaration, in file order, with the text exactly as
+//! the file writes it (indentation kept, a trailing `{` dropped) — plus the
+//! `maxLines` head-cap and the in-band line that says the list was cut.
 //!
-//! One entry per definition, as `{path}:{lineno}: {line}`: the line as it
-//! is written, indentation kept and a trailing ` {` dropped, so a method
-//! reads the way it does in the file and nothing has to be interpreted.
-//!
-//! | extension                     | listed when the indentation is at most 4 spaces                                                                                 |
-//! |-------------------------------|---------------------------------------------------------------------------------------------------------------------------------|
-//! | `rs`                          | `fn`, `async fn`, `unsafe`, `const fn`, `extern`, `struct`, `enum`, `trait`, `impl`, `mod`, `macro_rules!`, `type`, `const`, `static`, each optionally behind `pub`, `pub(crate)` or `pub(super)` |
-//! | `py`                          | `class`, `def`, `async def`                                                                                                       |
-//! | `js jsx mjs cjs ts tsx`       | `class`, `function`, `async function`, `interface`, `type`, `enum`, `export`, and `const NAME = ... =>` arrow bindings; class methods are not listed |
-//! | `go`                          | `func`, `type`                                                                                                                    |
-//! | `c h cc cpp hpp`              | `class`, `struct`, plus column-0 lines shaped like a definition: they end with `{` and contain `(`                                 |
-//! | `lua`                         | `function`, `type`                                                                                                                |
-//! | anything else (and no extension) | column 0 only: `class`, `def`, `function`, `fn`, `struct`, followed by non-empty text                                          |
-//!
-//! Every family skips blank lines, `#` lines (Rust attributes, C
-//! preprocessor lines), and `//`, `/*` and `*` lines (comments, including
-//! doc comments). `use` is not in any set, so a `use` line is never
-//! listed; `mod x;` and `mod x {` are, because `mod` is.
-//!
-//! Nesting shows through the source's own indentation, so the list reads
-//! like the file it came from: a method sits under its `impl` because the
-//! file indents it, not because anything is synthesised.
-//!
-//! A trailing ` {` is dropped and `{}`, `;` and `:` are kept, which is what
-//! tells a one-line body from a block without opening the file. When more
-//! than `maxLines` entries are found the head is kept and one in-band line
-//! says how many were shown; an empty file, or one with nothing to list,
-//! answers `no declarations found in {path}`.
+//! When more than `maxLines` entries are found the head is kept and one
+//! in-band line says how many were shown; an empty file, or one with nothing
+//! to list, answers `no declarations found in {path}`.
 
 use crate::budget;
-use crate::text::{read_text, strip_cr};
 use serde_json::Value;
 use std::path::Path;
 
 /// Entries listed when the caller gives no `maxLines`.
 const DEFAULT_MAX_LINES: u64 = 200;
-/// How far one declaration may be indented and still count: top-level
-/// items and the members of one `impl` / `class` / `mod`.
-const MAX_INDENT: usize = 4;
 
 /// Hint handed to the shared budget when the list itself is too large to
 /// send whole.
@@ -62,24 +34,17 @@ pub(crate) fn list_symbols(args: &Value) -> anyhow::Result<String> {
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_MAX_LINES) as usize;
     // A directory is a caller mistake, not an empty list: name the
-    // mistake. read_text would only say it cannot read.
+    // mistake. The crate would only say it cannot read.
     if Path::new(path).is_dir() {
         anyhow::bail!("list_symbols: {path} is a directory, pass a file");
     }
-    let text = read_text(path, "list_symbols")?;
-    let family = family_for(Path::new(path).extension().and_then(|e| e.to_str()));
+    let symbols = aivora_exec::list_symbols(Path::new(path))
+        .map_err(|e| anyhow::anyhow!("list_symbols: {e}"))?;
 
-    let mut hits: Vec<String> = Vec::new();
-    // Split on '\n' rather than using `lines()` so the numbering here is
-    // the numbering every line-addressed tool uses: the first line is 1, a
-    // final line without a newline still counts.
-    for (index, raw) in text.split('\n').enumerate() {
-        let line = strip_cr(raw);
-        if !is_declaration(line, family) {
-            continue;
-        }
-        hits.push(format!("{path}:{}: {}", index + 1, display_line(line)));
-    }
+    let hits: Vec<String> = symbols
+        .iter()
+        .map(|symbol| format!("{path}:{}: {}", symbol.line, symbol.text))
+        .collect();
 
     if hits.is_empty() {
         return Ok(budget::truncate_head(
@@ -87,7 +52,7 @@ pub(crate) fn list_symbols(args: &Value) -> anyhow::Result<String> {
             HINT,
         ));
     }
-    let out = if max_lines > 0 && hits.len() > max_lines {
+    let mut out = if max_lines > 0 && hits.len() > max_lines {
         let mut kept = hits[..max_lines].join("\n");
         kept.push_str(&format!(
             "\n... [truncated at {max_lines} lines — pass maxLines 0 for all]"
@@ -96,170 +61,12 @@ pub(crate) fn list_symbols(args: &Value) -> anyhow::Result<String> {
     } else {
         hits.join("\n")
     };
+    // A listing ends with one newline, like the reference and like every
+    // other reader here: the last entry, or the summary line that replaces
+    // the tail of one, is a line — not an unterminated end. The `no
+    // declarations found` answer stays a sentence and gains nothing.
+    out.push('\n');
     Ok(budget::truncate_head(&out, HINT))
-}
-
-/// The rule set one extension belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Family {
-    Rust,
-    Python,
-    Script,
-    Go,
-    /// `c`, `h`, `cc`, `cpp`, `hpp`.
-    C,
-    Lua,
-    Generic,
-}
-
-/// Which rules apply to `ext` (case-insensitive, without the dot).
-fn family_for(ext: Option<&str>) -> Family {
-    match ext.map(|e| e.to_ascii_lowercase()).as_deref() {
-        Some("rs") => Family::Rust,
-        Some("py") => Family::Python,
-        Some("js") | Some("jsx") | Some("mjs") | Some("cjs") | Some("ts") | Some("tsx") => {
-            Family::Script
-        }
-        Some("go") => Family::Go,
-        Some("c") | Some("h") | Some("cc") | Some("cpp") | Some("hpp") => Family::C,
-        Some("lua") => Family::Lua,
-        _ => Family::Generic,
-    }
-}
-
-/// Does this one line declare something, under `family`'s rules?
-fn is_declaration(line: &str, family: Family) -> bool {
-    let trimmed = line.trim_start_matches([' ', '\t']);
-    if trimmed.is_empty() || is_noise(trimmed) {
-        return false;
-    }
-    // Leading whitespace is ASCII, so bytes and columns agree here even
-    // for a line whose identifiers are not.
-    let indent = line.len() - trimmed.len();
-    match family {
-        Family::Rust => indent <= MAX_INDENT && starts_with_word(strip_visibility(trimmed), RUST),
-        Family::Python => indent <= MAX_INDENT && starts_with_word(trimmed, PYTHON),
-        Family::Script => indent <= MAX_INDENT && script_declaration(trimmed),
-        Family::Go => indent <= MAX_INDENT && starts_with_word(trimmed, GO),
-        Family::Lua => indent <= MAX_INDENT && starts_with_word(trimmed, LUA),
-        Family::C => {
-            (indent <= MAX_INDENT && starts_with_word(trimmed, C_FAMILY)) || c_definition(trimmed)
-        }
-        Family::Generic => indent == 0 && starts_with_word(trimmed, GENERIC),
-    }
-}
-
-/// Attributes, preprocessor lines and comments: never declarations, and
-/// confusing when listed (`#[derive(Debug)]` above a struct that is
-/// already listed).
-fn is_noise(trimmed: &str) -> bool {
-    trimmed.starts_with('#')
-        || trimmed.starts_with("//")
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
-}
-
-const RUST: &[&str] = &[
-    "fn",
-    "async fn",
-    "unsafe",
-    "const fn",
-    "extern",
-    "struct",
-    "enum",
-    "trait",
-    "impl",
-    "mod",
-    "macro_rules!",
-    "type",
-    "const",
-    "static",
-];
-const PYTHON: &[&str] = &["class", "def", "async def"];
-const SCRIPT: &[&str] = &[
-    "class",
-    "function",
-    "async function",
-    "interface",
-    "type",
-    "enum",
-    "export",
-];
-const GO: &[&str] = &["func", "type"];
-const LUA: &[&str] = &["function", "type"];
-const C_FAMILY: &[&str] = &["class", "struct"];
-const GENERIC: &[&str] = &["class", "def", "function", "fn", "struct"];
-
-/// Drop a leading `pub`, `pub(crate)` or `pub(super)`, so a `pub fn` is
-/// matched on its `fn` like every other declaration.
-fn strip_visibility(line: &str) -> &str {
-    if let Some(rest) = line.strip_prefix("pub ") {
-        return rest.trim_start();
-    }
-    if let Some(rest) = line.strip_prefix("pub(") {
-        if let Some(close) = rest.find(')') {
-            return rest[close + 1..].trim_start();
-        }
-    }
-    line
-}
-
-/// `line` begins with one of `prefixes` as a whole word, followed by
-/// something: `def ` matches `def build():` but not `defacto`, and `type`
-/// does not match `typeof`.
-fn starts_with_word(line: &str, prefixes: &[&str]) -> bool {
-    prefixes
-        .iter()
-        .any(|prefix| match line.strip_prefix(prefix) {
-            Some(rest) => {
-                !rest.trim().is_empty()
-                    && !rest
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_alphanumeric() || c == '_')
-            }
-            None => false,
-        })
-}
-
-/// The script family's keywords plus arrow-function bindings, which carry
-/// no keyword of their own: `const double = (n) => n * 2;` is a top-level
-/// definition in everything that reads a `.js` file.
-fn script_declaration(line: &str) -> bool {
-    starts_with_word(line, SCRIPT) || is_arrow_binding(line)
-}
-
-/// `const NAME = ... => ...` — a name before the `=`, and an arrow after.
-fn is_arrow_binding(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("const ") else {
-        return false;
-    };
-    let Some((name, value)) = rest.split_once('=') else {
-        return false;
-    };
-    let name = name.trim();
-    name.chars()
-        .next()
-        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
-        && value.contains("=>")
-}
-
-/// A C/C++ definition at column 0: `int add(int a, int b) {`. The `{` is
-/// what separates a definition from a declaration `int add(int, int);`.
-fn c_definition(line: &str) -> bool {
-    line.ends_with('{') && line.contains('(')
-}
-
-/// The source line as one list entry: indentation kept, trailing
-/// whitespace gone, a trailing ` {` dropped so the entry reads as a
-/// signature. `{}`, `;` and `:` stay — they are what distinguishes a
-/// one-line body from a block.
-fn display_line(line: &str) -> &str {
-    let trimmed = line.trim_end();
-    match trimmed.strip_suffix(" {") {
-        Some(head) => head.trim_end(),
-        None => trimmed,
-    }
 }
 
 #[cfg(test)]
@@ -706,8 +513,10 @@ mod tests {
         );
         assert!(out.contains("fn f4()"), "{out}");
         assert!(!out.contains("fn f5()"), "the tail is cut:\n{out}");
+        // The summary is the last line of the listing, so the newline that
+        // ends it is part of what the model receives.
         assert!(
-            out.ends_with("... [truncated at 5 lines — pass maxLines 0 for all]"),
+            out.ends_with("... [truncated at 5 lines — pass maxLines 0 for all]\n"),
             "wrong or missing summary line:\n{out}"
         );
         let _ = std::fs::remove_dir_all(&dir);

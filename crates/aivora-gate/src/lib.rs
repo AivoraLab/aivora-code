@@ -246,9 +246,15 @@ impl GrantGroup {
     }
 
     /// The grant group a tool belongs to, if any.
+    /// The group a tool's approval is remembered under.
+    ///
+    /// Deleting and moving are grouped with editing: `file-edits` already means
+    /// "this session may change the workspace", so one group keeps the config
+    /// surface a caller already knows. A separate delete group would need its own
+    /// key, parsing and docs for an approval nobody asked to give apart.
     pub fn for_tool(tool: &str) -> Option<GrantGroup> {
         match classify_tool(tool) {
-            ToolKind::Write => Some(GrantGroup::FileEdits),
+            ToolKind::Write | ToolKind::Delete | ToolKind::Move => Some(GrantGroup::FileEdits),
             ToolKind::Bash => Some(GrantGroup::Bash),
             ToolKind::Web => Some(GrantGroup::Web),
             _ => None,
@@ -328,6 +334,12 @@ pub enum ToolKind {
     /// network effect, so every mode allows it without asking.
     Todo,
     Write,
+    /// Removing a path. A write to the file system like `Write`, but nothing can
+    /// bring back what it took, so the modes name it on its own.
+    Delete,
+    /// Moving or renaming a path: the source is gone and the destination has
+    /// appeared, which is neither a plain edit nor a plain delete.
+    Move,
     Bash,
     Web,
     Unknown,
@@ -341,20 +353,51 @@ pub fn classify_tool(tool: &str) -> ToolKind {
         "read" | "read_file" | "view" | "view_file" | "cat" => ToolKind::Read,
         "read_lines" | "read_start" | "read_end" | "read_numbered" | "count_file"
         | "list_symbols" => ToolKind::Read,
+        "file_info" | "compare_files" | "sort_lines" | "unique_lines" | "select_columns"
+        | "translate_chars" | "query_json" | "process_fields" | "convert_encoding"
+        | "path_file_name" | "path_dir_name" | "resolve_path" | "dir_size" | "find_program"
+        | "hash_file" => ToolKind::Read,
         "grep" | "search_text" | "glob" | "find_files" | "search" | "find" | "ripgrep" => {
             ToolKind::Search
         }
         "ls" | "list_dir" | "list" | "list_files" | "dir" => ToolKind::List,
         "todo" | "update_todos" | "todos" | "todo_write" => ToolKind::Todo,
-        "write" | "write_file" | "edit" | "edit_file" | "create" | "create_file" | "delete"
-        | "delete_file" | "remove" | "move" | "rename" | "mkdir" | "patch" | "apply_patch" => {
-            ToolKind::Write
-        }
+        "write" | "write_file" | "edit" | "edit_file" | "create" | "create_file" | "mkdir"
+        | "make_dir" | "copy_path" | "stamp_path" | "write_many_files" | "patch"
+        | "apply_patch" => ToolKind::Write,
+        "delete" | "delete_file" | "remove" | "delete_path" | "rm" => ToolKind::Delete,
+        "move" | "rename" | "move_path" => ToolKind::Move,
         "bash" | "shell" | "exec" | "run" | "run_command" | "terminal" => ToolKind::Bash,
+        // Reading a job is reading: it changes nothing, so the cautious modes
+        // let a reader see what a command that outlived its `shell` timeout
+        // said, which is the only way to know whether to stop it.
+        "job_output" | "job_list" => ToolKind::Read,
+        // Stopping a job ends a process, and a job only exists because a
+        // `shell` call was approved earlier. It carries no `command` to inspect,
+        // so `read-only` and `plan` refuse it by name instead.
+        "job_stop" => ToolKind::Bash,
         "web" | "web_fetch" | "web_search" | "fetch" | "fetch_url" | "http" | "http_get"
         | "browse" => ToolKind::Web,
         _ => ToolKind::Unknown,
     }
+}
+
+/// Whether `tool` reads, lists or ends a background job.
+///
+/// The two readers are `ToolKind::Read` and run freely; the one that ends a
+/// process is `ToolKind::Bash` and carries no command line, so the read-only
+/// checker has nothing to inspect and `read-only`/`plan` refuse it by name
+/// rather than through that checker.
+pub fn is_job_control(tool: &str) -> bool {
+    matches!(
+        tool.to_lowercase().as_str(),
+        "job_output" | "job_list" | "job_stop"
+    )
+}
+
+/// Whether `tool` ends a background job rather than reading one.
+pub fn is_job_stop(tool: &str) -> bool {
+    tool.to_lowercase() == "job_stop"
 }
 
 // ---------------------------------------------------------------------------
@@ -637,14 +680,20 @@ impl CallContext {
 
 /// One tool call presented to the gate. `subject` is the call's main
 /// argument (command / path / search pattern / URL) used for pattern
-/// rules, mode checks and the blocklist; `args` is the full argument
-/// object, used only for its SHA-256 fingerprint in the record —
-/// argument values are never written to the log.
+/// rules, mode checks and the blocklist; `extra_subjects` holds the rest of a
+/// call's path arguments, because a comparison reads two files and a rule that
+/// names either side must decide the call. `args` is the full argument object,
+/// used only for its SHA-256 fingerprint in the record — argument values are
+/// never written to the log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallRequest {
     pub tool: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
+    /// Every further path the call carries, after `subject`. Empty for the
+    /// single-path tools, which behave exactly as they did before it existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_subjects: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<serde_json::Value>,
     #[serde(default)]
@@ -656,6 +705,7 @@ impl CallRequest {
         Self {
             tool: tool.into(),
             subject: None,
+            extra_subjects: Vec::new(),
             args: None,
             context: CallContext::default(),
         }
@@ -666,11 +716,31 @@ impl CallRequest {
         self
     }
 
-    /// Attach the full arguments; the subject is extracted from them
-    /// (command/path/pattern/url, by tool kind) if not already set.
+    /// Attach one more path the call carries, after the first.
+    pub fn with_extra_subject(mut self, subject: impl Into<String>) -> Self {
+        self.extra_subjects.push(subject.into());
+        self
+    }
+
+    /// Every path (or command, pattern, host) this call carries, the main one
+    /// first. A single-path call yields exactly one, so nothing that predates
+    /// the second subject changes behaviour.
+    pub fn subjects(&self) -> Vec<&str> {
+        let mut all: Vec<&str> = self.subject.as_deref().into_iter().collect();
+        all.extend(self.extra_subjects.iter().map(String::as_str));
+        all
+    }
+
+    /// Attach the full arguments; the subjects are extracted from them
+    /// (command/path/pattern/url, by tool kind) if no subject is set yet, and a
+    /// file tool's further paths are kept as extra subjects.
     pub fn with_args(mut self, args: serde_json::Value) -> Self {
         if self.subject.is_none() {
-            self.subject = extract_subject(&self.tool, &args);
+            let mut subjects = extract_subjects(&self.tool, &args);
+            if !subjects.is_empty() {
+                self.subject = Some(subjects.remove(0));
+                self.extra_subjects = subjects;
+            }
         }
         self.args = Some(args);
         self
@@ -686,18 +756,59 @@ impl CallRequest {
     }
 }
 
-fn extract_subject(tool: &str, args: &serde_json::Value) -> Option<String> {
-    let keys: &[&str] = match classify_tool(tool) {
+/// Every subject the call carries, in the order its kind reads them.
+///
+/// A file tool may name more than one path — a comparison names two — and each
+/// of them is a subject, so a rule that matches either side decides the call.
+/// The other kinds carry one subject (a command, a pattern and its search
+/// directory, a URL), and only the first present one is taken, exactly as
+/// before.
+fn extract_subjects(tool: &str, args: &serde_json::Value) -> Vec<String> {
+    let kind = classify_tool(tool);
+    let keys: &[&str] = match kind {
         ToolKind::Bash => &["command", "cmd", "script"],
-        ToolKind::Read | ToolKind::Write | ToolKind::List => &["path", "file_path", "file", "dir"],
+        ToolKind::Read | ToolKind::Write | ToolKind::Delete | ToolKind::Move | ToolKind::List => {
+            &["path", "file_path", "file", "dir", "left", "right"]
+        }
         ToolKind::Search => &["pattern", "query", "path"],
         ToolKind::Todo => &[],
         ToolKind::Web => &["url", "query"],
         ToolKind::Unknown => &["command", "path", "pattern", "url", "query"],
     };
-    keys.iter()
-        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
-        .map(|s| s.to_string())
+    let present = || {
+        keys.iter()
+            .filter_map(|key| args.get(*key).and_then(|value| value.as_str()))
+    };
+    if matches!(
+        kind,
+        ToolKind::Read | ToolKind::Write | ToolKind::Delete | ToolKind::Move | ToolKind::List
+    ) {
+        let mut subjects: Vec<String> = present().map(|subject| subject.to_string()).collect();
+        // A copy or a move names both ends, and each end is a subject of the
+        // call. `from`/`to` are paths only for those two tools: for
+        // `convert_encoding` they name encodings, which no path rule should see.
+        if matches!(tool.to_lowercase().as_str(), "copy_path" | "move_path") {
+            subjects.extend(
+                ["from", "to"]
+                    .iter()
+                    .filter_map(|key| args.get(*key).and_then(|value| value.as_str()))
+                    .map(|subject| subject.to_string()),
+            );
+        }
+        // `paths` is an array of targets — a tee writes every one of them — so
+        // each element is a subject too.
+        if let Some(items) = args.get("paths").and_then(|value| value.as_array()) {
+            subjects.extend(
+                items
+                    .iter()
+                    .filter_map(|value| value.as_str())
+                    .map(|subject| subject.to_string()),
+            );
+        }
+        subjects
+    } else {
+        present().take(1).map(|s| s.to_string()).collect()
+    }
 }
 
 /// The gate's answer for one call, before/without execution.
@@ -1136,7 +1247,10 @@ impl Gate {
             reason: verdict.reason.clone(),
         };
         if let Some(path) = log_path {
-            if let Err(error) = append_record_jsonl(path, &record) {
+            // Only a reading call that was allowed is a line worth flushing
+            // rather than syncing; see `audit_must_sync`.
+            let durable = audit_must_sync(verdict.decision, req.kind());
+            if let Err(error) = append_record_jsonl(path, &record, durable) {
                 return (verdict, Some(error));
             }
         }
@@ -1185,7 +1299,10 @@ impl Gate {
             reason: verdict.reason.clone(),
         };
         if let Some(path) = log_path {
-            if let Err(error) = append_record_jsonl(path, &record) {
+            // Only a reading call that was allowed is a line worth flushing
+            // rather than syncing; see `audit_must_sync`.
+            let durable = audit_must_sync(verdict.decision, req.kind());
+            if let Err(error) = append_record_jsonl(path, &record, durable) {
                 return (verdict, Some(error));
             }
         }
@@ -1242,7 +1359,9 @@ impl Gate {
     /// to avoid writing the same records twice. A write error must be
     /// treated as a denial for any call not yet executed.
     pub fn append_log_jsonl(&self, path: &Path) -> std::io::Result<()> {
-        append_records_jsonl(path, &self.log)
+        // An explicit export is asked for once and read as a file, so it is
+        // written through to the disk whoever asked for it.
+        append_records_jsonl(path, &self.log, true)
     }
 }
 
@@ -1372,6 +1491,13 @@ impl Gate {
         best
     }
 
+    /// Whether a pattern rule of this decision names this call.
+    ///
+    /// A deny or an ask that names either side decides the call, exactly as it
+    /// would with one subject; an allow has to cover every side, the way a bash
+    /// allow has to cover every segment — otherwise the side it does not name
+    /// would be waved through. With one subject (every single-path tool) the two
+    /// readings are the same one the gate always used.
     fn pattern_matches(
         &self,
         req: &CallRequest,
@@ -1379,7 +1505,27 @@ impl Gate {
         pattern: &str,
         decision: Decision,
     ) -> bool {
-        let subject = req.subject.as_deref().unwrap_or("");
+        let subjects = req.subjects();
+        if subjects.is_empty() {
+            return self.pattern_matches_subject("", kind, pattern, decision);
+        }
+        match decision {
+            Decision::Deny | Decision::Ask => subjects
+                .iter()
+                .any(|subject| self.pattern_matches_subject(subject, kind, pattern, decision)),
+            Decision::Allow => subjects
+                .iter()
+                .all(|subject| self.pattern_matches_subject(subject, kind, pattern, decision)),
+        }
+    }
+
+    fn pattern_matches_subject(
+        &self,
+        subject: &str,
+        kind: ToolKind,
+        pattern: &str,
+        decision: Decision,
+    ) -> bool {
         match kind {
             ToolKind::Bash => {
                 // Both dialects: `cmd` does not honour `sh` quoting
@@ -1404,7 +1550,11 @@ impl Gate {
                     }
                 }
             }
-            ToolKind::Read | ToolKind::Write | ToolKind::List => {
+            ToolKind::Read
+            | ToolKind::Write
+            | ToolKind::Delete
+            | ToolKind::Move
+            | ToolKind::List => {
                 // Match against the path as written, expanded,
                 // resolved, and relative to the workspace root / cwd,
                 // so `write(src/*)`, `write(~/secrets/*)` and
@@ -1448,16 +1598,30 @@ impl Gate {
             ),
             Mode::ReadOnly | Mode::Plan => {
                 let mode = self.mode.as_str();
+                // Reading a job is reading and is allowed below, like any other
+                // read. Stopping one ends a process the mode never saw approved
+                // and carries no command line for the checker to inspect, so it
+                // is refused by name: the reason says what happened instead of
+                // "no command".
+                if is_job_stop(&req.tool) {
+                    return (
+                        Decision::Deny,
+                        format!(
+                            "{mode} mode denies `{}`: stopping a job ends a process",
+                            req.tool
+                        ),
+                    );
+                }
                 match kind {
                     ToolKind::Read | ToolKind::Search | ToolKind::List | ToolKind::Todo => (
                         Decision::Allow,
                         format!("{mode} mode allows read/search/list/todo tools"),
                     ),
-                    ToolKind::Write => (
+                    ToolKind::Write | ToolKind::Delete | ToolKind::Move => (
                         Decision::Deny,
                         format!(
-                            "{mode} mode denies file edits; switch to ask or \
-                             accept-edits mode to edit"
+                            "{mode} mode denies file edits, deletions and moves; switch to ask \
+                             or accept-edits mode to change the workspace"
                         ),
                     ),
                     ToolKind::Bash => match req.subject.as_deref() {
@@ -1502,9 +1666,10 @@ impl Gate {
                         Decision::Allow,
                         "ask mode allows read/search/list/todo tools".to_string(),
                     ),
-                    ToolKind::Write => {
-                        (Decision::Ask, "ask mode asks before file edits".to_string())
-                    }
+                    ToolKind::Write | ToolKind::Delete | ToolKind::Move => (
+                        Decision::Ask,
+                        "ask mode asks before file edits, deletions and moves".to_string(),
+                    ),
                     ToolKind::Bash => (
                         Decision::Ask,
                         "ask mode asks before running commands".to_string(),
@@ -1521,7 +1686,9 @@ impl Gate {
                     Decision::Allow,
                     "accept-edits mode allows read/search/list/todo tools".to_string(),
                 ),
-                ToolKind::Write => self.accept_edits_decision(req),
+                ToolKind::Write | ToolKind::Delete | ToolKind::Move => {
+                    self.accept_edits_decision(req)
+                }
                 ToolKind::Bash => (
                     Decision::Ask,
                     "accept-edits mode still asks before running commands".to_string(),
@@ -1791,7 +1958,11 @@ fn subject_summary(req: &CallRequest, kind: ToolKind) -> String {
                 programs.join(" ; ")
             }
         }
-        ToolKind::Read | ToolKind::Write | ToolKind::List => subject.to_string(),
+        ToolKind::Read | ToolKind::Write | ToolKind::Delete | ToolKind::Move | ToolKind::List => {
+            // Every side of a comparison, every target of a tee, so the record
+            // shows the whole call.
+            req.subjects().join(" ")
+        }
         ToolKind::Search => {
             // The pattern itself may contain anything; log its size,
             // plus the search path when the caller supplied one.
@@ -1880,11 +2051,35 @@ fn sanitize_summary(text: &str) -> String {
 /// Append one decision record as a JSON line, creating parent
 /// directories if needed. Callers must treat an error as a denial
 /// for any call that has not run yet (fail-closed audit).
-pub fn append_record_jsonl(path: &Path, record: &DecisionRecord) -> std::io::Result<()> {
-    append_records_jsonl(path, std::slice::from_ref(record))
+///
+/// `durable` asks for the line to reach the disk, not just the kernel;
+/// see [`append_records_jsonl`].
+pub fn append_record_jsonl(
+    path: &Path,
+    record: &DecisionRecord,
+    durable: bool,
+) -> std::io::Result<()> {
+    append_records_jsonl(path, std::slice::from_ref(record), durable)
 }
 
-pub fn append_records_jsonl(path: &Path, records: &[DecisionRecord]) -> std::io::Result<()> {
+/// Append decision records as JSON lines, creating parent directories if
+/// needed, and answer once they are handed over.
+///
+/// `durable` decides how far they have to travel. A read-only call that the
+/// gate allowed is recorded and flushed into the kernel's cache, which is all a
+/// trail of reads needs: losing the last few of them to a power cut changes
+/// nothing anyone acted on. A call that changed something, or one that was
+/// asked about or refused, is additionally `sync_data`d, because the record of
+/// why is the only thing that explains what the file system is about to show.
+///
+/// The error, when there is one, means the line was not written at all — the
+/// fail-closed rule for a call that has not run yet — and is unchanged by this
+/// flag.
+pub fn append_records_jsonl(
+    path: &Path,
+    records: &[DecisionRecord],
+    durable: bool,
+) -> std::io::Result<()> {
     if records.is_empty() {
         return Ok(());
     }
@@ -1902,7 +2097,81 @@ pub fn append_records_jsonl(path: &Path, records: &[DecisionRecord]) -> std::io:
         file.write_all(b"\n")?;
     }
     file.flush()?;
-    file.sync_data()
+    if durable {
+        file.sync_data()?;
+    }
+    Ok(())
+}
+
+/// Whether a decision has to be on the disk before the call it describes
+/// touches anything.
+///
+/// Anything but a plain allow of a reading tool is recorded durably: a refusal,
+/// an approval or a `plan`-mode veto is a decision someone may have to defend,
+/// and a write is a change the file system will show even if the record of it
+/// evaporated.
+fn audit_must_sync(decision: Decision, kind: ToolKind) -> bool {
+    if decision != Decision::Allow {
+        return true;
+    }
+    !matches!(
+        kind,
+        ToolKind::Read | ToolKind::Search | ToolKind::List | ToolKind::Todo
+    )
+}
+
+/// Which decisions have to be on the disk before their call runs.
+///
+/// The trail is read after the fact and, for a read, says nothing about what
+/// the machine now holds; syncing it buys nothing. Everything else is the record
+/// of a change, a refusal or a question, and is worth the round trip.
+#[cfg(test)]
+mod audit_durability {
+    use super::*;
+
+    /// Only a reading tool the gate allowed is written through to the buffer: it
+    /// is the one case where the line explains nothing that outlives a crash.
+    #[test]
+    fn only_an_allowed_read_is_recorded_without_a_sync() {
+        for kind in [
+            ToolKind::Read,
+            ToolKind::Search,
+            ToolKind::List,
+            ToolKind::Todo,
+        ] {
+            assert!(
+                !audit_must_sync(Decision::Allow, kind),
+                "{kind:?} allowed is a read"
+            );
+        }
+        for kind in [
+            ToolKind::Write,
+            ToolKind::Delete,
+            ToolKind::Move,
+            ToolKind::Bash,
+            ToolKind::Web,
+            ToolKind::Unknown,
+        ] {
+            assert!(
+                audit_must_sync(Decision::Allow, kind),
+                "{kind:?} allowed still changes something"
+            );
+        }
+    }
+
+    /// A decision that is not a plain allow is always synced, whatever the tool
+    /// does: a refusal or an approval is what a reader comes looking for.
+    #[test]
+    fn any_other_decision_is_synced() {
+        for decision in [Decision::Deny, Decision::Ask] {
+            for kind in [ToolKind::Read, ToolKind::Write, ToolKind::Bash] {
+                assert!(
+                    audit_must_sync(decision, kind),
+                    "{decision:?} of {kind:?} is synced"
+                );
+            }
+        }
+    }
 }
 
 /// The rename must not open a hole in the rule layer: a config written under

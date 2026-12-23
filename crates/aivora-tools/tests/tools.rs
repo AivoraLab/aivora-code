@@ -1,7 +1,7 @@
 //! Independent behavior tests for the model-facing tools, exercised
 //! through the public `execute` / `validate` / `definitions` surface.
 
-use aivora_tools::{definitions, execute, execute_in, validate, TOOL_NAMES};
+use aivora_tools::{definitions, execute, execute_in, execute_in_cancel, validate, TOOL_NAMES};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -477,19 +477,38 @@ fn shell_cwd_argument() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The id of the job a timed-out `shell` call reported: the notice names it.
+fn job_id(shell_result: &str) -> u64 {
+    let rest = shell_result
+        .split("still running as job ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no job in: {shell_result}"));
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits
+        .parse()
+        .unwrap_or_else(|_| panic!("no id in: {shell_result}"))
+}
+
+/// A command that outlives its timeout is not killed any more: it keeps running
+/// as a job, and the result says so, quickly, instead of waiting it out.
 #[test]
-fn shell_timeout_kills_and_reports() {
+fn shell_timeout_leaves_the_command_running_as_a_job() {
     #[cfg(windows)]
     let cmd = "ping -n 6 127.0.0.1 >nul";
     #[cfg(not(windows))]
-    let cmd = "sleep 5";
+    let cmd = "sh -c 'sleep 5'";
     let started = std::time::Instant::now();
-    let err = run_err("shell", json!({"command": cmd, "timeoutMs": 150}));
-    assert!(err.contains("timed out"), "{err}");
+    let out = run("shell", json!({"command": cmd, "timeoutMs": 150}));
+    assert!(out.contains("still running as job"), "{out}");
+    assert!(!out.contains("[exit"), "nothing exited: {out}");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(4),
         "must not wait it out"
     );
+    // And it is a job the session can end, so the test leaves nothing running.
+    let id = job_id(&out);
+    let stopped = run("job_stop", json!({"id": id}));
+    assert!(stopped.contains("stopped"), "{stopped}");
 }
 
 #[test]
@@ -553,6 +572,24 @@ fn every_tool_declares_an_execution_mode() {
                 | "read_numbered"
                 | "count_file"
                 | "list_symbols"
+                | "file_info"
+                | "compare_files"
+                | "sort_lines"
+                | "unique_lines"
+                | "select_columns"
+                | "translate_chars"
+                | "query_json"
+                | "process_fields"
+                | "convert_encoding"
+                | "path_file_name"
+                | "path_dir_name"
+                | "resolve_path"
+                | "dir_size"
+                | "find_program"
+                | "hash_file"
+                // Reading a job changes nothing; stopping one ends a process.
+                | "job_output"
+                | "job_list"
         );
         assert_eq!(
             mode,
@@ -575,8 +612,8 @@ fn every_tool_declares_an_execution_mode() {
     }
 }
 
-/// The ten readers may run beside each other; the four tools with a side effect
-/// may not, so a write never races a read that was meant to see it.
+/// The twenty-five readers may run beside each other; the four tools with a side
+/// effect may not, so a write never races a read that was meant to see it.
 #[test]
 fn the_read_only_group_runs_beside_itself_and_the_rest_run_alone() {
     use aivora_tools::{execution_mode, ExecutionMode};
@@ -591,6 +628,21 @@ fn the_read_only_group_runs_beside_itself_and_the_rest_run_alone() {
         "read_numbered",
         "count_file",
         "list_symbols",
+        "file_info",
+        "compare_files",
+        "sort_lines",
+        "unique_lines",
+        "select_columns",
+        "translate_chars",
+        "query_json",
+        "process_fields",
+        "convert_encoding",
+        "path_file_name",
+        "path_dir_name",
+        "resolve_path",
+        "dir_size",
+        "find_program",
+        "hash_file",
     ] {
         assert_eq!(
             execution_mode(name),
@@ -623,15 +675,19 @@ fn an_unknown_tool_fails_safe_to_sequential() {
 
 // -------------------------------------------------- the renamed tool registry
 
-/// The rename, read off `definitions()`: exactly the fourteen new names, in the
-/// order they are sent, and not one of the retired spellings among them.
+/// The registry, read off `definitions()`: exactly the twenty-nine names this
+/// build offers, in the order they are sent, and not one of the retired
+/// spellings among them.
 #[test]
-fn the_advertised_set_is_exactly_the_fourteen_new_names() {
-    const NEW: [&str; 14] = [
+fn the_advertised_set_is_exactly_the_registered_names() {
+    const NEW: [&str; 38] = [
         "read_file",
         "write_file",
         "edit_file",
         "shell",
+        "job_output",
+        "job_list",
+        "job_stop",
         "search_text",
         "find_files",
         "list_dir",
@@ -642,6 +698,27 @@ fn the_advertised_set_is_exactly_the_fourteen_new_names() {
         "read_numbered",
         "count_file",
         "list_symbols",
+        "file_info",
+        "compare_files",
+        "sort_lines",
+        "unique_lines",
+        "select_columns",
+        "translate_chars",
+        "query_json",
+        "process_fields",
+        "convert_encoding",
+        "path_file_name",
+        "path_dir_name",
+        "resolve_path",
+        "dir_size",
+        "find_program",
+        "hash_file",
+        "make_dir",
+        "delete_path",
+        "copy_path",
+        "move_path",
+        "stamp_path",
+        "write_many_files",
     ];
     assert_eq!(TOOL_NAMES, NEW, "the names the model is offered");
     let defs = definitions();
@@ -1278,10 +1355,8 @@ fn null_path_or_cwd_still_uses_the_session_directory() {
     )
     .expect("find_files runs");
     assert!(out.contains("marker.txt"), "{out}");
-    // shell with a null cwd runs there: ask the shell what directory it is in.
-    #[cfg(windows)]
-    let cmd = "cd";
-    #[cfg(not(windows))]
+    // A shell command with a null cwd runs there: ask what directory it is in.
+    // `pwd` is the same line on both hosts now that it runs in process.
     let cmd = "pwd";
     let out = execute_in("shell", &json!({"command": cmd, "cwd": null}), &dir).expect("shell runs");
     assert!(out.contains(&here), "{cmd} should print {here}: {out}");
@@ -1366,5 +1441,744 @@ fn null_for_an_optional_argument_counts_as_absent() {
         );
         assert!(execute(name, &args).is_err(), "{name} execute must reject");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------- the reader's cache
+
+/// A same-length rewrite can leave the size and the timestamp a cached read
+/// recorded exactly as they were, so the writers drop the cached bytes. This
+/// walks 100 rewrites through `write_file`, each read back through
+/// `read_lines`, and demands the body just written every time — and never the
+/// one before it.
+#[test]
+fn a_same_length_write_is_never_read_stale() {
+    let dir = temp_dir("cache-write");
+    let file = p(&dir, "body.txt");
+    let mut previous = String::new();
+    for round in 0..100 {
+        let body = format!("round {round:03} body");
+        run(
+            "write_file",
+            json!({"path": file, "content": format!("{body}\n")}),
+        );
+        let out = run(
+            "read_lines",
+            json!({"path": file, "ranges": [{"start": 1}]}),
+        );
+        assert!(out.contains(&body), "round {round} is stale: {out}");
+        if !previous.is_empty() {
+            assert!(
+                !out.contains(&previous),
+                "round {round} served the body written before it: {out}"
+            );
+        }
+        previous = body;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same guarantee through `edit_file`, whose replacement is the same
+/// length as the text it replaces, so only the content tells the two apart.
+#[test]
+fn a_same_length_edit_is_never_read_stale() {
+    let dir = temp_dir("cache-edit");
+    let file = p(&dir, "body.txt");
+    run(
+        "write_file",
+        json!({"path": file, "content": "edit 000 body\n"}),
+    );
+    for round in 0..100 {
+        let old = format!("edit {round:03} body");
+        let new = format!("edit {:03} body", round + 1);
+        assert_eq!(old.len(), new.len(), "the replacement must not resize");
+        run(
+            "edit_file",
+            json!({"path": file, "oldText": old, "newText": new}),
+        );
+        let out = run(
+            "read_lines",
+            json!({"path": file, "ranges": [{"start": 1}]}),
+        );
+        assert!(out.contains(&new), "round {round} is stale: {out}");
+        assert!(
+            !out.contains(&old),
+            "round {round} served the text the edit replaced: {out}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The stale read the audit found needs two things at once: an entry older than
+/// the core's 2-second racy window, and a rewrite that leaves the signature —
+/// length plus modification time — exactly as the entry recorded it. Only then
+/// is the cached bytes trusted, and this is the case `invalidate` closes: the
+/// timestamp is put back deliberately so the signature still verifies.
+///
+/// Without the writers' `invalidate` call this test fails: the reader serves the
+/// body written before the rewrite.
+#[test]
+fn a_rewrite_that_keeps_the_size_and_the_mtime_is_not_served_stale() {
+    let dir = temp_dir("cache-racy");
+    let file = p(&dir, "body.txt");
+    run(
+        "write_file",
+        json!({"path": file, "content": "first body\n"}),
+    );
+    let first = run(
+        "read_lines",
+        json!({"path": file, "ranges": [{"start": 1}]}),
+    );
+    assert!(first.contains("first body"), "{first}");
+    // The signature the cached entry now records.
+    let stamp = std::fs::metadata(&file).unwrap().modified().unwrap();
+    // Age the entry past the racy window, so a matching signature is trusted.
+    std::thread::sleep(std::time::Duration::from_millis(2_100));
+    run(
+        "write_file",
+        json!({"path": file, "content": "other body\n"}),
+    );
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().len(),
+        "first body\n".len() as u64,
+        "the rewrite must not resize the file"
+    );
+    let handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    handle.set_modified(stamp).unwrap();
+    drop(handle);
+    let out = run(
+        "read_lines",
+        json!({"path": file, "ranges": [{"start": 1}]}),
+    );
+    assert!(out.contains("other body"), "served stale bytes: {out}");
+    assert!(!out.contains("first body"), "served stale bytes: {out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --------------------------------------------- what the crate makes of bytes
+
+/// The readers decode what the crate's decoder decodes, and refuse only what it
+/// calls binary:
+///
+/// - a file whose bytes are not UTF-8 (`caf` + a Latin-1 `é`) comes back as
+///   text with one U+FFFD where the byte was;
+/// - a file behind a UTF-16 byte-order mark comes back as its own text;
+/// - a binary sample — a NUL in the crate's window — is refused with the tool's
+///   name and the path, as it always was.
+///
+/// All six readers answer that way, so none of them can disagree about what a
+/// readable file is.
+#[test]
+fn the_readers_decode_lossily_and_refuse_only_a_binary_sample() {
+    let dir = temp_dir("decoding");
+    let latin1 = p(&dir, "latin1.txt");
+    std::fs::write(
+        &latin1,
+        [
+            b'c', b'a', b'f', 0xe9, b' ', b'a', b'u', b' ', b'l', b'a', b'i', b't', b'\n',
+        ],
+    )
+    .unwrap();
+    let utf16 = p(&dir, "utf16.txt");
+    std::fs::write(&utf16, [0xff, 0xfe, b'a', 0x00, b'b', 0x00, b'\n', 0x00]).unwrap();
+    let binary = p(&dir, "bin.dat");
+    std::fs::write(&binary, [0x7f, b'E', b'L', b'F', 0, 1, 2]).unwrap();
+
+    let readers = [
+        "read_lines",
+        "read_start",
+        "read_end",
+        "read_numbered",
+        "count_file",
+        "list_symbols",
+    ];
+    for name in readers {
+        // Not UTF-8: replacement characters, never an error.
+        let out = run(name, tool_args(name, &latin1));
+        match name {
+            "count_file" => assert!(out.contains("bytes"), "{name}: {out}"),
+            "list_symbols" => assert!(out.contains("no declarations found"), "{name}: {out}"),
+            _ => assert!(
+                out.contains('\u{FFFD}'),
+                "{name} keeps the replacement character: {out}"
+            ),
+        }
+        // Behind a UTF-16 mark: its text, never an error.
+        let out = run(name, tool_args(name, &utf16));
+        match name {
+            "count_file" => assert!(out.contains("bytes"), "{name}: {out}"),
+            "list_symbols" => assert!(out.contains("no declarations found"), "{name}: {out}"),
+            _ => assert!(out.contains("ab"), "{name} reads the UTF-16 text: {out}"),
+        }
+        // A binary sample is still refused, and the message says so.
+        let err = run_err(name, tool_args(name, &binary));
+        assert!(err.contains(&format!("{name}:")), "{name}: {err}");
+        assert!(err.contains(&binary), "{name}: {err}");
+        assert!(err.contains("looks like a binary file"), "{name}: {err}");
+    }
+}
+
+// ------------------------------------------------ the day-3 read-only tools
+
+/// The fifteen day-3 readers are registered like the rest: a minimal call
+/// validates, their one-string arguments are held to one character, and the two
+/// closed sets (`algorithm`, and `convert_encoding`'s `from`) name what they
+/// accept instead of failing somewhere inside the crate.
+#[test]
+fn the_fifteen_new_readers_validate_their_arguments() {
+    let minimal = [
+        ("file_info", json!({"path": "a.txt"})),
+        ("compare_files", json!({"left": "a", "right": "b"})),
+        ("sort_lines", json!({"path": "a"})),
+        ("unique_lines", json!({"path": "a"})),
+        (
+            "select_columns",
+            json!({"path": "a", "fields": "1", "delimiter": ",", "outputDelimiter": "\t"}),
+        ),
+        (
+            "translate_chars",
+            json!({"path": "a", "from": "x", "to": "y"}),
+        ),
+        ("query_json", json!({"path": "a", "filter": ".x"})),
+        (
+            "process_fields",
+            json!({"path": "a", "program": "{print $1}", "fieldSeparator": ","}),
+        ),
+        (
+            "convert_encoding",
+            json!({"path": "a", "from": "latin1", "to": "utf-8"}),
+        ),
+        ("path_file_name", json!({"path": "a/b.txt"})),
+        ("path_dir_name", json!({"path": "a/b.txt"})),
+        ("resolve_path", json!({"path": "a/b.txt"})),
+        ("dir_size", json!({"path": "a", "all": true})),
+        ("find_program", json!({"name": "cargo"})),
+        ("hash_file", json!({"path": "a", "algorithm": "sha256"})),
+    ];
+    for (name, args) in minimal {
+        assert!(validate(name, &args).is_ok(), "{name} {args}");
+        assert!(TOOL_NAMES.contains(&name), "{name} is advertised");
+    }
+
+    // `hash_file` names the algorithms the crate hashes with.
+    let err = validate("hash_file", &json!({"path": "a", "algorithm": "crc32"})).unwrap_err();
+    assert!(err.contains("unknown algorithm"), "{err}");
+    for supported in aivora_exec::algorithm_names() {
+        assert!(err.contains(supported), "{err} should name {supported}");
+    }
+    assert!(
+        validate("hash_file", &json!({"path": "a"})).is_err(),
+        "algorithm is required"
+    );
+
+    // `convert_encoding` names the encodings the crate converts between.
+    let err = validate(
+        "convert_encoding",
+        &json!({"path": "a", "from": "ebcdic", "to": "utf-8"}),
+    )
+    .unwrap_err();
+    for supported in aivora_exec::encoding_names() {
+        assert!(err.contains(supported), "{err} should name {supported}");
+    }
+
+    // A separator is one character, not a string.
+    for (name, args) in [
+        (
+            "select_columns",
+            json!({"path": "a", "fields": "1", "delimiter": ",,"}),
+        ),
+        (
+            "process_fields",
+            json!({"path": "a", "program": "p", "fieldSeparator": "::"}),
+        ),
+    ] {
+        let err = validate(name, &args).unwrap_err();
+        assert!(err.contains("single character"), "{name}: {err}");
+    }
+}
+
+// ------------------------------------------- the day-3 readers, end to end
+
+/// Every day-3 tool reaches the crate through the dispatcher: the JSON
+/// arguments are mapped onto the crate's own types, and the crate's answer is
+/// what comes back. A wiring mistake — an argument renamed, a default dropped,
+/// a struct field swapped — fails here rather than in a caller's hands.
+#[test]
+fn the_day3_readers_call_the_crate() {
+    let dir = temp_dir("day3");
+    let body = p(&dir, "body.txt");
+    std::fs::write(&body, "beta\nalpha\nbeta\n").unwrap();
+    let json_file = p(&dir, "doc.json");
+    std::fs::write(&json_file, "{\"a\": 7, \"b\": \"two\"}\n").unwrap();
+    let latin1 = p(&dir, "latin1.txt");
+    std::fs::write(&latin1, [b'c', b'a', b'f', 0xe9, b'\n']).unwrap();
+    let root = p(&dir, "");
+
+    // Path facts, no file needed.
+    assert!(run("path_file_name", json!({"path": body})).contains("body.txt"));
+    assert!(!run("path_dir_name", json!({"path": body})).is_empty());
+    assert!(run("resolve_path", json!({"path": body})).contains("body.txt"));
+
+    // File facts and the line filters.
+    assert!(!run("file_info", json!({"path": body})).is_empty());
+    let sorted = run("sort_lines", json!({"path": body}));
+    assert!(sorted.starts_with("alpha"), "sorted: {sorted}");
+    let counted = run("unique_lines", json!({"path": body, "count": true}));
+    assert!(counted.contains("beta"), "counted: {counted}");
+    assert!(
+        run("select_columns", json!({"path": body, "fields": "1"})).contains("alpha"),
+        "columns"
+    );
+    assert!(
+        run(
+            "translate_chars",
+            json!({"path": body, "from": "a", "to": "A"})
+        )
+        .contains("AlphA"),
+        "translated"
+    );
+
+    // Digests, sizes and programs.
+    let digest = run("hash_file", json!({"path": body, "algorithm": "sha256"}));
+    let first = digest.split_whitespace().next().expect("a digest line");
+    assert_eq!(first.len(), 64, "a sha256 digest: {digest}");
+    assert!(
+        first.chars().all(|c| c.is_ascii_hexdigit()),
+        "hex only: {digest}"
+    );
+    assert!(
+        digest.contains("body.txt"),
+        "and the file it hashed: {digest}"
+    );
+    assert!(!run("dir_size", json!({"path": root, "all": true})).is_empty());
+    let program = run("find_program", json!({"name": "cargo"}));
+    assert!(program.to_lowercase().contains("cargo"), "{program}");
+
+    // The two that take their own little languages.
+    let query = run("query_json", json!({"path": json_file, "filter": ".a"}));
+    assert!(query.contains('7'), "query: {query}");
+    let fields = run(
+        "process_fields",
+        json!({"path": body, "program": "{print $1}", "fieldSeparator": "a"}),
+    );
+    assert!(fields.contains("bet"), "fields: {fields}");
+
+    // Conversion reads one encoding and prints another.
+    let converted = run(
+        "convert_encoding",
+        json!({"path": latin1, "from": "latin1", "to": "utf-8"}),
+    );
+    assert!(converted.contains("café"), "converted: {converted}");
+
+    // Comparing a file with itself is a run, not an error.
+    let _ = run("compare_files", json!({"left": body, "right": body}));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `read_file` reads the way the six readers do, so the whole-file tool and the
+/// ranged ones cannot disagree about the same bytes:
+///
+/// - text that is not UTF-8 comes back with one U+FFFD per invalid sequence,
+///   and no error;
+/// - a file behind a UTF-16 byte-order mark comes back as its own text;
+/// - the binary sample is still refused, with the file's size in the message.
+#[test]
+fn read_file_decodes_lossily_and_refuses_only_a_binary_sample() {
+    let dir = temp_dir("read_file-decoding");
+    let latin1 = p(&dir, "latin1.txt");
+    std::fs::write(
+        &latin1,
+        [
+            b'c', b'a', b'f', 0xe9, b' ', b'a', b'u', b' ', b'l', b'a', b'i', b't', b'\n',
+        ],
+    )
+    .unwrap();
+    let out = run("read_file", json!({"path": latin1}));
+    assert!(out.contains('\u{FFFD}'), "a replacement character: {out}");
+    assert!(out.contains("lait"), "and the rest of the line: {out}");
+
+    let utf16 = p(&dir, "utf16.txt");
+    std::fs::write(&utf16, [0xff, 0xfe, b'a', 0x00, b'b', 0x00, b'\n', 0x00]).unwrap();
+    assert_eq!(
+        run("read_file", json!({"path": utf16})),
+        "ab\n",
+        "a marked UTF-16 file is its text"
+    );
+
+    let binary = p(&dir, "bin.dat");
+    std::fs::write(&binary, [0x7f, b'E', b'L', b'F', 0, 1, 2]).unwrap();
+    let err = run_err("read_file", json!({"path": binary}));
+    assert!(err.contains("read_file:"), "names the tool: {err}");
+    assert!(err.contains(&binary), "names the path: {err}");
+    assert!(
+        err.contains("looks like a binary file (7 bytes)"),
+        "and the size: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------- the session directory and the flag
+
+/// Every path argument resolves against the session's folder, including the two
+/// a comparison carries: given as bare names, `left` and `right` must find the
+/// files that exist in the session directory. Without that, the crate would look
+/// for them in the process directory, where these names do not exist.
+#[test]
+fn compare_files_resolves_each_side_against_the_session_directory() {
+    let dir = temp_dir("compare-cwd");
+    std::fs::write(dir.join("left.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(dir.join("right.txt"), "one\nthree\n").unwrap();
+    let out = execute_in(
+        "compare_files",
+        &json!({"left": "left.txt", "right": "right.txt"}),
+        &dir,
+    )
+    .expect("both sides resolve in the session directory");
+    assert!(out.contains("two"), "the left side was read: {out}");
+    assert!(out.contains("three"), "and the right one: {out}");
+
+    // The same bare names with no session directory land in the process folder,
+    // which holds nothing by these names: the call fails rather than quietly
+    // comparing something else.
+    let err = execute(
+        "compare_files",
+        &json!({"left": "aivora-no-such-left.txt", "right": "aivora-no-such-right.txt"}),
+    )
+    .expect_err("no session directory, no such files");
+    assert!(err.to_string().contains("cannot read"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The cancel flag is threaded into the crate, not merely accepted: a flag that
+/// is already set makes the work stop with `cancelled`, and the same calls with
+/// a flag that is not set do the work.
+#[test]
+fn a_cancelled_call_stops_inside_the_crate() {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = temp_dir("cancel-flag");
+    let file = p(&dir, "body.txt");
+    std::fs::write(&file, "beta\nalpha\n").unwrap();
+
+    let set = AtomicBool::new(true);
+    for (tool, args) in [
+        ("sort_lines", json!({"path": file})),
+        ("hash_file", json!({"path": file, "algorithm": "sha256"})),
+    ] {
+        let err = execute_in_cancel(tool, &args, &dir, Some(&set))
+            .expect_err("a set flag stops the work");
+        assert!(err.to_string().contains("cancelled"), "{tool}: {err}");
+    }
+
+    let clear = AtomicBool::new(false);
+    let sorted = execute_in_cancel("sort_lines", &json!({"path": file}), &dir, Some(&clear))
+        .expect("a flag that is not set lets the work run");
+    assert!(sorted.starts_with("alpha"), "{sorted}");
+    let digest = execute_in_cancel(
+        "hash_file",
+        &json!({"path": file, "algorithm": "sha256"}),
+        &dir,
+        Some(&clear),
+    )
+    .expect("the hash runs too");
+    assert_eq!(
+        digest.split_whitespace().next().unwrap_or("").len(),
+        64,
+        "{digest}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------- the write tools
+
+/// The six tools that change the file system, through the dispatcher: each one
+/// reaches its kernel and the changes are there afterwards.
+#[test]
+fn the_six_write_tools_do_their_work() {
+    let dir = temp_dir("write-tools");
+    // make_dir, with parents that do not exist yet.
+    run(
+        "make_dir",
+        json!({"path": p(&dir, "deep/inside"), "parents": true}),
+    );
+    assert!(dir.join("deep").join("inside").is_dir());
+
+    // write_many_files: two paths, one content, echoed back.
+    let one = p(&dir, "one.txt");
+    let two = p(&dir, "two.txt");
+    let out = run(
+        "write_many_files",
+        json!({"paths": [one, two], "content": "shared line\n"}),
+    );
+    assert!(out.contains("shared line"), "the content is echoed: {out}");
+    assert_eq!(std::fs::read_to_string(&one).unwrap(), "shared line\n");
+    assert_eq!(std::fs::read_to_string(&two).unwrap(), "shared line\n");
+    // …and `append` adds instead of replacing.
+    run(
+        "write_many_files",
+        json!({"paths": [one], "content": "second\n", "append": true}),
+    );
+    assert_eq!(
+        std::fs::read_to_string(&one).unwrap(),
+        "shared line\nsecond\n"
+    );
+
+    // copy_path, then move_path, then stamp_path on a new file.
+    let copy = p(&dir, "copy.txt");
+    run("copy_path", json!({"from": one, "to": copy}));
+    assert_eq!(
+        std::fs::read_to_string(&copy).unwrap(),
+        "shared line\nsecond\n"
+    );
+    let moved = p(&dir, "moved.txt");
+    run("move_path", json!({"from": copy, "to": moved}));
+    assert!(!std::path::Path::new(&copy).exists(), "the source is gone");
+    assert!(std::path::Path::new(&moved).exists());
+    run(
+        "stamp_path",
+        json!({"path": p(&dir, "fresh.txt"), "create": true}),
+    );
+    assert!(dir.join("fresh.txt").exists());
+
+    // delete_path: a file, then an empty directory.
+    run("delete_path", json!({"path": two}));
+    assert!(!std::path::Path::new(&two).exists());
+    let folder = p(&dir, "made");
+    run("make_dir", json!({"path": folder}));
+    run("delete_path", json!({"path": folder}));
+    assert!(!dir.join("made").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A write tool resolves a relative path in the session's folder, never in the
+/// process directory — the same rule every reader follows.
+#[test]
+fn the_write_tools_resolve_relative_paths_in_the_session_directory() {
+    let session = temp_dir("write-cwd");
+    let process_dir = std::env::current_dir().expect("a process directory");
+
+    execute_in(
+        "make_dir",
+        &json!({"path": "sub", "parents": true}),
+        &session,
+    )
+    .expect("make_dir in the session");
+    execute_in(
+        "write_many_files",
+        &json!({"paths": ["one.txt", "sub/two.txt"], "content": "x\n"}),
+        &session,
+    )
+    .expect("write_many_files in the session");
+    execute_in(
+        "copy_path",
+        &json!({"from": "one.txt", "to": "sub/copied.txt"}),
+        &session,
+    )
+    .expect("copy_path in the session");
+    execute_in(
+        "move_path",
+        &json!({"from": "sub/copied.txt", "to": "moved.txt"}),
+        &session,
+    )
+    .expect("move_path in the session");
+    execute_in("delete_path", &json!({"path": "one.txt"}), &session)
+        .expect("delete_path in the session");
+
+    assert!(
+        session.join("sub").is_dir(),
+        "the relative directory landed"
+    );
+    assert!(session.join("sub/two.txt").exists());
+    assert!(session.join("moved.txt").exists());
+    assert!(!session.join("sub/copied.txt").exists());
+    assert!(!session.join("one.txt").exists());
+    // And none of it landed beside the test binary.
+    for name in ["sub", "one.txt", "moved.txt"] {
+        assert!(
+            !process_dir.join(name).exists(),
+            "{name} was written in the process directory"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&session);
+}
+
+/// A directory with something in it is refused without `recursive`, and nothing
+/// is removed when it is.
+#[test]
+fn delete_path_refuses_a_non_empty_directory_without_recursive() {
+    let dir = temp_dir("delete-recursive");
+    let folder = p(&dir, "kept");
+    run("make_dir", json!({"path": folder}));
+    let inside = p(&dir, "kept/inside.txt");
+    run(
+        "write_many_files",
+        json!({"paths": [inside], "content": "x\n"}),
+    );
+    let err = run_err("delete_path", json!({"path": folder}));
+    assert!(err.contains("recursive"), "{err}");
+    assert!(dir.join("kept").join("inside.txt").exists(), "still there");
+
+    run("delete_path", json!({"path": folder, "recursive": true}));
+    assert!(!dir.join("kept").exists(), "gone with recursive");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// -------------------------------------------------------------------- shell
+
+/// A line the crate can run in process does not start a shell: `tr` is not a
+/// command `cmd` has, so this answer can only come from the in-process runner.
+#[test]
+fn shell_runs_a_posix_line_in_process() {
+    let out = run("shell", json!({"command": "echo hi | tr a-z A-Z"}));
+    assert_eq!(out, "HI\n[exit 0]", "{out}");
+    // And a plain one keeps the shape every caller sees.
+    let out = run("shell", json!({"command": "echo hi"}));
+    assert_eq!(out, "hi\n[exit 0]", "{out}");
+}
+
+/// An external program still runs the old way, and its result has the shape it
+/// always had.
+#[test]
+fn shell_still_runs_an_external_command() {
+    let out = run("shell", json!({"command": "git --version"}));
+    assert!(out.contains("git version"), "{out}");
+    assert!(out.trim_end().ends_with("[exit 0]"), "{out}");
+}
+
+/// The environment a command sees has no credentials in it: `env` is an
+/// in-process builtin, so this reads the in-process runner's own map.
+#[test]
+fn shell_hides_a_secret_from_an_in_process_command() {
+    std::env::set_var("AIVORA_INPROC_API_KEY", "sekrit-in-proc");
+    std::env::set_var("AIVORA_INPROC_PLAIN", "visible-in-proc");
+    let out = run("shell", json!({"command": "env"}));
+    assert!(
+        !out.contains("sekrit-in-proc"),
+        "the api key is not in the environment: {out}"
+    );
+    assert!(
+        out.contains("visible-in-proc"),
+        "the ordinary variable is: {out}"
+    );
+    std::env::remove_var("AIVORA_INPROC_API_KEY");
+    std::env::remove_var("AIVORA_INPROC_PLAIN");
+}
+
+/// A write tool drops what the reader cached: the same-length rewrite it makes is
+/// read back as the new bytes, even after the file's own timestamp is put back to
+/// the one the cached entry recorded — which is exactly the read a stale cache
+/// would answer with the old text.
+#[test]
+fn a_write_tool_drops_what_the_reader_cached() {
+    let dir = temp_dir("write-invalidate");
+    let file = p(&dir, "body.txt");
+    run("write_file", json!({"path": file, "content": "aaaa\n"}));
+    assert_eq!(run("read_file", json!({"path": file})), "aaaa\n");
+    let stamp = std::fs::metadata(&file).unwrap().modified().unwrap();
+    // Age the entry out of the crate's racy window: from here on a matching
+    // signature is trusted, which is the window a write tool has to close.
+    std::thread::sleep(std::time::Duration::from_millis(2_100));
+    run(
+        "write_many_files",
+        json!({"paths": [file], "content": "bbbb\n"}),
+    );
+    let handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    handle.set_modified(stamp).unwrap();
+    drop(handle);
+    let out = run("read_file", json!({"path": file}));
+    assert_eq!(out, "bbbb\n", "the cache was dropped by the write");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------ the read budget
+
+/// A file bigger than one answer is cut at the shared budget, the cut is
+/// announced, and the whole of it is written to a file the next call can read
+/// with `read_lines`. Nothing is lost and nothing is silently shortened.
+#[test]
+fn read_file_is_bounded_by_the_shared_budget_and_saves_what_it_cut() {
+    let dir = temp_dir("read-budget");
+    let body: String = (1..=4000)
+        .map(|i| format!("line {i} of a file longer than one answer\n"))
+        .collect();
+    std::fs::write(dir.join("big.txt"), &body).unwrap();
+    let out = run("read_file", json!({"path": p(&dir, "big.txt")}));
+
+    // Sixteen kibibytes of content, plus the notice that says where the rest is.
+    assert!(
+        out.len() <= 16 * 1024 + 1_024,
+        "one answer stays inside the budget, got {} bytes",
+        out.len()
+    );
+    assert!(out.starts_with("line 1 of a file"), "{:.200}", out);
+    assert!(out.contains("[truncated:"), "the cut is announced");
+    assert!(out.contains("of 4000 lines"), "{:.300}", out);
+    assert!(
+        out.contains("read_lines tool reads any range"),
+        "the notice names the tool that reads a range: {:.400}",
+        out
+    );
+    assert!(!out.contains("line 4000 of a file"), "the tail is cut");
+
+    // The spill file named in the notice holds every byte the file had, so the
+    // next call can read the part this one could not show.
+    let spill = out
+        .split("The whole of it is saved to ")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .expect("the notice names the file")
+        .to_string();
+    let saved = std::fs::read_to_string(&spill).expect("the spill file exists");
+    assert_eq!(saved, body, "the whole of it was saved");
+
+    // And the range it was told to read is really there.
+    let middle = run(
+        "read_lines",
+        json!({"path": spill, "ranges": [{"start": 3998, "end": 4000}]}),
+    );
+    assert!(middle.contains("line 3999 of a file"), "{middle}");
+    let _ = std::fs::remove_file(&spill);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file of one very long line — a minified bundle — does not fill the answer
+/// with one line: the line is clipped, and the notice says so.
+#[test]
+fn read_file_clips_a_line_too_long_to_read() {
+    let dir = temp_dir("read-minified");
+    let one_line = format!("var a={};\n", "x".repeat(30_000));
+    std::fs::write(dir.join("bundle.js"), &one_line).unwrap();
+    let out = run("read_file", json!({"path": p(&dir, "bundle.js")}));
+
+    assert!(
+        out.len() <= 16 * 1024 + 1_024,
+        "one line cannot fill the budget, got {} bytes",
+        out.len()
+    );
+    assert!(out.contains("[line clipped]"), "{:.300}", out);
+    assert!(
+        out.contains("line(s) longer than 2000 characters were clipped"),
+        "the notice says what was clipped: {:.500}",
+        out
+    );
+    assert!(out.starts_with("var a=xxx"), "{:.80}", out);
+    let shown = out.matches('x').count();
+    assert!(
+        (1_900..=2_100).contains(&shown),
+        "two thousand characters of the line, and no more: {shown}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file that fits is returned exactly as it is: the budget only speaks when it
+/// has to, and no spill file is written for a read that was already small.
+#[test]
+fn read_file_that_fits_is_not_touched() {
+    let dir = temp_dir("read-fits");
+    let body = "alpha\nbeta\n".to_string();
+    std::fs::write(dir.join("small.txt"), &body).unwrap();
+    let out = run("read_file", json!({"path": p(&dir, "small.txt")}));
+    assert_eq!(out, body, "nothing was cut and nothing was added");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -236,7 +236,7 @@ that allows them.
 | `--print <prompt>` | Run one turn and exit |
 | `--output-format <format>` | `text`, `json`, or `stream-json` (with `--print`) |
 | `--yes` | Approve every ask-tier tool call without prompting |
-| `--debug` | Path/profile diagnostics on stderr |
+| `--debug` | Path/profile diagnostics and startup timings on stderr |
 
 ## Subcommands
 

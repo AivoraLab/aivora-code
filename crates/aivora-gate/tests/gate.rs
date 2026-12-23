@@ -906,6 +906,62 @@ fn decide_logged_writes_jsonl_and_fails_closed() {
     assert_eq!(g.log().len(), before);
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// Every decision reaches the log; the durability flag only decides how far the
+/// line travels, never whether it is written. A refused call is recorded like an
+/// allowed one, because the record of the refusal is all there is to point at.
+#[test]
+fn every_decision_reaches_the_log_whether_or_not_it_is_synced() {
+    let dir = temp_dir("durable");
+    let path = dir.join("decisions.jsonl");
+
+    // A reading call the mode allows outright: written, not synced.
+    let mut g = Gate::default();
+    let v = g
+        .decide_logged(&req("read_file", "a.rs"), None, Some(&path))
+        .unwrap();
+    assert_eq!(v.decision, Decision::Allow);
+
+    // A write the mode allows: written and synced.
+    let mut full = Gate::default().with_mode(Mode::FullAccess);
+    let v = full
+        .decide_logged(&req("write_file", "a.rs"), None, Some(&path))
+        .unwrap();
+    assert_eq!(v.decision, Decision::Allow);
+
+    // A command refused because nobody is there to approve it: written and
+    // synced, and still readable afterwards.
+    let mut asked = Gate::default();
+    asked.set_approver_available(false);
+    let (v, error) = asked.decide_audited(&req("shell", "rm -rf build"), None, Some(&path));
+    assert_eq!(v.decision, Decision::Deny);
+    assert!(error.is_none(), "{error:?}");
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert_eq!(lines[0]["tool"], serde_json::json!("read_file"));
+    assert_eq!(lines[0]["decision"], serde_json::json!("allow"));
+    assert_eq!(lines[1]["tool"], serde_json::json!("write_file"));
+    assert_eq!(lines[2]["decision"], serde_json::json!("deny"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Nothing to append means no file, and no file means no directory either: an
+/// empty audit path must not appear as an empty trail.
+#[test]
+fn an_empty_append_creates_nothing() {
+    let dir = temp_dir("durable-empty");
+    for durable in [false, true] {
+        let path = dir.join("nested").join("decisions.jsonl");
+        append_records_jsonl(&path, &[], durable).unwrap();
+        assert!(!dir.join("nested").exists(), "durable={durable}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn legacy_check_and_record_still_work() {
     let mut g = Gate::default();
@@ -1000,4 +1056,348 @@ fn subject_extraction_from_args_by_tool() {
         .with_subject("ls")
         .with_args(serde_json::json!({"command": "rm x"}));
     assert_eq!(r.subject.as_deref(), Some("ls"));
+}
+
+// ------------------------------------------------ both sides of a comparison
+
+/// A comparison reads two files, so both of them are subjects of the call: a
+/// pattern rule that names either side has exactly the effect it has on a
+/// single-path tool. Without the second subject in the request, a deny written
+/// for `read_file` would wave a comparison of the same pair straight through.
+#[test]
+fn a_rule_that_names_either_side_decides_the_comparison() {
+    let call = |left: &str, right: &str| {
+        CallRequest::new("compare_files")
+            .with_args(serde_json::json!({"left": left, "right": right}))
+    };
+
+    // The tool key may be the tool or a glob over tools; the pattern names a path.
+    for key in ["compare_files(**/secret*)", "*(**/secret*)"] {
+        let mut g = gate_with(Mode::FullAccess, vec![rule(key, Decision::Deny)]);
+        // The left side.
+        let v = g.decide(&call("src/secret/a.txt", "src/b.txt"));
+        assert_eq!(v.decision, Decision::Deny, "{key} left: {}", v.reason);
+        assert_eq!(v.layer, Layer::Rule);
+        assert_eq!(v.rule_key.as_deref(), Some(key));
+        // The right side.
+        let v = g.decide(&call("src/a.txt", "src/secret/b.txt"));
+        assert_eq!(v.decision, Decision::Deny, "{key} right: {}", v.reason);
+        assert_eq!(v.rule_key.as_deref(), Some(key));
+        // Neither side: full access still allows.
+        assert_eq!(
+            g.decide(&call("src/a.txt", "src/b.txt")).decision,
+            Decision::Allow,
+            "{key} neither"
+        );
+    }
+
+    // An ask-level rule on one side asks; it must not be skipped as "no subject".
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![rule("compare_files(**/secret*)", Decision::Ask)],
+    );
+    assert_eq!(
+        g.decide(&call("src/a.txt", "src/secret/b.txt")).decision,
+        Decision::Ask
+    );
+    assert_eq!(
+        g.decide(&call("notes/secret.txt", "src/b.txt")).decision,
+        Decision::Ask,
+        "a relative path matches **/secret* as well"
+    );
+    assert_eq!(
+        g.decide(&call("src/a.txt", "src/b.txt")).decision,
+        Decision::Allow
+    );
+
+    // An allow covers a side only when it covers both: the side it does not name
+    // must not be waved through.
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![
+            rule("compare_files(src/*)", Decision::Allow),
+            rule("compare_files", Decision::Ask),
+        ],
+    );
+    assert_eq!(
+        g.decide(&call("src/a.txt", "other/b.txt")).decision,
+        Decision::Ask,
+        "an allow on one side does not cover the other"
+    );
+    assert_eq!(
+        g.decide(&call("src/a.txt", "src/b.txt")).decision,
+        Decision::Allow
+    );
+
+    // The record names the tool as called and the rule that matched.
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![rule("*(**/secret*)", Decision::Deny)],
+    );
+    let _ = g.decide(&call("src/a.txt", "src/secret/b.txt"));
+    let record = g.log().last().expect("the decision was logged");
+    assert_eq!(record.tool, "compare_files");
+    assert_eq!(record.rule_key.as_deref(), Some("*(**/secret*)"));
+    assert!(
+        record.subject_summary.contains("src/a.txt") && record.subject_summary.contains("b.txt"),
+        "the record shows both sides: {}",
+        record.subject_summary
+    );
+}
+
+/// The single-path tools still carry exactly one subject, so their behaviour is
+/// untouched by the second-subject plumbing.
+#[test]
+fn a_single_path_tool_still_carries_one_subject() {
+    let call =
+        CallRequest::new("read_file").with_args(serde_json::json!({"path": "src/secret/a.txt"}));
+    assert_eq!(call.subject.as_deref(), Some("src/secret/a.txt"));
+    assert!(call.extra_subjects.is_empty(), "{:?}", call.extra_subjects);
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![rule("read_file(**/secret*)", Decision::Deny)],
+    );
+    assert_eq!(g.decide(&call).decision, Decision::Deny);
+
+    // The same for a search call: its pattern is the subject, and the directory
+    // it searches is not a second one.
+    let search = CallRequest::new("search_text")
+        .with_args(serde_json::json!({"pattern": "x", "path": "src"}));
+    assert_eq!(search.subject.as_deref(), Some("x"));
+    assert!(search.extra_subjects.is_empty());
+}
+
+// -------------------------------------------------- the write-side surface
+
+/// The six tools that change the file system take the class their effect names,
+/// so a mode or a rule can talk about a delete separately from an edit.
+#[test]
+fn the_six_write_tools_classify_by_their_effect() {
+    use aivora_gate::ToolKind;
+    for tool in ["make_dir", "copy_path", "stamp_path", "write_many_files"] {
+        assert_eq!(classify_tool(tool), ToolKind::Write, "{tool}");
+    }
+    assert_eq!(classify_tool("delete_path"), ToolKind::Delete);
+    assert_eq!(classify_tool("move_path"), ToolKind::Move);
+    // The old spellings follow them, and the pre-rename aliases still do.
+    assert_eq!(classify_tool("delete_file"), ToolKind::Delete);
+    assert_eq!(classify_tool("rename"), ToolKind::Move);
+    // Nothing read-only slipped into the new classes.
+    for tool in ["read_file", "count_file", "list_symbols", "read_lines"] {
+        assert_eq!(classify_tool(tool), ToolKind::Read, "{tool}");
+    }
+    assert_eq!(classify_tool("search_text"), ToolKind::Search);
+    assert_eq!(classify_tool("find_files"), ToolKind::Search);
+    assert_eq!(classify_tool("list_dir"), ToolKind::List);
+}
+
+/// `read-only` and `plan` deny every tool that changes the file system, through
+/// the gate itself: the modes decide nothing else about these calls.
+#[test]
+fn read_only_and_plan_modes_deny_every_write_tool() {
+    let calls = [
+        ("make_dir", serde_json::json!({"path": "made"})),
+        ("delete_path", serde_json::json!({"path": "gone.txt"})),
+        (
+            "copy_path",
+            serde_json::json!({"from": "a.txt", "to": "b.txt"}),
+        ),
+        (
+            "move_path",
+            serde_json::json!({"from": "a.txt", "to": "b.txt"}),
+        ),
+        ("stamp_path", serde_json::json!({"path": "a.txt"})),
+        (
+            "write_many_files",
+            serde_json::json!({"paths": ["a.txt"], "content": "x"}),
+        ),
+    ];
+    for mode in [Mode::ReadOnly, Mode::Plan] {
+        let mut g = gate_with(mode, vec![]);
+        for (tool, args) in &calls {
+            let v = g.decide(&CallRequest::new(*tool).with_args(args.clone()));
+            assert_eq!(v.decision, Decision::Deny, "{mode:?}/{tool}: {}", v.reason);
+            assert_eq!(v.layer, Layer::Mode, "{mode:?}/{tool}");
+        }
+    }
+    // In ask mode they ask, and in full access they run: the classes are not
+    // denied outright.
+    let mut g = Gate::default();
+    for (tool, args) in &calls {
+        assert_eq!(
+            g.decide(&CallRequest::new(*tool).with_args(args.clone()))
+                .decision,
+            Decision::Ask,
+            "{tool}"
+        );
+    }
+    let mut g = gate_with(Mode::FullAccess, vec![]);
+    for (tool, args) in &calls {
+        assert_eq!(
+            g.decide(&CallRequest::new(*tool).with_args(args.clone()))
+                .decision,
+            Decision::Allow,
+            "{tool}"
+        );
+    }
+}
+
+/// Reading a job is reading: `read-only` and `plan` let a reader see what a
+/// command that outlived its `shell` timeout said, because that is the only way
+/// to know whether to stop it. Stopping one ends a process, is `ToolKind::Bash`
+/// and is refused by name — there is no command line to inspect, and the job
+/// only exists because a `shell` call those modes would refuse was approved.
+///
+/// No job tool carries a subject, so no command rule can allow or deny one by
+/// accident.
+#[test]
+fn job_readers_are_reads_and_stopping_one_is_bash() {
+    use aivora_gate::ToolKind;
+    let readers = [
+        ("job_output", serde_json::json!({"id": 1})),
+        ("job_list", serde_json::json!({})),
+    ];
+    let stop = ("job_stop", serde_json::json!({"id": 1}));
+    let calls: Vec<(&str, serde_json::Value)> = readers
+        .iter()
+        .cloned()
+        .chain(std::iter::once(stop.clone()))
+        .collect();
+
+    for (tool, args) in &calls {
+        assert!(aivora_gate::is_job_control(tool), "{tool}");
+        // A job tool carries no subject: there is no command to rule on, so no
+        // command rule can accidentally allow or deny it.
+        let call = CallRequest::new(*tool).with_args(args.clone());
+        assert_eq!(call.subject, None, "{tool}");
+    }
+    for (tool, _) in &readers {
+        assert_eq!(classify_tool(tool), ToolKind::Read, "{tool}");
+        assert!(!aivora_gate::is_job_stop(tool), "{tool}");
+    }
+    assert_eq!(classify_tool(stop.0), ToolKind::Bash, "job_stop");
+    assert!(aivora_gate::is_job_stop(stop.0), "job_stop");
+
+    // The cautious modes read a job freely and refuse to end one.
+    for mode in [Mode::ReadOnly, Mode::Plan] {
+        let mut g = gate_with(mode, vec![]);
+        for (tool, args) in &readers {
+            assert_eq!(
+                g.decide(&CallRequest::new(*tool).with_args(args.clone()))
+                    .decision,
+                Decision::Allow,
+                "{mode:?}/{tool}"
+            );
+        }
+        let v = g.decide(&CallRequest::new(stop.0).with_args(stop.1.clone()));
+        assert_eq!(v.decision, Decision::Deny, "{mode:?}/job_stop");
+        assert_eq!(v.layer, Layer::Mode, "{mode:?}/job_stop");
+        assert!(v.reason.contains("stopping a job"), "{}", v.reason);
+    }
+    // Ask and accept-edits ask about the stopper, and read freely too; full
+    // access does whatever it is told.
+    for mode in [Mode::Ask, Mode::AcceptEdits] {
+        let mut g = gate_with(mode, vec![]);
+        for (tool, args) in &readers {
+            assert_eq!(
+                g.decide(&CallRequest::new(*tool).with_args(args.clone()))
+                    .decision,
+                Decision::Allow,
+                "{mode:?}/{tool}"
+            );
+        }
+        assert_eq!(
+            g.decide(&CallRequest::new(stop.0).with_args(stop.1.clone()))
+                .decision,
+            Decision::Ask,
+            "{mode:?}/job_stop"
+        );
+    }
+    let mut g = gate_with(Mode::FullAccess, vec![]);
+    for (tool, args) in &calls {
+        assert_eq!(
+            g.decide(&CallRequest::new(*tool).with_args(args.clone()))
+                .decision,
+            Decision::Allow,
+            "{tool}"
+        );
+    }
+}
+
+/// Every path a write carries is a subject: the source, the destination and each
+/// tee target. A deny or an ask that names any one of them decides the call, the
+/// same way it would on a single-path tool.
+#[test]
+fn a_rule_that_names_any_path_of_a_write_decides_it() {
+    // The source of a copy.
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![rule("copy_path(**/secret*)", Decision::Deny)],
+    );
+    let copy = |from: &str, to: &str| {
+        CallRequest::new("copy_path").with_args(serde_json::json!({"from": from, "to": to}))
+    };
+    assert_eq!(
+        g.decide(&copy("src/secret/a.txt", "src/b.txt")).decision,
+        Decision::Deny,
+        "the source"
+    );
+    // The destination.
+    assert_eq!(
+        g.decide(&copy("src/a.txt", "src/secret/b.txt")).decision,
+        Decision::Deny,
+        "the destination"
+    );
+    assert_eq!(
+        g.decide(&copy("src/a.txt", "src/b.txt")).decision,
+        Decision::Allow,
+        "neither"
+    );
+
+    // One element of a tee's `paths`.
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![rule("write_many_files(**/secret*)", Decision::Deny)],
+    );
+    let tee = |paths: &[&str]| {
+        CallRequest::new("write_many_files")
+            .with_args(serde_json::json!({"paths": paths, "content": "x"}))
+    };
+    assert_eq!(
+        g.decide(&tee(&["plain.txt", "src/secret/tee.txt"]))
+            .decision,
+        Decision::Deny,
+        "the second target"
+    );
+    assert_eq!(
+        g.decide(&tee(&["plain.txt", "other.txt"])).decision,
+        Decision::Allow
+    );
+
+    // An ask on the destination asks, and does not silently allow.
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![rule("move_path(**/secret*)", Decision::Ask)],
+    );
+    let moved = CallRequest::new("move_path")
+        .with_args(serde_json::json!({"from": "src/a.txt", "to": "notes/secret.txt"}));
+    let v = g.decide(&moved);
+    assert_eq!(v.decision, Decision::Ask, "{}", v.reason);
+    assert_eq!(v.rule_key.as_deref(), Some("move_path(**/secret*)"));
+
+    // The record still names the tool as called and the rule that matched, with
+    // both of a copy's paths in the summary.
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![rule("copy_path(**/secret*)", Decision::Deny)],
+    );
+    let _ = g.decide(&copy("src/a.txt", "src/secret/b.txt"));
+    let record = g.log().last().expect("the decision was logged");
+    assert_eq!(record.tool, "copy_path");
+    assert_eq!(record.rule_key.as_deref(), Some("copy_path(**/secret*)"));
+    assert!(
+        record.subject_summary.contains("a.txt") && record.subject_summary.contains("b.txt"),
+        "both ends in the record: {}",
+        record.subject_summary
+    );
 }
