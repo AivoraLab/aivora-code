@@ -9,6 +9,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use aivora_agent::compaction::{
+    effective_reserve, estimate_messages_tokens, estimate_text_tokens, estimate_tool_tokens,
+    CompactionSettings,
+};
 use aivora_agent::Agent;
 use aivora_backend::{
     AgentBackend, BackendError, BackendFuture, CancellationToken, ErrorInfo, Host, TurnHandle,
@@ -273,6 +277,67 @@ struct Shared {
     pending_hook_context: Arc<Mutex<Vec<String>>>,
 }
 
+/// Where one window stands, in the parts a surface shows for `/context`.
+///
+/// Every number comes from `aivora-agent`'s own estimators — the ones the
+/// compaction decision is made on — so the panel cannot call a conversation
+/// roomy while the next request is already being compacted. The window itself
+/// stays an `Option` because a model nobody resolved one for has no threshold,
+/// and this type says so rather than inventing a size to divide by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WindowFacts {
+    /// The window a turn would compact against; `None` when nobody resolved it.
+    pub window: Option<u32>,
+    /// What is held back for the answer: the same reserve the turn compacts at.
+    pub reserve: u64,
+    /// The system prompt at the head of the history.
+    pub system: u64,
+    /// The tool definitions sent with every request.
+    pub tools: u64,
+    /// Everything after the system prompt.
+    pub conversation: u64,
+}
+
+/// Count [`WindowFacts`] out of the pieces a request is about to carry.
+///
+/// Kept apart from [`InProcessBackend::window_facts`] so the arithmetic can be
+/// tested with no provider and no lock: what a surface shows is these four
+/// counts, and taking them is the whole substance of the reading.
+pub fn count_window(
+    window: Option<u32>,
+    compaction: &CompactionSettings,
+    tool_definitions: &[serde_json::Value],
+    history: &[Message],
+) -> WindowFacts {
+    // Only the head of the history is the system prompt. Anything a hook
+    // appended arrives at the end of the request, and a `system` message further
+    // down is a summary or an injection — counting it as the prompt would take
+    // it out of the conversation it is really part of.
+    let (system, conversation) = match history.split_first() {
+        Some((head, tail)) if head.role == "system" => (
+            head.content
+                .as_deref()
+                .map(estimate_text_tokens)
+                .unwrap_or(0),
+            estimate_messages_tokens(tail),
+        ),
+        _ => (0, estimate_messages_tokens(history)),
+    };
+    WindowFacts {
+        window,
+        // Without a window there is no fraction to cut the reserve down to, so
+        // the configured reserve is the only reserve there is; with one, the
+        // panel must show the reserve the turn will actually use.
+        reserve: match window {
+            Some(window) => effective_reserve(window, compaction),
+            None => u64::from(compaction.reserve_tokens),
+        },
+        system,
+        tools: estimate_tool_tokens(tool_definitions),
+        conversation,
+    }
+}
+
 /// The in-process backend shared by the CLI surfaces today and the M4
 /// daemon tomorrow.
 pub struct InProcessBackend {
@@ -357,6 +422,24 @@ impl InProcessBackend {
             .unwrap()
             .as_ref()
             .and_then(|state| state.agent.context_window)
+    }
+
+    /// Where the window stands right now: the four parts, the window and the
+    /// reserve a turn would compact at.
+    ///
+    /// `None` while a turn runs, for the same reason [`Self::model`] is: the
+    /// agent belongs to the turn and is out of the lock, so there is no history
+    /// to count. A surface then says it could not read the window instead of
+    /// showing a breakdown of a conversation it cannot see.
+    pub fn window_facts(&self) -> Option<WindowFacts> {
+        let guard = self.shared.state.lock().unwrap();
+        let state = guard.as_ref()?;
+        Some(count_window(
+            state.agent.context_window,
+            &state.agent.compaction,
+            &state.agent.tool_set.definitions(),
+            &state.history,
+        ))
     }
 
     /// Compact the stored conversation now: what `/compact` asks for.
@@ -603,5 +686,71 @@ impl AgentBackend for InProcessBackend {
     fn shutdown<'a>(&'a self) -> BackendFuture<'a, ()> {
         self.cancel(&self.shared.session);
         Box::pin(async {})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A prompt of 400 bytes, a user turn of 40 and nothing else: the counts are
+    /// the estimators' own, so a reader comparing the panel with a compaction
+    /// sees one arithmetic rather than two guesses.
+    #[test]
+    fn the_system_prompt_and_the_conversation_are_counted_apart() {
+        let history = vec![
+            Message::system(&"s".repeat(400)),
+            Message::user(&"u".repeat(40)),
+        ];
+        let facts = count_window(Some(131_072), &CompactionSettings::default(), &[], &history);
+        assert_eq!(facts.system, 100);
+        // 4 tokens of per-message overhead plus the text: the user turn only.
+        assert_eq!(facts.conversation, 14);
+        assert_eq!(facts.tools, 0);
+        assert_eq!(
+            facts.reserve,
+            u64::from(aivora_agent::compaction::DEFAULT_RESERVE_TOKENS)
+        );
+        assert_eq!(facts.window, Some(131_072));
+    }
+
+    /// A history with no system prompt is all conversation, and a window smaller
+    /// than the default reserve still reports the reserve the turn will use —
+    /// a quarter of it, not the configured number.
+    #[test]
+    fn a_headless_history_and_a_small_window_are_read_as_the_turn_reads_them() {
+        let history = vec![Message::user(&"u".repeat(40))];
+        let facts = count_window(Some(8_192), &CompactionSettings::default(), &[], &history);
+        assert_eq!(facts.system, 0);
+        assert_eq!(facts.conversation, 14);
+        assert_eq!(facts.reserve, 2_048);
+        // An unresolved window keeps the configured reserve: there is no
+        // fraction of nothing to cut it down to.
+        let unknown = count_window(None, &CompactionSettings::default(), &[], &history);
+        assert_eq!(unknown.window, None);
+        assert_eq!(
+            unknown.reserve,
+            u64::from(aivora_agent::compaction::DEFAULT_RESERVE_TOKENS)
+        );
+    }
+
+    /// The tool definitions ride in every request, and they are counted: a
+    /// breakdown that left them out would understate the prompt by the whole
+    /// tool surface.
+    #[test]
+    fn the_tool_definitions_are_counted() {
+        let definitions =
+            vec![serde_json::json!({"type": "function", "function": {"name": "read_file"}})];
+        let facts = count_window(
+            Some(131_072),
+            &CompactionSettings::default(),
+            &definitions,
+            &[],
+        );
+        assert_eq!(
+            facts.tools,
+            aivora_agent::compaction::estimate_tool_tokens(&definitions)
+        );
+        assert!(facts.tools > 0, "a definition costs tokens");
     }
 }
