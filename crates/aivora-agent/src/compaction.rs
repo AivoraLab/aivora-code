@@ -479,9 +479,12 @@ pub fn clip(text: &str, max_chars: usize) -> String {
 /// Replace the content of every tool result before `protect_from` with a
 /// shortened version, keeping the message and its `tool_call_id`.
 ///
-/// This is the fallback when one tool round is itself too large for a clean
-/// cut: the pairing survives (so the next request is valid) and the newest
-/// round keeps its full output. Returns how many results were shortened.
+/// The last resort inside a compaction, and not the routine pass — that is
+/// [`shorten_old_tool_output`], which runs before every request and never touches
+/// the newest round. This one is for the case a cut cannot fix at all: one tool
+/// round so large that keeping it whole blows the window anyway. The pairing
+/// survives (so the next request is valid), and it may shorten output the routine
+/// pass deliberately left alone. Returns how many results were shortened.
 pub fn shorten_old_tool_results(messages: &mut [Message], protect_from: usize) -> usize {
     let limit = protect_from.min(messages.len());
     let mut shortened = 0;
