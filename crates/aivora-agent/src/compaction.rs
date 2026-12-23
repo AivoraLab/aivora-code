@@ -15,13 +15,15 @@
 //!    and the `tool` results answering it. Strict providers reject the next
 //!    request over that pairing, and a compaction that broke it would turn a
 //!    long conversation into a dead session.
-//! 3. The turn that is running now is never compacted away: its user message
-//!    is what the model is currently being asked to do.
+//! 3. The turn that is running now keeps its own request. A cut before the turn
+//!    leaves the whole turn in place; a cut inside it ([`cut_inside_turn`]) keeps
+//!    the request verbatim in front of the tail, because the summary describes
+//!    the request in passing and the model still has to answer it exactly.
 //!
-//! When no clean cut exists — one tool round so large that keeping it blows
-//! the window anyway — older tool output is shortened in place
-//! ([`shorten_old_tool_results`]), which keeps the message count and the
-//! call/result pairing intact.
+//! Two ways to make room, cheapest first. Older tool output is shortened in place
+//! ([`shorten_old_tool_output`]): no model, no messages removed, no pairing
+//! touched, and it is what a long turn actually needs. Only when that is not
+//! enough does the model write a summary, and only then is anything cut.
 //!
 //! One more rule, about cost rather than validity: the request that asks for
 //! the summary repeats the conversation's own head, byte for byte
@@ -200,8 +202,11 @@ impl CompactionReport {
 pub struct CompactionState {
     /// Compactions already run in this turn.
     pub compactions: u32,
-    /// A threshold compaction already failed once; do not try again this turn.
-    pub threshold_failed: bool,
+    /// The estimate a threshold compaction failed at, in tokens. While the
+    /// conversation has not grown much since, trying again would fail the same
+    /// way; once it has grown by half a reserve, the answer may differ — a
+    /// second round of tool output is what makes a cut exist at all.
+    pub threshold_failed_at: Option<u64>,
     /// `usage.input_tokens` of the latest answer, and the history length the
     /// request that produced it was built from.
     anchor: Option<(usize, u64)>,
@@ -219,17 +224,26 @@ impl CompactionState {
         self.anchor = Some((request_len, usage.input_tokens));
     }
 
-    /// The estimate for a request built from `history` plus `tool_tokens`:
-    /// the anchored input count plus everything appended since, or a full
-    /// estimate when there is no usable anchor.
+    /// The estimate for a request built from `history` plus `tool_tokens`.
+    ///
+    /// Two numbers, and the larger one wins. The anchor — what the provider
+    /// said the last request cost — is exact for the bytes it counted, but it
+    /// cannot see that older tool output has since been shortened in place, and
+    /// it says nothing at all when the provider reports no usage. The local
+    /// count sees every message as it is now, but only in four-byte chunks of
+    /// guesswork. Taking the larger of the two keeps a compaction from being
+    /// skipped because one of them happened to be low: overestimating costs a
+    /// summary, underestimating costs the request.
     pub fn estimate(&self, history: &[Message], tool_tokens: u64) -> u64 {
+        let local = estimate_messages_tokens(history) + tool_tokens;
         match self.anchor {
             Some((request_len, input_tokens)) if request_len >= self.usage_valid_from => {
-                input_tokens
+                let anchored = input_tokens
                     + estimate_messages_tokens(&history[request_len.min(history.len())..])
-                    + tool_tokens
+                    + tool_tokens;
+                anchored.max(local)
             }
-            _ => estimate_messages_tokens(history) + tool_tokens,
+            _ => local,
         }
     }
 
@@ -237,7 +251,7 @@ impl CompactionState {
     /// older than the compacted history can be trusted as an anchor.
     pub fn after_compaction(&mut self, history_len: usize) {
         self.compactions += 1;
-        self.threshold_failed = false;
+        self.threshold_failed_at = None;
         self.anchor = None;
         self.usage_valid_from = history_len;
     }
@@ -278,11 +292,25 @@ pub fn estimate_tool_tokens(tool_defs: &[serde_json::Value]) -> u64 {
         .sum()
 }
 
+/// How much of the window is held back for the answer: the configured reserve,
+/// cut down to a quarter of the window itself.
+///
+/// The default reserve is sized for the window this project assumes, and a
+/// window configured smaller than that would leave the reserve larger than the
+/// space it is meant to protect: every request would look like it needs a
+/// compaction, and the compaction would still not fit. A quarter is the largest
+/// reservation that leaves the conversation three quarters of its own window,
+/// on whatever window the caller configured — nothing here knows the size of
+/// the model's, and none of it is hardcoded.
+pub fn effective_reserve(window: u32, settings: &CompactionSettings) -> u64 {
+    u64::from(settings.reserve_tokens.min(window / 4))
+}
+
 /// Whether the estimate has reached the window's reserve.
 pub fn should_compact(estimated: u64, window: u32, settings: &CompactionSettings) -> bool {
     settings.enabled
         && window > 0
-        && estimated + u64::from(settings.reserve_tokens) >= u64::from(window)
+        && estimated + effective_reserve(window, settings) >= u64::from(window)
 }
 
 /// Whether a message may start the kept tail: an `assistant` message with
@@ -290,6 +318,27 @@ pub fn should_compact(estimated: u64, window: u32, settings: &CompactionSettings
 /// under way, so a cut cannot land on either.
 fn is_boundary(message: &Message) -> bool {
     message.role == "user" || (message.role == "assistant" && message.tool_calls.is_none())
+}
+
+/// Whether a message opens a tool round: an `assistant` message carrying the
+/// calls whose results follow it.
+fn starts_round(message: &Message) -> bool {
+    message.role == "assistant" && message.tool_calls.is_some()
+}
+
+/// Where a compaction cuts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cut {
+    /// First message of the kept tail. Everything from here on is kept
+    /// verbatim, and it is always the start of a round, never a point inside
+    /// one.
+    pub tail_from: usize,
+    /// The running turn's own request, when the cut lands inside that turn.
+    ///
+    /// A summary describes the request in passing; the model also has to answer
+    /// it exactly, so the message itself is kept in front of the tail instead of
+    /// being left to survive only as prose.
+    pub request: Option<usize>,
 }
 
 /// Where the trailing turn starts: the first message after the last settled
@@ -317,14 +366,33 @@ pub fn current_turn_start(messages: &[Message]) -> usize {
 /// Where to cut so that about `keep_recent_tokens` stay, or `None` when the
 /// history holds nothing safe to replace.
 ///
-/// `protect_from` is the index of the running turn's first message; the cut is
-/// clamped to it. The returned index is the first message of the kept tail,
-/// always greater than zero and always a [`is_boundary`] message.
+/// `protect_from` is the index of the running turn's first message. A cut before
+/// it is the ordinary case: the older turns become a summary and the running one
+/// is untouched.
+///
+/// When there is nothing before the turn — one `--print` request and twenty tool
+/// rounds — that cut does not exist, and refusing to compact is what used to
+/// leave the request overflowing the window for the rest of the turn. The cut
+/// then lands *inside* the turn, at a round that opened after its request; the
+/// round it lands on and everything after it stay whole, and the request itself
+/// is kept in front of them ([`Cut::request`]).
 pub fn cut_point(
     messages: &[Message],
     keep_recent_tokens: u64,
     protect_from: usize,
-) -> Option<usize> {
+) -> Option<Cut> {
+    if let Some(tail_from) = cut_before(messages, keep_recent_tokens, protect_from) {
+        return Some(Cut {
+            tail_from,
+            request: None,
+        });
+    }
+    cut_inside_turn(messages, keep_recent_tokens, protect_from)
+}
+
+/// The ordinary cut: the last one at or before `protect_from` that leaves about
+/// `keep_recent_tokens` in place.
+fn cut_before(messages: &[Message], keep_recent_tokens: u64, protect_from: usize) -> Option<usize> {
     let limit = protect_from.min(messages.len());
     if limit <= 1 {
         return None;
@@ -345,6 +413,52 @@ pub fn cut_point(
         cut -= 1;
     }
     (cut > 1 && cut < messages.len()).then_some(cut)
+}
+
+/// A cut inside the running turn, at a round that opened after its request.
+///
+/// The tail is chosen to hold about `keep_recent_tokens`: the earliest round
+/// whose tail fits under that budget, so as much as possible is summarised
+/// without keeping more than was asked for. When even the newest round is over
+/// the budget, the newest round is what stays — there is nothing smaller to
+/// keep, and dropping it would leave the model without the call it just made.
+fn cut_inside_turn(
+    messages: &[Message],
+    keep_recent_tokens: u64,
+    turn_request: usize,
+) -> Option<Cut> {
+    let end = messages.len();
+    let request = turn_request.min(end.saturating_sub(1));
+    if request < 1 || end - request < 3 {
+        return None;
+    }
+    if messages[request].role != "user" {
+        return None;
+    }
+    // The request is the last thing the turn was given: a steered message can
+    // land after it, and it is a `user` message as well, so the anchor is the
+    // index the caller knows rather than whatever is last.
+    let rounds: Vec<usize> = (request + 1..end)
+        .filter(|index| starts_round(&messages[*index]))
+        .collect();
+    if rounds.len() < 2 {
+        // One round is the newest round, and it is never cut away.
+        return None;
+    }
+    let mut tail_from = *rounds.last().expect("two rounds");
+    for index in rounds {
+        if estimate_messages_tokens(&messages[index..]) <= keep_recent_tokens {
+            tail_from = index;
+            break;
+        }
+    }
+    if tail_from <= request + 1 || tail_from >= end {
+        return None;
+    }
+    Some(Cut {
+        tail_from,
+        request: Some(request),
+    })
 }
 
 /// Cut `text` to at most `max_chars` characters, never inside one, and say
@@ -518,21 +632,88 @@ fn summary_digest(messages: &[Message], budget_chars: usize) -> String {
     body
 }
 
-/// Replace `messages[1..cut]` with one summary message after the system
-/// prompt, keeping the tail from `cut` untouched.
+/// Replace what the cut covers with one summary message after the system
+/// prompt, keeping the tail from `cut.tail_from` untouched.
 ///
-/// Precondition: `messages[0]` is the system prompt and `1 < cut <= len`, as
-/// [`cut_point`] guarantees. Returns how many messages were dropped.
-pub fn apply_summary(messages: &mut Vec<Message>, cut: usize, summary: &str) -> usize {
-    let tail = messages.split_off(cut.min(messages.len()));
+/// Precondition: `messages[0]` is the system prompt and `1 < cut.tail_from <=
+/// len`, as [`cut_point`] guarantees. A `Cut::request` is kept between the
+/// summary and the tail. Returns how many messages were dropped, which counts
+/// only what the summary replaced — the request was kept, not replaced.
+pub fn apply_summary(messages: &mut Vec<Message>, cut: Cut, summary: &str) -> usize {
+    let tail_from = cut.tail_from.min(messages.len());
+    let request = cut
+        .request
+        .filter(|index| *index >= 1 && *index < tail_from)
+        .map(|index| messages[index].clone());
+    let tail = messages.split_off(tail_from);
     messages.truncate(1);
-    let dropped = cut.saturating_sub(1);
     messages.push(Message::user(&format!(
         "{SUMMARY_PREFIX}\n{}",
         summary.trim()
     )));
+    if let Some(request) = request {
+        messages.push(request);
+    }
     messages.extend(tail);
-    dropped
+    tail_from.saturating_sub(1)
+}
+
+/// Pull the output of older tool results down to [`SHORTENED_OUTPUT_CHARS`],
+/// in place, without asking the model.
+///
+/// This is the cheap half of compaction, and the one that has to run every
+/// round: a turn that reads fifteen files holds fifteen file contents it has
+/// already finished with, and re-reading one costs a tool call, while keeping
+/// them all costs the window. Nothing is removed, no message is reordered, and
+/// every `tool_call_id` stays where it was, so the call/result pairing the next
+/// request has to satisfy is untouched — the model can always read a file again.
+///
+/// Two things are never shortened: the newest tool round, whose output is what
+/// the model is working from right now, and the last `keep_recent_tokens` of the
+/// conversation, which is the part a cut would have kept anyway. A conversation
+/// that already fits inside that budget has no old output at all.
+///
+/// Returns how many results were shortened, so a caller can say whether the
+/// pass did anything.
+pub fn shorten_old_tool_output(messages: &mut [Message], keep_recent_tokens: u64) -> usize {
+    let end = messages.len();
+    if end < 3 {
+        return 0;
+    }
+    // Everything from the newest round on is the model's current working set.
+    let newest_round = (1..end)
+        .rev()
+        .find(|index| starts_round(&messages[*index]))
+        .unwrap_or(end);
+    // And the tail a cut would have kept stays as it is.
+    let mut kept = 0u64;
+    let mut recent_from = 0usize;
+    for index in (1..end).rev() {
+        kept += estimate_message_tokens(&messages[index]);
+        if kept >= keep_recent_tokens {
+            recent_from = index;
+            break;
+        }
+    }
+    if recent_from == 0 {
+        return 0;
+    }
+    let limit = newest_round.min(recent_from);
+    let mut shortened = 0usize;
+    for message in messages[1..limit].iter_mut() {
+        if message.role != "tool" {
+            continue;
+        }
+        let Some(content) = message.content.as_deref() else {
+            continue;
+        };
+        if content.chars().count() <= SHORTENED_OUTPUT_CHARS {
+            continue;
+        }
+        message.content = Some(clip(content, SHORTENED_OUTPUT_CHARS));
+        shortened += 1;
+    }
+    shortened
 }
 
 /// Whether `messages` already carries a summary right after the system prompt.
@@ -575,8 +756,12 @@ mod tests {
     fn a_cut_never_takes_the_system_prompt() {
         let history = history_with_rounds("system", 3, "output");
         let cut = cut_point(&history, 1, history.len()).expect("a cut exists");
-        assert!(cut > 0, "the system prompt stays");
-        assert!(cut > 1, "the summary goes after the system prompt");
+        assert!(cut.tail_from > 0, "the system prompt stays");
+        assert!(
+            cut.tail_from > 1,
+            "the summary goes after the system prompt"
+        );
+        assert!(cut.request.is_none(), "an ordinary cut keeps no request");
     }
 
     /// A cut lands on a turn's first user message or on a final assistant
@@ -589,16 +774,17 @@ mod tests {
                 continue;
             };
             assert!(
-                is_boundary(&history[cut]),
-                "keep {keep}: cut {cut} landed on a {} message",
-                history[cut].role
+                is_boundary(&history[cut.tail_from]),
+                "keep {keep}: cut {} landed on a {} message",
+                cut.tail_from,
+                history[cut.tail_from].role
             );
             // The message before the cut may be anything, but a cut that
             // follows an assistant-with-tool_calls is only valid when every
             // call of that round was answered before it.
-            if let Some(previous) = cut.checked_sub(1).map(|index| &history[index]) {
+            if let Some(previous) = cut.tail_from.checked_sub(1).map(|index| &history[index]) {
                 if previous.tool_calls.is_some() {
-                    panic!("keep {keep}: cut {cut} left the round open");
+                    panic!("keep {keep}: cut {} left the round open", cut.tail_from);
                 }
             }
         }
@@ -613,7 +799,12 @@ mod tests {
         let protect = current_turn_start(&history);
         assert_eq!(protect, history.len() - 1);
         let cut = cut_point(&history, 0, protect).expect("earlier turns can go");
-        assert!(cut < protect, "cut {cut} must stay before {protect}");
+        assert!(
+            cut.tail_from < protect,
+            "cut {} must stay before {protect}",
+            cut.tail_from
+        );
+        assert!(cut.request.is_none());
     }
 
     /// A steered message arrives as a user message in the middle of a turn, so
@@ -634,15 +825,19 @@ mod tests {
             "the turn starts at its own request, not at the steered note"
         );
         let cut = cut_point(&history, 0, start).expect("earlier turns can go");
-        assert!(cut < start, "cut {cut} must stay before {start}");
         assert!(
-            history[cut..]
+            cut.tail_from < start,
+            "cut {} must stay before {start}",
+            cut.tail_from
+        );
+        assert!(
+            history[cut.tail_from..]
                 .iter()
                 .any(|message| message.content.as_deref() == Some("the request this turn is on")),
             "the request stays in the kept tail"
         );
         assert!(
-            history[cut..]
+            history[cut.tail_from..]
                 .iter()
                 .any(|message| message.content.as_deref() == Some("a steered note")),
             "and so does the steered note"
@@ -663,7 +858,14 @@ mod tests {
     fn a_summary_sits_after_the_system_prompt_and_keeps_the_tail() {
         let mut history = history_with_rounds("system", 3, "output");
         let tail_before: Vec<Message> = history[5..].to_vec();
-        let dropped = apply_summary(&mut history, 5, "  what happened so far  ");
+        let dropped = apply_summary(
+            &mut history,
+            Cut {
+                tail_from: 5,
+                request: None,
+            },
+            "  what happened so far  ",
+        );
 
         assert_eq!(dropped, 4);
         assert_eq!(history[0].role, "system");
@@ -701,7 +903,14 @@ mod tests {
     #[test]
     fn compacting_twice_leaves_one_summary() {
         let mut history = history_with_rounds("system", 4, "output");
-        apply_summary(&mut history, 5, "first");
+        apply_summary(
+            &mut history,
+            Cut {
+                tail_from: 5,
+                request: None,
+            },
+            "first",
+        );
         let protect = current_turn_start(&history);
         let cut = cut_point(&history, 0, protect).expect("a second cut exists");
         apply_summary(&mut history, cut, "second");
@@ -979,5 +1188,231 @@ mod tests {
             SUMMARY_BUDGET_CHARS,
             "a large window does not buy a larger request than the default"
         );
+    }
+
+    // ------------------------------------------------- one turn, many rounds
+
+    /// One user request and `rounds` tool rounds, the shape a `--print` turn
+    /// takes when the model reads its way through a repository.
+    fn one_turn(rounds: usize, output_chars: usize) -> Vec<Message> {
+        let mut history = vec![Message::system("system"), Message::user("the request")];
+        for round in 0..rounds {
+            let [assistant, tool] = tool_pair(&format!("c{round}"), &"x".repeat(output_chars));
+            history.push(assistant);
+            history.push(tool);
+        }
+        history
+    }
+
+    /// Nothing before the turn, so the cut lands inside it: on a round, never on
+    /// the request the turn is answering or in the middle of a call/result pair.
+    #[test]
+    fn a_single_turn_with_many_rounds_can_be_cut_inside_itself() {
+        let history = one_turn(20, 20_000);
+        let cut = cut_point(&history, 1_000, 1).expect("the turn itself can be cut");
+
+        assert_eq!(cut.request, Some(1), "the request is named, not summarised");
+        assert!(cut.tail_from > 2, "some rounds are summarised");
+        assert!(
+            starts_round(&history[cut.tail_from]),
+            "the tail begins on a round, not on a result"
+        );
+        assert!(
+            every_call_is_answered(&history[2..cut.tail_from]),
+            "what is summarised is a whole number of rounds"
+        );
+    }
+
+    /// Keeping more means cutting earlier: the tail grows backwards from the
+    /// newest round until the budget is reached.
+    #[test]
+    fn a_larger_recent_budget_moves_the_cut_later() {
+        let history = one_turn(20, 20_000);
+        let tight = cut_point(&history, 1_000, 1).expect("a cut");
+        let loose = cut_point(&history, 20_000, 1).expect("a cut");
+        assert!(
+            loose.tail_from <= tight.tail_from,
+            "keeping more cannot cut later: {} then {}",
+            tight.tail_from,
+            loose.tail_from
+        );
+        assert!(
+            estimate_messages_tokens(&history[loose.tail_from..]) <= 20_000,
+            "the looser cut keeps what it was asked to keep"
+        );
+    }
+
+    /// A turn with one round has nothing older than its newest round, and the
+    /// newest round is never cut away: there is nothing to compact.
+    #[test]
+    fn a_turn_with_one_round_has_nothing_to_cut() {
+        let history = one_turn(1, 40_000);
+        assert_eq!(cut_point(&history, 1_000, 1), None);
+    }
+
+    /// A cut inside the turn keeps the request verbatim in front of the tail,
+    /// after the summary, and still leaves every call answered.
+    #[test]
+    fn a_cut_inside_a_turn_keeps_the_request_it_answers() {
+        let mut history = one_turn(20, 20_000);
+        let cut = cut_point(&history, 1_000, 1).expect("a cut");
+        let tail = history[cut.tail_from..].to_vec();
+        let dropped = apply_summary(&mut history, cut, "  what happened  ");
+
+        assert_eq!(dropped, cut.tail_from - 1);
+        assert_eq!(history[0].role, "system");
+        assert!(
+            has_summary(&history),
+            "the summary sits after the system prompt"
+        );
+        assert_eq!(
+            history[2].content.as_deref(),
+            Some("the request"),
+            "the request the turn is answering survives verbatim"
+        );
+        assert_eq!(
+            serde_json::to_value(&history[3..]).unwrap(),
+            serde_json::to_value(&tail[..]).unwrap(),
+            "and the tail is untouched"
+        );
+        assert!(
+            every_call_is_answered(&history),
+            "no call is left without its result"
+        );
+    }
+
+    // ------------------------------------------------- phase one, in place
+
+    /// The cheap pass shortens what the turn is finished with, leaves the newest
+    /// round and the recent tail alone, and keeps every id where it was.
+    #[test]
+    fn shortening_old_output_leaves_the_newest_round_whole() {
+        let text = "ệ".repeat(20_000);
+        let mut history = vec![Message::system("system")];
+        for round in 0..6 {
+            let [assistant, tool] = tool_pair(&format!("c{round}"), &text);
+            history.push(assistant);
+            history.push(tool);
+        }
+        let ids_before: Vec<Option<String>> = history
+            .iter()
+            .map(|message| message.tool_call_id.clone())
+            .collect();
+
+        let shortened = shorten_old_tool_output(&mut history, 1_000);
+
+        assert!(shortened > 0, "there was old output to shorten");
+        let newest = (1..history.len())
+            .rev()
+            .find(|index| starts_round(&history[*index]))
+            .expect("the newest round");
+        for message in &history[1..newest] {
+            if message.role == "tool" {
+                let content = message.content.as_deref().unwrap();
+                assert!(content.chars().count() <= SHORTENED_OUTPUT_CHARS + 16);
+                assert!(content.ends_with("[shortened]"));
+            }
+        }
+        assert_eq!(
+            history[newest + 1].content.as_deref().map(str::len),
+            Some(text.len()),
+            "the newest result keeps every byte"
+        );
+        assert_eq!(
+            ids_before,
+            history
+                .iter()
+                .map(|message| message.tool_call_id.clone())
+                .collect::<Vec<_>>(),
+            "every result still answers the same call"
+        );
+        assert!(every_call_is_answered(&history));
+    }
+
+    /// A conversation that already fits inside the recent budget has no old
+    /// output: the pass does nothing at all.
+    #[test]
+    fn a_conversation_inside_the_recent_budget_is_left_alone() {
+        let mut history = one_turn(2, 200);
+        let before = serde_json::to_value(&history).unwrap();
+        assert_eq!(shorten_old_tool_output(&mut history, 20_000), 0);
+        assert_eq!(serde_json::to_value(&history).unwrap(), before);
+    }
+
+    // ------------------------------------------------- the reserve and the estimate
+
+    /// The reserve bends to a small window instead of swallowing it: a quarter
+    /// of whatever the caller configured, never more than the setting.
+    #[test]
+    fn the_reserve_shrinks_with_a_small_window() {
+        let settings = CompactionSettings::default();
+        assert_eq!(
+            effective_reserve(131_072, &settings),
+            u64::from(DEFAULT_RESERVE_TOKENS),
+            "the configured reserve is already under a quarter of a big window"
+        );
+        assert_eq!(effective_reserve(8_000, &settings), 2_000);
+        assert_eq!(effective_reserve(4, &settings), 1);
+        assert_eq!(effective_reserve(0, &settings), 0);
+        let small = CompactionSettings {
+            reserve_tokens: 500,
+            ..settings.clone()
+        };
+        assert_eq!(
+            effective_reserve(131_072, &small),
+            500,
+            "a reserve below a quarter of the window is left as configured"
+        );
+        // The threshold uses the same number, so a small window still compacts
+        // before it is full rather than after.
+        assert!(should_compact(7_999, 8_000, &settings));
+        assert!(!should_compact(5_999, 8_000, &settings));
+    }
+
+    /// The estimate is the larger of what the provider reported and what the
+    /// history counts as now, so neither half can hide a request that no longer
+    /// fits.
+    #[test]
+    fn the_estimate_is_never_lower_than_the_local_count() {
+        let history = one_turn(4, 20_000);
+        let local = estimate_messages_tokens(&history);
+        let mut state = CompactionState::default();
+
+        // A provider that under-reports: the history itself is the truth.
+        state.record_usage(
+            history.len(),
+            &Usage {
+                input_tokens: 10,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(state.estimate(&history, 0), local);
+
+        // A provider that reports more than the history counts: it saw the
+        // request itself, so its number wins.
+        let mut state = CompactionState::default();
+        state.record_usage(
+            history.len(),
+            &Usage {
+                input_tokens: local * 2,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(state.estimate(&history, 0), local * 2);
+    }
+
+    /// A threshold failure is remembered as the estimate it failed at, and a
+    /// compaction that worked clears it: the record of a failure is not a lock
+    /// for the rest of the turn.
+    #[test]
+    fn a_failed_threshold_is_remembered_and_then_cleared() {
+        let mut state = CompactionState {
+            threshold_failed_at: Some(60_000),
+            ..CompactionState::default()
+        };
+        assert_eq!(state.compactions, 0);
+        state.after_compaction(10);
+        assert_eq!(state.threshold_failed_at, None);
+        assert_eq!(state.compactions, 1);
     }
 }
