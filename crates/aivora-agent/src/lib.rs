@@ -854,6 +854,20 @@ impl Agent {
     /// Compact before a request when the estimate has reached the window's
     /// reserve. A failure here is reported and the request still goes out: a
     /// conversation that cannot be summarised is better than no answer at all.
+    ///
+    /// Two phases, and the cheap one goes first.
+    ///
+    /// Older tool output is pulled down in place, which asks nobody anything and
+    /// costs no tokens, so it neither counts against the turn's compaction budget
+    /// nor can fail. It is also usually the whole answer: the file contents a
+    /// turn has finished with are what makes it grow, not the conversation.
+    ///
+    /// Only when that is not enough does the model write a summary. That one is
+    /// bounded by [`compaction::MAX_COMPACTIONS_PER_RUN`], and a failed attempt
+    /// is remembered as the estimate it failed at rather than as a flag for the
+    /// rest of the turn: once the conversation has grown by half a reserve there
+    /// is new material — another round of output, another answer — and the
+    /// question deserves asking again.
     async fn compact_before_request(
         &mut self,
         history: &mut Vec<Message>,
@@ -865,14 +879,35 @@ impl Agent {
         let Some(window) = self.context_window else {
             return;
         };
-        if state.threshold_failed || state.compactions >= compaction::MAX_COMPACTIONS_PER_RUN {
-            return;
-        }
         // The tool schema is part of the prompt, so the estimate without it
         // would quietly overshoot the window.
-        let estimated = state.estimate(history, compaction::estimate_tool_tokens(tool_defs));
+        let tool_tokens = compaction::estimate_tool_tokens(tool_defs);
+        let mut estimated = state.estimate(history, tool_tokens);
         if !compaction::should_compact(estimated, window, &self.compaction) {
             return;
+        }
+        let shortened = compaction::shorten_old_tool_output(
+            history,
+            u64::from(self.compaction.keep_recent_tokens),
+        );
+        if shortened > 0 {
+            emit(Event::notice(format!(
+                "context is near its limit (about {estimated} of {window} tokens); shortened \
+                 {shortened} older tool result(s) in place"
+            )));
+            estimated = state.estimate(history, tool_tokens);
+            if !compaction::should_compact(estimated, window, &self.compaction) {
+                return;
+            }
+        }
+        if state.compactions >= compaction::MAX_COMPACTIONS_PER_RUN {
+            return;
+        }
+        if let Some(failed_at) = state.threshold_failed_at {
+            let retry_at = failed_at + compaction::effective_reserve(window, &self.compaction) / 2;
+            if estimated < retry_at {
+                return;
+            }
         }
         emit(Event::notice(format!(
             "context is near its limit (about {estimated} of {window} tokens); compacting first"
@@ -890,7 +925,7 @@ impl Agent {
         {
             Ok(report) => emit(Event::notice(report.describe())),
             Err(error) => {
-                state.threshold_failed = true;
+                state.threshold_failed_at = Some(estimated);
                 emit(Event::notice(format!(
                     "warning: compaction failed, sending the context as-is: {error:#}"
                 )));
@@ -942,6 +977,19 @@ impl Agent {
                  retrying ({recoveries}/{})",
                 compaction::MAX_OVERFLOW_RETRIES
             )));
+            // The same cheap pass a threshold compaction starts with: a refusal
+            // means the request was too large, and old tool output is the likeliest
+            // reason. Doing it here as well is what lets the recovery work in a
+            // single turn, where there is no older history to summarise.
+            let shortened = compaction::shorten_old_tool_output(
+                history,
+                u64::from(self.compaction.keep_recent_tokens),
+            );
+            if shortened > 0 {
+                emit(Event::notice(format!(
+                    "shortened {shortened} older tool result(s) in place before summarising"
+                )));
+            }
             let report = match self
                 .compact(
                     history,
@@ -1029,7 +1077,7 @@ impl Agent {
         // The whole history up to the cut, system prompt included: this is how
         // the summary request starts with the same bytes every other request of
         // the session started with.
-        let request = compaction::summary_request(&history[..cut], budget);
+        let request = compaction::summary_request(&history[..cut.tail_from], budget);
         let options = ChatOptions {
             max_tokens: Some(SUMMARY_MAX_TOKENS),
             temperature: Some(0.0),
