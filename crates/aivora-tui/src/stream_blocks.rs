@@ -39,6 +39,7 @@ fn app() -> App {
         thinking_link: None,
         mode_link: None,
         cancel_link: None,
+        jump_link: None,
         queue: queue::Queue::default(),
         queue_hits: Vec::new(),
         cancel_requested: false,
@@ -4228,4 +4229,235 @@ fn an_empty_queue_leaves_the_running_line_alone() {
     let rows = drawn(&mut a, 90, 30);
     assert!(!rows.iter().any(|row| row.contains("» Queued")), "{rows:?}");
     assert!(a.queue_hits.is_empty(), "no targets either");
+}
+
+// ---------------------------------------------------------------------
+// The chip back to the tail.
+// ---------------------------------------------------------------------
+
+/// The rows the frame's rules stand on: the only lines made of nothing but the
+/// rule glyph. The composer's two are the last two, and the chip lives on the
+/// row directly above the first of them.
+fn rules_on_screen(rows: &[String]) -> Vec<usize> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| !row.is_empty() && row.chars().all(|cell| cell == '─'))
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// Where a needle starts inside one drawn row, counted in cells.
+fn column_of(row: &str, needle: &str) -> u16 {
+    row.find(needle)
+        .map(|byte| row[..byte].chars().count() as u16)
+        .unwrap_or_else(|| panic!("{needle:?} is on this row: {row:?}"))
+}
+
+/// The row the chip is drawn on, read back from the frame: one row above the
+/// composer's top rule.
+fn chip_row(rows: &[String]) -> usize {
+    let rules = rules_on_screen(rows);
+    assert!(rules.len() >= 2, "the composer's two rules: {rows:#?}");
+    rules[rules.len() - 2] - 1
+}
+
+/// Scrolled away from the tail, the frame offers the way back, on the row above
+/// the box; at the tail it says nothing and spends no row on saying it.
+#[test]
+fn the_chip_back_to_the_tail_appears_only_while_the_reader_is_away() {
+    let mut a = scrolled_app();
+    a.scroll_to_end();
+    let tail = drawn(&mut a, 80, 30);
+    let tail_height = usize::from(a.chat_area.height);
+    let rules = rules_on_screen(&tail);
+    let top_rule = rules[rules.len() - 2];
+    assert!(
+        !tail.iter().any(|row| row.contains("Jump to bottom")),
+        "the tail has nowhere to jump to: {tail:#?}"
+    );
+    assert!(
+        !tail.iter().any(|row| row.trim_end().ends_with("End")),
+        "and names no key: {tail:#?}"
+    );
+    assert_eq!(
+        tail[top_rule - 1].trim(),
+        "",
+        "a reader at the tail pays no row for a trip they are on"
+    );
+
+    a.scroll_to_top();
+    let away = drawn(&mut a, 80, 30);
+    let row = chip_row(&away);
+    assert_eq!(
+        away[row].trim_end(),
+        " ↓ Jump to bottom End",
+        "the chip names the trip and the key: {away:#?}"
+    );
+    assert_eq!(
+        usize::from(a.chat_area.height) + 1,
+        tail_height,
+        "the chip and the row of air above it are the tier's, not the page's"
+    );
+    assert_eq!(
+        away[row - 1].trim(),
+        "",
+        "a row of air keeps it off the last line of the page: {away:#?}"
+    );
+    assert!(
+        away.iter()
+            .filter(|row| row.contains("Jump to bottom"))
+            .count()
+            == 1,
+        "one chip, not one per row: {away:#?}"
+    );
+}
+
+/// The chip is a filled chip: a dark slate behind white words, with the arrow
+/// and the key it names in the same soft blue the hints use.
+#[test]
+fn the_chip_is_a_dark_chip_with_a_blue_key() {
+    let mut a = scrolled_app();
+    a.scroll_to_top();
+    let terminal = frame(&mut a, 80, 30);
+    let rows = screen(&terminal);
+    let y = chip_row(&rows) as u16;
+    let row = rows[y as usize].clone();
+
+    let words = column_of(&row, "Jump to bottom");
+    let (_, fg, bg, _) = cell_at(&terminal, words, y);
+    assert_eq!(bg, PILL_BG.color(), "the fill of the chip: {row:?}");
+    assert_eq!(fg, PILL_TEXT.color(), "white on the dark fill: {row:?}");
+
+    let arrow = column_of(&row, "↓");
+    assert_eq!(
+        cell_at(&terminal, arrow, y).1,
+        HINT_KEY.color(),
+        "the arrow points in the soft blue: {row:?}"
+    );
+    let key = column_of(&row, "End");
+    assert_eq!(
+        cell_at(&terminal, key, y).1,
+        HINT_KEY.color(),
+        "and so does the key it names: {row:?}"
+    );
+    assert!(key > words, "the key comes after the words: {row:?}");
+
+    // The chip is as wide as its words: the page's own background is back on
+    // the rest of the row, whatever the terminal is wide.
+    let (_, _, beyond, _) = cell_at(&terminal, terminal.backend().buffer().area.width - 1, y);
+    assert_ne!(beyond, PILL_BG.color(), "the chip ends: {row:?}");
+}
+
+/// A press on the chip makes the trip and turns follow back on; a press beside
+/// it is a press on the page and moves nothing.
+#[test]
+fn a_press_on_the_chip_goes_back_to_the_tail() {
+    let mut a = scrolled_app();
+    a.scroll_to_top();
+    drawn(&mut a, 80, 30);
+    let area = a.jump_link.expect("the frame drew the chip");
+    a.press(area.x + 2, area.y);
+    a.release(area.x + 2, area.y);
+    assert!(a.follow, "the press turned follow back on");
+    assert_eq!(a.top, a.max_top(), "and the last line is in view");
+
+    // A press on the page above the chip leaves the reader where they were.
+    a.scroll_to_top();
+    drawn(&mut a, 80, 30);
+    let area = a.jump_link.expect("the frame drew the chip");
+    a.press(area.x + 2, area.y - 1);
+    a.release(area.x + 2, area.y - 1);
+    assert!(!a.follow, "a press on the page goes nowhere");
+    assert_eq!(a.top, 0, "and the page did not move");
+
+    // And so does one on the row beside the chip, past its end.
+    let beyond = area.right() + 4;
+    a.press(beyond, area.y);
+    a.release(beyond, area.y);
+    assert!(!a.follow, "a press beside the chip goes nowhere either");
+    assert_eq!(a.top, 0);
+}
+
+/// The pointer over the chip lights it, and the drawn frame carries the lifted
+/// fill; a pointer anywhere else is over nothing.
+#[test]
+fn the_pointer_lights_the_chip_and_only_over_it() {
+    let mut a = scrolled_app();
+    a.scroll_to_top();
+    drawn(&mut a, 80, 30);
+    let area = a.jump_link.expect("the frame drew the chip");
+
+    assert!(a.hover(area.x + 3, area.y), "the pointer arriving repaints");
+    assert_eq!(a.hovered, Some(Hover::JumpToBottom));
+    assert!(
+        !a.hover(area.x + 4, area.y),
+        "moving inside the chip changes nothing"
+    );
+
+    let terminal = frame(&mut a, 80, 30);
+    let rows = screen(&terminal);
+    let y = chip_row(&rows) as u16;
+    let words = column_of(&rows[y as usize], "Jump to bottom");
+    let (_, _, bg, _) = cell_at(&terminal, words, y);
+    assert_eq!(
+        bg,
+        PILL_BG_HOVER.color(),
+        "the fill lifts under the hand: {:?}",
+        rows[y as usize]
+    );
+    assert_ne!(bg, PILL_BG.color());
+
+    assert!(a.hover(area.x + 3, area.y - 1), "the pointer leaves it");
+    assert_eq!(a.hovered, None, "and is over nothing on the page");
+}
+
+/// The chip and the running line keep a row each: a reader who scrolled up in
+/// the middle of a turn still reads what is running, the way back, and the key
+/// that stops it.
+#[test]
+fn the_chip_and_the_running_line_keep_a_row_each() {
+    let mut a = scrolled_app();
+    a.busy = true;
+    a.busy_since = Some(Instant::now());
+    a.status = "working".into();
+    a.scroll_to_top();
+    let rows = drawn(&mut a, 80, 30);
+
+    // `find` answers with a column and then a row: the running line is the row.
+    let (_, status) = find(&rows, "Ctrl+C huỷ");
+    let row = chip_row(&rows) as u16;
+    assert_ne!(status, row, "the chip has a row of its own: {rows:#?}");
+    assert!(status < row, "and sits under the running line: {rows:#?}");
+    assert!(
+        rows[status as usize].contains("working"),
+        "the turn is still named: {:?}",
+        rows[status as usize]
+    );
+    assert!(
+        rows[row as usize].starts_with(" ↓ Jump to bottom"),
+        "and the way back is under it: {:?}",
+        rows[row as usize]
+    );
+    // The chip is a target of its own, above the box's rule.
+    let area = a.jump_link.expect("the frame drew the chip");
+    assert_eq!(area.y, row);
+}
+
+/// A narrow frame is a smaller chip, not a broken one: the words are cut by the
+/// cells that exist, and nothing is drawn outside them.
+#[test]
+fn the_chip_survives_a_narrow_terminal() {
+    let mut a = scrolled_app();
+    a.scroll_to_top();
+    for (width, height) in [(80u16, 24u16), (30, 12), (20, 10), (12, 6), (8, 4), (4, 3)] {
+        let rows = drawn(&mut a, width, height);
+        assert_eq!(rows.len(), height as usize, "{width}x{height}: {rows:#?}");
+        assert!(
+            rows.iter().all(|row| row.chars().count() <= width as usize),
+            "{width}x{height} drew past its own edge: {rows:#?}"
+        );
+        if let Some(area) = a.jump_link {
+            assert!(area.right() <= width, "{width}x{height}: {area:?}");
+        }
+    }
 }

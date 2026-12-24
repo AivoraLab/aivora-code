@@ -192,6 +192,10 @@ pub(crate) struct App {
     /// there stops the turn, which is what a reader reaching for the line with a
     /// pointer means.
     pub(crate) cancel_link: Option<Rect>,
+    /// The `↓ Jump to bottom` chip, while the last frame drew one: a press there
+    /// takes the reader back to the tail, which is the trip `End` makes. `None`
+    /// at the tail, where the chip is not drawn at all.
+    pub(crate) jump_link: Option<Rect>,
     /// Messages typed while a turn ran, oldest first. Nothing is injected into a
     /// running turn behind the reader's back any more: the turn finishes, then
     /// the queue has its say.

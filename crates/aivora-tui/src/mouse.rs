@@ -70,6 +70,10 @@ pub(crate) enum Hover {
     /// The `Ctrl+C huỷ` button at the end of the running line: a press stops
     /// the turn the way the key does.
     CancelRun,
+    /// The `↓ Jump to bottom` chip above the composer, which the frame draws
+    /// only while the reader is scrolled away from the tail. A press makes the
+    /// trip `End` makes: back to the last line, with follow on again.
+    JumpToBottom,
     /// The `Enter chèn ngay` button of the queue strip: a press steers the head
     /// of the queue into the running turn.
     QueueSteer,

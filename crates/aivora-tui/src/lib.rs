@@ -81,6 +81,9 @@ mod docks;
 mod draw;
 mod event_loop;
 mod events;
+// The chip that takes a reader who scrolled away back to the tail: drawn in the
+// loading tier, above the composer's own rule.
+mod jump;
 mod splash;
 mod state;
 mod text;

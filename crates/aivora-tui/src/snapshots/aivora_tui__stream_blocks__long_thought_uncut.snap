@@ -1,5 +1,5 @@
 ---
-source: crates/aivora-tui/src/lib.rs
+source: crates/aivora-tui/src/stream_blocks.rs
 expression: "top.join(\"\\n\")"
 ---
                                                                                ▐
@@ -21,7 +21,7 @@ expression: "top.join(\"\\n\")"
 │ dòng suy nghĩ số 7                                                           │
 │ dòng suy nghĩ số 8                                                           │
 
-  ↑ đang cuộn · End về cuối
+ ↓ Jump to bottom End
 ────────────────────────────────────────────────────────────────────────────────
 ❯
 ────────────────────────────────────────────────────────────────────────────────

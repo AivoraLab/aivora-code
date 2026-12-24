@@ -303,6 +303,14 @@ impl App {
         {
             return Some(Hover::CancelRun);
         }
+        // The way back to the tail: it is drawn only while the reader is away
+        // from it, so a cell over it is a cell over a trip they can make.
+        if self
+            .jump_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            return Some(Hover::JumpToBottom);
+        }
         // The queue strip is asked last and before nothing: it is drawn where
         // the loading tier is, above the composer, and its own rows are the only
         // things there that answer a press.
@@ -448,6 +456,16 @@ impl App {
             // The word on the running line is the same request `Ctrl+C` makes,
             // and it leaves through the same door: the caller sees the flag.
             self.cancel_requested = true;
+            return true;
+        }
+        if self
+            .jump_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            // The chip names the trip `End` makes, so a press makes it: the last
+            // line comes back into view and follow is on again, which is what
+            // makes the page keep up with the turn as it is written.
+            self.scroll_to_end();
             return true;
         }
         // The queue's buttons and rows. A row is the one message it shows, so a

@@ -50,6 +50,15 @@ pub(crate) const GROUP: Rgb = Rgb(148, 163, 184);
 pub(crate) const GROUP_BAR: Rgb = Rgb(51, 85, 110);
 /// Reasoning text, kept apart from the reply by being lighter and italic.
 pub(crate) const THOUGHT_TEXT: Rgb = Rgb(125, 211, 252);
+/// The `↓ Jump to bottom` chip above the composer: a dark slate fill, so it
+/// reads as a button laid on the page rather than as a line of the transcript,
+/// and a lighter one under the pointer, so the chip answers the hand before it
+/// is pressed.
+pub(crate) const PILL_BG: Rgb = Rgb(51, 65, 85);
+pub(crate) const PILL_BG_HOVER: Rgb = Rgb(82, 100, 124);
+/// The chip's words: white, which a fill this dark carries without a second
+/// colour doing the work.
+pub(crate) const PILL_TEXT: Rgb = Rgb(248, 250, 252);
 /// A drag-selection: deep sea behind the text, which is left bright enough to
 /// read through the highlight.
 pub(crate) const SELECT_BG: Rgb = Rgb(12, 74, 110);

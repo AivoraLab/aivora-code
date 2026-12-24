@@ -182,6 +182,7 @@ fn run_inner(
         thinking_link: None,
         mode_link: None,
         cancel_link: None,
+        jump_link: None,
         queue: queue::Queue::default(),
         queue_hits: Vec::new(),
         cancel_requested: false,
@@ -512,7 +513,9 @@ fn run_inner(
                 }
                 // The page has every key while it is open: nothing meant for
                 // it may reach the composer underneath, and Esc is the way out.
-                // Scrollback: positive is older. End returns to the tail.
+                // Scrollback: positive is older. End returns to the tail, and
+                // it answers on the same terms `Up` and `Down` do — a line
+                // being typed belongs to the composer, not to the page.
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let shift = key.modifiers.contains(KeyModifiers::SHIFT);
                 match key.code {
@@ -523,7 +526,7 @@ fn run_inner(
                     KeyCode::Up if shift || app.input.is_empty() => app.scroll_by(1),
                     KeyCode::Down if shift || app.input.is_empty() => app.scroll_by(-1),
                     KeyCode::Home => app.scroll_to_top(),
-                    KeyCode::End => app.scroll_to_end(),
+                    KeyCode::End if shift || app.input.is_empty() => app.scroll_to_end(),
                     KeyCode::Char('e') if ctrl => app.toggle_all_groups(),
                     _ => {}
                 }

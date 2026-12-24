@@ -34,8 +34,9 @@ pub(crate) fn spinner_frame(seconds: f32) -> usize {
 ///
 /// A running turn says what it is doing, for how long, and how to stop it. An
 /// idle app says nothing at all: a quiet gap above the composer is calmer than
-/// a row repeating "ready" forever. A reader who scrolled away is always told,
-/// in either state, because a frozen page otherwise looks like a hang.
+/// a row repeating "ready" forever. A reader who scrolled away is told by the
+/// chip the frame draws on the last row of this tier, not by a sentence here:
+/// one row about the same trip, and that one can be pressed.
 ///
 /// The running line is warm on purpose: the spinner and what the turn is doing
 /// are the one thing on the frame that is *happening*, and an orange reads as
@@ -52,46 +53,38 @@ pub(crate) fn loading_lines(
     busy: bool,
     status: &str,
     elapsed: Option<Duration>,
-    scrolled_away: bool,
     frame: usize,
     cancel_hovered: bool,
 ) -> Vec<Line<'static>> {
-    let mut out = Vec::new();
-    if busy {
-        let spin = SPINNER[frame % SPINNER.len()];
-        let seconds = elapsed.unwrap_or_default().as_secs();
-        // The key and its words are one button with two tones: under the pointer
-        // both take the tint, so the button reads as one thing and not as a
-        // coloured half beside a grey one.
-        let (stop_key, stop_words) = if cancel_hovered {
-            (
-                Span::styled(STOP_KEY, mouse::hover_accent()),
-                Span::styled(STOP_WORDS, mouse::hover_style()),
-            )
-        } else {
-            (
-                Span::styled(STOP_KEY, Style::default().fg(HINT_KEY.color())),
-                Span::styled(STOP_WORDS, Style::default().fg(NOTE.color())),
-            )
-        };
-        out.push(Line::from(vec![
-            Span::styled(format!("  {spin} "), Style::default().fg(PROMPT.color())),
-            Span::styled(status.to_string(), Style::default().fg(PROMPT.color())),
-            Span::styled(
-                format!(" · {seconds}s · "),
-                Style::default().fg(NOTE.color()),
-            ),
-            stop_key,
-            stop_words,
-        ]));
+    if !busy {
+        return Vec::new();
     }
-    if scrolled_away {
-        out.push(Line::from(Span::styled(
-            "  ↑ đang cuộn · End về cuối",
+    let spin = SPINNER[frame % SPINNER.len()];
+    let seconds = elapsed.unwrap_or_default().as_secs();
+    // The key and its words are one button with two tones: under the pointer
+    // both take the tint, so the button reads as one thing and not as a
+    // coloured half beside a grey one.
+    let (stop_key, stop_words) = if cancel_hovered {
+        (
+            Span::styled(STOP_KEY, mouse::hover_accent()),
+            Span::styled(STOP_WORDS, mouse::hover_style()),
+        )
+    } else {
+        (
+            Span::styled(STOP_KEY, Style::default().fg(HINT_KEY.color())),
+            Span::styled(STOP_WORDS, Style::default().fg(NOTE.color())),
+        )
+    };
+    vec![Line::from(vec![
+        Span::styled(format!("  {spin} "), Style::default().fg(PROMPT.color())),
+        Span::styled(status.to_string(), Style::default().fg(PROMPT.color())),
+        Span::styled(
+            format!(" · {seconds}s · "),
             Style::default().fg(NOTE.color()),
-        )));
-    }
-    out
+        ),
+        stop_key,
+        stop_words,
+    ])]
 }
 
 /// How full the model's window is, as the footer knows it.
@@ -530,14 +523,7 @@ mod tests {
     /// A running turn: the spinner, the status, the clock and the way out.
     #[test]
     fn the_loading_row_says_what_runs_and_how_to_stop_it() {
-        let lines = loading_lines(
-            true,
-            "working",
-            Some(Duration::from_secs(12)),
-            false,
-            0,
-            false,
-        );
+        let lines = loading_lines(true, "working", Some(Duration::from_secs(12)), 0, false);
         assert_eq!(lines.len(), 1, "one turn, one line");
         let text = flat(&lines[0]);
         assert!(text.contains(SPINNER[0]), "{text:?}");
@@ -559,39 +545,17 @@ mod tests {
         assert!(frames.iter().all(|frame| *frame < SPINNER.len()));
     }
 
-    /// Idle paints nothing: the quiet line above the composer stays blank.
+    /// Idle paints nothing: the quiet line above the composer stays blank. A
+    /// running turn is its own line and no more — the trip back to the tail is
+    /// the chip's row, which the frame draws from `jump`, not this bar's.
     #[test]
     fn an_idle_loading_row_is_blank() {
-        assert!(loading_lines(false, "ready", None, false, 0, false).is_empty());
-        // A busy turn still reports nothing but its own line when the reader
-        // is at the tail.
+        assert!(loading_lines(false, "ready", None, 0, false).is_empty());
         assert_eq!(
-            loading_lines(true, "working", None, false, 1, false).len(),
+            loading_lines(true, "working", None, 1, false).len(),
             1,
-            "no scroll warning while the tail is in view"
+            "the running line, and nothing beside it"
         );
-    }
-
-    /// Scrolled away from the tail: say so, and how to come back — in both
-    /// states, because a frozen page looks like a hang.
-    #[test]
-    fn scrolling_away_adds_a_warning_line() {
-        let idle = loading_lines(false, "ready", None, true, 0, false);
-        assert_eq!(idle.len(), 1);
-        let text = flat(&idle[0]);
-        assert!(text.contains("↑ đang cuộn"), "{text:?}");
-        assert!(text.contains("End về cuối"), "{text:?}");
-
-        let busy = loading_lines(
-            true,
-            "working",
-            Some(Duration::from_secs(3)),
-            true,
-            0,
-            false,
-        );
-        assert_eq!(busy.len(), 2, "the status keeps its own line");
-        assert!(flat(&busy[1]).contains("End về cuối"));
     }
 
     /// The stop button is a target, so it takes the tint the other targets take
@@ -601,22 +565,8 @@ mod tests {
     /// are read back from what was drawn.
     #[test]
     fn the_stop_button_takes_the_hover_tint_without_moving() {
-        let plain = loading_lines(
-            true,
-            "working",
-            Some(Duration::from_secs(4)),
-            false,
-            0,
-            false,
-        );
-        let hovered = loading_lines(
-            true,
-            "working",
-            Some(Duration::from_secs(4)),
-            false,
-            0,
-            true,
-        );
+        let plain = loading_lines(true, "working", Some(Duration::from_secs(4)), 0, false);
+        let hovered = loading_lines(true, "working", Some(Duration::from_secs(4)), 0, true);
         assert_eq!(flat(&plain[0]), flat(&hovered[0]), "the cells are the same");
         let part = |line: &Line<'static>, needle: &str| {
             line.spans
@@ -641,14 +591,7 @@ mod tests {
     /// key — recedes. The key itself is the one thing in blue.
     #[test]
     fn the_running_line_is_warm_where_it_moves_and_muted_where_it_is_read() {
-        let lines = loading_lines(
-            true,
-            "working",
-            Some(Duration::from_secs(2)),
-            false,
-            0,
-            false,
-        );
+        let lines = loading_lines(true, "working", Some(Duration::from_secs(2)), 0, false);
         let line = &lines[0];
         let fg = |needle: &str| {
             line.spans

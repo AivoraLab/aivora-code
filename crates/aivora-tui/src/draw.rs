@@ -60,6 +60,7 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         app.thinking_link = None;
         app.mode_link = None;
         app.cancel_link = None;
+        app.jump_link = None;
         app.queue_hits.clear();
         app.sticky = None;
         return;
@@ -72,7 +73,6 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         app.busy,
         &app.status,
         app.busy_elapsed(),
-        !app.follow,
         bottom_bar::spinner_frame(t),
         app.hovered == Some(Hover::CancelRun),
     );
@@ -81,11 +81,18 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     // typing into.
     let strip = app.queue.strip(area.width, app.queue_hovered());
     let strip_rows = strip.len() as u16;
-    // One blank row between the page and the running line. The status sits under
-    // the last thing the turn wrote, and without the gap the two read as one
-    // paragraph; the row is only spent when there is something to separate.
-    let air = u16::from(!loading.is_empty() || !strip.is_empty());
-    let loading_rows = (loading.len() as u16 + strip_rows + air).max(1);
+    // One blank row between the page and whatever the tier says next. The status
+    // sits under the last thing the turn wrote, and without the gap the two read
+    // as one paragraph; the row is only spent when there is something to
+    // separate — and the chip below counts as something, so it never sits against
+    // the last line of the page.
+    // The chip itself is drawn only while the reader is away from the tail, which
+    // is the one state it exists for: at the tail there is nowhere to jump to and
+    // no row is spent on saying so.
+    let jump = !app.follow;
+    let jump_rows = if jump { jump::ROWS } else { 0 };
+    let air = u16::from(!loading.is_empty() || !strip.is_empty() || jump);
+    let loading_rows = (loading.len() as u16 + strip_rows + air + jump_rows).max(1);
     // The gate's question needs its own height, and it is never shown beside
     // the composer, so the slot simply takes whichever of the two is asking.
     let approval = app
@@ -352,6 +359,28 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
                 },
                 slot,
             ));
+        }
+    }
+
+    // The chip back to the tail, on the tier's last row: the composer's own rule
+    // starts the row below it, so it reads as a control for the box rather than
+    // as a line of the page. The row is only painted when nothing else was drawn
+    // on it — a frame too short for its own tiers gives rows back to the
+    // transcript first, and the chip is the one thing here that can wait a frame.
+    app.jump_link = None;
+    if jump {
+        let row = tiers.loading.bottom().saturating_sub(1);
+        if row >= top + loading.len() as u16 + strip_rows {
+            let (line, width) = jump::pill(app.hovered == Some(Hover::JumpToBottom));
+            // A frame narrower than the words is a smaller chip, not a wider
+            // frame: the line is cut by the cells it is painted in, which is the
+            // rule every other row of the frame follows.
+            let width = width.min(tiers.loading.width);
+            if width > 0 {
+                let area = Rect::new(tiers.loading.x, row, width, 1);
+                frame.render_widget(Paragraph::new(line), area);
+                app.jump_link = Some(area);
+            }
         }
     }
 
