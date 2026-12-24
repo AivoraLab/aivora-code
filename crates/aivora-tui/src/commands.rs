@@ -58,6 +58,11 @@ pub const COMMANDS: &[Command] = &[
         summary: "discovered skills",
     },
     Command {
+        name: "plan",
+        args: "",
+        summary: "investigate read-only and propose a plan, then back",
+    },
+    Command {
         name: "compact",
         args: "",
         summary: "replace the older part of the conversation with a summary",
