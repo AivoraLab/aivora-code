@@ -1,0 +1,283 @@
+use super::*;
+
+// ---------------------------------------------------------------------
+// REPL
+// ---------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_repl(
+    backend: Arc<InProcessBackend>,
+    stats: &Arc<Mutex<TurnStats>>,
+    skills: &[Skill],
+    // The config's own switches and this session's, joined: the REPL prints the
+    // same rows the panel draws, so it reads the same list.
+    cfg: &AivoraConfig,
+    session_skills: &SkillSwitch,
+    session: &str,
+    cwd: &Path,
+    mode: PermissionMode,
+    yes: bool,
+    pending_hook_context: &Arc<Mutex<Vec<String>>>,
+    // The arguments the run started with, for the prompt `/plan` rebuilds: the
+    // plan instruction rides in the system prompt, so leaving that posture takes
+    // the same function that put it there.
+    args: &Args,
+) -> Result<u8> {
+    // The posture this session is in, which `/plan` moves: the gate is the
+    // agent's, but the prompt is rebuilt from here and the banner above named it.
+    let mut mode = mode;
+    println!(
+        "aivora-code {} — model: {} — session: {} — mode: {}",
+        VERSION,
+        backend.model().unwrap_or_default(),
+        session,
+        mode.as_str()
+    );
+    println!("Type a task, /help for commands, /quit to exit.");
+    let stdin = std::io::stdin();
+    loop {
+        print!("> ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 {
+            break;
+        }
+        let input = line.trim();
+        if input.is_empty() {
+            continue;
+        }
+        if input == "exit" || input == "quit" {
+            break;
+        }
+        if let Some(rest) = input.strip_prefix('/') {
+            let (command, arg) = match rest.split_once(char::is_whitespace) {
+                Some((c, a)) => (c, a.trim()),
+                None => (rest, ""),
+            };
+            // What exists is one list (`aivora_tui::commands`), shared with the
+            // TUI and its banner; this constant is what the match below
+            // answers, and a test keeps the two in step.
+            if !REPL_COMMANDS.contains(&command) {
+                println!("unknown command /{command} — try /help");
+                continue;
+            }
+            match command {
+                "help" => {
+                    println!("{}", aivora_tui::commands::help());
+                    println!("Type a task, or /quit to exit.");
+                }
+                "quit" | "exit" => break,
+                "model" => {
+                    if arg.is_empty() {
+                        match backend.model() {
+                            Some(model) => println!("model: {model}"),
+                            None => println!("model: (a turn is running)"),
+                        }
+                    } else {
+                        backend.set_model(arg);
+                        println!("model: {arg}");
+                    }
+                }
+                "sessions" => {
+                    let store = backend.store();
+                    let store = store.lock().unwrap();
+                    match list_sessions(&store, Some(cwd), 20) {
+                        Ok(rows) if rows.is_empty() => println!("no sessions in this directory"),
+                        Ok(rows) => {
+                            for row in rows {
+                                let marker = if row.id == session { "*" } else { " " };
+                                println!(
+                                    "{} {}  {}  {}",
+                                    marker,
+                                    row.id,
+                                    row.updated_at,
+                                    row.display_title()
+                                );
+                            }
+                        }
+                        Err(e) => eprintln!("error: {:#}", e),
+                    }
+                }
+                "context" => match read_context(
+                    &backend,
+                    skills,
+                    &disabled_names(cfg, &session_skills.lock().unwrap()),
+                    stats,
+                ) {
+                    // The plain table is the REPL's version of the panel: same
+                    // rows, no borders, so a terminal without the TUI still
+                    // reads the same numbers.
+                    Some(breakdown) => {
+                        for row in aivora_tui::context_panel::plain(&breakdown, 40) {
+                            println!("{row}");
+                        }
+                    }
+                    None => println!("{CONTEXT_BUSY}"),
+                },
+                // The plain listing is the REPL's version of the panel: the same
+                // row per skill and the same mark, without the frame.
+                "skills" => println!(
+                    "{}",
+                    skills_listing(
+                        cwd,
+                        skills,
+                        &disabled_names(cfg, &session_skills.lock().unwrap())
+                    )
+                ),
+                // `/plan` toggles: into the posture that investigates read-only
+                // and proposes, and the same word brings back the default one. A
+                // toggle rather than a step round the ring because it is typed
+                // with a purpose: a reader who types it twice meant to leave.
+                "plan" => {
+                    let next = if mode == PermissionMode::Plan {
+                        PermissionMode::Ask
+                    } else {
+                        PermissionMode::Plan
+                    };
+                    // The prompt is rebuilt inside this call, which is what makes
+                    // the next turn hear about the posture at all.
+                    if apply_mode(&backend, cfg, session_skills, cwd, skills, args, next).is_some()
+                    {
+                        mode = next;
+                    }
+                    // One line, always: which posture is on now and what it
+                    // means, so a refused ask does not read as a silent one.
+                    println!("{}", mode_line(mode));
+                }
+                other => println!("unknown command /{other} — try /help"),
+            }
+            continue;
+        }
+
+        // Hook appendContext queued during earlier turns rides along
+        // with the next user message.
+        let queued: Vec<String> = pending_hook_context.lock().unwrap().drain(..).collect();
+        let prompt = if queued.is_empty() {
+            input.to_string()
+        } else {
+            format!("[hook context]\n{}\n\n{}", queued.join("\n"), input)
+        };
+
+        let outcome = {
+            *stats.lock().unwrap() = TurnStats::default();
+            let text = Arc::new(Mutex::new(String::new()));
+            let text_emit = text.clone();
+            let stats_emit = stats.clone();
+            let outcome = drive_turn(
+                backend.clone(),
+                session,
+                prompt,
+                yes,
+                stdin_approver(),
+                move |envelope| match &envelope.event {
+                    Event::Usage { usage } => {
+                        let mut s = stats_emit.lock().unwrap();
+                        s.input_tokens += usage.input_tokens;
+                        s.output_tokens += usage.output_tokens;
+                        s.usage_reported = true;
+                    }
+                    Event::MessageChunk { text, .. } => {
+                        if !text.is_empty() {
+                            stats_emit.lock().unwrap().streamed_text = true;
+                            print!("{text}");
+                            let _ = std::io::stdout().flush();
+                        }
+                    }
+                    Event::ToolResult { .. } => {
+                        stats_emit.lock().unwrap().tool_results += 1;
+                    }
+                    Event::AssistantMessage { text } => {
+                        *text_emit.lock().unwrap() = text.clone();
+                    }
+                    _ => {}
+                },
+            )
+            .await;
+            let final_text = text.lock().unwrap().clone();
+            (outcome, final_text)
+        };
+        // The turn is over, so what only it knows goes into the store now: the
+        // REPL is a surface like the TUI, only without a page, and a session
+        // driven here must record the same real numbers a TUI turn does.
+        record_unwatched_turn_end(&backend.store(), session, stats);
+        match outcome {
+            (Ok(TurnOutcome::Cancelled), _) => {
+                eprintln!("cancelled");
+                return Ok(130);
+            }
+            (Ok(outcome), final_text) => {
+                if let TurnOutcome::Failed(info) = &outcome {
+                    eprintln!("error: {}", info.message);
+                }
+                if stats.lock().unwrap().streamed_text {
+                    // Final text already rendered chunk by chunk.
+                    println!("\n");
+                } else if final_text.trim().is_empty() {
+                    eprintln!("(empty response)");
+                } else {
+                    println!("\n{final_text}\n");
+                }
+            }
+            (Err(e), _) => {
+                if stats.lock().unwrap().streamed_text {
+                    println!();
+                }
+                eprintln!("error: {e}");
+            }
+        }
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------
+// TUI surface: same agent, same gate, events over channels.
+// ---------------------------------------------------------------------
+
+/// What the run is holding, after this event: the todo list the agent last
+/// wrote, and the commands still running in the background.
+///
+/// `update_todos` replaces the whole list, so the last call to it *is* the list
+/// — there is nothing to merge, and a count read from anything else would be an
+/// invention. Jobs are process-wide, so the number is taken at the moment the
+/// row would draw it: a command that has finished stops counting without
+/// anybody having to report it.
+pub(crate) fn forward_activity(
+    tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    event: &Event,
+    todos: &mut Option<(usize, usize)>,
+) {
+    if let Event::ToolCall {
+        name, arguments, ..
+    } = event
+    {
+        if let Some(progress) = todo_progress(name, arguments) {
+            *todos = Some(progress);
+        }
+    }
+    // Only an event that can move a count says anything: a stream of deltas is
+    // a hundred messages a second and the row does not change under them.
+    if !matches!(
+        event,
+        Event::ToolCall { .. } | Event::ToolResult { .. } | Event::TurnEnded { .. }
+    ) {
+        return;
+    }
+    let _ = tx.send(aivora_tui::UiEvent::Activity(aivora_tui::Activity {
+        todos: *todos,
+        jobs: aivora_tools::running_jobs(),
+    }));
+}
+
+/// `(finished, total)` when this call writes the todo list, `None` for every
+/// other call — including a `update_todos` whose arguments never arrived whole.
+pub(crate) fn todo_progress(name: &str, arguments: &serde_json::Value) -> Option<(usize, usize)> {
+    if name != "update_todos" {
+        return None;
+    }
+    let todos = arguments.get("todos")?.as_array()?;
+    let done = todos
+        .iter()
+        .filter(|todo| todo.get("status").and_then(|s| s.as_str()) == Some("completed"))
+        .count();
+    Some((done, todos.len()))
+}

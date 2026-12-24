@@ -1,0 +1,183 @@
+use super::*;
+
+fn prompt_at(cwd: &Path) -> String {
+    let args = Args::parse_from(["aivora", "--no-context-files"]);
+    build_system_prompt(&args, cwd, &[], &[], PermissionMode::Ask, false).0
+}
+
+/// The same prompt for a run nobody can answer, and for a batch run's own
+/// arguments: the rules only appear when the caller asks for them.
+fn headless_prompt_at(cwd: &Path, args: &Args) -> String {
+    build_system_prompt(args, cwd, &[], &[], PermissionMode::Ask, true).0
+}
+
+/// The model is told the directory it stands in, and the git root
+/// `git` itself reports above it.
+#[test]
+fn the_prompt_names_the_directory_it_stands_in() {
+    let dir = TempDir::new("cwd");
+    let in_git = dir.git_init();
+
+    let prompt = prompt_at(&dir.0);
+    assert!(
+        prompt.contains(&format!("Current working directory: {}", dir.0.display())),
+        "the prompt must name the cwd: {prompt}"
+    );
+    if in_git {
+        let root = git_out(&dir.0, &["rev-parse", "--show-toplevel"]);
+        assert!(!root.is_empty(), "git init but no root reported");
+        assert!(
+            prompt.contains(&format!("Git root: {root}")),
+            "the prompt must name the root git reports: {prompt}"
+        );
+        // A source checkout is not build output: no nudge to look elsewhere.
+        assert!(!prompt.contains("build output"), "{prompt}");
+    }
+}
+
+/// Started from `target/debug`, the model is told that is build output
+/// and that the project root is up at the git root.
+#[test]
+fn a_build_directory_is_pointed_at_the_git_root() {
+    let dir = TempDir::new("build");
+    let build = dir.0.join("target").join("debug");
+    std::fs::create_dir_all(&build).expect("build dir");
+    let in_git = dir.git_init();
+
+    let prompt = prompt_at(&build);
+    assert!(prompt.contains("Current working directory:"), "{prompt}");
+    if in_git {
+        let root = git_out(&build, &["rev-parse", "--show-toplevel"]);
+        assert!(!root.is_empty());
+        assert!(
+            prompt.contains(&format!("Git root: {root}")),
+            "the build dir still reports the project root: {prompt}"
+        );
+        assert!(
+            prompt.contains("build output"),
+            "a build dir must say so: {prompt}"
+        );
+    }
+}
+
+/// Outside a repository there is no root to name, so none is invented.
+#[test]
+fn a_directory_outside_git_gets_no_invented_root() {
+    let dir = TempDir::new("nogit");
+    if !git_out(&dir.0, &["rev-parse", "--show-toplevel"]).is_empty() {
+        // The system temp dir sits inside a repo here; nothing to assert.
+        return;
+    }
+
+    let prompt = prompt_at(&dir.0);
+    assert!(prompt.contains("Current working directory:"), "{prompt}");
+    assert!(
+        !prompt.contains("Git root:"),
+        "no git root may be made up: {prompt}"
+    );
+    assert!(!prompt.contains("build output"), "{prompt}");
+}
+
+// -----------------------------------------------------------------
+// Headless prompt (issue #15, item 1)
+// -----------------------------------------------------------------
+
+/// `--print` gets the headless rules, whatever the terminal says; a REPL on
+/// a terminal does not; a REPL reading a pipe does.
+#[test]
+fn only_a_deaf_run_is_headless() {
+    let print = Args::parse_from(["aivora", "--print", "go"]);
+    assert!(
+        is_headless(print.print.as_deref(), true),
+        "--print has nobody to answer it, terminal or not"
+    );
+    let repl = Args::parse_from(["aivora"]);
+    assert!(
+        !is_headless(repl.print.as_deref(), true),
+        "a REPL on a terminal is interactive"
+    );
+    assert!(
+        is_headless(repl.print.as_deref(), false),
+        "a REPL reading a pipe is as deaf as --print"
+    );
+}
+
+/// The rules reach a `--print` run's system prompt and leave the interactive
+/// prompt exactly as it was — byte for byte, not just in spirit.
+#[test]
+fn a_print_run_gets_the_headless_rules_and_the_repl_does_not() {
+    // The tag must not spell the marker: the prompt names its directory.
+    let dir = TempDir::new("batch");
+    let print = Args::parse_from(["aivora", "--no-context-files", "--print", "go"]);
+    let repl = Args::parse_from(["aivora", "--no-context-files"]);
+
+    let interactive = prompt_at(&dir.0);
+    let headless = headless_prompt_at(&dir.0, &print);
+
+    assert!(
+        !interactive.contains("Do not ask the user"),
+        "the interactive prompt says nothing it did not before: {interactive}"
+    );
+    assert!(
+        !interactive.contains(HEADLESS_SYSTEM_PROMPT),
+        "not one line of the rules reaches a REPL: {interactive}"
+    );
+    assert!(
+        headless.contains(HEADLESS_SYSTEM_PROMPT),
+        "the rules are in the prompt: {headless}"
+    );
+    // The rules are the only difference: drop them and the two prompts are
+    // the same string, so nothing else shifted around them.
+    let stripped = headless.replace(&format!("\n\n{HEADLESS_SYSTEM_PROMPT}"), "");
+    assert_eq!(
+        stripped, interactive,
+        "the headless prompt is the interactive one plus the rules"
+    );
+    // The REPL's own arguments get no rules even when the helper is told
+    // this is a headless run: the decision is the caller's, and the REPL
+    // asks for `false`.
+    assert!(
+        !build_system_prompt(&repl, &dir.0, &[], &[], PermissionMode::Ask, false)
+            .0
+            .contains(HEADLESS_SYSTEM_PROMPT)
+    );
+}
+
+/// Every rule a headless run needs is in there, including the early draft
+/// and the final file check (issue #15, item 3).
+#[test]
+fn the_headless_rules_say_what_a_deaf_run_needs() {
+    let required = [
+        // Nobody answers.
+        "Do not ask the user anything",
+        // Constraints before polish.
+        "Satisfy what the task states first",
+        // Impossible is a last resort, with the attempts named.
+        "Report something as impossible only after",
+        // A check is only a check when it ran.
+        "Never claim a check passed unless you ran it",
+        // Two identical failures means change approach.
+        "After two identical failures",
+        // No heredocs.
+        "Prefer edit_file",
+        // A draft as soon as something runs.
+        "write a draft into it as soon as something runs",
+        // Every required file exists before stopping.
+        "check that every required file exists",
+    ];
+    for phrase in required {
+        assert!(
+            HEADLESS_SYSTEM_PROMPT.contains(phrase),
+            "the headless rules must say {phrase:?}"
+        );
+    }
+}
+
+/// The wording is only useful if the prompt it lands in keeps the model from
+/// stopping to ask, so the block says how a finished run reports a check it
+/// did not run.
+#[test]
+fn the_headless_rules_say_how_to_report_a_skipped_check() {
+    assert!(HEADLESS_SYSTEM_PROMPT.contains("not run"));
+    assert!(HEADLESS_SYSTEM_PROMPT.contains("heredoc"));
+}

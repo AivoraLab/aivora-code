@@ -1,0 +1,407 @@
+use super::*;
+
+pub(crate) async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
+    if let Some(command) = &args.command {
+        if args.print.is_some() || args.resume.is_some() || args.continue_ {
+            return Err(exit_error(
+                2,
+                "a subcommand cannot be combined with --print/--resume/--continue",
+            ));
+        }
+        return run_subcommand(&args, command).await;
+    }
+
+    let cwd = resolve_cwd(&args)?;
+    let cfg = AivoraConfig::load_from(&cwd).map_err(|e| exit_error(2, format!("{e:#}")))?;
+    trace.lap("config loaded");
+    let profile = cfg
+        .profile(args.provider.as_deref())
+        .map_err(|e| exit_error(2, format!("{:#}", e)))?;
+
+    let base_url = args
+        .base_url
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            profile
+                .map(|p| p.base_url.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            exit_error(
+                2,
+                format!(
+                    "missing provider endpoint: pass --base-url, set \
+                     AIVORA_BASE_URL, or configure a provider profile in {}",
+                    config_path().display()
+                ),
+            )
+        })?;
+    let api_key = match &args.api_key {
+        Some(k) => k.clone(),
+        None => cfg
+            .api_key_for(profile)
+            .map_err(|e| exit_error(2, format!("{e:#}")))?,
+    };
+    trace.lap("provider endpoint and key resolved");
+    // No hardcoded model for arbitrary endpoints: the model comes
+    // from --model / AIVORA_MODEL, the profile, or a resumed
+    // session (resolved after session selection below). The one
+    // exception is a profile that is plainly DeepSeek's own
+    // endpoint, where the house default model applies.
+    let deepseek_profile = profile.is_some_and(|p| {
+        p.id.to_lowercase().contains("deepseek") || p.base_url.to_lowercase().contains("deepseek")
+    });
+    let model_flag_or_profile = args
+        .model
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| profile.map(|p| p.model.clone()).filter(|s| !s.is_empty()))
+        .or_else(|| deepseek_profile.then(|| "deepseek-v4-1-flash".to_string()));
+
+    // CLI flag wins, then config [permissions] mode, then --yes
+    // implies full-access, else ask.
+    let config_mode = match &cfg.permissions.mode {
+        Some(text) => Some(PermissionMode::from_gate(
+            GateMode::from_str(text)
+                .map_err(|e| exit_error(2, format!("config permissions.mode: {e}")))?,
+        )),
+        None => None,
+    };
+    let mode = args.permission_mode.or(config_mode).unwrap_or(if args.yes {
+        PermissionMode::FullAccess
+    } else {
+        PermissionMode::Ask
+    });
+    let interactive = args.print.is_none();
+    if args.print.as_deref().is_some_and(|p| p.trim().is_empty()) {
+        return Err(exit_error(2, "--print needs a non-empty prompt"));
+    }
+
+    // Extension points, loaded once per process.
+    let hook_load = load_hooks(&cwd);
+    for warning in &hook_load.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let hooks = hook_load.hooks;
+    trace.lap("hooks loaded");
+    let skills = discover_skills(&cwd);
+    trace.lap("skills discovered");
+    // The session's own switches, before the prompt is built: the panel writes
+    // into this and the prompt reads it, so the two cannot disagree about which
+    // packs a turn sends.
+    let session_skills: SkillSwitch = Arc::new(Mutex::new(BTreeMap::new()));
+    let disabled = disabled_names(&cfg, &session_skills.lock().unwrap());
+    let (system_prompt, context_paths) = build_system_prompt(
+        &args,
+        &cwd,
+        &skills,
+        &disabled,
+        mode,
+        headless_prompt(&args),
+    );
+    trace.lap("system prompt built (context files read)");
+
+    // Session selection: --continue, --resume [id-or-prefix], or a
+    // fresh id, all through the runtime store.
+    let store = SessionStore::open(&sessions_path())?;
+    trace.lap("session store opened");
+    let (session, resuming, session_info) = select_session(&args, &cwd, interactive, &store)?;
+    trace.lap("session selected");
+    match &session_info {
+        Some(info) if resuming && info.last_turn_state == TurnState::Interrupted => {
+            eprintln!(
+                "warning: session {session} was interrupted mid-turn; \
+                 resuming its stored history as-is"
+            );
+        }
+        _ => {}
+    }
+    // No model from flag/env/profile: keep the resumed session's
+    // model, else it is a usage error naming how to set one.
+    let model = match model_flag_or_profile {
+        Some(model) => model,
+        None => session_info
+            .as_ref()
+            .and_then(|info| info.model.clone())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                exit_error(
+                    2,
+                    format!(
+                        "missing model: pass --model <id>, set AIVORA_MODEL, \
+                         or set model in the provider profile in {}",
+                        config_path().display()
+                    ),
+                )
+            })?,
+    };
+    if args.debug {
+        eprintln!("debug: version {}", VERSION);
+        eprintln!("debug: cwd {}", cwd.display());
+        eprintln!(
+            "debug: config {}",
+            cfg.source_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(none, defaults)".to_string())
+        );
+        eprintln!(
+            "debug: provider {} base_url {} model {}",
+            profile.map(|p| p.id.as_str()).unwrap_or("(flags/env)"),
+            base_url,
+            model
+        );
+        eprintln!(
+            "debug: permission-mode {} yes {} session {} resuming {}",
+            mode.as_str(),
+            args.yes,
+            session,
+            resuming
+        );
+        for path in &context_paths {
+            eprintln!("debug: context file {}", path.display());
+        }
+        eprintln!(
+            "debug: skills {} discovered, {} enabled; hooks {} loaded",
+            skills.len(),
+            skills.iter().filter(|s| s.enabled()).count(),
+            hooks.len()
+        );
+    }
+
+    // Which tools this run offers. The flag wins over the config key, and
+    // neither is allowed to be a word this build does not know: a typo that
+    // quietly advertised the full surface would make a comparison against the
+    // reduced one meaningless. With neither set, every mode gets `core` — a
+    // terminal session as much as a `--print` run — and `--toolset full` is the
+    // opt-in to the whole surface.
+    let tool_set = resolve_tool_set(args.toolset.as_deref(), cfg.toolset.as_deref())?;
+    // The window compaction measures the conversation against, in four tiers:
+    // what the user said, then what the endpoint reports for this model, then
+    // what this build knows, then the documented assumption — said out loud,
+    // because a number nobody chose must not look like a fact.
+    let (context_window, window_source) =
+        resolve_context_window(&args, &cfg, profile, &base_url, &api_key, &model).await;
+    if window_source.needs_warning() {
+        eprintln!(
+            "{}",
+            aivora_provider::assumed_window_warning(&model, context_window)
+        );
+    }
+    if args.debug {
+        eprintln!(
+            "debug: context window {context_window} ({})",
+            window_source.as_str()
+        );
+    }
+    // Its own lap: this tier asks the endpoint, so it is the one step of startup
+    // that waits on the network, and a table that folded it into a neighbour
+    // would hide exactly the figure worth seeing.
+    trace.lap("context window resolved");
+    let output_format = args.output_format.unwrap_or(OutputFormat::Text);
+    let stats = Arc::new(Mutex::new(TurnStats::default()));
+    // Everything one session's runtime is built from, gathered once per
+    // process. The Sessions page rebuilds a session from these same values when
+    // it switches, which is why they live here: two builders would drift apart
+    // the moment one of them learned a new knob.
+    let mut setup = SessionSetup {
+        // Attribution headers ride along only when the profile sets them;
+        // OpenRouter uses them, every other endpoint ignores them.
+        referer: profile.map(|p| p.referer.clone()).unwrap_or_default(),
+        title: profile.map(|p| p.title.clone()).unwrap_or_default(),
+        // The id the panel lists this profile under, so its row can be marked
+        // and a thinking change knows whose effort it is changing. The legacy
+        // `[provider]` table has no key of its own and answers to the id the
+        // panel gives it.
+        profile: match profile {
+            Some(p) if !p.id.is_empty() => p.id.clone(),
+            Some(_) => DEFAULT_PROFILE_ID.to_string(),
+            None => String::new(),
+        },
+        reasoning_effort: profile
+            .map(|p| p.reasoning_effort.clone())
+            .unwrap_or_default(),
+        // The window the tier chain settled on, which is what this run's
+        // compaction measures against and what the footer's gauge shows. A
+        // session the page switches to is built from the same number, because
+        // the alternative is two windows in one process.
+        context_window: Some(context_window),
+        // Which tools every session this process drives may offer.
+        tool_set,
+        // `None` is a turn with no round cap, the way loop runs a turn.
+        max_rounds: cfg.max_rounds,
+        // Tool calls of one message may run side by side, but only when the
+        // batch is read-only; the config can insist on sequential.
+        tool_execution: match cfg.tool_execution.as_deref() {
+            Some("sequential") => ToolExecutionMode::Sequential,
+            _ => ToolExecutionMode::Parallel,
+        },
+        // Wall clock for the whole turn, tools and approvals included.
+        run_budget: cfg.run_budget_ms.map(std::time::Duration::from_millis),
+        // Live chunks where a surface renders them (REPL, stream-json); print
+        // text/json keep the assembled-final-text contract.
+        streaming: interactive || args.output_format == Some(OutputFormat::StreamJson),
+        base_url,
+        api_key,
+        model: model.clone(),
+        pending_system_prompt: None,
+        system_prompt,
+        session_skills,
+        mode,
+        yes: args.yes,
+        interactive,
+        hooks,
+        cwd: cwd.clone(),
+        pending_hook_context: Arc::new(Mutex::new(Vec::new())),
+        debug: args.debug,
+        cfg,
+    };
+    let store = Arc::new(Mutex::new(store));
+    // The header is for a screen: branch, worktree and PR for the banner.
+    // Asking for it spawns `git` four times and `gh` once, which a `--print`
+    // run — or a REPL reading a pipe, where the transcript is the only output
+    // — would pay and never draw. So the runtime is told whether a screen is
+    // about to run, and it asks only when one is.
+    let screen = interactive && std::io::stdout().is_terminal();
+    // Everything a turn needs is handed to the backend, which owns the agent,
+    // the transcript and the recorder from here on. Surfaces only see the
+    // `AgentBackend` contract.
+    let (backend, header) = setup.open(
+        OpenSession {
+            session: &session,
+            model: &model,
+            cwd: &cwd,
+            resuming,
+            screen,
+        },
+        store,
+        Some(&mut *trace),
+    )?;
+    trace.lap("backend ready (startup done)");
+
+    if let Some(prompt) = args.print.clone() {
+        let text = Arc::new(Mutex::new(String::new()));
+        let stats_emit = stats.clone();
+        let stream_json = output_format == OutputFormat::StreamJson;
+        let ask: Approver = Arc::new(|_, _| ApprovalOutcome::Deny);
+        // Headless only: nobody can answer a question typed to the user, so a
+        // turn that stopped short gets one more turn instead of hanging the
+        // script. Capped at two per run.
+        let mut nudge = ContinueNudge::new();
+        let mut content = prompt;
+        // The request the run was started with, kept for the whole run: a nudge
+        // asks for a check in its own words, and once it has replaced the
+        // request, judging the nudge would make every turn look like it was
+        // asked to verify something.
+        let asked_for_verification = asks_for_verification(&content);
+        let outcome = loop {
+            // This turn's own answer and calls; the run's tallies live on in
+            // `stats`, but the nudge judges one turn at a time.
+            text.lock().unwrap().clear();
+            let signals = Arc::new(Mutex::new(TurnSignals {
+                asked_for_verification,
+                ..TurnSignals::default()
+            }));
+            let observe_signals = signals.clone();
+            let text_emit = text.clone();
+            let stats_emit = stats_emit.clone();
+            let outcome = drive_turn(
+                backend.clone(),
+                &session,
+                content,
+                args.yes,
+                ask.clone(),
+                move |envelope| {
+                    match &envelope.event {
+                        Event::Usage { usage } => {
+                            let mut s = stats_emit.lock().unwrap();
+                            s.input_tokens += usage.input_tokens;
+                            s.output_tokens += usage.output_tokens;
+                            s.usage_reported = true;
+                        }
+                        Event::MessageChunk { text, .. } if !text.is_empty() => {
+                            stats_emit.lock().unwrap().streamed_text = true;
+                        }
+                        Event::ToolResult { .. } => {
+                            stats_emit.lock().unwrap().tool_results += 1;
+                        }
+                        Event::AssistantMessage { text } => {
+                            *text_emit.lock().unwrap() = text.clone();
+                        }
+                        _ => {}
+                    }
+                    observe_signals.lock().unwrap().observe(&envelope.event);
+                    if stream_json {
+                        println!("{}", envelope.to_json());
+                        let _ = std::io::stdout().flush();
+                    }
+                },
+            )
+            .await;
+            let turn_signals = signals.lock().unwrap().clone();
+            // A turn that failed, was cancelled, or lost its outcome is not
+            // continued: only a completed turn left work that can be picked up.
+            let next = if matches!(outcome, Ok(TurnOutcome::Completed(_))) {
+                nudge.next_message(&turn_signals)
+            } else {
+                None
+            };
+            match next {
+                Some(message) => {
+                    eprintln!(
+                        "notice: continuing the run ({}/{}): {}",
+                        nudge.used(),
+                        MAX_CONTINUE_NUDGES,
+                        nudge.reason()
+                    );
+                    content = message.to_string();
+                }
+                None => break outcome,
+            }
+        };
+        let text = text.lock().unwrap().clone();
+        // A one-shot run is still a turn, and the store is what outlives it:
+        // the tokens this turn reported and the branch it ran on are recorded
+        // before the answer is printed and the process exits, so a session
+        // driven with `--print` is not the one session with no numbers.
+        record_unwatched_turn_end(&backend.store(), &session, &stats);
+        return Ok(print_result(
+            output_format,
+            &session,
+            outcome,
+            text,
+            &stats.lock().unwrap(),
+        ));
+    }
+
+    if let Some(header) = header {
+        // What the surface cannot read for itself: the pin is a config
+        // preference, and the window the footer's gauge measures against is the
+        // one compaction measures the conversation against — the tier chain
+        // settled it once, and every session the page switches to is built
+        // from the same number rather than guessing its own.
+        let options = aivora_tui::Options {
+            sticky_prompt: setup.cfg.sticky_prompt(),
+            context_limit: setup.context_window.map(u64::from).unwrap_or(0),
+        };
+        return run_tui(
+            backend, &mut setup, &stats, &skills, &args, session, header, options,
+        )
+        .await;
+    }
+    run_repl(
+        backend,
+        &stats,
+        &skills,
+        &setup.cfg,
+        &setup.session_skills,
+        &session,
+        &cwd,
+        mode,
+        args.yes,
+        &setup.pending_hook_context,
+        &args,
+    )
+    .await
+}
