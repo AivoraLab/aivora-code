@@ -182,6 +182,21 @@ impl Registry {
 
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 
+/// How many jobs are still running.
+///
+/// The one number a surface needs to say "two commands are still going" without
+/// listing them: a job is the tool's own business, and this is the whole of what
+/// the status row shows about it. A finished job stays in the registry so its
+/// output can still be read, which is why counting the entries is not enough.
+pub fn running() -> usize {
+    let registry = registry();
+    registry
+        .jobs
+        .iter()
+        .filter(|job| status_of(job) == Status::Running)
+        .count()
+}
+
 /// The registry, with a poisoned lock treated as a usable one: it guards a list
 /// of jobs and the lock itself is not the state.
 fn registry() -> MutexGuard<'static, Registry> {
