@@ -31,8 +31,10 @@ const ROUNDS: usize = 20;
 /// The three commands measured: two the crate answers in process, and one real
 /// shell command, which is the only one that goes through the wait loop.
 fn commands() -> [(&'static str, String); 3] {
+    // A program the shell has to start: `hostname` and `ver` are answered by the
+    // in-process engine, so neither measures the wait loop.
     #[cfg(windows)]
-    let external = "ver";
+    let external = "cmd /c ver";
     #[cfg(not(windows))]
     let external = "uname -s";
     [
@@ -91,8 +93,8 @@ fn report(label: &str, command: &str) -> (Duration, Duration, Duration) {
 fn bare_spawn() -> Duration {
     #[cfg(windows)]
     let mut command = {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "ver"]);
+        let mut c = std::process::Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", "cmd /c ver"]);
         c
     };
     #[cfg(not(windows))]

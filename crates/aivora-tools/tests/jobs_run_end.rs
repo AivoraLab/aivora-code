@@ -14,7 +14,7 @@ fn run(name: &str, args: Value) -> String {
 /// A line that prints `marker` at once and then keeps running for `seconds`.
 fn marker_then_wait(marker: &str, seconds: u32) -> String {
     #[cfg(windows)]
-    return format!("echo {marker} && ping -n {} 127.0.0.1 >nul", seconds + 1);
+    return format!("echo {marker}; ping -n {} 127.0.0.1 > $null", seconds + 1);
     #[cfg(not(windows))]
     return format!("echo {marker}; sh -c 'sleep {seconds}'");
 }

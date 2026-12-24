@@ -44,7 +44,7 @@ fn job_pid(output: &str) -> u32 {
 /// A line that prints `marker` at once and then keeps running for `seconds`.
 fn marker_then_wait(marker: &str, seconds: u32) -> String {
     #[cfg(windows)]
-    return format!("echo {marker} && ping -n {} 127.0.0.1 >nul", seconds + 1);
+    return format!("echo {marker}; ping -n {} 127.0.0.1 > $null", seconds + 1);
     #[cfg(not(windows))]
     return format!("echo {marker}; sh -c 'sleep {seconds}'");
 }
@@ -54,7 +54,7 @@ fn spew_then_wait(seconds: u32) -> String {
     let block = "A".repeat(72);
     #[cfg(windows)]
     return format!(
-        "(for /L %i in (1,1,3000) do @echo {block}) && ping -n {} 127.0.0.1 >nul",
+        "1..3000 | ForEach-Object {{ '{block}' }}; ping -n {} 127.0.0.1 > $null",
         seconds + 1
     );
     #[cfg(not(windows))]
@@ -96,9 +96,9 @@ fn produced_bytes(output: &str) -> u64 {
 
 /// Is `pid` still a live process?
 ///
-/// No argument quotes on Windows: the command goes through `cmd /C`, and the
-/// CSV form of `tasklist` needs none. `,"pid",` is the whole pid column, so a
-/// longer number cannot match by accident.
+/// No argument quotes on Windows: `tasklist` is a program either way, and the
+/// CSV form needs none of the shell's help. `,"pid",` is the whole pid column,
+/// so a longer number cannot match by accident.
 fn is_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {

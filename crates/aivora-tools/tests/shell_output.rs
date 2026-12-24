@@ -191,7 +191,8 @@ fn a_binary_output_is_a_notice_with_its_size_and_none_of_its_bytes() {
     // directory the file is in, so no quoting of a path has to survive the shell
     // it is given to.
     #[cfg(windows)]
-    let command = "type payload.bin";
+    let command = "$b=[IO.File]::ReadAllBytes('payload.bin');
+[Console]::OpenStandardOutput().Write($b,0,$b.Length)";
     #[cfg(not(windows))]
     let command = "cat payload.bin";
     let out = execute(

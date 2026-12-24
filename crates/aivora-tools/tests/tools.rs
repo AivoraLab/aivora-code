@@ -464,7 +464,7 @@ fn shell_cwd_argument() {
     let dir = temp_dir("shell-cwd");
     std::fs::write(dir.join("marker.txt"), "x").unwrap();
     #[cfg(windows)]
-    let cmd = "dir /b";
+    let cmd = "Get-ChildItem -Name";
     #[cfg(not(windows))]
     let cmd = "ls";
     let out = run("shell", json!({"command": cmd, "cwd": p(&dir, "")}));
@@ -494,7 +494,7 @@ fn job_id(shell_result: &str) -> u64 {
 #[test]
 fn shell_timeout_leaves_the_command_running_as_a_job() {
     #[cfg(windows)]
-    let cmd = "ping -n 6 127.0.0.1 >nul";
+    let cmd = "ping -n 6 127.0.0.1 > $null";
     #[cfg(not(windows))]
     let cmd = "sh -c 'sleep 5'";
     let started = std::time::Instant::now();
@@ -516,7 +516,7 @@ fn shell_scrubs_api_key_env_but_passes_others() {
     std::env::set_var("AIVORA_TEST_API_KEY", "sekrit-value-123");
     std::env::set_var("AIVORA_TEST_PLAIN", "visible-value-456");
     #[cfg(windows)]
-    let cmd = "echo [%AIVORA_TEST_API_KEY%] [%AIVORA_TEST_PLAIN%]";
+    let cmd = "echo \"[$env:AIVORA_TEST_API_KEY] [$env:AIVORA_TEST_PLAIN]\"";
     #[cfg(not(windows))]
     let cmd = "echo \"[$AIVORA_TEST_API_KEY] [$AIVORA_TEST_PLAIN]\"";
     let out = run("shell", json!({"command": cmd}));
@@ -535,7 +535,7 @@ fn shell_scrubs_api_key_env_but_passes_others() {
 #[test]
 fn shell_large_output_tail_truncation_announced() {
     #[cfg(windows)]
-    let cmd = "for /L %i in (1,1,8000) do @echo abcdefghij";
+    let cmd = "1..8000 | ForEach-Object { 'abcdefghij' }";
     #[cfg(not(windows))]
     let cmd = "yes abcdefghij | head -n 8000";
     let out = run("shell", json!({"command": cmd}));
@@ -2181,4 +2181,349 @@ fn read_file_that_fits_is_not_touched() {
     let out = run("read_file", json!({"path": p(&dir, "small.txt")}));
     assert_eq!(out, body, "nothing was cut and nothing was added");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------- precision
+//
+// The two tools that rewrite and search a file have to be exact about what they
+// did: a replacement that lands somewhere else, or a search that quietly reads
+// half a tree, is worse than a refusal because the result looks like success.
+
+/// A replacement that matches nowhere names the closest text and its line, so the
+/// model can see what it should have sent instead of re-reading the file.
+#[test]
+fn edit_file_points_at_the_closest_text_when_old_text_misses() {
+    // Given a file with one function that is easy to mistype.
+    let dir = temp_dir("edit-suggest");
+    let file = p(&dir, "a.rs");
+    std::fs::write(&file, "fn a() {}\nfn b() { todo!() }\nfn c() {}\n").unwrap();
+
+    // When the oldText is that function with one character wrong.
+    let err = run_err(
+        "edit_file",
+        json!({"path": file, "oldText": "fn b() { todo!(0) }", "newText": "x"}),
+    );
+
+    // Then the refusal says what was tried, where the closest text is, and shows
+    // it — bounded, because the point is the neighbourhood and not the file.
+    assert!(err.contains("not found"), "{err}");
+    assert!(err.contains("The closest text is at line 2"), "{err}");
+    assert!(err.contains("fn b() { todo!() }"), "{err}");
+    assert!(
+        err.len() < 2_000,
+        "the suggestion must stay short: {} bytes",
+        err.len()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Text pasted out of a numbered listing cannot match, and the refusal says why:
+/// the numbers are the tool's, not the file's.
+#[test]
+fn edit_file_names_the_line_number_prefix_it_was_given() {
+    // Given a numbered listing of a two-line file.
+    let dir = temp_dir("edit-numbered");
+    let file = p(&dir, "a.txt");
+    std::fs::write(&file, "alpha\nbeta\n").unwrap();
+
+    // When that listing is sent as oldText.
+    let err = run_err(
+        "edit_file",
+        json!({"path": file, "oldText": "     1\talpha\n     2\tbeta", "newText": "x"}),
+    );
+
+    // Then the refusal names the prefix and says to strip it.
+    assert!(err.contains("line number"), "{err}");
+    assert!(err.contains("strip those numbers"), "{err}");
+    // And the file is untouched.
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\nbeta\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `replace_all` replaces every occurrence, and says how many it replaced.
+#[test]
+fn edit_file_replace_all_rewrites_every_occurrence() {
+    // Given a line repeated three times, which a plain edit refuses as ambiguous.
+    let dir = temp_dir("edit-replace-all");
+    let file = p(&dir, "a.txt");
+    std::fs::write(&file, "same\nsame\nsame\n").unwrap();
+
+    // When the same edit is made with replace_all.
+    let out = run(
+        "edit_file",
+        json!({"path": file, "oldText": "same", "newText": "diff", "replace_all": true}),
+    );
+
+    // Then all three changed, the report counts them, and nothing else moved.
+    assert!(out.contains("3 occurrences"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "diff\ndiff\ndiff\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A call with several edits is all or nothing: one that does not match leaves
+/// the file byte for byte as it was.
+#[test]
+fn edit_file_applies_several_edits_or_none_of_them() {
+    // Given a three-line file.
+    let dir = temp_dir("edit-many");
+    let file = p(&dir, "a.txt");
+    std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+
+    // When both edits match, both are applied.
+    let out = run(
+        "edit_file",
+        json!({"path": file, "edits": [
+            {"oldText": "one", "newText": "1"},
+            {"oldText": "three", "newText": "3"}]}),
+    );
+    assert!(out.contains("2 replacements applied"), "{out}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\ntwo\n3\n");
+
+    // When the second one matches nothing, the first must not reach the file.
+    let before = std::fs::read_to_string(&file).unwrap();
+    let err = run_err(
+        "edit_file",
+        json!({"path": file, "edits": [
+            {"oldText": "two", "newText": "2"},
+            {"oldText": "absent", "newText": "x"}]}),
+    );
+    assert!(err.contains("edits[1]"), "the failing edit is named: {err}");
+    assert!(err.contains("nothing was written"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        before,
+        "not one byte may change"
+    );
+
+    // And a call that carries both forms is refused before anything runs.
+    let err = validate(
+        "edit_file",
+        &json!({"path": "a.txt", "oldText": "a", "newText": "b",
+                "edits": [{"oldText": "a", "newText": "b"}]}),
+    )
+    .unwrap_err();
+    assert!(err.contains("not both"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file whose lines do not all end the same way keeps every line's own ending:
+/// the replacement takes the terminator of the line it replaced, and the lines
+/// around it are copied as they were.
+#[test]
+fn edit_file_keeps_each_lines_own_ending() {
+    // Given a file with one CRLF line, one LF line and one CRLF line.
+    let dir = temp_dir("edit-endings");
+    let file = p(&dir, "a.txt");
+    std::fs::write(&file, "one\r\ntwo\nthree\r\n").unwrap();
+
+    // When a whitespace-normalized match rebuilds the middle line (the match is
+    // not exact, so the whole line is rewritten rather than substring-replaced).
+    let out = run(
+        "edit_file",
+        json!({"path": file, "oldText": "   two", "newText": "  TWO"}),
+    );
+    assert!(out.contains("whitespace-normalized"), "{out}");
+
+    // Then only that line changed, and its own terminator is still the one it had.
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "one\r\n  TWO\nthree\r\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file that is not valid UTF-8 is searched and reported, not skipped in
+/// silence: "no matches" for a file that was never read looks exactly like a fact.
+#[test]
+fn search_text_reports_the_lines_it_could_not_decode() {
+    // Given a Latin-1 file (one byte, not UTF-8) that holds the pattern.
+    let dir = temp_dir("search-lossy");
+    std::fs::write(dir.join("latin1.txt"), b"caf\xe9 TODO\nplain TODO\n").unwrap();
+
+    // When it is searched.
+    let out = run(
+        "search_text",
+        json!({"pattern": "TODO", "path": p(&dir, "")}),
+    );
+
+    // Then the line is there, decoded with a replacement character, and the
+    // result says how much of what it read was not UTF-8.
+    assert!(out.contains("latin1.txt:1:"), "{out}");
+    assert!(out.contains("caf\u{fffd}"), "{out}");
+    assert!(out.contains("not valid UTF-8"), "{out}");
+    assert!(
+        out.contains("plain TODO"),
+        "the readable line is found: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The dependency and build directories are skipped even when no `.gitignore`
+/// says so: without that, a search of a small project spends its whole answer
+/// inside generated files and reports nothing from the source.
+#[test]
+fn search_and_find_skip_dependency_directories_without_a_gitignore() {
+    // Given a project with source, a build directory and a dependency directory,
+    // and no `.gitignore` at all.
+    let dir = temp_dir("skip-deps");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+    std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+    std::fs::write(dir.join("src/main.rs"), "NEEDLE in source\n").unwrap();
+    std::fs::write(dir.join("target/debug/out.rs"), "NEEDLE in build output\n").unwrap();
+    std::fs::write(
+        dir.join("node_modules/pkg/index.js"),
+        "NEEDLE in a dependency\n",
+    )
+    .unwrap();
+    assert!(
+        !dir.join(".gitignore").exists(),
+        "the point is that there is none"
+    );
+
+    // When its content is searched.
+    let out = run(
+        "search_text",
+        json!({"pattern": "NEEDLE", "path": p(&dir, "")}),
+    );
+
+    // Then the source is found and the generated trees are not.
+    assert!(out.contains("src/main.rs:1:"), "{out}");
+    assert!(!out.contains("target/"), "{out}");
+    assert!(!out.contains("node_modules/"), "{out}");
+
+    // The same walk answers find_files, and `hidden` is still a caller asking to
+    // see what the defaults hide.
+    let found = run(
+        "find_files",
+        json!({"pattern": "*.rs", "path": p(&dir, "")}),
+    );
+    assert!(found.contains("src/main.rs"), "{found}");
+    assert!(!found.contains("target/"), "{found}");
+    let all = run(
+        "find_files",
+        json!({"pattern": "*.rs", "path": p(&dir, ""), "hidden": true}),
+    );
+    assert!(all.contains("target/debug/out.rs"), "{all}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A core run is not told about tools it was never offered: the two descriptions
+/// that name other tools name only the ones this set has.
+#[test]
+fn the_core_set_points_only_at_core_tools() {
+    use aivora_tools::{definitions_for, ToolSet};
+
+    // The tools a core run does not have that the full descriptions name.
+    const OUTSIDE: [&str; 4] = ["read_numbered", "read_start", "read_end", "count_file"];
+
+    // Given the definitions a core run advertises.
+    let defs = definitions_for(ToolSet::Core);
+    assert_eq!(defs.len(), ToolSet::Core.names().len());
+
+    // Then no description of read_file or shell names a tool outside the set.
+    for name in ["read_file", "shell"] {
+        let def = defs
+            .iter()
+            .find(|def| def["function"]["name"] == json!(name))
+            .unwrap_or_else(|| panic!("{name} is advertised"));
+        let text = def["function"]["description"].as_str().unwrap();
+        for outside in OUTSIDE {
+            assert!(
+                !text.contains(outside),
+                "{name} tells a core run to use {outside}, which it does not have: {text}"
+            );
+        }
+        // The core tools it may name are still named.
+        assert!(
+            text.contains("read_lines") || text.contains("search_text"),
+            "{name} still points at what the set has: {text}"
+        );
+    }
+
+    // And the full surface is exactly what it was: `definitions()` is that set.
+    assert_eq!(definitions_for(ToolSet::Full), definitions());
+    assert!(definitions_for(ToolSet::Full)
+        .iter()
+        .any(|def| def["function"]["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("read_numbered"))));
+}
+
+/// A refusal names the wrong tool and the tools the session does have, so the
+/// model's next call can be a real one; the first line is the shared wording.
+#[test]
+fn a_refusal_names_the_wrong_tool_and_the_tools_that_exist() {
+    use aivora_tools::ToolSet;
+
+    for set in [ToolSet::Full, ToolSet::Core] {
+        let message = set.unknown_tool_message("mystery_tool");
+        assert!(
+            message.starts_with("unknown tool: mystery_tool\n"),
+            "{message}"
+        );
+        for name in set.names() {
+            assert!(message.contains(name), "{name} is missing: {message}");
+        }
+        if set == ToolSet::Core {
+            assert!(
+                !message.contains("hash_file"),
+                "a core session must not offer what it does not advertise: {message}"
+            );
+        }
+    }
+    // The bare wording the agent compares exactly is unchanged.
+    assert_eq!(
+        aivora_tools::unknown_tool_message("hash_file"),
+        "unknown tool: hash_file"
+    );
+}
+
+/// A Windows command line reaches PowerShell exactly as it was written: spaces, a
+/// quote, a pipe, `$_` and Vietnamese all arrive, and so does the status.
+#[test]
+fn a_shell_line_reaches_powershell_as_it_was_written() {
+    #[cfg(windows)]
+    {
+        // Given a line holding everything the old `cmd /C` quoting destroyed.
+        let tricky = "dấu cách \"và\" | $_ và 100% tiếng Việt";
+
+        // When the shell prints it back from a single-quoted literal.
+        let out = run(
+            "shell",
+            json!({"command": format!("Write-Output '{tricky}'")}),
+        );
+
+        // Then the process saw the line as it was written, byte for byte.
+        assert_eq!(
+            out.replace("\r\n", "\n"),
+            format!("{tricky}\n[exit 0]"),
+            "{out}"
+        );
+    }
+}
+
+/// A command PowerShell itself refuses reads as text, not as the XML container
+/// its error stream arrives in.
+#[test]
+fn a_shell_refusal_is_text_and_not_an_xml_container() {
+    #[cfg(windows)]
+    {
+        // The `$x` keeps the line away from the in-process engine, so this is
+        // PowerShell's own "not recognized" path.
+        let out = run(
+            "shell",
+            json!({"command": "$x = 1; aivora-command-that-does-not-exist"}),
+        );
+        assert!(!out.contains("CLIXML"), "{out}");
+        assert!(!out.contains("<S S="), "{out}");
+        assert!(out.contains("aivora-command-that-does-not-exist"), "{out}");
+        assert!(
+            out.contains("[exit 1]"),
+            "the status is the command's: {out}"
+        );
+    }
 }

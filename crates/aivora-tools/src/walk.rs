@@ -21,6 +21,41 @@ pub struct WalkEntry {
     pub is_dir: bool,
 }
 
+/// Directories whose contents are dependency or build output, skipped in every
+/// walk whatever `.gitignore` says.
+///
+/// A `.gitignore` is a promise about a repository that has one and keeps it. The
+/// walker met the other case: no `.gitignore` at all, or one that never listed the
+/// build directory, and a `search_text` over the project spent its five hundred
+/// results inside generated files, stopped at the ceiling, and reported nothing
+/// from the source. The names below are the ones the common ecosystems write, so
+/// a directory with one of these names holds files that a build regenerates and
+/// that no answer was going to come from.
+///
+/// `hidden` still overrides the rule, in both directions and for the same reason
+/// it overrides the dotfile rule: a caller asking for what the defaults hide is
+/// asking to see it.
+const SKIPPED_DIRS: [&str; 13] = [
+    "DerivedData",
+    "Pods",
+    "__pycache__",
+    "bin",
+    "bower_components",
+    "build",
+    "coverage",
+    "dist",
+    "node_modules",
+    "obj",
+    "out",
+    "target",
+    "vendor",
+];
+
+/// Whether `name` is one of the dependency or build directories above.
+pub fn is_skipped_dir(name: &str) -> bool {
+    SKIPPED_DIRS.contains(&name)
+}
+
 /// Why a walk stopped before it had seen the whole tree.
 ///
 /// The caller reports this to the model, because a list that stops early looks
@@ -35,7 +70,8 @@ pub enum Cut {
 
 /// Walk `root` (a directory) depth-first, entries sorted by name so
 /// results are deterministic. Hidden entries (name starting with
-/// `.`) and gitignored entries are skipped unless `hidden` is set,
+/// `.`), gitignored entries and the dependency/build directories in
+/// `SKIPPED_DIRS` are skipped unless `hidden` is set,
 /// in which case both are included — except `.git/`, which is
 /// never walked (its object store is not project content and can
 /// be huge), and except Aivora's own directory, which is never
@@ -116,6 +152,12 @@ fn visit(
                 continue;
             }
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            // Dependency and build output, before the ceiling is spent on it: a
+            // `target/` of six figures is how a search of a small project reaches
+            // its result cap without reading a line of the project.
+            if !hidden && is_dir && is_skipped_dir(&name) {
+                continue;
+            }
             let rel = if rel_prefix.is_empty() {
                 name.clone()
             } else {

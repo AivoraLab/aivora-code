@@ -112,7 +112,11 @@ impl Captured {
             take = cut;
         }
         Reading {
-            text: String::from_utf8_lossy(&self.tail[from..from + take]).to_string(),
+            // The container a Windows shell error arrives in is opened here too:
+            // a command that outlived its timeout reports its failure the way a
+            // command that finished does.
+            text: String::from_utf8_lossy(&crate::without_clixml(&self.tail[from..from + take]))
+                .to_string(),
             start,
             next: start + take as u64,
             total: self.total,

@@ -218,21 +218,21 @@ impl ToolSet {
     /// Filtering rather than restating the schemas keeps one copy of each
     /// description: a core run advertises the identical `read_file` a full run
     /// does, so the two differ in how many tools are offered and in nothing
-    /// else.
+    /// else — except where a description would name a tool the set does not
+    /// have, which is why the wording is chosen by set (see `definitions_for`).
     pub fn definitions(&self) -> Vec<Value> {
-        match self {
-            ToolSet::Full => definitions(),
-            ToolSet::Core => definitions()
-                .into_iter()
-                .filter(|definition| {
-                    definition
-                        .get("function")
-                        .and_then(|function| function.get("name"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| self.contains(name))
-                })
-                .collect(),
-        }
+        definitions_for(*self)
+    }
+
+    /// The refusal this set gives a name it does not advertise: the shared
+    /// `unknown tool:` line, then the tools this run does have.
+    ///
+    /// The list is the point. A model that guessed a name has to be able to pick
+    /// a real one from the same answer, or its next move is a second guess — and
+    /// under `Core` the guess it would make from the full surface (a tool that
+    /// exists, just not here) is exactly the one that gets refused again.
+    pub fn unknown_tool_message(&self, name: &str) -> String {
+        unknown_tool_message_for(*self, name)
     }
 }
 
@@ -242,8 +242,28 @@ impl ToolSet {
 /// reads the same whether the name never existed or exists but is not
 /// advertised here: the model's next move is the same in both cases, and a
 /// second wording would only teach it to guess at the difference.
+///
+/// One line and nothing else, because a caller outside this crate compares the
+/// refusal it gets back to this exact string.
 pub fn unknown_tool_message(name: &str) -> String {
     format!("unknown tool: {name}")
+}
+
+/// The refusal a session with `set` gives `name`: the one line above, then the
+/// tools that session does have.
+///
+/// A model that guessed a name has to be given the alternatives in the same
+/// breath, or its next guess is another guess: the list is the set's own names,
+/// so the answer is about this run and not about the build. The names are the
+/// ones the model was offered — no aliases, because a model that never saw an
+/// alias would only be learning a spelling it cannot use.
+pub fn unknown_tool_message_for(set: ToolSet, name: &str) -> String {
+    format!(
+        "{}\nAvailable tools here ({} set): {}. Call one of those, or answer without a tool.",
+        unknown_tool_message(name),
+        set.as_str(),
+        set.names().join(", ")
+    )
 }
 
 /// The name this build answers to for `name`.
@@ -305,12 +325,110 @@ pub fn execution_mode(name: &str) -> Option<ExecutionMode> {
 }
 
 /// Tool definitions in OpenAI function-calling shape, sent to the
-/// provider on every round.
+/// provider on every round: the whole surface.
+///
+/// Kept as it was for the callers that want every tool — a build with no set in
+/// mind, a saved history replayed, the tests that read the registry off this
+/// function. A session asks for its own set with [`definitions_for`].
 pub fn definitions() -> Vec<Value> {
+    definitions_for(ToolSet::Full)
+}
+
+/// The definitions `set` advertises, in [`TOOL_NAMES`] order.
+///
+/// Two things differ from one set to another. Which tools appear — the set's own
+/// names and no others. And the wording of the tools both sets have, for the two
+/// whose description points at other tools: a description that says "use
+/// `read_numbered` first" is advice a core run cannot follow, because that tool
+/// was never advertised to it, so the model reads an instruction it cannot obey
+/// and wastes a call finding that out. Everything else is one copy, identical in
+/// both sets.
+pub fn definitions_for(set: ToolSet) -> Vec<Value> {
+    let all = build_definitions(set);
+    match set {
+        ToolSet::Full => all,
+        ToolSet::Core => all
+            .into_iter()
+            .filter(|definition| {
+                definition
+                    .get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| set.contains(name))
+            })
+            .collect(),
+    }
+}
+
+/// The `read_file` description for `set`.
+///
+/// The tail names the tool to reach for when the file is too big to read here.
+/// A core run may only be told about `read_lines` and `search_text`.
+fn read_file_description(set: ToolSet) -> &'static str {
+    match set {
+        ToolSet::Full => {
+            "Read a whole text file. Output is capped at 16384 bytes / 2000 lines (head kept, \
+             truncation announced), and the whole file is saved beside the answer so read_lines \
+             can read a range of it. A file of 256 KiB or more is not shown at all: the answer is \
+             a preview under 4 KiB with the path, the size, the line count, the first 40 and last \
+             18 lines and how to read the rest, so no copy is made of a file that is already on \
+             disk. For a specific line range of a large file use read_lines, with read_numbered or \
+             search_text first if you do not know the line number."
+        }
+        ToolSet::Core => {
+            "Read a whole text file. Output is capped at 16384 bytes / 2000 lines (head kept, \
+             truncation announced), and the whole file is saved beside the answer so read_lines \
+             can read a range of it. A file of 256 KiB or more is not shown at all: the answer is \
+             a preview under 4 KiB with the path, the size, the line count, the first 40 and last \
+             18 lines and how to read the rest, so no copy is made of a file that is already on \
+             disk. For a specific line range of a large file use read_lines, with search_text \
+             first if you do not know which lines hold what you want."
+        }
+    }
+}
+
+/// The `shell` description for `set`: the head names the shell and, for a full
+/// set, the reading tools that make a shell command unnecessary; the rest —
+/// budget, encoding, timeout, job, credentials — is the same in both.
+fn shell_description(set: ToolSet) -> String {
+    let head = match set {
+        ToolSet::Full => {
+            "Run a shell command (PowerShell on Windows, sh elsewhere) and return merged \
+             stdout+stderr plus the exit code. Use it only for what no dedicated tool does: \
+             reading a file, a line range, a file's start or end, its numbered lines, its size, a \
+             regex search or a directory listing all have their own tools."
+        }
+        ToolSet::Core => {
+            "Run a shell command (PowerShell on Windows, sh elsewhere) and return merged \
+             stdout+stderr plus the exit code. Use it only for what no dedicated tool does: \
+             reading a file, a line range, a regex search and a directory listing all have their \
+             own tools (read_file, read_lines, search_text, list_dir), and search_text is what \
+             answers a question about where a name appears."
+        }
+    };
+    format!(
+        "{head} On Windows the line is PowerShell — quoting, `$env:NAME` and pipelines are \
+         PowerShell's, a cmd.exe spelling such as `%NAME%` is not, and two statements are joined \
+         with `;` because this PowerShell has no `&&`. Output is capped at about \
+         16 KiB: the head and the tail are kept, the middle is dropped, and the whole output is \
+         saved to a file under Aivora's state directory, named in the result. An output that is \
+         not text is not shown at all: its size is reported and its bytes are only in that file. \
+         Default timeout 120s, max 600s via timeoutMs: a command that runs past it is not killed \
+         — it keeps running as a background job and the result names its id for job_output, \
+         job_list and job_stop. API-key, token and secret environment variables (*_API_KEY, \
+         *_TOKEN, *_SECRET) are not passed to the command."
+    )
+}
+
+/// Every definition this build has, worded for `set` but not yet filtered by it.
+///
+/// Filtering happens in [`definitions_for`], so the two decisions — which tool a
+/// set offers, and how that set is told to use it — stay separate.
+fn build_definitions(set: ToolSet) -> Vec<Value> {
     vec![
         json!({"type":"function","function":{
             "name":"read_file",
-            "description":"Read a whole text file. Output is capped at 16384 bytes / 2000 lines (head kept, truncation announced), and the whole file is saved beside the answer so read_lines can read a range of it. A file of 256 KiB or more is not shown at all: the answer is a preview under 4 KiB with the path, the size, the line count, the first 40 and last 18 lines and how to read the rest, so no copy is made of a file that is already on disk. For a specific line range of a large file use read_lines, with read_numbered or search_text first if you do not know the line number.",
+            "description":read_file_description(set),
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{"path":{"type":"string","description":"File path, relative to the working directory or absolute"}},
                 "required":["path"]}}}),
@@ -324,16 +442,18 @@ pub fn definitions() -> Vec<Value> {
                 "required":["path","content"]}}}),
         json!({"type":"function","function":{
             "name":"edit_file",
-            "description":"Replace one occurrence of oldText with newText in a file. oldText must match exactly once (include surrounding lines to disambiguate); if there is no exact match, a whitespace-normalized match is tried. Ambiguous matches are refused. Use it instead of a shell one-liner or a python script that rewrites a file.",
+            "description":"Replace oldText with newText in a file. oldText must match exactly once unless replace_all is true (include surrounding lines to disambiguate); if there is no exact match a whitespace-normalized one is tried, and when neither matches the answer names the closest text and its line. Ambiguous matches are refused. Several places in one file go in `edits`, applied atomically: every entry is matched before anything is written, so one that does not match leaves the file untouched. Use it instead of a shell one-liner or a python script that rewrites a file.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "path":{"type":"string"},
-                    "oldText":{"type":"string","description":"Exact text to replace, copied from the file"},
-                    "newText":{"type":"string","description":"Replacement text (may be empty to delete)"}},
-                "required":["path","oldText","newText"]}}}),
+                    "oldText":{"type":"string","description":"Exact text to replace, copied from the file without any line-number prefix"},
+                    "newText":{"type":"string","description":"Replacement text (may be empty to delete)"},
+                    "replace_all":{"type":"boolean","description":"Replace every occurrence of oldText instead of refusing when there is more than one (default false)"},
+                    "edits":{"type":"array","minItems":1,"description":"Replacements to make in this one file, all or nothing: give this instead of oldText/newText","items":{"type":"object","additionalProperties":false,"properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"]}}},
+                "required":["path"]}}}),
         json!({"type":"function","function":{
             "name":"shell",
-            "description":"Run a shell command (cmd on Windows, sh elsewhere) and return merged stdout+stderr plus the exit code. Use it only for what no dedicated tool does: reading a file, a line range, a file's start or end, its numbered lines, its size, a regex search or a directory listing all have their own tools. Output is capped at about 16 KiB: the head and the tail are kept, the middle is dropped, and the whole output is saved to a file under Aivora's state directory, named in the result. An output that is not text is not shown at all: its size is reported and its bytes are only in that file. Default timeout 120s, max 600s via timeoutMs: a command that runs past it is not killed — it keeps running as a background job and the result names its id for job_output, job_list and job_stop. API-key, token and secret environment variables (*_API_KEY, *_TOKEN, *_SECRET) are not passed to the command.",
+            "description":shell_description(set),
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "command":{"type":"string"},
@@ -361,7 +481,7 @@ pub fn definitions() -> Vec<Value> {
                 "required":["id"]}}}),
         json!({"type":"function","function":{
             "name":"search_text",
-            "description":"Search file contents with a regular expression, one line at a time. Use it instead of a shell grep or a python regex script. Skips binary files, hidden files and gitignored files unless hidden=true. Caps: 500 results, 2000 chars per line, 16 KiB of output with the rest saved to a file named in the result. Content mode prints path:line:text.",
+            "description":"Search file contents with a regular expression, one line at a time. Use it instead of a shell grep or a python regex script. Skips binary files, hidden files, gitignored files and the dependency and build directories (target, node_modules, dist, vendor, ...) unless hidden=true. Caps: 500 results, 2000 chars per line, 16 KiB of output with the rest saved to a file named in the result. Content mode prints path:line:text.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "pattern":{"type":"string","description":"Regular expression to search for"},
@@ -373,7 +493,7 @@ pub fn definitions() -> Vec<Value> {
                 "required":["pattern"]}}}),
         json!({"type":"function","function":{
             "name":"find_files",
-            "description":"List paths matching a glob pattern, e.g. **/*.rs or src/*.ts. Use it instead of a shell find or a python walk. A pattern without / matches the file name at any depth; otherwise it matches the path relative to path. Skips hidden and gitignored paths unless hidden=true. Directories end with /. At most 500 paths are listed, and at most 200000 entries are walked to find them; the result says so when either ceiling stopped the search, and an answer longer than the 16 KiB output budget is cut with the whole of it saved to a file named in the result.",
+            "description":"List paths matching a glob pattern, e.g. **/*.rs or src/*.ts. Use it instead of a shell find or a python walk. A pattern without / matches the file name at any depth; otherwise it matches the path relative to path. Skips hidden and gitignored paths, and the dependency and build directories (target, node_modules, dist, vendor, ...), unless hidden=true. Directories end with /. At most 500 paths are listed, and at most 200000 entries are walked to find them; the result says so when either ceiling stopped the search, and an answer longer than the 16 KiB output budget is cut with the whole of it saved to a file named in the result.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "pattern":{"type":"string"},
@@ -647,8 +767,18 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
     let known: &[&str] = match name {
         "read_file" => &["path"],
         "write_file" => &["path", "content"],
-        // old_text/new_text accepted as aliases for older histories.
-        "edit_file" => &["path", "oldText", "newText", "old_text", "new_text"],
+        // old_text/new_text accepted as aliases for older histories. `edits` is
+        // the all-or-nothing form and replaces them, so a call carries one or
+        // the other and never both.
+        "edit_file" => &[
+            "path",
+            "oldText",
+            "newText",
+            "old_text",
+            "new_text",
+            "replace_all",
+            "edits",
+        ],
         "shell" => &["command", "cwd", "timeoutMs"],
         "job_output" => &["id", "sinceByte"],
         "job_list" => &[],
@@ -727,9 +857,54 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
         }
         "edit_file" => check((|| {
             req_str(args, "path", true)?;
+            opt_bool(args, "replace_all")?;
+            // One of the two forms, never both: a call carrying oldText and an
+            // edits list would leave the order of the whole edit undecided.
+            if let Some(edits) = given(args, "edits") {
+                let items = edits
+                    .as_array()
+                    .ok_or("\"edits\" must be an array of {oldText, newText} objects")?;
+                if items.is_empty() {
+                    return Err("\"edits\" must not be empty".to_string());
+                }
+                if given(args, "oldText").is_some()
+                    || given(args, "old_text").is_some()
+                    || given(args, "newText").is_some()
+                    || given(args, "new_text").is_some()
+                {
+                    return Err(
+                        "give either oldText/newText or edits, not both: edits carries every \
+                         replacement of this call"
+                            .to_string(),
+                    );
+                }
+                for (index, item) in items.iter().enumerate() {
+                    let at = format!("edits[{index}]");
+                    if !item.is_object() {
+                        return Err(format!("{at} must be an object with oldText and newText"));
+                    }
+                    aliased_str(item, "oldText", "old_text", true)
+                        .map_err(|e| format!("{at}: {e}"))?;
+                    aliased_str(item, "newText", "new_text", false)
+                        .map_err(|e| format!("{at}: {e}"))?;
+                    // A key an edit does not take is refused here rather than
+                    // ignored, so a typo cannot silently become a deletion.
+                    if let Some(obj) = item.as_object() {
+                        for key in obj.keys() {
+                            if !["oldText", "newText", "old_text", "new_text"]
+                                .contains(&key.as_str())
+                            {
+                                return Err(format!(
+                                    "{at}: unknown argument {key:?} (allowed: oldText, newText)"
+                                ));
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
             aliased_str(args, "oldText", "old_text", true)?;
-            aliased_str(args, "newText", "new_text", false)?;
-            Ok(())
+            aliased_str(args, "newText", "new_text", false)
         })()),
         "shell" => check((|| {
             req_str(args, "command", true)?;
@@ -1126,11 +1301,29 @@ pub fn execute_in_cancel(
     match name {
         "read_file" => read_file(str_arg(args, "path")),
         "write_file" => write_file(str_arg(args, "path"), str_arg(args, "content")),
-        "edit_file" => edit_file(
-            str_arg(args, "path"),
-            aliased_arg(args, "oldText", "old_text"),
-            aliased_arg(args, "newText", "new_text"),
-        ),
+        "edit_file" => {
+            // One list of replacements either way: `edits` is the form for several
+            // places in one file, and oldText/newText is that list with one entry.
+            // Validation has already refused a call that carries both.
+            let replacements: Vec<Replacement> = match args.get("edits").and_then(Value::as_array) {
+                Some(items) => items
+                    .iter()
+                    .map(|item| Replacement {
+                        old: aliased_arg(item, "oldText", "old_text"),
+                        new: aliased_arg(item, "newText", "new_text"),
+                    })
+                    .collect(),
+                None => vec![Replacement {
+                    old: aliased_arg(args, "oldText", "old_text"),
+                    new: aliased_arg(args, "newText", "new_text"),
+                }],
+            };
+            edit_file(
+                str_arg(args, "path"),
+                &replacements,
+                bool_arg(args, "replace_all"),
+            )
+        }
         "shell" => bash_cancel(
             str_arg(args, "command"),
             args.get("cwd").and_then(|v| v.as_str()),
@@ -1558,17 +1751,88 @@ fn write_file(path: &str, content: &str) -> Result<String> {
     ))
 }
 
-fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
-    if old == new {
-        anyhow::bail!("edit_file: oldText and newText are identical, nothing to change in {path}");
-    }
+/// One replacement one `edit_file` call asked for.
+struct Replacement<'a> {
+    old: &'a str,
+    new: &'a str,
+}
+
+/// What one replacement did, in the terms the report needs.
+#[derive(Clone, Copy)]
+struct Applied {
+    /// How the text was found: `exact`, `exact (inside a line)` or
+    /// `whitespace-normalized`.
+    how: &'static str,
+    /// The 1-based line the first replacement starts on.
+    line: usize,
+    /// How many places were replaced.
+    count: usize,
+    old_lines: usize,
+    new_lines: usize,
+}
+
+/// Replace text in one file, all or nothing.
+///
+/// Every replacement is applied to the text the one before it produced, and the
+/// file is written once, at the end — which is what makes a call with several
+/// edits atomic. A later edit that does not match fails the call before any of
+/// the earlier ones reaches the disk, so the file is either fully changed or
+/// untouched: a half-applied edit of several is the one outcome that cannot be
+/// read off the result and cannot be undone by re-reading the file.
+fn edit_file(path: &str, replacements: &[Replacement], replace_all: bool) -> Result<String> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("edit_file: cannot read {path} as text"))?;
+    let mut current = text;
+    let mut applied: Vec<Applied> = Vec::with_capacity(replacements.len());
+    for (index, replacement) in replacements.iter().enumerate() {
+        match replace_in(path, &current, replacement, replace_all) {
+            Ok((next, report)) => {
+                current = next;
+                applied.push(report);
+            }
+            Err(reason) if replacements.len() > 1 => {
+                anyhow::bail!("edit_file: nothing was written: edits[{index}]: {reason}");
+            }
+            Err(reason) => anyhow::bail!("edit_file: {reason}"),
+        }
+    }
+    std::fs::write(path, &current).with_context(|| format!("edit_file: cannot write {path}"))?;
+    aivora_exec::invalidate(Path::new(path));
+    Ok(edit_report(path, replacements, &applied))
+}
+
+/// One replacement, and the text it produced.
+fn replace_in(
+    path: &str,
+    text: &str,
+    replacement: &Replacement,
+    replace_all: bool,
+) -> std::result::Result<(String, Applied), String> {
+    let (old, new) = (replacement.old, replacement.new);
+    if old.is_empty() {
+        return Err(format!(
+            "oldText is empty; give the text to replace in {path}"
+        ));
+    }
+    if old == new {
+        return Err(format!(
+            "oldText and newText are identical, nothing to change in {path}"
+        ));
+    }
+    let shape = Applied {
+        how: "exact",
+        line: 0,
+        count: 1,
+        old_lines: old.lines().count().max(1),
+        new_lines: new.lines().count(),
+    };
 
     let exact = text.matches(old).count();
-    if exact > 1 {
-        anyhow::bail!(
-            "edit_file: oldText matches {exact} times in {path}; include more surrounding lines so it matches exactly once");
+    if exact > 1 && !replace_all {
+        return Err(format!(
+            "oldText matches {exact} times in {path}; include more surrounding lines so it matches \
+             exactly once, or pass replace_all to replace every occurrence"
+        ));
     }
     // An exact match aligned to whole lines wins outright. An exact
     // match strictly inside a line (the model dropped the line's
@@ -1577,36 +1841,41 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
     // Those fall through to whole-line normalized matching, with
     // the substring replace kept only as a last resort below.
     let exact_pos = if exact == 1 { text.find(old) } else { None };
-    let line_aligned = exact_pos.is_some_and(|pos| {
-        let before_ok = pos == 0 || text[..pos].ends_with('\n');
-        let end = pos + old.len();
-        let after_ok =
-            end == text.len() || text[end..].starts_with('\n') || text[end..].starts_with("\r\n");
-        before_ok && after_ok
-    });
-    if let Some(pos) = exact_pos.filter(|_| line_aligned) {
-        let line = text[..pos].matches('\n').count() + 1;
-        std::fs::write(path, text.replacen(old, new, 1))
-            .with_context(|| format!("edit_file: cannot write {path}"))?;
-        aivora_exec::invalidate(Path::new(path));
-        return Ok(edit_report(path, "exact", line, old, new));
+    let first = exact_pos.unwrap_or_else(|| text.find(old).unwrap_or(0));
+    let aligned = exact_pos.is_some_and(|pos| line_aligned(text, pos, old.len()));
+    if exact > 0 && (replace_all || aligned) {
+        let replaced = if replace_all {
+            text.replace(old, new)
+        } else {
+            text.replacen(old, new, 1)
+        };
+        return Ok((
+            replaced,
+            Applied {
+                line: line_number(text, first),
+                count: exact,
+                ..shape
+            },
+        ));
     }
 
-    // No exact match: try matching whole lines with whitespace
+    // No exact whole-line match: try matching whole lines with whitespace
     // normalized (indentation / spacing / CRLF differences forgiven).
-    let normalize = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let old_lines: Vec<String> = old.lines().map(normalize).collect();
-    if old_lines.iter().all(|l| l.is_empty()) {
-        anyhow::bail!(
-            "edit_file: oldText is only whitespace; give the actual text to replace in {path}"
-        );
+    let chunks = split_keeping_ends(text);
+    let old_lines: Vec<String> = old.lines().map(normalize_line).collect();
+    if old_lines.iter().all(|line| line.is_empty()) {
+        return Err(format!(
+            "oldText is only whitespace; give the actual text to replace in {path}"
+        ));
     }
-    let file_lines: Vec<&str> = text.lines().collect();
-    let norm_file: Vec<String> = file_lines.iter().map(|l| normalize(l)).collect();
+    let file_lines: Vec<String> = chunks
+        .iter()
+        .map(|chunk| normalize_line(line_body(chunk)))
+        .collect();
     let mut starts: Vec<usize> = Vec::new();
-    if old_lines.len() <= norm_file.len() {
-        for start in 0..=(norm_file.len() - old_lines.len()) {
-            if norm_file[start..start + old_lines.len()] == old_lines[..] {
+    if old_lines.len() <= file_lines.len() {
+        for start in 0..=(file_lines.len() - old_lines.len()) {
+            if file_lines[start..start + old_lines.len()] == old_lines[..] {
                 starts.push(start);
             }
         }
@@ -1614,67 +1883,350 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String> {
     if starts.is_empty() {
         // Last resort: the unaligned exact substring match.
         if let Some(pos) = exact_pos {
-            let line = text[..pos].matches('\n').count() + 1;
-            std::fs::write(path, text.replacen(old, new, 1))
-                .with_context(|| format!("edit_file: cannot write {path}"))?;
-            aivora_exec::invalidate(Path::new(path));
-            return Ok(edit_report(path, "exact", line, old, new));
+            return Ok((
+                text.replacen(old, new, 1),
+                Applied {
+                    line: line_number(text, pos),
+                    ..shape
+                },
+            ));
         }
-        anyhow::bail!(
-            "edit_file: oldText not found in {path} (tried exact and whitespace-normalized matching); \
-             re-read the file and copy the text exactly, including indentation"
-        );
+        return Err(not_found(path, text, old, &old_lines));
     }
-    if starts.len() > 1 {
-        let where_: Vec<String> = starts.iter().map(|s| (s + 1).to_string()).collect();
-        anyhow::bail!(
-            "edit_file: oldText matches {} places in {} after whitespace normalization (lines {}); \
-             include more surrounding lines so it matches exactly once",
+    if starts.len() > 1 && !replace_all {
+        let where_: Vec<String> = starts.iter().map(|start| (start + 1).to_string()).collect();
+        return Err(format!(
+            "oldText matches {} places in {} after whitespace normalization (lines {}); \
+             include more surrounding lines so it matches exactly once, or pass replace_all to \
+             replace every one",
             starts.len(),
             path,
             where_.join(", ")
-        );
+        ));
     }
-    let start = starts[0];
-    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut result: Vec<&str> = Vec::new();
-    result.extend_from_slice(&file_lines[..start]);
-    result.extend(new.lines());
-    result.extend_from_slice(&file_lines[start + old_lines.len()..]);
-    let mut joined = result.join(ending);
-    if text.ends_with('\n') && !joined.is_empty() {
-        joined.push_str(ending);
+    if replace_all {
+        starts = without_overlap(starts, old_lines.len());
+    } else {
+        starts.truncate(1);
     }
-    std::fs::write(path, joined).with_context(|| format!("edit_file: cannot write {path}"))?;
-    aivora_exec::invalidate(Path::new(path));
-    Ok(edit_report(
-        path,
-        "whitespace-normalized",
-        start + 1,
-        old,
-        new,
+    let replaced = replace_blocks(&chunks, &starts, old_lines.len(), new);
+    Ok((
+        replaced,
+        Applied {
+            how: "whitespace-normalized",
+            line: starts[0] + 1,
+            count: starts.len(),
+            ..shape
+        },
     ))
 }
 
-fn edit_report(path: &str, how: &str, line: usize, old: &str, new: &str) -> String {
-    let old_count = old.lines().count().max(1);
-    let new_lines: Vec<&str> = new.lines().collect();
-    let mut out = format!(
-        "edited {} ({} match at line {}): replaced {} line(s) with {} line(s)",
-        path,
-        how,
-        line,
-        old_count,
-        new_lines.len()
-    );
-    if new_lines.is_empty() {
-        out.push_str("\n(text removed)");
-    } else {
-        for l in new_lines.iter().take(20) {
-            out.push_str(&format!("\n+ {l}"));
+/// `text` as lines that keep their own terminator: `"...\n"`, `"...\r\n"`, or
+/// `"..."` for a last line the file does not end.
+///
+/// A file is not one thing: a repository can hold a file whose lines end three
+/// ways, and a tool that rewrites it must put back what it found. Rebuilding the
+/// text from `lines()` — which drops every terminator and every `\r` — turns the
+/// whole file into one ending, which is a change nobody asked for and a diff
+/// nobody wants.
+fn split_keeping_ends(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            out.push(&text[start..=index]);
+            start = index + 1;
         }
-        if new_lines.len() > 20 {
-            out.push_str(&format!("\n... (+{} more lines)", new_lines.len() - 20));
+    }
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
+
+/// The line without its terminator.
+fn line_body(chunk: &str) -> &str {
+    let body = chunk.strip_suffix('\n').unwrap_or(chunk);
+    body.strip_suffix('\r').unwrap_or(body)
+}
+
+/// The terminator a line carries: `"\r\n"`, `"\n"`, or `""` for a last line with
+/// none.
+fn line_end(chunk: &str) -> &'static str {
+    if chunk.ends_with("\r\n") {
+        "\r\n"
+    } else if chunk.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    }
+}
+
+/// A line with its whitespace collapsed to single spaces.
+fn normalize_line(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The 1-based number of the line `pos` falls on.
+fn line_number(text: &str, pos: usize) -> usize {
+    text[..pos].matches('\n').count() + 1
+}
+
+/// Whether the match at `pos` covers whole lines: nothing but a line break before
+/// it, and a line break (or the end of the file) after it.
+fn line_aligned(text: &str, pos: usize, len: usize) -> bool {
+    let before_ok = pos == 0 || text[..pos].ends_with('\n');
+    let end = pos + len;
+    let after_ok =
+        end == text.len() || text[end..].starts_with('\n') || text[end..].starts_with("\r\n");
+    before_ok && after_ok
+}
+
+/// The `starts` of a replacement list that do not overlap `span` lines.
+///
+/// Whole-line matching can find a match inside the match before it (`a\na` twice
+/// in `a\na\na`); replacing both would replace the middle line twice.
+fn without_overlap(starts: Vec<usize>, span: usize) -> Vec<usize> {
+    let mut kept: Vec<usize> = Vec::with_capacity(starts.len());
+    for start in starts {
+        if kept.last().is_none_or(|last| start >= last + span) {
+            kept.push(start);
+        }
+    }
+    kept
+}
+
+/// The text with every block in `starts` (each `span` lines long) replaced by
+/// `new`, everything else copied byte for byte.
+fn replace_blocks(chunks: &[&str], starts: &[usize], span: usize, new: &str) -> String {
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for &start in starts {
+        for chunk in &chunks[cursor..start] {
+            out.push_str(chunk);
+        }
+        push_replacement(&mut out, chunks, start, span, new);
+        cursor = start + span;
+    }
+    for chunk in &chunks[cursor..] {
+        out.push_str(chunk);
+    }
+    out
+}
+
+/// Append `new` as the replacement for `chunks[start..start + span]`.
+///
+/// The lines that were not replaced keep the terminators they had; the ones this
+/// wrote take the terminator of the block they replace, so a file whose lines end
+/// `\r\n` gains `\r\n` lines and a mixed file is not converted to one ending.
+fn push_replacement(out: &mut String, chunks: &[&str], start: usize, span: usize, new: &str) {
+    let term = replacement_terminator(chunks, start, span);
+    let block_ended = !line_end(chunks[start + span - 1]).is_empty();
+    let normalized = new.replace("\r\n", "\n");
+    let mut parts: Vec<&str> = if normalized.is_empty() {
+        Vec::new()
+    } else {
+        normalized.split('\n').collect()
+    };
+    // A trailing newline in newText says the text ended at a line boundary; it is
+    // not an empty line of its own, and the block's own terminator is what ends
+    // the replacement.
+    if parts.len() > 1 && parts.last().is_some_and(|part| part.is_empty()) {
+        parts.pop();
+    }
+    for (index, part) in parts.iter().enumerate() {
+        out.push_str(part);
+        if index + 1 < parts.len() || block_ended {
+            out.push_str(term);
+        }
+    }
+}
+
+/// The terminator the replacement's own lines take: the first one the block
+/// replaced, else the last one before it, else `\n` for a file that has none.
+fn replacement_terminator(chunks: &[&str], start: usize, span: usize) -> &'static str {
+    for chunk in &chunks[start..start + span] {
+        let end = line_end(chunk);
+        if !end.is_empty() {
+            return end;
+        }
+    }
+    for chunk in chunks[..start].iter().rev() {
+        let end = line_end(chunk);
+        if !end.is_empty() {
+            return end;
+        }
+    }
+    "\n"
+}
+
+/// The refusal a replacement that matched nowhere earns: what was tried, the
+/// closest text there is, and — when the text was copied out of a numbered
+/// listing — why it could not match.
+///
+/// The suggestion is capped at a dozen lines: a model that sent the wrong text
+/// needs to see the shape of the right one, not the file.
+fn not_found(path: &str, text: &str, old: &str, old_lines: &[String]) -> String {
+    let mut message =
+        format!("oldText not found in {path} (tried exact and whitespace-normalized matching)");
+    if let Some((line, shown)) = nearest_match(text, old_lines) {
+        message.push_str(&format!("\nThe closest text is at line {line}:"));
+        for one in shown {
+            message.push_str("\n  ");
+            message.push_str(&one);
+        }
+        message.push_str(
+            "\nCompare that with the oldText you sent: indentation, quoting and the exact \
+             characters have to match the file.",
+        );
+    }
+    if numbered_prefix(old) {
+        message.push_str(
+            "\nThe oldText you sent begins each line with a line number (`12: text` or \
+             `12\ttext`), which is how read_lines and read_numbered print a range: strip those \
+             numbers and send the file's own text.",
+        );
+    }
+    message
+}
+
+/// The place in the file most like what `oldText` asked for, with its number.
+///
+/// Only windows that share whole lines with `oldText` are scored, and only up to
+/// the first line that does anything at all — the point is to show the model the
+/// text it tried to replace, not to guess what it meant.
+fn nearest_match(text: &str, old_lines: &[String]) -> Option<(usize, Vec<String>)> {
+    /// Lines past this one are not scored: a file that large is not something a
+    /// suggestion helps with, and the caller already refused the edit.
+    const SCANNED_LINES: usize = 200_000;
+    /// How much of a line has to be shared before it is worth showing: one
+    /// matching character is a coincidence, six is the text the model meant.
+    const SHARED: usize = 6;
+
+    let first = old_lines.iter().find(|line| !line.is_empty())?;
+    let chunks = split_keeping_ends(text);
+    let bodies: Vec<String> = chunks
+        .iter()
+        .map(|chunk| line_body(chunk).to_string())
+        .collect();
+    let norm: Vec<String> = bodies.iter().map(|body| normalize_line(body)).collect();
+    let span = old_lines.len();
+    let mut best: Option<(usize, usize)> = None;
+    for start in 0..norm.len().min(SCANNED_LINES) {
+        // A window that holds a whole line of oldText is the near one; when none
+        // does (the usual case: one character wrong in one line), the shared
+        // beginning of the line is what is left to go on.
+        let whole = old_lines
+            .iter()
+            .enumerate()
+            .filter(|&(offset, line)| norm.get(start + offset) == Some(line))
+            .count();
+        let shared = common_prefix(&norm[start], first);
+        if whole == 0 && shared < SHARED {
+            continue;
+        }
+        let score = whole * 1_000 + shared;
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, start));
+        }
+    }
+    let (_, start) = best?;
+    let end = (start + span.max(1)).min(bodies.len()).min(start + 12);
+    let shown: Vec<String> = (start..end)
+        .map(|index| {
+            let line: String = bodies[index].chars().take(200).collect();
+            format!("{:>5}: {line}", index + 1)
+        })
+        .collect();
+    Some((start + 1, shown))
+}
+
+/// How many characters two lines share at their start, which is what says two
+/// nearly identical lines are the same line and not two lines that both begin
+/// with a word.
+fn common_prefix(left: &str, right: &str) -> usize {
+    left.chars()
+        .zip(right.chars())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+/// Whether every non-empty line of `old` starts with a line number and a
+/// separator, the way a numbered read prints one.
+fn numbered_prefix(old: &str) -> bool {
+    let mut saw_one = false;
+    for line in old.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        saw_one = true;
+        let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+        let rest = &trimmed[digits..];
+        if digits == 0 || !(rest.starts_with(": ") || rest.starts_with('\t')) {
+            return false;
+        }
+    }
+    saw_one
+}
+
+/// What one `edit_file` call did, in the shape the model already reads:
+/// `(exact match at line 12)`, then the lines it wrote.
+///
+/// A call that replaced several places lists one summary line each instead of
+/// twenty lines of text per place: what the model has to confirm is that every
+/// place it named was found, and the file is one read away for the rest.
+fn edit_report(path: &str, replacements: &[Replacement], applied: &[Applied]) -> String {
+    let mut out = if applied.len() == 1 {
+        let one = applied[0];
+        let found = if one.count == 1 {
+            format!("{} match at line {}", one.how, one.line)
+        } else {
+            format!(
+                "{} matches, {} occurrences, the first at line {}",
+                one.how, one.count, one.line
+            )
+        };
+        format!(
+            "edited {} ({}): replaced {} line(s) with {} line(s)",
+            path, found, one.old_lines, one.new_lines
+        )
+    } else {
+        let mut out = format!(
+            "edited {}: {} replacements applied, every one of them matched",
+            path,
+            applied.len()
+        );
+        for (index, one) in applied.iter().enumerate() {
+            out.push_str(&format!(
+                "\n{}. {} at line {}: {} line(s) -> {} line(s)",
+                index + 1,
+                one.how,
+                one.line,
+                one.old_lines,
+                one.new_lines
+            ));
+        }
+        out
+    };
+    // The lines that were written, short of a file's worth of them: an answer
+    // that repeated them all said nothing the model did not just send, and an
+    // edit that replaced fifty lines would spend the budget on it.
+    let cap = if applied.len() == 1 { 20 } else { 5 };
+    for (index, replacement) in replacements.iter().enumerate() {
+        let lines: Vec<&str> = replacement.new.lines().collect();
+        if lines.is_empty() {
+            out.push_str("\n(text removed)");
+            continue;
+        }
+        if applied.len() > 1 {
+            out.push_str(&format!("\n{}.", index + 1));
+        }
+        for line in lines.iter().take(cap) {
+            out.push_str(&format!("\n+ {line}"));
+        }
+        if lines.len() > cap {
+            out.push_str(&format!("\n... (+{} more lines)", lines.len() - cap));
         }
     }
     budget::truncate_head(
@@ -1735,6 +2287,216 @@ const SHELL_OUTPUT_BUDGET: usize = 16 * 1024;
 /// right way round — the model should learn where the rest of its output is.
 const SHELL_CUT_NOTICE: usize = 400;
 
+/// The script one Windows `shell` call runs: the console settings first, then
+/// the command exactly as it was written.
+///
+/// Both encodings are set before the command runs, because both decide whether
+/// its text survives the trip: `[Console]::OutputEncoding` is what PowerShell
+/// decodes a child process' bytes with and what it writes the answer as, and
+/// `$OutputEncoding` is what it encodes with when it pipes text into a native
+/// program. Left at the code page, a UTF-8 program's Vietnamese came out as
+/// mojibake in the model's answer.
+///
+/// The progress stream is silenced for a duller reason: with its streams
+/// redirected, PowerShell serialises progress records into stderr as XML, so a
+/// clean `echo` answered with fifty lines of markup before it — text the model
+/// would read as the command's own output.
+///
+/// The command is appended rather than quoted: it is already a script the model
+/// wrote, and wrapping it would put a second parser between the model and the
+/// process.
+#[cfg(windows)]
+fn powershell_script(command: &str) -> String {
+    format!(
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n\
+         $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n\
+         $ProgressPreference = 'SilentlyContinue'\n\
+         {command}\n\
+         if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}\n\
+         if (-not $?) {{ exit 1 }}\n"
+    )
+}
+
+/// The error text inside the container an encoded command's errors arrive in.
+///
+/// `-EncodedCommand` makes the host serialise error records as CLIXML, so a
+/// command PowerShell could not find came back as an XML document with the
+/// sentence buried in `<S S="Error">` elements — the model, reading the answer to
+/// learn what went wrong, saw markup instead of the reason. A native program's
+/// stderr is not affected: that arrives as text, and this is the PowerShell half
+/// only.
+///
+/// Every `<S S="Error">…</S>` payload is decoded in order and the container is
+/// dropped. Bytes holding no such payload come back untouched, so a plain result
+/// cannot be damaged by a guess about its shape.
+#[cfg(windows)]
+fn strip_clixml(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    const OPEN: &str = "<S S=\"Error\">";
+    let text = String::from_utf8_lossy(bytes);
+    if !text.contains("#< CLIXML") {
+        return bytes.into();
+    }
+    let mut out = String::new();
+    let mut rest = text.as_ref();
+    while let Some(start) = rest.find(OPEN) {
+        let body = &rest[start + OPEN.len()..];
+        let Some(end) = body.find("</S>") else {
+            break;
+        };
+        // Each record usually ends in the escaped line break; one that does not
+        // would otherwise be joined to the sentence before it.
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&clixml_text(&body[..end]));
+        rest = &body[end..];
+    }
+    if out.trim().is_empty() {
+        return bytes.into();
+    }
+    out.into_bytes().into()
+}
+
+/// `bytes` with the container a Windows shell error arrives in opened.
+///
+/// Both readers of shell output go through this — the command that finished and
+/// the job a cut command became — so an error reads the same either way. On Unix
+/// there is no container and the bytes come back untouched.
+fn without_clixml(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(windows)]
+    {
+        strip_clixml(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        std::borrow::Cow::Borrowed(bytes)
+    }
+}
+
+/// One CLIXML text run, with the escapes the format writes put back.
+///
+/// The order matters: the paired carriage-return escape is one sequence, and
+/// `&amp;` is undone last so an escaped `&amp;lt;` does not become a tag.
+#[cfg(windows)]
+fn clixml_text(raw: &str) -> String {
+    raw.replace("_x000D__x000A_", "\n")
+        .replace("_x000A_", "\n")
+        .replace("_x000D_", "\r")
+        .replace("_x0009_", "\t")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// The `-EncodedCommand` value for `script`: UTF-16LE in base64.
+///
+/// PowerShell decodes this argument itself, so the script never passes through a
+/// command line parser or the console's code page; encoding it here, in Rust,
+/// keeps the one step that has to be exactly right out of the shell.
+#[cfg(windows)]
+fn encoded_command(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64(&bytes)
+}
+
+/// Base64 with padding, the standard alphabet: what `-EncodedCommand` expects.
+///
+/// Twenty lines rather than a dependency: this is the only base64 this crate
+/// needs, and a crate-wide dependency for it would be a bigger surface than the
+/// algorithm.
+#[cfg(windows)]
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let triple = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(ALPHABET[(triple >> 18) as usize & 0x3f] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 0x3f] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(triple >> 6) as usize & 0x3f] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[triple as usize & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Commands whose Windows meaning is not the engine's POSIX one.
+///
+/// Each of these is either a cmd.exe/PowerShell builtin with no POSIX twin, or a
+/// word that exists on both sides with a different job: `find` is Windows' text
+/// search and the engine reads the Unix directory walker, `type` prints a file
+/// where the engine has no such command, and `date` and `time` prompt for input
+/// on Windows.
+#[cfg(windows)]
+const WINDOWS_SHELL_COMMANDS: [&str; 27] = [
+    "attrib", "cd", "chdir", "chcp", "cls", "cmd", "color", "copy", "date", "del", "dir", "erase",
+    "find", "findstr", "md", "mklink", "move", "path", "pause", "popd", "pushd", "rd", "ren",
+    "rename", "rmdir", "set", "setx",
+];
+
+/// Whether `command` belongs to the Windows shell rather than to the in-process
+/// engine.
+///
+/// The engine reads a POSIX command line, and on Windows most lines mean the same
+/// thing: `echo hi | tr a-z A-Z`, `seq 1 200` and `sleep 1` are answered by it in
+/// microseconds and answered the way the model expects. A few do not, and asking
+/// the engine about them is how a session on Windows lost commands the shell runs
+/// perfectly well:
+///
+/// * `%` is cmd's variable syntax and `$` is PowerShell's. The engine reads
+///   `$NAME` the POSIX way, so it answered `echo "$env:PATH"` with an empty
+///   variable and printed `:PATH` — and it read `echo %CD%` as literal text
+///   rather than the directory. Both spellings are the shell's business.
+/// * `cd` is a directory change the engine keeps to itself, so the answer says
+///   nothing happened while the model believes the session moved.
+/// * `find "text" file` is Windows' own search; the engine sees the Unix spelling
+///   of the same word and looks for a path called `text`.
+///
+/// Those go to the shell. Everything else keeps the fast path, which is the point
+/// of the engine: a line it can answer costs no process.
+#[cfg(windows)]
+fn windows_shell_owns(command: &str) -> bool {
+    if command.contains('%') || command.contains('$') {
+        return true;
+    }
+    let first = command.split_whitespace().next().unwrap_or("");
+    let first = first
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_ascii_lowercase();
+    WINDOWS_SHELL_COMMANDS.contains(&first.as_str())
+}
+
+/// Whether the in-process engine should be asked about `command` at all.
+#[cfg(windows)]
+fn engine_runs(command: &str) -> bool {
+    !windows_shell_owns(command)
+}
+
+/// Whether the in-process engine should be asked about `command` at all.
+///
+/// Always, on Unix: the engine reads the same command line `sh` does, so a line
+/// it declines costs one fall-through and a line it answers costs no process.
+#[cfg(not(windows))]
+fn engine_runs(_command: &str) -> bool {
+    true
+}
+
 fn bash_cancel(
     command: &str,
     cwd: Option<&str>,
@@ -1755,35 +2517,52 @@ fn bash_cancel(
     // A line the crate can reproduce runs in process: microseconds instead of a
     // whole shell being started. The gate and the blocklist have already approved
     // it — that happens above, in the agent — so this only decides how to run it.
-    let environment = shell_environment();
-    let workdir = cwd.map(Path::new).unwrap_or_else(|| Path::new("."));
-    match aivora_exec::try_run(&aivora_exec::Request {
-        command,
-        cwd: workdir,
-        env: &environment,
-        timeout,
-        cancel,
-    }) {
-        Some(Ok(outcome)) => {
-            // The engine does not say which paths it wrote, so nothing cached
-            // from before the line is trusted: one clear, and the next read costs
-            // a read. Clearing is the cheapest rule that cannot miss a write, and
-            // the command's own exit status has nothing to do with it — a failed
-            // line may still have touched something.
-            aivora_exec::clear_cache();
-            let mut bytes = outcome.stdout.into_bytes();
-            bytes.extend_from_slice(outcome.stderr.as_bytes());
-            let body = shell_body(&bytes, clamped, requested, 0);
-            return Ok(format!("{body}\n[exit {}]", outcome.code));
+    //
+    // On Windows only the lines the shell does not own: the engine reads a POSIX
+    // command line, and for `cd`, `echo %CD%` and `find "text" file` its answer is
+    // the wrong one or a refusal, so those go straight to the shell (see
+    // `windows_shell_owns`). Asking anyway is what made a session on Windows lose
+    // commands the shell runs.
+    if engine_runs(command) {
+        let environment = shell_environment();
+        let workdir = cwd.map(Path::new).unwrap_or_else(|| Path::new("."));
+        match aivora_exec::try_run(&aivora_exec::Request {
+            command,
+            cwd: workdir,
+            env: &environment,
+            timeout,
+            cancel,
+        }) {
+            Some(Ok(outcome)) => {
+                // The engine does not say which paths it wrote, so nothing cached
+                // from before the line is trusted: one clear, and the next read costs
+                // a read. Clearing is the cheapest rule that cannot miss a write, and
+                // the command's own exit status has nothing to do with it — a failed
+                // line may still have touched something.
+                aivora_exec::clear_cache();
+                let mut bytes = outcome.stdout.into_bytes();
+                bytes.extend_from_slice(outcome.stderr.as_bytes());
+                let body = shell_body(&bytes, clamped, requested, 0);
+                return Ok(format!("{body}\n[exit {}]", outcome.code));
+            }
+            Some(Err(error)) => anyhow::bail!("shell: {error}"),
+            None => {}
         }
-        Some(Err(error)) => anyhow::bail!("shell: {error}"),
-        None => {}
     }
 
     #[cfg(windows)]
     let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command]);
+        // PowerShell, not `cmd /C`. `cmd /C` hands the line to a parser that
+        // strips the outer quotes, eats `|`, `&` and `>` inside them, and mangles
+        // UTF-8 on the way out, so a command containing a quote, a pipe, a `$_`
+        // or a Vietnamese character arrived as something else. The line is not
+        // quoted into a larger string here either: it is appended verbatim to a
+        // short setup script and the whole script travels as base64 UTF-16LE
+        // (`-EncodedCommand`), which PowerShell decodes itself, so there is no
+        // second round of quote processing between the model and the process.
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+        c.arg(encoded_command(&powershell_script(command)));
         c
     };
     #[cfg(not(windows))]
@@ -1933,7 +2712,9 @@ fn shell_timed_out(body: &str, id: u64, after_ms: u128) -> String {
 
 /// The environment a command may see: everything except the names that carry a
 /// credential, by name shape — API keys, tokens, secrets — so a command cannot
-/// print or exfiltrate them. Both runners read this one map.
+/// print or exfiltrate them. The in-process runner reads this one map; a spawned
+/// shell gets the same result by having those names removed from the child
+/// instead (see `bash_cancel`).
 fn shell_environment() -> std::collections::BTreeMap<String, String> {
     std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
@@ -1952,6 +2733,11 @@ fn shell_environment() -> std::collections::BTreeMap<String, String> {
 /// of it, and the clamped-timeout note. The exit line is the caller's, because a
 /// run that timed out reports it inside its error instead.
 fn shell_body(output: &[u8], clamped: bool, requested: u64, dropped_bytes: usize) -> String {
+    // The shell's own errors arrive in a container on Windows (see
+    // `without_clixml`); it is unwrapped here rather than at the two call sites
+    // so both of them — the command that finished and the one that became a job —
+    // read the same way.
+    let output: &[u8] = &without_clixml(output);
     // An output that is not text is not shown at all: its bytes would arrive as
     // replacement characters that tell the model nothing, and can be thousands of
     // them. The size and the reason are the answer, and the spill file keeps the
@@ -2275,13 +3061,25 @@ mod sets {
         assert_eq!(advertised, CORE_TOOL_NAMES.to_vec());
 
         // Byte-identical schemas: a core run offers the same `read_file` a full
-        // run does, so the two differ only in how many tools there are.
+        // run does, so the two differ only in how many tools there are — except
+        // for the two whose wording names other tools. A description that says
+        // "use read_numbered first" is advice a core run cannot take, because
+        // that tool was never advertised to it, so those two are worded per set
+        // and their parameters are the part that stays identical.
+        const WORDED_PER_SET: [&str; 2] = ["read_file", "shell"];
         let full = definitions();
         for (index, name) in CORE_TOOL_NAMES.iter().enumerate() {
             let sibling = full
                 .iter()
                 .find(|definition| definition["function"]["name"].as_str() == Some(name))
                 .unwrap_or_else(|| panic!("{name} is in the full surface"));
+            if WORDED_PER_SET.contains(name) {
+                assert_eq!(
+                    defs[index]["function"]["parameters"], sibling["function"]["parameters"],
+                    "{name} keeps the same arguments in both sets"
+                );
+                continue;
+            }
             assert_eq!(
                 defs[index], *sibling,
                 "{name}'s schema must not differ between the sets"
@@ -2346,5 +3144,133 @@ mod sets {
             assert_eq!(ToolSet::Core.contains(alias), core, "{alias}");
         }
         assert!(!ToolSet::Core.contains("mystery_tool"));
+    }
+}
+
+/// The Windows shell line: the command is not quoted into a larger string, and
+/// the script that carries it is base64 of UTF-16LE, so nothing between the model
+/// and the process parses it a second time.
+#[cfg(all(test, windows))]
+mod shell_line {
+    use super::{
+        bash_cancel, encoded_command, engine_runs, powershell_script, strip_clixml,
+        windows_shell_owns,
+    };
+
+    /// The line the tests carry: a space, a double quote, a pipe, `$_` and
+    /// Vietnamese — every part of the old quoting that used to be lost.
+    const TRICKY: &str = "dấu cách \"và\" | $_ và 100% tiếng Việt";
+
+    /// What PowerShell decodes `value` to, so the encoding can be asserted from
+    /// the other side instead of compared against a constant nobody reads.
+    fn decode(value: &str) -> String {
+        let symbols: Vec<u8> = value
+            .bytes()
+            .filter(|byte| *byte != b'=')
+            .map(|byte| match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                _ => 63,
+            })
+            .collect();
+        let mut bytes = Vec::with_capacity(symbols.len() * 6 / 8);
+        for group in symbols.chunks(4) {
+            let mut triple = 0u32;
+            for (index, value) in group.iter().enumerate() {
+                triple |= (*value as u32) << (18 - 6 * index);
+            }
+            for shift in [16, 8, 0] {
+                bytes.push((triple >> shift) as u8);
+            }
+        }
+        bytes.truncate(symbols.len() * 6 / 8);
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    /// The script the shell is handed holds the command as it was written,
+    /// character for character, and the status lines come after it.
+    #[test]
+    fn the_line_is_carried_into_the_script_unchanged() {
+        // Given a line full of the characters quoting used to destroy.
+        // When it becomes the script for one shell call.
+        let script = powershell_script(TRICKY);
+
+        // Then the command is in it verbatim, and the encodings are set before it.
+        assert!(script.contains(&format!("\n{TRICKY}\n")), "{script}");
+        assert!(
+            script.starts_with("[Console]::OutputEncoding = "),
+            "{script}"
+        );
+        assert!(
+            script.contains("$OutputEncoding = [System.Text.UTF8Encoding]::new($false)"),
+            "{script}"
+        );
+        // And the base64 is that script, as UTF-16LE: what PowerShell decodes.
+        assert_eq!(decode(&encoded_command(&script)), script);
+    }
+
+    /// The base64 is of UTF-16LE, two bytes a character, so a Vietnamese letter
+    /// survives the trip into `-EncodedCommand`.
+    #[test]
+    fn the_encoding_is_utf16le_base64() {
+        assert_eq!(decode(&encoded_command("a\u{1ebf}")), "a\u{1ebf}");
+        assert_eq!(encoded_command("ab"), "YQBiAA==");
+    }
+
+    /// The three lines the bug was reported with belong to the shell; the ones
+    /// the engine answers correctly keep the fast path.
+    #[test]
+    fn the_shell_owns_the_lines_that_mean_something_else() {
+        for line in ["find \"needle\" note.txt", "cd ..", "echo %CD%"] {
+            assert!(windows_shell_owns(line), "{line} belongs to the shell");
+            assert!(!engine_runs(line), "{line} must not run in process");
+        }
+        for line in ["echo hi | tr a-z A-Z", "seq 1 5", "git --version"] {
+            assert!(!windows_shell_owns(line), "{line} keeps the fast path");
+            assert!(engine_runs(line), "{line} stays in process");
+        }
+    }
+
+    /// And one of them really reaches the shell: `cd` comes back with a status
+    /// rather than an engine refusal.
+    #[test]
+    fn a_shell_owned_line_reaches_the_shell() {
+        let out = bash_cancel("cd .", None, 30_000, None).expect("cd runs");
+        assert!(out.contains("[exit 0]"), "{out}");
+    }
+
+    /// The XML container a PowerShell-level error arrives in is opened, not
+    /// shown: the model reads the sentence, not the format.
+    #[test]
+    fn the_container_around_an_error_is_opened() {
+        let raw = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" \
+                   xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">\
+                   <S S=\"Error\">aivora-nope : The term is not recognized.\
+                   _x000D__x000A_</S><S S=\"Error\">At line:1 char:1</S></Objs>\r\n";
+        let text = String::from_utf8_lossy(&strip_clixml(raw.as_bytes())).to_string();
+        assert!(text.contains("The term is not recognized."), "{text}");
+        assert!(text.contains("At line:1 char:1"), "{text}");
+        assert!(!text.contains("CLIXML"), "{text}");
+        assert!(!text.contains("<S S="), "{text}");
+        assert!(
+            text.contains("recognized.\nAt line:1 char:1"),
+            "one record per line: {text}"
+        );
+    }
+
+    /// Text that carries no container is returned as it came: the unwrapper can
+    /// never damage an ordinary result.
+    #[test]
+    fn plain_output_is_left_alone() {
+        let raw = b"error: unexpected argument '--nonsense' found\n";
+        assert_eq!(&*strip_clixml(raw), &raw[..]);
     }
 }

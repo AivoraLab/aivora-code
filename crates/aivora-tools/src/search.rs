@@ -101,6 +101,11 @@ pub fn grep(
     let mut lines: Vec<String> = Vec::new();
     let mut total_matches = 0usize;
     let mut capped = false;
+    // Lines and files that were not valid UTF-8. They are searched anyway (see
+    // below) and they are counted, because a replacement character in a result is
+    // otherwise indistinguishable from a file that really holds one.
+    let mut decoded_loosely = 0usize;
+    let mut files_decoded_loosely = 0usize;
     'outer: for (display, file) in &files {
         // Stream line by line so a huge log file cannot blow memory.
         let handle = match std::fs::File::open(file) {
@@ -119,10 +124,35 @@ pub fn grep(
             continue;
         }
         let mut file_matches = 0usize;
-        for (idx, line) in std::io::BufRead::lines(reader).enumerate() {
-            let line = match line {
-                Ok(l) => l,
-                Err(_) => continue, // non-UTF8 line: skip, keep going
+        let mut loose_here = false;
+        let mut line_no = 0usize;
+        let mut raw: Vec<u8> = Vec::new();
+        loop {
+            // Read a line as bytes, not as a `String`: `lines()` stops at the
+            // first byte that is not UTF-8 and hands back an error, which is how a
+            // file in a legacy encoding used to be skipped in silence. An answer
+            // of "no matches" for a file that was never read is the one wrong
+            // answer a search can give that looks like a fact, so the bytes are
+            // decoded with replacement characters and the count of such lines is
+            // reported with the result.
+            raw.clear();
+            match std::io::BufRead::read_until(&mut reader, b'\n', &mut raw) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            line_no += 1;
+            let body = trim_line_end(&raw);
+            let line = match std::str::from_utf8(body) {
+                Ok(text) => std::borrow::Cow::Borrowed(text),
+                Err(_) => {
+                    decoded_loosely += 1;
+                    if !loose_here {
+                        loose_here = true;
+                        files_decoded_loosely += 1;
+                    }
+                    String::from_utf8_lossy(body)
+                }
             };
             if !regex.is_match(&line) {
                 continue;
@@ -134,7 +164,7 @@ pub fn grep(
                     capped = true;
                     break 'outer;
                 }
-                lines.push(format!("{}:{}:{}", display, idx + 1, cut_line(&line)));
+                lines.push(format!("{}:{}:{}", display, line_no, cut_line(&line)));
             }
         }
         if file_matches > 0 && output_mode != "content" {
@@ -151,9 +181,21 @@ pub fn grep(
         }
     }
 
+    // The note a loose decode earns, or nothing when every line was UTF-8.
+    let loose_note = if decoded_loosely == 0 {
+        String::new()
+    } else {
+        format!(
+            "\n[{decoded_loosely} line(s) in {files_decoded_loosely} file(s) are not valid UTF-8 and \
+             were searched with replacement characters: a match there is real, its text is not]"
+        )
+    };
+
     if lines.is_empty() && !capped && !walked_out {
         return Ok(format!(
-            "no matches for /{pattern}/ under {path} (hidden and gitignored files are skipped unless hidden=true)"));
+            "no matches for /{pattern}/ under {path} (hidden files, gitignored files, and the \
+             dependency and build directories are skipped unless hidden=true){loose_note}"
+        ));
     }
     let mut out = lines.join("\n");
     // A short answer that did not say why it was short would read as "the tree
@@ -181,6 +223,7 @@ pub fn grep(
             lines.len()
         ));
     }
+    out.push_str(&loose_note);
     Ok(budget::truncate_head(
         &out,
         "Narrow with a more specific pattern, path, or glob, or use outputMode=files/count.",
@@ -345,6 +388,22 @@ fn cut_line(line: &str) -> String {
     }
     let cut: String = line.chars().take(MAX_LINE_CHARS).collect();
     format!("{cut}...[line truncated]")
+}
+
+/// One line of bytes with its own terminator taken off, `\r\n` included.
+///
+/// A line read by `read_until` carries the `\n` that ended it, and the `\r` of a
+/// file written on Windows. Both belong to the file's shape, not to its text: a
+/// pattern anchored with `$` must match the same way in either kind of file.
+fn trim_line_end(raw: &[u8]) -> &[u8] {
+    let mut end = raw.len();
+    if end > 0 && raw[end - 1] == b'\n' {
+        end -= 1;
+    }
+    if end > 0 && raw[end - 1] == b'\r' {
+        end -= 1;
+    }
+    &raw[..end]
 }
 
 #[cfg(test)]
