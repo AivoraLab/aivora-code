@@ -37,6 +37,9 @@ pub(crate) enum Hover {
     SessionsLink,
     /// The `ctx` gauge at the right of it.
     Gauge,
+    /// The model's name on the composer's top border, which opens the `/model`
+    /// panel.
+    ModelTitle,
     /// The pinned prompt over the top of the page.
     Pin,
     /// A folder row of the Sessions page.
