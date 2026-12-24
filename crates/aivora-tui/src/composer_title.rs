@@ -1,9 +1,11 @@
-//! The composer's top border: which model answers, and how the gate is set.
+//! The composer's top border: which model answers, how much it thinks, and how
+//! the gate is set.
 //!
 //! `mistral-vibe` spends the right of the box's top edge on the model, its
 //! thinking level and the approval policy (`ui/composer_title.rs`), which frees
-//! the line at the bottom of the screen for where you are. Aivora has no
-//! thinking level to show, so the title carries the two things it does have.
+//! the line at the bottom of the screen for where you are. Aivora has the same
+//! three facts, and the name of the model is also the way into the `/model`
+//! panel, so it has to be findable on this line.
 //!
 //! A title that does not fit is worse than no title: it would eat the border it
 //! sits on, so every form is measured against the width before it is used, and
@@ -22,47 +24,53 @@ const MODEL_FLOOR: usize = 12;
 
 /// The title at `width` cells, right-aligned on the composer's top border.
 ///
-/// `width` is the whole box, borders included, so the space the title may use
-/// is two cells less: the corners belong to the border. `None` when there is
-/// nothing to say or no room to say it: a narrow box keeps its border instead
-/// of a name squeezed into it.
-pub(crate) fn title(model: &str, mode: &str, width: u16) -> Option<Line<'static>> {
-    if model.is_empty() && mode.is_empty() {
+/// `model` is which profile answers, `thinking` how much it thinks (`low`,
+/// `medium`, `high`, or empty for a profile that sends no effort at all), and
+/// `mode` how the gate is set. `width` is the whole box, borders included, so
+/// the space the title may use is two cells less: the corners belong to the
+/// border. `None` when there is nothing to say or no room to say it: a narrow
+/// box keeps its border instead of a name squeezed into it.
+pub(crate) fn title(model: &str, thinking: &str, mode: &str, width: u16) -> Option<Line<'static>> {
+    if model.is_empty() && thinking.is_empty() && mode.is_empty() {
         return None;
     }
     // The border keeps a corner of its own on each side of the title.
     let room = (width as usize).saturating_sub(2);
-    // The ladder, widest form first: the whole name and the whole mode, then
-    // the name cut to its floor, then the mode on its own. Forms that would
-    // read the same as the one above them are not tried twice, and a form that
-    // shows nothing at all is never a candidate, so an empty side of the title
-    // cannot leave a pair of spaces on the border.
-    let mut forms: Vec<(String, String)> = Vec::new();
-    if !model.is_empty() || !mode.is_empty() {
-        forms.push((model.to_string(), mode.to_string()));
+    // The ladder, widest form first: everything, then the name cut to its floor,
+    // then the thinking level given up — the name says what answers and the
+    // mode says what it may do, while the effort is the newest and least
+    // load-bearing of the three — then the mode alone. Forms that would read the
+    // same as the one above them are not tried twice, and a form that shows
+    // nothing at all is never a candidate, so an empty side of the title cannot
+    // leave a pair of spaces on the border.
+    let elided = elide(model, MODEL_FLOOR);
+    let cut = elided.width() < model.width();
+    let mut forms: Vec<(String, String, String)> =
+        vec![(model.to_string(), thinking.to_string(), mode.to_string())];
+    if cut {
+        forms.push((elided.clone(), thinking.to_string(), mode.to_string()));
     }
-    if !model.is_empty() {
-        // A name short enough already was tried whole above; cutting it again
-        // would only produce the same cells.
-        let elided = elide(model, MODEL_FLOOR);
-        if elided.width() < model.width() {
-            forms.push((elided, mode.to_string()));
+    if !thinking.is_empty() {
+        forms.push((model.to_string(), String::new(), mode.to_string()));
+        if cut {
+            forms.push((elided, String::new(), mode.to_string()));
         }
     }
     if !mode.is_empty() {
-        forms.push((String::new(), mode.to_string()));
+        forms.push((String::new(), String::new(), mode.to_string()));
     }
     forms
         .into_iter()
-        .find_map(|(model, mode)| assemble(&model, &mode, room))
+        .find_map(|(model, thinking, mode)| assemble(&model, &thinking, &mode, room))
 }
 
 /// The line built from one rung of the ladder, or `None` when it is wider than
 /// the `room` the border spares.
 ///
 /// The model is the bright thing on the border and the separator is muted, so
-/// the reader's eye lands on the name first; the mode wears its own tone.
-fn assemble(model: &str, mode: &str, room: usize) -> Option<Line<'static>> {
+/// the reader's eye lands on the name first; the effort sits in brackets right
+/// after it, the way the panel's rows spell it, and the mode wears its own tone.
+fn assemble(model: &str, thinking: &str, mode: &str, room: usize) -> Option<Line<'static>> {
     let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
     if !model.is_empty() {
         spans.push(Span::styled(
@@ -70,8 +78,20 @@ fn assemble(model: &str, mode: &str, room: usize) -> Option<Line<'static>> {
             Style::default().fg(USER_TEXT.color()),
         ));
     }
+    if !thinking.is_empty() {
+        // A cell between the name and its bracket, because `model[high]` reads
+        // as part of the model's id.
+        if !model.is_empty() {
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(
+            format!("[{}]", thinking.trim()),
+            Style::default().fg(PROMPT.color()),
+        ));
+    }
+    let named = !model.is_empty() || !thinking.is_empty();
     // The separator only parts two things; on its own it would be a stray dot.
-    if !model.is_empty() && !mode.is_empty() {
+    if named && !mode.is_empty() {
         spans.push(Span::styled(SEP, Style::default().fg(NOTE.color())));
     }
     if !mode.is_empty() {
@@ -144,7 +164,7 @@ mod tests {
 
     /// The colour a title paints the mode, taken from the span that carries it.
     fn mode_colour(mode: &str) -> Option<ratatui::style::Color> {
-        let line = title(MODEL, mode, 40).expect("a wide box holds the whole title");
+        let line = title(MODEL, "", mode, 40).expect("a wide box holds the whole title");
         line.spans
             .iter()
             .find(|span| span.content.as_ref() == mode)
@@ -155,7 +175,7 @@ mod tests {
     /// the model in bright text, the separator, then the mode.
     #[test]
     fn a_wide_box_shows_the_whole_model_and_mode() {
-        let line = title(MODEL, "accept-edits", 40).expect("a title");
+        let line = title(MODEL, "", "accept-edits", 40).expect("a title");
         assert_eq!(text(&line), " mistral-medium-3.5 · accept-edits ");
         assert_eq!(line.width(), 35);
         // The model is the bright thing and the separator is muted, so the
@@ -169,7 +189,7 @@ mod tests {
     /// is wider than the box, the mode survives on its own, still padded.
     #[test]
     fn a_narrow_box_keeps_the_mode_and_drops_the_model() {
-        let line = title(MODEL, "read-only", 20).expect("a title");
+        let line = title(MODEL, "", "read-only", 20).expect("a title");
         assert_eq!(text(&line), " read-only ");
         assert!(!text(&line).contains(MODEL), "the name is gone");
         // The mode keeps the tone it wears on a wide box.
@@ -181,7 +201,7 @@ mod tests {
     #[test]
     fn a_box_in_between_cuts_the_model_and_keeps_the_mode() {
         // Room for 31 cells at 33, while the whole title wants 32.
-        let line = title(MODEL, "read-only", 33).expect("a title");
+        let line = title(MODEL, "", "read-only", 33).expect("a title");
         assert_eq!(text(&line), " mistral-med… · read-only ");
         // The cut is announced, and it stops at the floor of 12 cells.
         let shown = &line.spans[1].content;
@@ -195,20 +215,20 @@ mod tests {
     #[test]
     fn a_box_too_narrow_for_anything_keeps_its_border() {
         // ` read-only ` is eleven cells, so it needs a box of thirteen.
-        assert!(title(MODEL, "read-only", 12).is_none());
-        assert!(title(MODEL, "read-only", 2).is_none());
-        assert!(title(MODEL, "read-only", 0).is_none());
+        assert!(title(MODEL, "", "read-only", 12).is_none());
+        assert!(title(MODEL, "", "read-only", 2).is_none());
+        assert!(title(MODEL, "", "read-only", 0).is_none());
         // One cell wider and the mode does fit, so the ladder is not simply
         // giving up on every small box.
-        assert!(title(MODEL, "read-only", 13).is_some());
+        assert!(title(MODEL, "", "read-only", 13).is_some());
     }
 
     /// Nothing to say means no title at all, rather than two spaces of padding
     /// sitting on the border.
     #[test]
     fn an_empty_model_and_mode_together_say_nothing() {
-        assert!(title("", "", 40).is_none());
-        assert!(title("", "", u16::MAX).is_none());
+        assert!(title("", "", "", 40).is_none());
+        assert!(title("", "", "", u16::MAX).is_none());
     }
 
     /// Each mode keeps its own tone, so the gate can be read at a glance: the
@@ -231,8 +251,14 @@ mod tests {
     fn the_title_never_overflows_the_border_at_any_width() {
         let wide = "漢字漢字漢字漢字漢字漢字";
         for width in 0..=40u16 {
-            for (model, mode) in [(MODEL, "accept-edits"), (wide, "chỉ đọc"), (MODEL, "")] {
-                let Some(line) = title(model, mode, width) else {
+            for (model, thinking, mode) in [
+                (MODEL, "", "accept-edits"),
+                (MODEL, "medium", "accept-edits"),
+                (wide, "high", "chỉ đọc"),
+                (MODEL, "", ""),
+                ("", "high", ""),
+            ] {
+                let Some(line) = title(model, thinking, mode, width) else {
                     continue;
                 };
                 // The corners of the border have to survive on both sides.
@@ -246,5 +272,26 @@ mod tests {
                 assert!(!line.spans.is_empty(), "width {width}: no spans");
             }
         }
+
+        // The effort rides right after the name, in brackets and in the tone
+        // the panel's rows use for it, and the name keeps the cells a click
+        // target needs: one cell of padding, then the model.
+        let line = title(MODEL, "medium", "accept-edits", 46).expect("a title");
+        assert_eq!(text(&line), " mistral-medium-3.5 [medium] · accept-edits ");
+        assert_eq!(line.spans[1].content.as_ref(), MODEL);
+        assert_eq!(line.spans[1].style.fg, Some(USER_TEXT.color()));
+        assert_eq!(line.spans[2].content.as_ref(), " ");
+        assert_eq!(line.spans[3].content.as_ref(), "[medium]");
+        assert_eq!(line.spans[3].style.fg, Some(PROMPT.color()));
+
+        // A profile that thinks not at all has no bracket: the title is the two
+        // things it did have, exactly as before.
+        let quiet = title(MODEL, "", "accept-edits", 46).expect("a title");
+        assert_eq!(text(&quiet), " mistral-medium-3.5 · accept-edits ");
+
+        // The effort is given up before the mode is: the gate is state the
+        // reader cannot read anywhere else on the frame, the effort is not.
+        let tight = title(MODEL, "medium", "read-only", 20).expect("the mode survives");
+        assert_eq!(text(&tight), " read-only ");
     }
 }
