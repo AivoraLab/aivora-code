@@ -279,8 +279,9 @@ An unknown word is a usage error, not a fallback: a run that asked for
 comparison and are not one. `core` is the default because the measurement
 says so: the 38 schemas cost 5,917 tokens — 58% of the ten thousand a
 session carries when it opens, 4.6% of a 128k window (see `/context`) —
-while the ten `core` schemas cost 1,907. `--toolset full` is the way back
-to the whole surface for work that needs it.
+while the eleven `core` schemas cost about 2,000. `--toolset full` is the way
+back to the whole surface for work that needs it. (`core` gained `job_stop`, so
+its schemas grew by one; `/context` measures what the run really sends.)
 
 ## Run budget
 
