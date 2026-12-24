@@ -74,8 +74,10 @@ const SPLASH_MS: u128 = 8000;
 /// commands this build answers, short enough to leave the page readable.
 const PALETTE_ROWS: usize = 8;
 /// The `/context` dock's content: the title, the mark, the bar, six legend rows
-/// and the keys — eleven rows between its two rules.
-const CONTEXT_CONTENT: u16 = 11;
+/// and the keys — eleven rows of panel, plus the one row of padding the frame
+/// spends at each end. `layout::context_rows` counts the border itself, so this
+/// is what the panel gets to draw in.
+const CONTEXT_CONTENT: u16 = 11 + 2;
 const WAVE_START_MS: u128 = 2400;
 const WAVE_END_MS: u128 = 4600;
 
@@ -998,6 +1000,12 @@ struct App {
     /// reader pointed at — or opens the form, when the row it landed on is the
     /// line that adds one.
     model_rows: Vec<(u16, model_panel::Hit)>,
+    /// The dock's foot and form targets on the last frame: each button's cells
+    /// on screen and what a press there does. The panel says where they are and
+    /// what they mean; this module only turns a pointer into one of them.
+    model_hits: Vec<(Rect, model_panel::Act)>,
+    /// Where the `/context` dock drew its one button, while it is open.
+    context_hits: Vec<Rect>,
     /// Where the model's window went, while the panel is open. The numbers are
     /// the binary's: the surface draws them and asks nothing else.
     context: Option<ContextBreakdown>,
@@ -1161,14 +1169,21 @@ impl App {
             return;
         }
         // The panel and the popup are painted over the page, so a press there
-        // must not start a selection or reach the block underneath them.
+        // must not start a selection or reach the block underneath them. The
+        // `/context` dock answers on one button and nowhere else, so a press
+        // anywhere else in it is not a click waiting at all.
         if self.context.is_some() {
-            self.pressed = None;
+            let on_foot = self
+                .context_hits
+                .iter()
+                .any(|rect| mouse::contains(*rect, x, y));
+            self.pressed = on_foot.then_some((x, y));
             self.selection = None;
             return;
         }
-        // The model dock is a list: a press on it is a click waiting for its
-        // release, and the release picks the row it landed on.
+        // The model dock is a list and a foot: a press on it is a click waiting
+        // for its release, and the release says what the cell it landed on
+        // means — a model row, a button, or a cell of the form.
         if self.models.is_some() {
             self.pressed = Some((x, y));
             self.selection = None;
@@ -1214,11 +1229,28 @@ impl App {
         let moved = pressed.is_some_and(|(px, py)| px.abs_diff(x) > 2 || py != y);
         let selection = self.selection.take();
         if self.models.is_some() {
-            // The dock covers the composer: the only thing a click can do there
-            // is choose a model, and a drag over it selects nothing.
+            // The dock covers the composer: a click there is the model list, a
+            // button of its foot or a cell of its form, and a drag over it
+            // selects nothing.
             if !moved {
-                if let Some((_, py)) = pressed {
-                    self.model_click(py);
+                if let Some((px, py)) = pressed {
+                    self.model_click(px, py);
+                }
+            }
+            return;
+        }
+        if self.context.is_some() {
+            // The one thing the dock answers: its foot, which closes it. The rest
+            // of the panel is a reading, and a click there is nothing at all.
+            if !moved {
+                if let Some((px, py)) = pressed {
+                    let on_foot = self
+                        .context_hits
+                        .iter()
+                        .any(|rect| mouse::contains(*rect, px, py));
+                    if on_foot {
+                        self.close_context();
+                    }
                 }
             }
             return;
@@ -1392,15 +1424,18 @@ impl App {
     fn open_models(&mut self) {
         self.models = Some(model_panel::Panel::new(Vec::new(), ""));
         self.model_rows.clear();
+        self.model_hits.clear();
         self.hovered = None;
         self.ask(UiRequest::Models);
     }
 
     /// Close the dock. The composer behind it never moved, so there is nothing
-    /// to restore.
+    /// to restore — and a click target left behind would point at a frame that
+    /// is no longer on the screen.
     fn close_models(&mut self) {
         self.models = None;
         self.model_rows.clear();
+        self.model_hits.clear();
         self.hovered = None;
     }
 
@@ -1475,6 +1510,23 @@ impl App {
             }
             return None;
         }
+        // The docks are drawn over the composer's row, so they are asked before
+        // anything behind them — and they answer only about what they drew: a
+        // foot's button, a row of the form, or the one button `/context` has.
+        if let Some(at) = self
+            .model_hits
+            .iter()
+            .position(|(rect, _)| mouse::contains(*rect, x, y))
+        {
+            return Some(Hover::PanelKey(u8::try_from(at).unwrap_or(u8::MAX)));
+        }
+        if self
+            .context_hits
+            .iter()
+            .any(|rect| mouse::contains(*rect, x, y))
+        {
+            return Some(Hover::ContextClose);
+        }
         if let Some((_, rect)) = self.sticky {
             if mouse::contains(rect, x, y) {
                 return Some(Hover::Pin);
@@ -1505,6 +1557,7 @@ impl App {
     /// nothing to restore.
     fn close_context(&mut self) {
         self.context = None;
+        self.context_hits.clear();
         self.hovered = None;
     }
 
@@ -1536,6 +1589,15 @@ impl App {
         let Some(action) = self.models.as_mut().and_then(|panel| panel.key(code)) else {
             return;
         };
+        self.model_action(action);
+    }
+
+    /// The one thing the panel asked for, carried out.
+    ///
+    /// A key and a press are two ways to say the same thing, so they leave by one
+    /// door: the panel says what it wants done, and this turns it into a question
+    /// for the binary that owns the config file and the running provider.
+    fn model_action(&mut self, action: model_panel::Action) {
         match action {
             model_panel::Action::Apply { id, thinking, save } => {
                 self.ask(UiRequest::ApplyModel { id, thinking, save });
@@ -1569,12 +1631,25 @@ impl App {
 
     /// A click inside the dock.
     ///
-    /// The same two answers the keys give, in one gesture each: a row that was
-    /// not the chosen one is chosen, a second click on the chosen row applies it
-    /// and saves, and the line at the foot of the list opens the add form. The
-    /// panel decides which of the three this click was; the surface only carries
-    /// it out, as a question for the binary that owns the config.
-    fn model_click(&mut self, y: u16) {
+    /// The foot and the form answer first: their cells are their own, so a press
+    /// on a button runs the key it names and a press on a cell of the form takes
+    /// the caret there. Anywhere else the click is about the list, and the panel
+    /// decides which of its three things it was — choose a row, apply the chosen
+    /// one, or open the form. Either way the surface only carries out what the
+    /// panel says, as a question for the binary that owns the config.
+    fn model_click(&mut self, x: u16, y: u16) {
+        let pushed = self
+            .model_hits
+            .iter()
+            .find(|(rect, _)| mouse::contains(*rect, x, y))
+            .map(|(_, act)| *act);
+        if let Some(act) = pushed {
+            let action = self.models.as_mut().and_then(|panel| panel.press(act));
+            if let Some(action) = action {
+                self.model_action(action);
+            }
+            return;
+        }
         let rows = self.model_rows.clone();
         let clicked = self.models.as_mut().and_then(|panel| panel.click(y, &rows));
         match clicked {
@@ -2328,6 +2403,8 @@ fn run_inner(
         model_link: None,
         models: None,
         model_rows: Vec::new(),
+        model_hits: Vec::new(),
+        context_hits: Vec::new(),
         context: None,
         activity: Activity::default(),
         hovered: None,
@@ -3034,13 +3111,13 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     let dock = app
         .models
         .as_ref()
-        .map(|panel| model_dock(panel, area.width, area.height));
+        .map(|panel| model_dock_rows(panel, area.width, area.height));
     let input_rows = if approval.is_some() {
         layout::APPROVAL_ROWS
     } else if app.context.is_some() {
         layout::context_rows(area.height, CONTEXT_CONTENT)
-    } else if let Some((rows, _)) = &dock {
-        *rows
+    } else if let Some(rows) = dock {
+        rows
     } else {
         layout::composer_height(composer_body(&app.input), area.width, area.height)
     };
@@ -3258,18 +3335,18 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
                 .title(" ? Agent hỏi cậu "),
         );
         frame.render_widget(panel, tiers.input);
-    } else if let Some(breakdown) = app.context.as_ref() {
+    } else if let Some(breakdown) = app.context {
         // The panel borrows the composer's slot for the same reason the gate's
         // question does: one row of the frame, one thing asking for it. It is
         // the full width there, which is the point of docking it — a breakdown
         // read across the terminal says more at a glance than a box in the
         // middle of it.
-        draw_context_dock(frame, breakdown, tiers.input);
-    } else if let Some((_, lines)) = dock {
+        draw_context_dock(frame, &breakdown, tiers.input, app);
+    } else if dock.is_some() {
         // The model panel docks where the composer would be, for the same
         // reason `/context` does: one slot, one thing asking for it, the full
         // width of the terminal.
-        draw_model_dock(frame, &lines, tiers.input, app);
+        draw_model_dock(frame, tiers.input, app);
     } else {
         app.model_link = draw_composer(frame, app, tiers.input, t);
     }
@@ -3367,68 +3444,27 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
 /// It is a dock rather than a floating box because the bar is the thing worth
 /// reading: six stretches of colour across 120 columns tell a reader where the
 /// window went faster than the same bar squeezed into the middle.
-fn draw_context_dock(frame: &mut Frame, breakdown: &ContextBreakdown, area: Rect) {
-    if area.height < 3 || area.width < 8 {
-        return;
-    }
-    frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::TOP | Borders::BOTTOM)
-        .border_type(BorderType::Plain)
-        .border_style(Style::default().fg(Rgb(56, 214, 238).color()))
-        .title(Span::styled(
-            " /context ",
-            Style::default().fg(Rgb(148, 163, 184).color()),
-        ));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-    frame.render_widget(
-        Paragraph::new(context_panel::panel(breakdown, inner.width, inner.height))
-            .style(Style::default().bg(Color::Reset)),
-        inner,
-    );
-}
+/// A dock's frame on each axis: the border, then a row (or column) of air.
+///
+/// Both docks stand in the same slot for the same reason — one row of the frame,
+/// one thing asking for it — so they are built the same way: a plain border on
+/// all four sides, one row and one column of padding inside it, and no title on
+/// the border, because `/context` and "Select Model" are written inside the frame
+/// in the accent where the reader is already looking.
+///
+/// The model panel adds its own one column of gutter inside this padding — the
+/// column the chosen row's band starts on — so its words stand two columns in
+/// where `/context`'s stand one. Everything else about the two frames is the same
+/// arithmetic on the same slot.
+const DOCK_FRAME: u16 = 4;
 
-/// The `/model` dock's height and content for a frame `width` wide and `height`
-/// tall tall.
+/// A dock's frame, drawn and cleared, and the box left inside it.
 ///
-/// Two passes, because the dock is only as tall as what it holds and what it
-/// holds depends on how tall it is: the first asks the panel how many rows it
-/// would like, the second draws into the room that answer earned. The room is
-/// the same one the `/context` dock takes, so neither can push the footer off
-/// the screen.
-///
-/// The frame spends a column at each side and a row at the top and the bottom, so
-/// what the panel is handed is the inside of it: the panel draws its own one
-/// column of gutter, and nothing is drawn twice.
-fn model_dock(panel: &model_panel::Panel, width: u16, height: u16) -> (u16, Vec<Line<'static>>) {
-    let room = height.saturating_sub(layout::FOOTER_ROWS + 1).max(3);
-    let view = panel.view();
-    // A frame on all four sides: two columns of the width, one row at each end.
-    let inside = width.saturating_sub(2);
-    let content = room.saturating_sub(layout::COMPOSER_BORDER);
-    let wanted = model_panel::lines(&view, inside, content).len() as u16;
-    let rows = (wanted + layout::COMPOSER_BORDER).min(room);
-    let inner = rows.saturating_sub(layout::COMPOSER_BORDER);
-    (rows, model_panel::lines(&view, inside, inner))
-}
-
-/// The model dock: the row above the footer, the full width of the terminal,
-/// where the composer would otherwise be.
-///
-/// The panel owns what is inside — the title, the list or the form, the note and
-/// the keys — and this gives it a thin frame and nothing else: the panel says its
-/// own name once, at the top, so the border does not say it again. The click
-/// targets come from the same function that cut the rows to size, so a click can
-/// only name a row the frame drew.
-fn draw_model_dock(frame: &mut Frame, lines: &[Line<'static>], area: Rect, app: &mut App) {
-    if area.height < 3 || area.width < 8 {
-        app.model_rows.clear();
-        return;
-    }
+/// The box is the border's inside less one row at each end and one column at each
+/// side, which is what both panels are handed: an inside box shrunk by four on
+/// each axis. A dock too narrow or too short for the frame comes back empty, and
+/// the caller draws nothing rather than into a row it does not have.
+fn dock_frame(frame: &mut Frame, area: Rect) -> Rect {
     frame.render_widget(Clear, area);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -3436,19 +3472,134 @@ fn draw_model_dock(frame: &mut Frame, lines: &[Line<'static>], area: Rect, app: 
         .border_style(Style::default().fg(CYAN.color()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        app.model_rows.clear();
+    Rect {
+        x: inner.x.saturating_add(1),
+        y: inner.y.saturating_add(1),
+        width: inner.width.saturating_sub(2),
+        height: inner.height.saturating_sub(2),
+    }
+}
+
+/// The `/context` dock: the row above the footer, the full width of the
+/// terminal, where the composer would otherwise be.
+///
+/// It is a dock rather than a floating box because the bar is the thing worth
+/// reading: six stretches of colour across 120 columns tell a reader where the
+/// window went faster than the same bar squeezed into the middle.
+///
+/// The panel owns what is inside — the title, the mark, the bar, the legend and
+/// the foot — and this gives it the same frame the model dock wears and nothing
+/// else. The foot is the one thing in it that answers a click, so its cells are
+/// kept from this frame for the next pointer event.
+fn draw_context_dock(frame: &mut Frame, breakdown: &ContextBreakdown, area: Rect, app: &mut App) {
+    if area.height < 3 || area.width < 8 {
+        app.context_hits.clear();
         return;
     }
-    app.model_rows = app
-        .models
-        .as_ref()
-        .map(|panel| model_panel::rows_at(&panel.view(), inner.width, inner.height, inner.y))
-        .unwrap_or_default();
+    let body = dock_frame(frame, area);
+    if body.width == 0 || body.height == 0 {
+        app.context_hits.clear();
+        return;
+    }
+    let hovered = app.hovered == Some(Hover::ContextClose);
     frame.render_widget(
-        Paragraph::new(lines.to_vec()).style(Style::default().bg(Color::Reset)),
-        inner,
+        Paragraph::new(context_panel::panel_hovered(
+            breakdown,
+            body.width,
+            body.height,
+            hovered,
+        ))
+        .style(Style::default().bg(Color::Reset)),
+        body,
     );
+    app.context_hits = context_panel::footer_hits(breakdown, body.width, body.height)
+        .into_iter()
+        .filter(|hit| hit.act == context_panel::Act::Close)
+        .map(|hit| {
+            Rect::new(
+                body.x.saturating_add(hit.column),
+                body.y.saturating_add(hit.row),
+                hit.width,
+                1,
+            )
+        })
+        .collect();
+}
+
+/// How many rows the `/model` dock asks for, out of a frame `height` tall.
+///
+/// Two passes, because the dock is only as tall as what it holds and what it
+/// holds depends on how tall it is: the first asks the panel how many rows it
+/// would like, the second — in [`draw_model_dock`] — draws into the room that
+/// answer earned. The room is the same one the `/context` dock takes, so neither
+/// can push the footer off the screen, and the arithmetic here is the same
+/// [`dock_frame`] runs, so the row the panel counted is the row it gets.
+fn model_dock_rows(panel: &model_panel::Panel, width: u16, height: u16) -> u16 {
+    let room = height.saturating_sub(layout::FOOTER_ROWS + 1).max(3);
+    let inside = width.saturating_sub(DOCK_FRAME);
+    let content = room.saturating_sub(DOCK_FRAME);
+    let wanted = model_panel::lines(&panel.view(), inside, content).len() as u16;
+    (wanted + DOCK_FRAME).min(room)
+}
+
+/// The model dock: the row above the footer, the full width of the terminal,
+/// where the composer would otherwise be.
+///
+/// The panel owns what is inside — the title, the list or the form, the note and
+/// the keys — and this gives it a thin frame and nothing else: the panel says its
+/// own name once, at the top, so the border does not say it again. The rows, the
+/// buttons of the foot and the cells of the form all come from the same function
+/// that cut the rows to size, so a click can only land where the frame drew.
+fn draw_model_dock(frame: &mut Frame, area: Rect, app: &mut App) {
+    if area.height < 3 || area.width < 8 {
+        app.model_rows.clear();
+        app.model_hits.clear();
+        return;
+    }
+    let body = dock_frame(frame, area);
+    if body.width == 0 || body.height == 0 {
+        app.model_rows.clear();
+        app.model_hits.clear();
+        return;
+    }
+    // The pointer's target is an index into the panel's own hit list, which is
+    // what lets the panel tint exactly one button and nothing beside it.
+    let hovered = match app.hovered {
+        Some(Hover::PanelKey(at)) => Some(at as usize),
+        _ => None,
+    };
+    let mut rows: Vec<(u16, model_panel::Hit)> = Vec::new();
+    let mut hits: Vec<(Rect, model_panel::Act)> = Vec::new();
+    if let Some(panel) = app.models.as_ref() {
+        let view = panel.view();
+        rows = model_panel::rows_at(&view, body.width, body.height, body.y);
+        hits = model_panel::hits(&view, body.width, body.height)
+            .into_iter()
+            .map(|press| {
+                (
+                    Rect::new(
+                        body.x.saturating_add(press.column),
+                        body.y.saturating_add(press.row),
+                        press.width,
+                        1,
+                    ),
+                    press.act,
+                )
+            })
+            .collect();
+        frame.render_widget(
+            Paragraph::new(model_panel::lines_hovered(
+                &view,
+                body.width,
+                body.height,
+                hovered,
+            ))
+            .style(Style::default().bg(Color::Reset)),
+            body,
+        );
+    }
+    app.model_rows = rows;
+    app.model_hits = hits;
 }
 
 /// Put the activity summary at the right end of the status row.
@@ -3545,6 +3696,8 @@ mod stream_blocks {
             model_link: None,
             models: None,
             model_rows: Vec::new(),
+            model_hits: Vec::new(),
+            context_hits: Vec::new(),
             context: None,
             activity: Activity::default(),
             hovered: None,
@@ -6454,12 +6607,21 @@ hai",
         assert_eq!(
             bar.chars().count(),
             100,
-            "the bar is the full width: {bar:?}"
+            "the dock is the full width: {bar:?}"
         );
+        // Inside the frame and its one column of air, the bar is the whole row:
+        // the frame is a plain box on all four sides, and the panel fills what it
+        // is given rather than stopping at its last word.
+        let cells: Vec<char> = bar.chars().collect();
+        assert_eq!(cells[0], '│', "the left wall: {bar:?}");
+        assert_eq!(cells[99], '│', "the right wall: {bar:?}");
+        assert_eq!(cells[1], ' ', "and one column of padding: {bar:?}");
+        assert_eq!(cells[98], ' ', "on both sides: {bar:?}");
         assert!(
-            bar.chars().all(|cell| "█░▒".contains(cell)),
+            cells[2..98].iter().all(|cell| "█░▒".contains(*cell)),
             "the bar's row holds the bar and nothing else: {bar:?}"
         );
+        assert_eq!(cells[2], '█', "the bar starts where the padding ends");
         // The composer stood down: its marker and its rules are gone.
         let joined = rows.join(
             "
@@ -6650,22 +6812,217 @@ hai",
         assert_eq!(bg, Color::Rgb(38, 47, 58));
     }
 
-    /// The dock promises nothing: it closes on `Esc` and takes no click, so a
-    /// pointer over it is over nothing.
+    /// The `/context` dock answers on its foot and nowhere else: the pointer
+    /// lights the `Esc close` button, a click there closes the panel, and the bar
+    /// and the legend stay a reading.
     #[test]
-    fn the_dock_is_not_hoverable() {
+    fn the_context_foot_is_the_one_thing_the_dock_answers() {
         let mut a = app();
         a.header.cwd = "/d/Kaiyo/Project/aivora-code".into();
         a.options.context_limit = 131_072;
         a.context = Some(breakdown());
         drawn(&mut a, 100, 30);
-        // The composer gave its row up to the dock, and the dock promises
-        // nothing: a pointer over it is over nothing.
-        assert!(!a.hover(4, 27));
-        assert_eq!(a.hovered, None);
-        // The footer under it is still the footer, so its links still answer.
-        let gauge = a.ctx_link.expect("the gauge is still a link");
-        assert!(a.hover(gauge.x, gauge.y));
-        assert_eq!(a.hovered, Some(Hover::Gauge));
+        let foot = *a.context_hits.first().expect("the foot is on the frame");
+        assert_eq!(foot.height, 1, "a button is one row: {foot:?}");
+        assert_eq!(
+            foot.width,
+            "Esc close".chars().count() as u16,
+            "the words and nothing past them: {foot:?}"
+        );
+        // The cells the target names are the button's own.
+        let rows = drawn(&mut a, 100, 30);
+        let row: Vec<char> = rows[foot.y as usize].chars().collect();
+        let shown: String = row[foot.x as usize..(foot.x + foot.width) as usize]
+            .iter()
+            .collect();
+        assert_eq!(shown, "Esc close");
+
+        // Nothing else in the dock is a target: not the legend above the foot,
+        // and not the padding beside it.
+        assert_eq!(a.hover_target(foot.x, foot.y - 3), None, "the legend");
+        assert_eq!(a.hover_target(foot.x + foot.width, foot.y), None, "past it");
+        assert!(a.hover(foot.x, foot.y), "the foot is news");
+        assert_eq!(a.hovered, Some(Hover::ContextClose));
+
+        // Under the pointer the button takes the tint, and it stops at its own
+        // last column: the padding beside it is not part of it.
+        let tint = mouse::hover_style().bg;
+        let terminal = frame(&mut a, 100, 30);
+        let (symbol, _, bg, _) = cell_at(&terminal, foot.x, foot.y);
+        assert_eq!(symbol, "E", "the first letter of the key");
+        assert_eq!(Some(bg), tint, "the button is tinted");
+        let (_, _, beyond, _) = cell_at(&terminal, foot.x + foot.width, foot.y);
+        assert_eq!(beyond, Color::Reset, "and the row goes back to the page");
+
+        // A click closes it, and takes its target with it.
+        a.press(foot.x, foot.y);
+        a.release(foot.x, foot.y);
+        assert!(a.context.is_none(), "the foot closes the dock");
+        assert!(a.context_hits.is_empty(), "and leaves no target behind");
+
+        // Anywhere else in the dock is not a click at all.
+        a.context = Some(breakdown());
+        drawn(&mut a, 100, 30);
+        let again = *a.context_hits.first().expect("the foot is back");
+        let (bar_x, bar_y) = (again.x, again.y - 4);
+        a.press(bar_x, bar_y);
+        a.release(bar_x, bar_y);
+        assert!(a.context.is_some(), "the bar is not a control");
+    }
+
+    /// The model dock's foot is a row of buttons, one target each: the pointer
+    /// tints the one under it and a click runs the key it names — `Esc` closes
+    /// the dock, `a` opens the form, and the list still answers under it.
+    #[test]
+    fn the_model_docks_foot_answers_the_pointer() {
+        let models = vec![
+            model(
+                "opus",
+                "claude-opus-4",
+                Some(200_000),
+                model_panel::Thinking::High,
+            ),
+            model("gpt", "gpt-5", None, model_panel::Thinking::Off),
+        ];
+        let mut a = app();
+        a.open_models();
+        a.take_models(models.clone(), "opus");
+        drawn(&mut a, 100, 30);
+        assert!(!a.model_hits.is_empty(), "the foot has buttons");
+        let button = |hits: &[(Rect, model_panel::Act)], act: model_panel::Act| {
+            hits.iter()
+                .find(|(_, here)| *here == act)
+                .map(|(rect, _)| *rect)
+                .unwrap_or_else(|| panic!("no target for {act:?}"))
+        };
+        let escape = button(&a.model_hits, model_panel::Act::Key(KeyCode::Esc));
+        // The cells the target names say what the button says.
+        let rows = drawn(&mut a, 100, 30);
+        let row: Vec<char> = rows[escape.y as usize].chars().collect();
+        let shown: String = row[escape.x as usize..(escape.x + escape.width) as usize]
+            .iter()
+            .collect();
+        assert_eq!(shown, "Esc đóng");
+
+        assert!(a.hover(escape.x + 1, escape.y), "a button is news");
+        assert!(
+            matches!(a.hovered, Some(Hover::PanelKey(_))),
+            "the foot is a target: {:?}",
+            a.hovered
+        );
+        // Only the button takes the tint; the dot between two buttons does not.
+        let tint = mouse::hover_style().bg;
+        let terminal = frame(&mut a, 100, 30);
+        let (_, _, bg, _) = cell_at(&terminal, escape.x + 1, escape.y);
+        assert_eq!(Some(bg), tint, "the button is tinted");
+        let (dot, _, bg, _) = cell_at(&terminal, escape.x + escape.width, escape.y);
+        assert_eq!(bg, Color::Reset, "the separator is not part of it: {dot:?}");
+
+        // A click runs the key: `Esc` is the way out of the dock.
+        a.press(escape.x + 1, escape.y);
+        a.release(escape.x + 1, escape.y);
+        assert!(a.models.is_none(), "`Esc` closes the dock");
+        assert!(a.model_hits.is_empty(), "and leaves no target behind");
+
+        // A click on a model row is still a click on a model row.
+        let mut a = app();
+        a.open_models();
+        a.take_models(models.clone(), "opus");
+        drawn(&mut a, 100, 30);
+        let second = a.model_rows[1].0;
+        a.press(10, second);
+        a.release(10, second);
+        let view = a.models.as_ref().expect("still open").view();
+        assert_eq!(view.selected, 1, "the row under the pointer was chosen");
+        assert_eq!(
+            view.mode,
+            model_panel::Mode::List,
+            "and the form stayed shut"
+        );
+
+        // `a` is the door to the form, and a click on a cell of the form takes the
+        // caret there — the thinking cell turns its ring on the way in.
+        let add = button(&a.model_hits, model_panel::Act::Key(KeyCode::Char('a')));
+        a.press(add.x, add.y);
+        a.release(add.x, add.y);
+        assert_eq!(
+            a.models.as_ref().expect("still open").view().mode,
+            model_panel::Mode::Add,
+            "`a` opens the form"
+        );
+        drawn(&mut a, 100, 30);
+        let thinking = button(
+            &a.model_hits,
+            model_panel::Act::Focus(model_panel::Field::Thinking),
+        );
+        a.press(thinking.x + 4, thinking.y);
+        a.release(thinking.x + 4, thinking.y);
+        let view = a.models.as_ref().expect("still open").view();
+        assert_eq!(view.mode, model_panel::Mode::Add, "the form is still up");
+        assert_eq!(view.form.field, model_panel::Field::Thinking, "the caret");
+        assert_eq!(
+            view.form.thinking,
+            model_panel::Thinking::Low,
+            "off → low, one press per step"
+        );
+    }
+
+    /// The two docks wear the same frame: a plain box on all four sides with one
+    /// row and one column of air inside it, and neither writes its name on the
+    /// border — `/context` and "Select Model" are said inside, in the accent.
+    #[test]
+    fn the_two_docks_wear_one_frame() {
+        for dock in ["context", "models"] {
+            let mut a = app();
+            if dock == "context" {
+                a.context = Some(breakdown());
+            } else {
+                a.open_models();
+                a.take_models(
+                    vec![model(
+                        "opus",
+                        "claude-opus-4",
+                        Some(200_000),
+                        model_panel::Thinking::High,
+                    )],
+                    "opus",
+                );
+            }
+            let rows = drawn(&mut a, 100, 30);
+            let top = rows
+                .iter()
+                .rposition(|row| row.starts_with('┌'))
+                .unwrap_or_else(|| panic!("{dock}: a top border: {rows:#?}"));
+            let bottom = rows
+                .iter()
+                .rposition(|row| row.starts_with('└'))
+                .unwrap_or_else(|| panic!("{dock}: a bottom border: {rows:#?}"));
+            assert!(bottom > top + 3, "{dock}: {rows:#?}");
+            assert_eq!(rows[top].chars().count(), 100, "{dock}: the frame's width");
+            assert!(rows[top].ends_with('┐'), "{dock}: {:?}", rows[top]);
+            assert!(rows[bottom].ends_with('┘'), "{dock}: {:?}", rows[bottom]);
+            // Both walls, all the way down, with a column of air inside them.
+            for row in &rows[top + 1..bottom] {
+                assert!(row.starts_with("│ "), "{dock}: {row:?}");
+                assert!(row.ends_with(" │"), "{dock}: {row:?}");
+            }
+            // The border says nothing: the panel says its own name inside.
+            assert!(!rows[top].contains("/context"), "{dock}: {:?}", rows[top]);
+            assert!(
+                !rows[top].contains(model_panel::TITLE),
+                "{dock}: {:?}",
+                rows[top]
+            );
+            let inside = rows[top + 2..bottom].join("\n");
+            let title = if dock == "context" {
+                "Context  "
+            } else {
+                model_panel::TITLE
+            };
+            assert!(
+                inside.contains(title),
+                "{dock} says its name inside: {inside}"
+            );
+        }
     }
 }
