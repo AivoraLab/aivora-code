@@ -29,17 +29,28 @@ pub(crate) fn spinner_frame(seconds: f32) -> usize {
 /// idle app says nothing at all: a quiet gap above the composer is calmer than
 /// a row repeating "ready" forever. A reader who scrolled away is always told,
 /// in either state, because a frozen page otherwise looks like a hang.
+///
+/// The stop button is a target the pointer can answer, so it takes the tint the
+/// other targets take when `cancel_hovered` says the pointer is on it. The line
+/// itself is unchanged either way: the columns a click is resolved against are
+/// read back from what was drawn, so a wider word never moves the target.
 pub(crate) fn loading_lines(
     busy: bool,
     status: &str,
     elapsed: Option<Duration>,
     scrolled_away: bool,
     frame: usize,
+    cancel_hovered: bool,
 ) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     if busy {
         let spin = SPINNER[frame % SPINNER.len()];
         let seconds = elapsed.unwrap_or_default().as_secs();
+        let stop = if cancel_hovered {
+            Span::styled("Ctrl+C huỷ", mouse::hover_accent())
+        } else {
+            Span::styled("Ctrl+C huỷ", Style::default().fg(PROMPT.color()))
+        };
         out.push(Line::from(vec![
             Span::styled(format!("  {spin} "), Style::default().fg(CYAN.color())),
             Span::styled(status.to_string(), Style::default().fg(ASSIST_TEXT.color())),
@@ -47,7 +58,7 @@ pub(crate) fn loading_lines(
                 format!(" · {seconds}s · "),
                 Style::default().fg(NOTE.color()),
             ),
-            Span::styled("Ctrl+C huỷ", Style::default().fg(PROMPT.color())),
+            stop,
         ]));
     }
     if scrolled_away {
@@ -493,7 +504,14 @@ mod tests {
     /// A running turn: the spinner, the status, the clock and the way out.
     #[test]
     fn the_loading_row_says_what_runs_and_how_to_stop_it() {
-        let lines = loading_lines(true, "working", Some(Duration::from_secs(12)), false, 0);
+        let lines = loading_lines(
+            true,
+            "working",
+            Some(Duration::from_secs(12)),
+            false,
+            0,
+            false,
+        );
         assert_eq!(lines.len(), 1, "one turn, one line");
         let text = flat(&lines[0]);
         assert!(text.contains(SPINNER[0]), "{text:?}");
@@ -518,11 +536,11 @@ mod tests {
     /// Idle paints nothing: the quiet line above the composer stays blank.
     #[test]
     fn an_idle_loading_row_is_blank() {
-        assert!(loading_lines(false, "ready", None, false, 0).is_empty());
+        assert!(loading_lines(false, "ready", None, false, 0, false).is_empty());
         // A busy turn still reports nothing but its own line when the reader
         // is at the tail.
         assert_eq!(
-            loading_lines(true, "working", None, false, 1).len(),
+            loading_lines(true, "working", None, false, 1, false).len(),
             1,
             "no scroll warning while the tail is in view"
         );
@@ -532,15 +550,59 @@ mod tests {
     /// states, because a frozen page looks like a hang.
     #[test]
     fn scrolling_away_adds_a_warning_line() {
-        let idle = loading_lines(false, "ready", None, true, 0);
+        let idle = loading_lines(false, "ready", None, true, 0, false);
         assert_eq!(idle.len(), 1);
         let text = flat(&idle[0]);
         assert!(text.contains("↑ đang cuộn"), "{text:?}");
         assert!(text.contains("End về cuối"), "{text:?}");
 
-        let busy = loading_lines(true, "working", Some(Duration::from_secs(3)), true, 0);
+        let busy = loading_lines(
+            true,
+            "working",
+            Some(Duration::from_secs(3)),
+            true,
+            0,
+            false,
+        );
         assert_eq!(busy.len(), 2, "the status keeps its own line");
         assert!(flat(&busy[1]).contains("End về cuối"));
+    }
+
+    /// The stop button is a target, so it takes the tint the other targets take
+    /// when the pointer is on it — and the line keeps its shape, because the
+    /// columns a click is resolved against are read back from what was drawn.
+    #[test]
+    fn the_stop_button_takes_the_hover_tint_without_moving() {
+        let plain = loading_lines(
+            true,
+            "working",
+            Some(Duration::from_secs(4)),
+            false,
+            0,
+            false,
+        );
+        let hovered = loading_lines(
+            true,
+            "working",
+            Some(Duration::from_secs(4)),
+            false,
+            0,
+            true,
+        );
+        assert_eq!(flat(&plain[0]), flat(&hovered[0]), "the cells are the same");
+        let style = |line: &Line<'static>| {
+            line.spans
+                .iter()
+                .find(|span| span.content.as_ref() == "Ctrl+C huỷ")
+                .expect("the button is on the line")
+                .style
+                .bg
+        };
+        assert_eq!(style(&plain[0]), None, "a quiet button paints no ground");
+        assert_eq!(
+            style(&hovered[0]),
+            Some(mouse::hover_style().bg.expect("a tint"))
+        );
     }
 
     /// A token count reads at a glance: no long digit runs on a one-line bar.
