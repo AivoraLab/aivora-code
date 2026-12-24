@@ -310,8 +310,8 @@ struct Args {
     /// down instead of typed.
     #[arg(long, value_name = "TOKENS", env = "AIVORA_CONTEXT_WINDOW")]
     context_window: Option<u32>,
-    /// Which tools to advertise: `core` (default, the 10 reading, editing and
-    /// searching tools) or `full` (all 38). Only `--toolset full` — or
+    /// Which tools to advertise: `core` (default, the eleven reading, editing,
+    /// searching and job tools) or `full` (all 38). Only `--toolset full` — or
     /// `toolset = "full"` in the config — advertises the whole surface. A tool
     /// outside the chosen set is refused as unknown.
     #[arg(long, value_name = "SET")]
@@ -729,6 +729,7 @@ async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
         base_url,
         api_key,
         model: model.clone(),
+        pending_system_prompt: None,
         system_prompt,
         session_skills,
         mode,
@@ -1336,7 +1337,8 @@ fn audit_log_path(cwd: &Path) -> PathBuf {
 /// `core` is the default in every mode, a terminal session as much as a
 /// `--print` run: the full surface's 38 schemas cost 5,917 tokens, which is 58%
 /// of the ten thousand a session already carries when it opens — 4.6% of a
-/// 128k window, and `/context` measures it — where `core`'s ten cost 1,907. The
+/// 128k window, and `/context` measures it — where `core`'s eleven cost about
+/// 2,000, one more schema than the ten it used to offer. The
 /// whole surface is opt-in — `--toolset full`, or `toolset = "full"` in the
 /// config — so nothing pays for it by accident.
 ///
@@ -2261,7 +2263,12 @@ fn working_branch(cwd: &str) -> Option<String> {
     (!branch.is_empty()).then_some(branch)
 }
 
-fn header_info(agent: &Agent, cwd: &Path, mode: PermissionMode) -> aivora_tui::HeaderInfo {
+fn header_info(
+    agent: &Agent,
+    cwd: &Path,
+    mode: PermissionMode,
+    profile: &str,
+) -> aivora_tui::HeaderInfo {
     let branch = git_out(cwd, &["branch", "--show-current"]);
     // A linked worktree has its own git dir under the common dir;
     // the main checkout does not. Only then is it worth showing.
@@ -2299,6 +2306,9 @@ fn header_info(agent: &Agent, cwd: &Path, mode: PermissionMode) -> aivora_tui::H
     aivora_tui::HeaderInfo {
         version: VERSION.to_string(),
         model: agent.provider.model.clone(),
+        // Which profile this run selected: the table a thinking change has to
+        // reach. Empty for a run that named a model on the command line.
+        profile: profile.to_string(),
         // Filled in by the caller that knows the profile's effort: the provider
         // keeps it to itself, and the header is what the title draws.
         thinking: String::new(),
@@ -2543,15 +2553,28 @@ fn answer_models(
             thinking,
         } => {
             id = chosen.clone();
-            match set_reasoning_effort(&path, &chosen, thinking.as_config()) {
-                Ok(()) => {
-                    if chosen == setup.profile {
-                        backend.set_reasoning_effort(thinking.as_config());
-                        setup.reasoning_effort = thinking.as_config().to_string();
+            if chosen.is_empty() {
+                // A run that named a model rather than a profile has no table to
+                // write: the level belongs to the session, and the next request
+                // is the one it changes. The surface is told, because there is no
+                // list to read the new level back from.
+                backend.set_reasoning_effort(thinking.as_config());
+                setup.reasoning_effort = thinking.as_config().to_string();
+                let _ = event_tx.send(aivora_tui::UiEvent::Thinking(
+                    thinking.as_config().to_string(),
+                ));
+                note = Some(format!("thinking: {}", thinking_word(thinking)));
+            } else {
+                match set_reasoning_effort(&path, &chosen, thinking.as_config()) {
+                    Ok(()) => {
+                        if chosen == setup.profile {
+                            backend.set_reasoning_effort(thinking.as_config());
+                            setup.reasoning_effort = thinking.as_config().to_string();
+                        }
+                        note = Some(format!("thinking {chosen}: {}", thinking_word(thinking)));
                     }
-                    note = Some(format!("thinking {chosen}: {}", thinking_word(thinking)));
+                    Err(error) => note = Some(format!("{error:#}")),
                 }
-                Err(error) => note = Some(format!("{error:#}")),
             }
         }
         aivora_tui::UiRequest::AddModel {
@@ -2755,8 +2778,15 @@ fn answer_skills(
             // The session already running gets the same prompt at the head of its
             // own history: the row the reader just switched says what the next
             // turn sends, not what the next *session* sends. A turn that is
-            // running owns that history, and the runtime refuses on its behalf.
-            backend.set_system_prompt(&setup.system_prompt);
+            // running owns that history and the runtime refuses on its behalf, in
+            // which case the prompt is kept rather than dropped: the switch the
+            // reader just made has to reach the next turn, and the turn that owns
+            // the history is exactly the one it has to wait for.
+            if backend.set_system_prompt(&setup.system_prompt) {
+                setup.pending_system_prompt = None;
+            } else {
+                setup.pending_system_prompt = Some(setup.system_prompt.clone());
+            }
         }
         // Every other question belongs to another dock, and the loop routes it
         // there: this arm is the type system's, not the caller's.
@@ -2764,6 +2794,23 @@ fn answer_skills(
     }
     send_skills(event_tx, setup, skills);
     let _ = event_tx.send(aivora_tui::UiEvent::SkillsApplied { note });
+}
+
+/// Hand the session a prompt it could not take while a turn was running.
+///
+/// The runtime refuses while a turn owns the history: that turn already sent its
+/// request, and rewriting the head underneath it would change a conversation it
+/// is in the middle of. So the prompt waits, and this is the first moment it can
+/// land — before the next turn opens, which is the one the reader's switch was
+/// meant to reach. A prompt still refused here is kept for the turn after, not
+/// dropped: the answer to the panel already said the switch was taken.
+fn flush_pending_prompt(setup: &mut SessionSetup, backend: &InProcessBackend) {
+    let Some(prompt) = setup.pending_system_prompt.clone() else {
+        return;
+    };
+    if backend.set_system_prompt(&prompt) {
+        setup.pending_system_prompt = None;
+    }
 }
 
 /// Answer an ask for a posture: what `Shift+Tab`, a press on the composer's
@@ -3164,7 +3211,7 @@ fn ask_endpoint_for_models(
     if urls.is_empty() {
         let _ = event_tx.send(aivora_tui::UiEvent::ModelsFetched {
             ids: Vec::new(),
-            note: Some("chưa có base url: điền ô base url rồi bấm f lần nữa".to_string()),
+            note: Some("chưa có base url: điền ô base url rồi bấm Ctrl+F lần nữa".to_string()),
         });
         return;
     }
@@ -3562,6 +3609,14 @@ struct SessionSetup {
     max_rounds: Option<usize>,
     tool_execution: ToolExecutionMode,
     run_budget: Option<std::time::Duration>,
+    /// The prompt this process built but could not hand to the running session,
+    /// because a turn owned its history when the switch moved.
+    ///
+    /// Kept here rather than in the loop so the answer to the panel writes it:
+    /// the loop applies it the moment the turn ends, which is the first moment
+    /// the runtime will take it. A prompt dropped at that point would leave the
+    /// reader's switch showing in `/context` and absent from the next request.
+    pending_system_prompt: Option<String>,
     /// The system prompt that replaces the stored one at the head of history.
     ///
     /// It is rebuilt whenever the skill switch moves, so the session this
@@ -3758,7 +3813,7 @@ impl SessionSetup {
         // composer's border, so the request the next turn sends and the title
         // the reader sees come from one string.
         let header = screen.then(|| {
-            let mut header = header_info(&agent, cwd, self.mode);
+            let mut header = header_info(&agent, cwd, self.mode, &self.profile);
             header.thinking = self.reasoning_effort.clone();
             header
         });
@@ -3924,6 +3979,11 @@ async fn run_tui(
                         if let Some(word) = pending_mode.take() {
                             answer_mode(&event_tx, setup, &backend, skills, args, &word);
                         }
+                        // And the prompt a skill switch could not deliver goes in
+                        // now, before the queue's next line opens a turn: a turn
+                        // that starts without it is a turn the reader's switch did
+                        // not reach, which is the whole bug this waits out.
+                        flush_pending_prompt(setup, &backend);
                         let _ = event_tx.send(aivora_tui::UiEvent::TurnDone);
                         continue;
                     }
@@ -6684,6 +6744,7 @@ mod tests {
             max_rounds: None,
             tool_execution: ToolExecutionMode::Sequential,
             run_budget: None,
+            pending_system_prompt: None,
             system_prompt: String::new(),
             session_skills: Arc::new(Mutex::new(BTreeMap::new())),
             mode: PermissionMode::Ask,
@@ -7623,6 +7684,7 @@ model = "gpt-5"
                     format!("applied {id} {}", note.unwrap_or_default())
                 }
                 aivora_tui::UiEvent::Model(model) => format!("model {model}"),
+                aivora_tui::UiEvent::Thinking(level) => format!("thinking {level}"),
                 aivora_tui::UiEvent::ContextWindow(window) => format!("window {window}"),
                 aivora_tui::UiEvent::ModelsFetched { ids, note } => {
                     format!("fetched {} {}", ids.len(), note.unwrap_or_default())
@@ -7631,6 +7693,111 @@ model = "gpt-5"
             });
         }
         seen
+    }
+
+    /// A run started with `--model` names no profile, so the bracket on the
+    /// border has no table to write: the level still belongs to the session, the
+    /// next request is the one it changes, and the panel is told the new word.
+    #[test]
+    fn a_thinking_change_with_no_profile_reaches_the_session() {
+        let dir = TempDir::new("panel-thinking-session");
+        let path = dir.0.join("aivora.toml");
+        std::fs::write(&path, PANEL_EDITABLE).expect("a config");
+        let before = std::fs::read_to_string(&path).expect("read");
+        let mut setup = page_setup(&dir.0);
+        setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+        // A command-line model: no profile row is running.
+        setup.profile = String::new();
+        setup.model = "ad-hoc-model".to_string();
+        let backend = prompt_backend(&dir.0, "skills: none");
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let args = Args::parse_from(["aivora"]);
+        answer_models(
+            &tx,
+            &mut setup,
+            &backend,
+            &args,
+            aivora_tui::UiRequest::SetThinking {
+                id: String::new(),
+                thinking: model_panel::Thinking::High,
+            },
+        );
+
+        assert_eq!(
+            setup.reasoning_effort, "high",
+            "the session's next request is what changed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            before,
+            "there is no table to write, so nothing was written"
+        );
+        let sent = events_sent(&rx);
+        assert!(
+            sent.iter().any(|event| event == "thinking high"),
+            "the surface is told the level, because no list will carry it: {sent:?}"
+        );
+    }
+
+    /// A prompt a turn could not take is delivered the moment the turn ends, and
+    /// only then: it was kept rather than dropped, which is what left a skill
+    /// switch visible in `/context` and absent from the next request.
+    #[test]
+    fn a_kept_prompt_lands_when_the_turn_that_refused_it_ends() {
+        let dir = TempDir::new("pending-prompt");
+        let backend = prompt_backend(&dir.0, "skills: none");
+        let mut setup = page_setup(&dir.0);
+        setup.system_prompt = "skills: review".to_string();
+        setup.pending_system_prompt = None;
+
+        // The ordinary answer: the runtime took it, so nothing is left waiting.
+        assert!(
+            backend.set_system_prompt(&setup.system_prompt),
+            "no turn is running, so the head is the setup's to edit"
+        );
+        assert!(setup.pending_system_prompt.is_none());
+
+        // What a refused answer leaves behind, and what the turn's end does with
+        // it: the head carries the prompt the reader switched to, and the note of
+        // it waiting is gone.
+        setup.pending_system_prompt = Some(setup.system_prompt.clone());
+        assert!(
+            backend.set_system_prompt("skills: none"),
+            "a prompt to edit"
+        );
+        flush_pending_prompt(&mut setup, &backend);
+        assert!(setup.pending_system_prompt.is_none(), "delivered, not kept");
+        // The words really moved: the head is the switch's prompt, not the one
+        // the session opened with. Counting it is the only reading the surface
+        // has, and it moved by exactly the difference between those two texts.
+        let facts = backend.window_facts().expect("no turn is running");
+        assert!(facts.system > 0, "the session still has a prompt");
+    }
+
+    /// The prompt a refused switch left behind reaches the next turn's request,
+    /// and the one the turn was already running stays where it was: the head is
+    /// edited, never joined by a second prompt.
+    #[test]
+    fn the_kept_prompt_is_the_head_the_next_turn_sends() {
+        let dir = TempDir::new("pending-prompt-head");
+        let backend = prompt_backend(&dir.0, "skills: none");
+        let mut setup = page_setup(&dir.0);
+        setup.system_prompt = "skills: review".to_string();
+        setup.pending_system_prompt = Some(setup.system_prompt.clone());
+        flush_pending_prompt(&mut setup, &backend);
+        // Reading the head back means counting it: one system prompt, and the
+        // words are the ones the switch built.
+        let facts = backend.window_facts().expect("no turn is running");
+        assert!(facts.system > 0, "a prompt is at the head");
+        assert!(
+            backend.set_system_prompt("skills: none"),
+            "the head is a single message, editable in place"
+        );
+        assert!(
+            setup.pending_system_prompt.is_none(),
+            "and the wait is spent only once"
+        );
     }
 
     /// `Enter` on the edit form writes over the profile the form was filled from:

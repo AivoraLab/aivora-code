@@ -905,6 +905,10 @@ pub enum UiEvent {
     /// sees where they are instead of an empty page. Sent right after
     /// [`UiEvent::Session`], in the same kinds the preview uses.
     SessionReplay(Vec<sessions::PreviewLine>),
+    /// The thinking level the run is really at, after [`UiRequest::SetThinking`]
+    /// named no profile: there is no table for a list to read it back from, so
+    /// the binary says what the session's next request will send.
+    Thinking(String),
     /// The posture the gate is really in, after [`UiRequest::SetMode`] — which
     /// is not always the one asked for: a turn that owns the gate keeps the
     /// posture it started with, and the title has to say so.
@@ -948,6 +952,14 @@ impl Activity {
 pub struct HeaderInfo {
     pub version: String,
     pub model: String,
+    /// The profile this run selected, by the id the config lists it under, or
+    /// empty when the run named a model rather than a profile.
+    ///
+    /// The name on the border is the model — what answers — and this is the
+    /// table a change to its thinking level has to reach. The two are different
+    /// strings, and sending the first where the second belongs was a change that
+    /// could only miss.
+    pub profile: String,
     /// How much the running profile thinks: `low`, `medium`, `high`, or empty
     /// for a profile that sends no effort at all. It rides beside the model's
     /// name on the composer's border.
@@ -1678,6 +1690,8 @@ impl App {
     /// long way round; both send the same request, and the binary owns what it
     /// writes. With no model named on the border there is nothing to walk.
     fn turn_thinking(&mut self) {
+        // Nothing on the border means nothing to walk: a session that named
+        // neither a profile nor a model has no level for this to describe.
         if self.header.model.is_empty() {
             return;
         }
@@ -1687,8 +1701,13 @@ impl App {
             "high" => model_panel::Thinking::Off,
             _ => model_panel::Thinking::Low,
         };
+        // The profile's id, not the model's name: the level lives in that
+        // profile's table, and an id the config does not hold is a request the
+        // binary can only refuse. A run that named no profile sends an empty id,
+        // which asks for the level to change on the session that is running —
+        // there is no table to write, but the next request can still think less.
         self.ask(UiRequest::SetThinking {
-            id: self.header.model.clone(),
+            id: self.header.profile.clone(),
             thinking: next,
         });
     }
@@ -3183,6 +3202,7 @@ fn run_inner(
                 UiEvent::Skills { skills } => app.take_skills(skills),
                 UiEvent::SkillsApplied { note } => app.take_skills_applied(note),
                 UiEvent::Activity(activity) => app.activity = activity,
+                UiEvent::Thinking(level) => app.header.thinking = level,
                 UiEvent::Mode(mode) => {
                     // The posture the gate is really in, which is not always the
                     // one asked for: a turn that owns the gate keeps the posture
@@ -8542,6 +8562,7 @@ hai",
     fn the_label_and_the_bracket_answer_their_own_presses() {
         let mut a = app();
         a.header.model = "agnes-3.0-flash".into();
+        a.header.profile = "fast".into();
         a.header.thinking = "medium".into();
         a.header.mode = "ask".into();
         let rows = drawn(&mut a, 100, 30);
@@ -8564,9 +8585,49 @@ hai",
                 Ok(UiRequest::SetThinking {
                     id,
                     thinking: model_panel::Thinking::High,
-                }) if id == "agnes-3.0-flash"
+                }) if id == "fast"
             ),
-            "the bracket walks the effort one step"
+            "the bracket walks the effort on the profile's own id, not the name \
+             of the model the profile is running"
+        );
+    }
+
+    /// A run started with a model and no profile still has a level to walk: the
+    /// request goes out with an empty id, which is the one way to say "this
+    /// session, and no table".
+    #[test]
+    fn the_bracket_asks_for_the_session_when_no_profile_named_it() {
+        let mut a = app();
+        a.header.model = "gpt-4o".into();
+        a.header.profile = String::new();
+        a.header.thinking = String::new();
+        let rx = watched(&mut a);
+        a.turn_thinking();
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(UiRequest::SetThinking {
+                    id,
+                    thinking: model_panel::Thinking::Low,
+                }) if id.is_empty()
+            ),
+            "no profile means no table, and the session is what is left"
+        );
+        // The label follows the binary's answer, not the ask: nothing here moves
+        // it, because nothing has told it the effort changed yet.
+        assert_eq!(a.header.thinking, "");
+        let mut app = a;
+        app.header.thinking = "low".into();
+        app.turn_thinking();
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(UiRequest::SetThinking {
+                    thinking: model_panel::Thinking::Medium,
+                    ..
+                })
+            ),
+            "and the next press walks on from what the binary said"
         );
     }
 
