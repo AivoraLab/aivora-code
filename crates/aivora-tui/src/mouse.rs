@@ -60,6 +60,23 @@ pub(crate) enum Hover {
     Session(u16),
     /// A row of its preview, where a run of steps folds.
     Preview(u16),
+    /// The approval mode on the composer's top border, right of the separator.
+    /// A press turns the ring the same way `Shift+Tab` does, so the label that
+    /// says what the gate will let through is also the way to change it.
+    ModeTitle,
+    /// The thinking level beside the model's name. A press walks it a step;
+    /// the name itself still opens the panel, so the two must stay apart.
+    ThinkingTitle,
+    /// The `Ctrl+C huỷ` button at the end of the running line: a press stops
+    /// the turn the way the key does.
+    CancelRun,
+    /// The `Enter chèn ngay` button of the queue strip: a press steers the head
+    /// of the queue into the running turn.
+    QueueSteer,
+    /// The `Ctrl+C huỷ tin cuối` button of it: a press drops the tail.
+    QueueDrop,
+    /// One queued message, by index into the queue: a press removes that one.
+    QueueRow(u8),
 }
 
 /// The tint a click target takes under the pointer: a soft slate behind it, so
