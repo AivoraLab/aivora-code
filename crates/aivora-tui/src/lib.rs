@@ -771,6 +771,28 @@ pub enum UiRequest {
         context: Option<u64>,
         thinking: model_panel::Thinking,
     },
+    /// Write the panel's form over the profile the file already holds: `original`
+    /// is the table the edit was filled from and `id` is what it is called
+    /// afterwards, because an edit can rename it.
+    UpdateModel {
+        id: String,
+        original: String,
+        model: String,
+        base_url: String,
+        api_key_env: String,
+        context: Option<u64>,
+        thinking: model_panel::Thinking,
+    },
+    /// Remove profile `id` from the config file.
+    DeleteModel { id: String },
+    /// Ask the endpoint at `base_url` what models it lists, authorised with the
+    /// key `api_key_env` names. The surface resolves neither a URL nor an
+    /// environment variable: both are the binary's, and the answer comes back as
+    /// [`UiEvent::ModelsFetched`].
+    FetchModels {
+        base_url: String,
+        api_key_env: String,
+    },
     /// Send the discovered skills, with the one switch that decides whether each
     /// rides in the system prompt, for the `/skills` panel.
     Skills,
@@ -825,6 +847,14 @@ pub enum UiEvent {
     /// the [`UiEvent::Models`] that follows carries whatever the write changed.
     ModelsApplied {
         id: String,
+        note: Option<String>,
+    },
+    /// What the endpoint listed when the form asked: the model ids, each with the
+    /// context window the endpoint stated for it, and the one line to print when
+    /// there is something to say instead of a list — a missing key, an endpoint
+    /// that does not offer the listing, a timeout, a body that is not a listing.
+    ModelsFetched {
+        ids: Vec<(String, Option<u32>)>,
         note: Option<String>,
     },
     /// The window the gauge and `/context` measure against, when the panel
@@ -1496,18 +1526,29 @@ impl App {
 
     /// Take the list the binary answered with.
     ///
-    /// The panel draws it, and the effort the title over the composer shows is
-    /// read from the row the session is running: the row that says `•` and the
-    /// bracket on the border are the same profile, or the surface would be
-    /// showing two answers. The model's own name is not taken from here — a run
-    /// may name a model its profile does not, and the binary says so through
-    /// [`UiEvent::Model`] when it changes.
+    /// The panel keeps the chosen row by name and clears the note it was
+    /// showing, because both described the list this answer just replaced.
     fn take_models(&mut self, models: Vec<model_panel::Model>, current: &str) {
         if let Some(panel) = self.models.as_mut() {
             panel.set_models(models.clone(), current);
         }
         if let Some(model) = models.iter().find(|model| model.id == current) {
             self.header.thinking = model.thinking.label().to_string();
+        }
+    }
+
+    /// Take the ids the endpoint listed. They land in the dock's form, where the
+    /// reader asked for them; a dock that has already closed has no list to fill,
+    /// and the one line about why there is none is worth keeping — it goes to the
+    /// transcript, which is the only place left.
+    fn take_fetched(&mut self, ids: Vec<(String, Option<u32>)>, note: Option<String>) {
+        match self.models.as_mut() {
+            Some(panel) => panel.set_fetched(ids, note),
+            None => {
+                if let Some(note) = note {
+                    self.push_entry(Entry::Note(note));
+                }
+            }
         }
     }
 
@@ -1693,6 +1734,36 @@ impl App {
                 });
             }
             model_panel::Action::Close => self.close_models(),
+            model_panel::Action::Update {
+                id,
+                original,
+                model,
+                base_url,
+                api_key_env,
+                context,
+                thinking,
+            } => {
+                self.ask(UiRequest::UpdateModel {
+                    id,
+                    original,
+                    model,
+                    base_url,
+                    api_key_env,
+                    context,
+                    thinking,
+                });
+            }
+            model_panel::Action::Delete { id } => self.ask(UiRequest::DeleteModel { id }),
+            // The form's `f`: the request travels and nothing else. The panel has
+            // already said it is waiting, and the answer arrives as a list or as
+            // the line that says why there is none.
+            model_panel::Action::FetchModels {
+                base_url,
+                api_key_env,
+            } => self.ask(UiRequest::FetchModels {
+                base_url,
+                api_key_env,
+            }),
         }
     }
 
@@ -2761,6 +2832,7 @@ fn run_inner(
                     }
                 }
                 UiEvent::ContextWindow(window) => app.options.context_limit = window,
+                UiEvent::ModelsFetched { ids, note } => app.take_fetched(ids, note),
                 UiEvent::Skills { skills } => app.take_skills(skills),
                 UiEvent::SkillsApplied { note } => app.take_skills_applied(note),
                 UiEvent::Activity(activity) => app.activity = activity,
@@ -6698,6 +6770,7 @@ hai",
             id: id.to_string(),
             model: name.to_string(),
             base_url: "https://api.example.com/v1".to_string(),
+            api_key_env: "EXAMPLE_API_KEY".to_string(),
             context,
             thinking,
         }
@@ -7317,6 +7390,112 @@ hai",
             model_panel::Thinking::Low,
             "off → low, one press per step"
         );
+    }
+
+    /// The three answers the panel grew leave the surface the way every other one
+    /// does: as a question for the binary, because this crate writes no config and
+    /// opens no connection of its own.
+    #[test]
+    fn the_model_docks_new_answers_are_questions_for_the_binary() {
+        let models = vec![
+            model(
+                "opus",
+                "claude-opus-4",
+                Some(128_000),
+                model_panel::Thinking::High,
+            ),
+            model("gpt", "gpt-5", None, model_panel::Thinking::Off),
+        ];
+        let mut a = app();
+        let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+        a.requests = Some(tx);
+        a.open_models();
+        a.take_models(models.clone(), "opus");
+        // The list the dock asked for on opening has been answered; the next
+        // question on the channel is the one this test is about.
+        assert!(matches!(rx.try_recv(), Ok(UiRequest::Models)));
+
+        // `e` opens the form over the chosen row, and its `Enter` is a write over
+        // that very table — the id it was filled from travels with it.
+        a.models_key(KeyCode::Char('e'));
+        let view = a.models.as_ref().expect("the dock is open").view();
+        assert_eq!(view.mode, model_panel::Mode::Edit);
+        assert_eq!(
+            view.form.context, "128k",
+            "the cell reads back what it holds"
+        );
+        while a
+            .models
+            .as_ref()
+            .expect("the dock is open")
+            .view()
+            .form
+            .field
+            != model_panel::Field::Thinking
+        {
+            a.models_key(KeyCode::Tab);
+        }
+        a.models_key(KeyCode::Enter);
+        match rx.try_recv() {
+            Ok(UiRequest::UpdateModel {
+                id,
+                original,
+                model,
+                api_key_env,
+                context,
+                ..
+            }) => {
+                assert_eq!((id.as_str(), original.as_str()), ("opus", "opus"));
+                assert_eq!(model, "claude-opus-4");
+                assert_eq!(api_key_env, "EXAMPLE_API_KEY");
+                assert_eq!(context, Some(128_000));
+            }
+            _ => panic!("the form's `Enter` did not leave as an update"),
+        }
+
+        // `d` asks first: the one press says so on the dock and sends nothing.
+        a.models_key(KeyCode::Char('d'));
+        assert!(
+            matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "the first `d` is a question to the reader, not to the binary"
+        );
+        let view = a.models.as_ref().expect("the dock is open").view();
+        assert!(
+            view.note
+                .as_deref()
+                .is_some_and(|note| note.contains("lần nữa")),
+            "{:?}",
+            view.note
+        );
+        a.models_key(KeyCode::Char('d'));
+        assert!(
+            matches!(rx.try_recv(), Ok(UiRequest::DeleteModel { id }) if id == "opus"),
+            "the second `d` is the delete"
+        );
+
+        // `f` in the form is the request, and the answer fills the dock the
+        // reader asked from.
+        a.models_key(KeyCode::Char('e'));
+        a.models_key(KeyCode::Char('f'));
+        match rx.try_recv() {
+            Ok(UiRequest::FetchModels {
+                base_url,
+                api_key_env,
+            }) => {
+                assert_eq!(base_url, "https://api.example.com/v1");
+                assert_eq!(api_key_env, "EXAMPLE_API_KEY");
+            }
+            _ => panic!("`f` did not leave as a fetch"),
+        }
+        a.take_fetched(vec![("gpt-5-mini".to_string(), Some(64_000))], None);
+        let view = a.models.as_ref().expect("the dock is open").view();
+        assert!(view.picking, "the ids are on screen");
+        assert_eq!(
+            view.mode,
+            model_panel::Mode::Edit,
+            "under the form, not instead of it"
+        );
+        assert_eq!(view.fetched.len(), 1);
     }
 
     /// The two docks wear the same frame: a plain box on all four sides with one
