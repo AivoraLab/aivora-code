@@ -15,7 +15,7 @@ use aivora_config::{
     update_profile, workspace_state_dir, AivoraConfig, Hook, HookEventKind, ModelEntry,
     ProviderProfile, Skill, SkillRow, DEFAULT_PROFILE_ID,
 };
-use aivora_gate::{classify_tool, Gate, GrantSet, Mode as GateMode, ToolKind};
+use aivora_gate::{Gate, GrantSet, Mode as GateMode};
 use aivora_protocol::{
     ApprovalOutcome, Envelope, Event, PrintResult, PromptRequest, ResultUsage, StopReason,
 };

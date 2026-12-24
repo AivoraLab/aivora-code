@@ -136,29 +136,6 @@ fn prompt_backend(cwd: &Path, prompt: &str) -> InProcessBackend {
     )
 }
 
-/// The answer to [`called`]: whether the tool reported success, and the text
-/// the model reads.
-fn answered(name: &str, ok: bool, output: &str) -> Event {
-    Event::ToolResult {
-        id: format!("{name}-call"),
-        name: name.to_string(),
-        ok,
-        output: output.to_string(),
-    }
-}
-
-/// A command's result, in the shape the `shell` tool writes it.
-fn ran(code: i32) -> Event {
-    answered("shell", code == 0, &format!("output\n[exit {code}]"))
-}
-
-/// A final answer, as the last event of a turn.
-fn said(text: &str) -> Event {
-    Event::AssistantMessage {
-        text: text.to_string(),
-    }
-}
-
 /// One discovered skill, as discovery hands it over: the name the model
 /// sees, what it is for, and the file it stands in.
 fn discovered(name: &str, description: &str, root: &Path) -> Skill {

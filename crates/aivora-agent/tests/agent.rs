@@ -1483,12 +1483,17 @@ fn a_reduced_tool_set_advertises_its_subset_and_refuses_the_rest() {
     assert_eq!(outcome.stats.tools_run, 1, "only the core call ran");
     assert_eq!(h.history.iter().filter(|m| m.role == "tool").count(), 2);
 
-    // The refusal reads like an unknown tool, and says which one.
+    // The refusal reads like an unknown tool, says which one, and gives the names
+    // this run did offer: a model that guessed once has to be able to stop
+    // guessing without another round trip.
     let results = h.tool_results();
-    assert!(
-        results.iter().any(|r| r == "unknown tool: hash_file"),
-        "{results:?}"
-    );
+    let refusal = results
+        .iter()
+        .find(|r| r.starts_with("unknown tool: hash_file"))
+        .unwrap_or_else(|| panic!("no refusal in {results:?}"));
+    assert!(refusal.contains("read_file"), "{refusal}");
+    assert!(refusal.contains("list_dir"), "{refusal}");
+    assert!(refusal.contains("core"), "{refusal}");
     let events = h.events.lock().unwrap();
     assert!(
         events.iter().any(|event| matches!(
@@ -1682,5 +1687,184 @@ fn a_write_between_reads_clears_the_streak() {
         .tool_results()
         .iter()
         .all(|result| !result.contains("repeat block")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --------------------------------------------------------------- repeated reads
+
+/// The same read of the same unchanged file is the answer the turn already has:
+/// it is served from what was kept, with a note saying so, and the file is not
+/// read a second time. Another call in between changes nothing — a model that
+/// reads two files and comes back to the first one is the case this is for.
+#[test]
+fn a_second_identical_read_is_answered_from_the_cache() {
+    let dir = temp_dir("dedup");
+    let note = dir.join("note.txt");
+    let other = dir.join("other.txt");
+    std::fs::write(&note, "banana").unwrap();
+    std::fs::write(&other, "papaya").unwrap();
+    let read_note = tool_reply("c1", "read_file", json!({ "path": note.to_string_lossy() }));
+    let stub = stub(vec![
+        read_note.clone(),
+        tool_reply(
+            "c2",
+            "read_file",
+            json!({ "path": other.to_string_lossy() }),
+        ),
+        read_note,
+        text_reply("read it twice"),
+    ]);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn(
+        "read the note, the other file, and the note again",
+        &mut |_, _| Approval::Once,
+    );
+
+    assert_eq!(
+        outcome.stats.tools_run, 3,
+        "a served read is still an answered call"
+    );
+    let results = h.tool_results();
+    assert_eq!(results.len(), 3);
+    assert!(results[0].starts_with("banana"), "{}", results[0]);
+    assert!(!results[0].contains("repeated read"), "{}", results[0]);
+    assert!(results[1].starts_with("papaya"), "{}", results[1]);
+    assert!(
+        results[2].starts_with("banana"),
+        "the answer is the one it already had: {}",
+        results[2]
+    );
+    assert!(
+        results[2].contains("repeated read"),
+        "the note says the result is a repeat: {}",
+        results[2]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A read is only worth reusing while the file is what it was: a write between
+/// two reads of one path makes the second read a real one.
+#[test]
+fn a_write_between_two_reads_makes_the_second_read_fresh() {
+    let dir = temp_dir("dedup-write");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "first").unwrap();
+    let path = file.to_string_lossy().to_string();
+    let stub = stub(vec![
+        tool_reply("c1", "read_file", json!({ "path": path })),
+        tool_reply(
+            "c2",
+            "write_file",
+            json!({ "path": path, "content": "second" }),
+        ),
+        tool_reply("c3", "read_file", json!({ "path": path })),
+        text_reply("done"),
+    ]);
+    let mut h = Harness::new(&stub, None);
+
+    h.turn("read, write, read again", &mut |_, _| Approval::Once);
+
+    let results = h.tool_results();
+    assert_eq!(results.len(), 3, "a read, a write and a read");
+    assert!(results[0].starts_with("first"), "{}", results[0]);
+    assert!(
+        results[2].starts_with("second"),
+        "the write was noticed: {}",
+        results[2]
+    );
+    assert!(
+        !results[2].contains("repeated read"),
+        "a changed file is read again, not served: {}",
+        results[2]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- stall nudge
+
+/// A turn that ends by asking a question nobody will answer gets one more turn,
+/// and the answer the model gives then is the run's answer.
+#[test]
+fn a_turn_that_stops_with_a_question_is_nudged_once() {
+    let stub = stub(vec![
+        text_reply("Should I run the tests first?"),
+        text_reply("Ran them: 12 passed."),
+    ]);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("tidy the header", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.text, "Ran them: 12 passed.");
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "one turn, one nudge");
+    drop(requests);
+    assert!(
+        h.history.iter().any(|message| message.role == "user"
+            && message.content.as_deref() == Some(aivora_agent::stall::STALL_NUDGE)),
+        "the nudge is a user message in the transcript"
+    );
+    let events = h.events.lock().unwrap();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::Notice { text, .. } if text.contains("continuing the run (1/2)")
+        )),
+        "the run says why it is continuing"
+    );
+}
+
+/// A model that keeps stopping short is nudged to the cap and no further: the
+/// run ends with the answer it has instead of looping.
+#[test]
+fn the_nudge_stops_at_its_cap_and_keeps_the_answer_it_has() {
+    let question = text_reply("Would you like me to continue?");
+    let stub = stub(vec![question]);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("tidy the header", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.stop().as_str(), "end_turn");
+    assert_eq!(outcome.text, "Would you like me to continue?");
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        1 + aivora_agent::stall::MAX_STALL_NUDGES,
+        "the opening turn and the nudges it is allowed, and not one more"
+    );
+}
+
+/// A turn that finished is left alone: a write the request did not ask to be
+/// checked, and a plain answer, end the run where the model ended it.
+#[test]
+fn a_turn_that_finished_is_left_alone() {
+    let dir = temp_dir("no-nudge");
+    let file = dir.join("note.txt");
+    let stub = stub(vec![
+        tool_reply(
+            "c1",
+            "write_file",
+            json!({ "path": file.to_string_lossy(), "content": "second" }),
+        ),
+        text_reply("Wrote the file."),
+    ]);
+    let mut h = Harness::new(&stub, None);
+
+    let outcome = h.turn("change the file", &mut |_, _| Approval::Once);
+
+    assert_eq!(outcome.text, "Wrote the file.");
+    assert_eq!(
+        stub.requests.lock().unwrap().len(),
+        2,
+        "a change and a stop was the whole request: no nudge"
+    );
+    let events = h.events.lock().unwrap();
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            Event::Notice { text, .. } if text.contains("continuing the run")
+        )),
+        "nothing said the run was continuing"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

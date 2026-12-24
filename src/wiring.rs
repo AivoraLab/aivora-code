@@ -347,84 +347,46 @@ pub(crate) async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
 
     if let Some(prompt) = args.print.clone() {
         let text = Arc::new(Mutex::new(String::new()));
-        let stats_emit = stats.clone();
         let stream_json = output_format == OutputFormat::StreamJson;
         let ask: Approver = Arc::new(|_, _| ApprovalOutcome::Deny);
-        // Headless only: nobody can answer a question typed to the user, so a
-        // turn that stopped short gets one more turn instead of hanging the
-        // script. Capped at two per run.
-        let mut nudge = ContinueNudge::new();
-        let mut content = prompt;
-        // The request the run was started with, kept for the whole run: a nudge
-        // asks for a check in its own words, and once it has replaced the
-        // request, judging the nudge would make every turn look like it was
-        // asked to verify something.
-        let asked_for_verification = asks_for_verification(&content);
-        let outcome = loop {
-            // This turn's own answer and calls; the run's tallies live on in
-            // `stats`, but the nudge judges one turn at a time.
-            text.lock().unwrap().clear();
-            let signals = Arc::new(Mutex::new(TurnSignals {
-                asked_for_verification,
-                ..TurnSignals::default()
-            }));
-            let observe_signals = signals.clone();
-            let text_emit = text.clone();
-            let stats_emit = stats_emit.clone();
-            let outcome = drive_turn(
-                backend.clone(),
-                &session,
-                content,
-                args.yes,
-                ask.clone(),
-                move |envelope| {
-                    match &envelope.event {
-                        Event::Usage { usage } => {
-                            let mut s = stats_emit.lock().unwrap();
-                            s.input_tokens += usage.input_tokens;
-                            s.output_tokens += usage.output_tokens;
-                            s.usage_reported = true;
-                        }
-                        Event::MessageChunk { text, .. } if !text.is_empty() => {
-                            stats_emit.lock().unwrap().streamed_text = true;
-                        }
-                        Event::ToolResult { .. } => {
-                            stats_emit.lock().unwrap().tool_results += 1;
-                        }
-                        Event::AssistantMessage { text } => {
-                            *text_emit.lock().unwrap() = text.clone();
-                        }
-                        _ => {}
+        // A turn that stopped short is nudged by the agent's own turn loop, which
+        // every surface shares. Nothing is looped here: a surface that nudged on
+        // its own would spend the same stall twice, and the cap that makes the
+        // nudge a nudge rather than a loop would no longer be one number.
+        let text_emit = text.clone();
+        let stats_emit = stats.clone();
+        let outcome = drive_turn(
+            backend.clone(),
+            &session,
+            prompt,
+            args.yes,
+            ask.clone(),
+            move |envelope| {
+                match &envelope.event {
+                    Event::Usage { usage } => {
+                        let mut s = stats_emit.lock().unwrap();
+                        s.input_tokens += usage.input_tokens;
+                        s.output_tokens += usage.output_tokens;
+                        s.usage_reported = true;
                     }
-                    observe_signals.lock().unwrap().observe(&envelope.event);
-                    if stream_json {
-                        println!("{}", envelope.to_json());
-                        let _ = std::io::stdout().flush();
+                    Event::MessageChunk { text, .. } if !text.is_empty() => {
+                        stats_emit.lock().unwrap().streamed_text = true;
                     }
-                },
-            )
-            .await;
-            let turn_signals = signals.lock().unwrap().clone();
-            // A turn that failed, was cancelled, or lost its outcome is not
-            // continued: only a completed turn left work that can be picked up.
-            let next = if matches!(outcome, Ok(TurnOutcome::Completed(_))) {
-                nudge.next_message(&turn_signals)
-            } else {
-                None
-            };
-            match next {
-                Some(message) => {
-                    eprintln!(
-                        "notice: continuing the run ({}/{}): {}",
-                        nudge.used(),
-                        MAX_CONTINUE_NUDGES,
-                        nudge.reason()
-                    );
-                    content = message.to_string();
+                    Event::ToolResult { .. } => {
+                        stats_emit.lock().unwrap().tool_results += 1;
+                    }
+                    Event::AssistantMessage { text } => {
+                        *text_emit.lock().unwrap() = text.clone();
+                    }
+                    _ => {}
                 }
-                None => break outcome,
-            }
-        };
+                if stream_json {
+                    println!("{}", envelope.to_json());
+                    let _ = std::io::stdout().flush();
+                }
+            },
+        )
+        .await;
         let text = text.lock().unwrap().clone();
         // A one-shot run is still a turn, and the store is what outlives it:
         // the tokens this turn reported and the branch it ran on are recorded

@@ -40,6 +40,19 @@
 //! output stays first — the note asks for a different approach, it never
 //! refuses or blocks. Poll-style tools, whose work *is* asking again, are
 //! skipped, and an earlier result is never rewritten.
+//!
+//! Stopping short: a turn that ends with a question, a failed command, a failed
+//! write, or a write nobody checked gets one more turn carrying
+//! [`stall::STALL_NUDGE`], at most [`stall::MAX_STALL_NUDGES`] times (see
+//! [`stall`]). It lives in this loop rather than in a surface so every surface
+//! has it, and the cap is what keeps it a nudge instead of a loop: past it the
+//! run keeps the answer it has.
+//!
+//! Repeated reads: the same read of the same unchanged file is answered from
+//! what the turn already holds, with a note saying so, instead of reading the
+//! file again (see [`read_cache`]). Anything that can change a file — a write,
+//! an edit, a delete, a move, or a `shell` command, which can change any file —
+//! drops what the cache held, because a stale answer is worse than a read.
 
 use aivora_backend::{BackendFuture, CancellationToken, Host, TurnOutcome};
 use aivora_gate::{
@@ -54,7 +67,9 @@ use aivora_tools as tools;
 use anyhow::Result;
 
 pub mod compaction;
+pub mod read_cache;
 pub mod repeat;
+pub mod stall;
 
 pub use compaction::{
     CompactionError, CompactionReport, CompactionSettings, CompactionState, CompactionTrigger,
@@ -286,6 +301,10 @@ pub struct Agent {
     /// Wall-clock budget for one user turn, tools included. `None` (default)
     /// means no budget; on elapse the turn stops and reports a timeout.
     pub run_budget: Option<std::time::Duration>,
+    /// How many times one run may be nudged on after it stopped short; see
+    /// [`stall`]. Defaults to [`stall::MAX_STALL_NUDGES`], and 0 ends every run
+    /// where the model ended it.
+    pub stall_nudges: usize,
     /// Called once per tool call, before its result is emitted, so a surface
     /// can patch the outcome or ask the batch to stop (see
     /// [`ToolCallOutcome::terminate`]).
@@ -341,6 +360,11 @@ pub struct Agent {
     message_seq: u64,
     /// Identical calls in a row within the current turn; see [`repeat`].
     repeat: repeat::RepeatCounter,
+    /// What the turn that just ran left behind, for the stall nudge.
+    signals: stall::TurnSignals,
+    /// Reads the run already has, so a second identical one costs nothing; see
+    /// [`read_cache`].
+    read_cache: read_cache::ReadCache,
 }
 
 impl Agent {
@@ -354,6 +378,7 @@ impl Agent {
             max_rounds: max_rounds.filter(|rounds| *rounds > 0),
             tool_execution: ToolExecutionMode::default(),
             run_budget: None,
+            stall_nudges: stall::MAX_STALL_NUDGES,
             after_tool_call: None,
             steering: SteeringQueue::new(),
             queue_mode: QueueMode::default(),
@@ -372,6 +397,8 @@ impl Agent {
             turn: 0,
             message_seq: 0,
             repeat: repeat::RepeatCounter::new(),
+            signals: stall::TurnSignals::default(),
+            read_cache: read_cache::ReadCache::new(),
         }
     }
 
@@ -515,6 +542,11 @@ impl Agent {
     /// once the previous turn has ended, so the transcript reads in order.
     /// A turn that was cancelled, failed or ran out of budget does not drain
     /// the queue at all: the user stopping is not a reason to start more work.
+    ///
+    /// A turn that finished with the work still open gets one more run of its
+    /// own, carrying [`stall::STALL_NUDGE`], but only when nothing the user
+    /// typed is waiting: a message from the reader outranks a nudge, and a run
+    /// spends at most [`stall::MAX_STALL_NUDGES`] of them per request.
     async fn run_turn_then_follow_ups(
         &mut self,
         history: &mut Vec<Message>,
@@ -522,6 +554,12 @@ impl Agent {
         emit: &mut (dyn FnMut(Event) + Send),
         host: &dyn Host,
     ) -> Result<TurnReport> {
+        let mut nudge = stall::StallNudge::new(self.stall_nudges);
+        // The request the run was started with decides one of the stall rules:
+        // a nudge asks for a check in its own words, and once it has replaced the
+        // request, judging the nudge would make every turn look like it was asked
+        // to verify something.
+        self.signals = stall::TurnSignals::for_request(user_input);
         let mut report = match self.run_turn_inner(history, user_input, emit, host).await {
             Ok(report) => report,
             Err(error) => {
@@ -539,9 +577,35 @@ impl Agent {
             }
             let queued = self.follow_up.drain(self.follow_up_mode);
             if queued.is_empty() {
-                return Ok(report);
+                // Nothing typed by the user is waiting, so a turn that stopped
+                // short is the only work left. A capped, refused or repeating
+                // turn is not one: it said what it had to say.
+                if !self.nudgeable(&report) {
+                    return Ok(report);
+                }
+                let Some(message) = nudge.next_message(&self.signals) else {
+                    return Ok(report);
+                };
+                emit(Event::notice(format!(
+                    "continuing the run ({}/{}): {}",
+                    nudge.used(),
+                    nudge.max(),
+                    nudge.reason()
+                )));
+                self.signals = self.signals.next_turn();
+                report = match self.run_turn_inner(history, message, emit, host).await {
+                    Ok(report) => report,
+                    Err(error) => {
+                        self.discard_follow_ups(emit);
+                        return Err(error);
+                    }
+                };
+                continue;
             }
             for next in queued {
+                // A message the user typed is a request of its own, so it is
+                // judged as one.
+                self.signals = stall::TurnSignals::for_request(&next);
                 report = match self.run_turn_inner(history, &next, emit, host).await {
                     Ok(report) => report,
                     Err(error) => {
@@ -555,6 +619,15 @@ impl Agent {
                 }
             }
         }
+    }
+
+    /// Whether a finished turn is the kind the stall nudge is for.
+    ///
+    /// Only an ordinary end: a turn the output limit cut off, the round cap
+    /// stopped, the model refused or the repeat guard ended said all it is going
+    /// to say, and asking it again spends tokens to be told the same thing.
+    fn nudgeable(&self, report: &TurnReport) -> bool {
+        matches!(report.outcome, TurnOutcome::Completed(StopReason::EndTurn))
     }
 
     /// Throw away queued follow-ups after a turn that did not complete, and
@@ -1361,6 +1434,9 @@ impl Agent {
     ) -> TurnReport {
         let empty_final = text.trim().is_empty();
         history.push(Message::assistant(&text));
+        // What the turn ended with, for the stall nudge the caller may start
+        // next: the text is the half of it only the finish knows.
+        self.signals.note_text(&text);
         emit(Event::AssistantMessage { text: text.clone() });
         if empty_final {
             emit(Event::notice(format!(
@@ -1430,6 +1506,76 @@ fn outcome_of(id: &str, name: &str, ok: bool, output: String) -> ToolCallOutcome
 }
 
 impl Agent {
+    /// Answer one allowed call: from the read the turn already holds when the
+    /// file has not changed, otherwise by running the tool.
+    ///
+    /// The note for a repeated answer is appended after the real output and
+    /// after any repeat hint, so what the model came for stays first. A cache
+    /// hit counts as a call that ran: the model got the answer a run would have
+    /// given it, and the repeat guard has to see it to keep counting a loop.
+    async fn serve_or_run(&mut self, call: &ToolCall, tool_errors: &mut usize) -> ToolCallOutcome {
+        if let Some(outcome) = self.held_read(call) {
+            return outcome;
+        }
+        let key = read_cache::key_for(&call.name, &call.arguments, &self.cwd);
+        let result = execute_guarded_in(&call.name, &call.arguments, &self.cwd, &self.cancel).await;
+        let mut outcome = match result {
+            Ok(output) => {
+                if let Some(key) = key {
+                    self.read_cache.insert(key, &output);
+                }
+                outcome_of(&call.id, &call.name, true, output)
+            }
+            Err(e) => {
+                *tool_errors += 1;
+                outcome_of(&call.id, &call.name, false, format!("tool error: {e}"))
+            }
+        };
+        // The raw answer, before any note is appended: a command's own status is
+        // the last line of what it printed, and a hint after it would hide it.
+        self.signals
+            .note_call(&call.name, outcome.ok, &outcome.output);
+        self.forget_what_changed(call);
+        // A repeat that keeps failing is exactly the loop the note is for, so a
+        // failed call counts like any other.
+        self.note_repeat(call, &mut outcome);
+        outcome
+    }
+
+    /// The answer `call` already has, when it is a read of a file that has not
+    /// changed since it was read: the real output, the repeat hint when one is
+    /// due for this attempt, and the note saying the result is a repeat.
+    fn held_read(&mut self, call: &ToolCall) -> Option<ToolCallOutcome> {
+        let key = read_cache::key_for(&call.name, &call.arguments, &self.cwd)?;
+        let cached = self.read_cache.get(&key)?;
+        self.signals.note_call(&call.name, true, &cached);
+        let mut outcome = outcome_of(&call.id, &call.name, true, cached);
+        self.note_repeat(call, &mut outcome);
+        outcome.output.push_str("\n\n");
+        outcome.output.push_str(&read_cache::note(&call.name));
+        Some(outcome)
+    }
+
+    /// Drop what the read cache holds about the files `call` may have changed.
+    ///
+    /// A command forgets everything, because no reading of its command line can
+    /// say which file it wrote; a write forgets the paths it names. Serving a
+    /// stale answer would be worse than the read this saves, so where the paths
+    /// cannot be read out of the arguments the whole cache goes.
+    fn forget_what_changed(&mut self, call: &ToolCall) {
+        match read_cache::invalidation_for(&call.name, &call.arguments, &self.cwd) {
+            read_cache::Invalidation::None => {}
+            read_cache::Invalidation::Paths(paths) => {
+                for path in &paths {
+                    self.read_cache.forget_path(path);
+                }
+            }
+            read_cache::Invalidation::All => {
+                self.read_cache.clear();
+            }
+        }
+    }
+
     /// Run one assistant message's tool calls.
     ///
     /// The preflight is strictly sequential and in call order — the gate's
@@ -1517,8 +1663,22 @@ impl Agent {
                 to_run.clear();
             }
 
-            let mut set = tokio::task::JoinSet::new();
+            // What the run already holds is answered here, before anything is
+            // scheduled: a repeated read of an unchanged file costs no disk
+            // access at all, and no task is spawned for it.
+            let mut runs: Vec<usize> = Vec::new();
             for index in to_run.iter().copied() {
+                match self.held_read(&calls[index]) {
+                    Some(outcome) => {
+                        tools_run += 1;
+                        outcomes[index] = Some(outcome);
+                    }
+                    None => runs.push(index),
+                }
+            }
+
+            let mut set = tokio::task::JoinSet::new();
+            for index in runs.iter().copied() {
                 let call = calls[index].clone();
                 let cwd = self.cwd.clone();
                 let cancel = self.cancel.clone();
@@ -1547,10 +1707,19 @@ impl Agent {
             // Notes are attached in call order, not in the order the tasks
             // happened to finish, so a batch reads the same however its calls
             // were scheduled.
-            for index in to_run.iter().copied() {
-                if let Some(outcome) = outcomes[index].as_mut() {
-                    self.note_repeat(&calls[index], outcome);
+            for index in runs.iter().copied() {
+                let call = &calls[index];
+                let Some(outcome) = outcomes[index].as_mut() else {
+                    continue;
+                };
+                self.signals
+                    .note_call(&call.name, outcome.ok, &outcome.output);
+                if outcome.ok {
+                    if let Some(key) = read_cache::key_for(&call.name, &call.arguments, &self.cwd) {
+                        self.read_cache.insert(key, &outcome.output);
+                    }
                 }
+                self.note_repeat(call, outcome);
             }
         } else {
             for call in calls {
@@ -1586,24 +1755,7 @@ impl Agent {
                     }
                     Prepared::Allowed => {
                         tools_run += 1;
-                        let mut outcome = match execute_guarded_in(
-                            &call.name,
-                            &call.arguments,
-                            &self.cwd,
-                            &self.cancel,
-                        )
-                        .await
-                        {
-                            Ok(output) => outcome_of(&call.id, &call.name, true, output),
-                            Err(e) => {
-                                tool_errors += 1;
-                                outcome_of(&call.id, &call.name, false, format!("tool error: {e}"))
-                            }
-                        };
-                        // A repeat that keeps failing is exactly the loop the
-                        // note is for, so a failed call counts like any other.
-                        self.note_repeat(call, &mut outcome);
-                        outcome
+                        self.serve_or_run(call, &mut tool_errors).await
                     }
                 };
                 self.report(&mut outcome, history, emit);
@@ -1707,7 +1859,7 @@ impl Agent {
                     &call.id,
                     &call.name,
                     false,
-                    tools::unknown_tool_message(&call.name),
+                    self.tool_set.unknown_tool_message(&call.name),
                 ),
                 denied: false,
                 error: true,
