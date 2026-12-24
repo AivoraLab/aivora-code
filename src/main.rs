@@ -233,6 +233,27 @@ impl PermissionMode {
             PermissionMode::Plan => "plan",
         }
     }
+
+    /// The mode a posture word names, or `None` for a word this build does not
+    /// know.
+    ///
+    /// The words are the config file's, the `--permission-mode` flag's and the
+    /// label on the composer's border — one vocabulary, so the parse is the
+    /// walk of [`Self::as_str`] rather than a second table that could drift
+    /// from it. A surface's ask travels as a word and lands here; a word this
+    /// build has never heard of changes nothing.
+    fn from_word(word: &str) -> Option<Self> {
+        let word = word.trim();
+        [
+            PermissionMode::ReadOnly,
+            PermissionMode::Ask,
+            PermissionMode::AcceptEdits,
+            PermissionMode::FullAccess,
+            PermissionMode::Plan,
+        ]
+        .into_iter()
+        .find(|mode| mode.as_str() == word)
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -856,6 +877,7 @@ async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
         mode,
         args.yes,
         &setup.pending_hook_context,
+        &args,
     )
     .await
 }
@@ -1877,7 +1899,14 @@ async fn run_repl(
     mode: PermissionMode,
     yes: bool,
     pending_hook_context: &Arc<Mutex<Vec<String>>>,
+    // The arguments the run started with, for the prompt `/plan` rebuilds: the
+    // plan instruction rides in the system prompt, so leaving that posture takes
+    // the same function that put it there.
+    args: &Args,
 ) -> Result<u8> {
+    // The posture this session is in, which `/plan` moves: the gate is the
+    // agent's, but the prompt is rebuilt from here and the banner above named it.
+    let mut mode = mode;
     println!(
         "aivora-code {} — model: {} — session: {} — mode: {}",
         VERSION,
@@ -1976,6 +2005,26 @@ async fn run_repl(
                         &disabled_names(cfg, &session_skills.lock().unwrap())
                     )
                 ),
+                // `/plan` toggles: into the posture that investigates read-only
+                // and proposes, and the same word brings back the default one. A
+                // toggle rather than a step round the ring because it is typed
+                // with a purpose: a reader who types it twice meant to leave.
+                "plan" => {
+                    let next = if mode == PermissionMode::Plan {
+                        PermissionMode::Ask
+                    } else {
+                        PermissionMode::Plan
+                    };
+                    // The prompt is rebuilt inside this call, which is what makes
+                    // the next turn hear about the posture at all.
+                    if apply_mode(&backend, cfg, session_skills, cwd, skills, args, next).is_some()
+                    {
+                        mode = next;
+                    }
+                    // One line, always: which posture is on now and what it
+                    // means, so a refused ask does not read as a silent one.
+                    println!("{}", mode_line(mode));
+                }
                 other => println!("unknown command /{other} — try /help"),
             }
             continue;
@@ -2268,13 +2317,15 @@ fn slash_while_busy(command: &str) -> String {
 /// answer them, and `every_advertised_command_has_a_handler_in_both_surfaces`
 /// keeps the two in step.
 const REPL_COMMANDS: &[&str] = &[
-    "help", "model", "sessions", "context", "skills", "compact", "quit", "exit",
+    "help", "model", "sessions", "context", "skills", "plan", "compact", "quit", "exit",
 ];
 
 /// The same for the TUI. `quit` and `exit` are answered by the widget itself —
 /// it closes the screen on them — which still counts as handled here.
+/// `/plan` is answered by the composer before it ever gets here, and still has
+/// an arm of its own, so the word means the same thing whichever path it takes.
 const TUI_COMMANDS: &[&str] = &[
-    "help", "model", "sessions", "context", "skills", "compact", "quit", "exit",
+    "help", "model", "sessions", "context", "skills", "plan", "compact", "quit", "exit",
 ];
 
 /// What a surface says when the window cannot be counted.
@@ -2699,6 +2750,110 @@ fn answer_skills(
     }
     send_skills(event_tx, setup, skills);
     let _ = event_tx.send(aivora_tui::UiEvent::SkillsApplied { note });
+}
+
+/// Answer an ask for a posture: what `Shift+Tab`, a press on the composer's
+/// label and `/plan` send.
+///
+/// The gate takes the word — the agent is the thing with a gate, and this is the
+/// only place a posture really changes — so the prompt is rebuilt here too. The
+/// plan instruction rides *in* the system prompt rather than beside it, so a
+/// gate in `plan` with the prompt of `ask` would answer one mode and be told
+/// nothing about planning. That is why the two move together, exactly as the
+/// skills panel moves the switch and the prompt.
+///
+/// Returns whether the gate took it. It does not while a turn runs: the turn
+/// owns the agent, and its gate decides calls the reader already saw the posture
+/// for. The answer still goes out — with, not the word asked for, but the
+/// posture really in force — and the caller keeps the refused word for the turn's
+/// end rather than dropping an ask the reader meant.
+fn answer_mode(
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    setup: &mut SessionSetup,
+    backend: &InProcessBackend,
+    skills: &[Skill],
+    args: &Args,
+    word: &str,
+) -> bool {
+    let word = word.trim();
+    let Some(mode) = PermissionMode::from_word(word) else {
+        // A word this build does not know changes nothing, and says so: the
+        // posture in force stays where it is, so no `Mode` follows to move the
+        // label off it.
+        let _ = event_tx.send(aivora_tui::UiEvent::Line(format!(
+            "không biết chế độ «{word}» — chọn: read-only, ask, accept-edits, full-access, plan."
+        )));
+        return false;
+    };
+    let rebuilt = apply_mode(
+        backend,
+        &setup.cfg,
+        &setup.session_skills,
+        &setup.cwd,
+        skills,
+        args,
+        mode,
+    );
+    let took = match rebuilt {
+        Some(prompt) => {
+            // The session the next turn sends, and the one a later session is
+            // built from: both read this setup.
+            setup.system_prompt = prompt;
+            setup.mode = mode;
+            true
+        }
+        None => false,
+    };
+    // What is really in force. Readable only while no turn holds the gate; while
+    // one does, `setup.mode` is the posture that turn started with — never the
+    // word just refused, because the label over the composer may not claim a
+    // posture the next call is not decided under.
+    let now = backend
+        .permission_mode()
+        .unwrap_or_else(|| setup.mode.as_str().to_string());
+    let _ = event_tx.send(aivora_tui::UiEvent::Mode(now));
+    took
+}
+
+/// Put the gate in `mode` and build the prompt that goes with it: the one step
+/// both surfaces share, since the REPL has no event channel to answer on and the
+/// TUI has no reader to print to.
+///
+/// Returns the prompt the session now carries, or `None` when the gate refused —
+/// a turn owns it — in which case nothing was rebuilt: a prompt naming a posture
+/// the gate never took is the same lie as a label that does.
+fn apply_mode(
+    backend: &InProcessBackend,
+    cfg: &AivoraConfig,
+    session_skills: &SkillSwitch,
+    cwd: &Path,
+    skills: &[Skill],
+    args: &Args,
+    mode: PermissionMode,
+) -> Option<String> {
+    if !backend.set_permission_mode(mode.as_str()) {
+        return None;
+    }
+    let disabled = disabled_names(cfg, &session_skills.lock().unwrap());
+    let prompt = build_system_prompt(args, cwd, skills, &disabled, mode, headless_prompt(args)).0;
+    // The running session gets the same prompt at the head of its own history,
+    // so the posture is one thing for the agent and for the transcript.
+    backend.set_system_prompt(&prompt);
+    Some(prompt)
+}
+
+/// The one line a posture change prints: which one is on, and what it means for
+/// the tools. Short, because the REPL prints it between turns and the TUI gives
+/// it one row in the transcript.
+fn mode_line(mode: PermissionMode) -> String {
+    let what = match mode {
+        PermissionMode::ReadOnly => "chỉ đọc, mọi lệnh khác bị từ chối",
+        PermissionMode::Ask => "đọc tự do, việc khác hỏi trước",
+        PermissionMode::AcceptEdits => "đọc và sửa tệp tự do, còn lại hỏi trước",
+        PermissionMode::FullAccess => "chạy mọi thứ không hỏi",
+        PermissionMode::Plan => "chỉ đọc: điều tra rồi trình kế hoạch để bạn duyệt",
+    };
+    format!("mode: {} — {what}", mode.as_str())
 }
 
 /// The list the panel draws: every discovered skill, in the order discovery
@@ -3711,6 +3866,13 @@ async fn run_tui(
     let mut running: Option<
         tokio::task::JoinHandle<(Result<TurnOutcome, aivora_backend::BackendError>, String)>,
     > = None;
+    // The posture an ask named while a turn owned the gate. `set_permission_mode`
+    // refuses then — the agent is out of the lock, and its gate decides calls the
+    // reader already saw the posture for — and dropping the ask would make
+    // `Shift+Tab` (or a press on the label) do nothing for as long as the turn
+    // runs. One word is the whole state: the last ask wins, exactly as the ring
+    // and `/plan` mean it, and it is applied and answered when the turn ends.
+    let mut pending_mode: Option<String> = None;
 
     loop {
         // Wait for the next line, or for the running turn to finish, whichever
@@ -3736,6 +3898,14 @@ async fn run_tui(
                         // the page asks for in answer to `TurnDone` already
                         // carries this turn's tokens and branch.
                         record_turn_end(&tell_page(&event_tx), &backend.store(), &session, stats);
+                        // The gate is this loop's again, so the posture a turn
+                        // refused is applied now — and answered now, which is
+                        // when the label over the composer may show it. Before
+                        // `TurnDone`, so the new posture and the end of the turn
+                        // reach the surface in the same frame.
+                        if let Some(word) = pending_mode.take() {
+                            answer_mode(&event_tx, setup, &backend, skills, args, &word);
+                        }
                         let _ = event_tx.send(aivora_tui::UiEvent::TurnDone);
                         continue;
                     }
@@ -3786,6 +3956,20 @@ async fn run_tui(
                     request @ (aivora_tui::UiRequest::Skills
                     | aivora_tui::UiRequest::SetSkill { .. }) => {
                         answer_skills(&event_tx, setup, &backend, skills, args, request);
+                        continue;
+                    }
+                    // A posture is the agent's, not the page's: the word goes to
+                    // the gate here, and the prompt that carries plan mode's
+                    // instruction is rebuilt here. A turn that owns the gate
+                    // refuses the word — the ask is kept and applied when that
+                    // turn ends, so the reader gets the posture they asked for
+                    // one turn later instead of never.
+                    aivora_tui::UiRequest::SetMode { mode } => {
+                        if !answer_mode(&event_tx, setup, &backend, skills, args, &mode)
+                            && PermissionMode::from_word(&mode).is_some()
+                        {
+                            pending_mode = Some(mode);
+                        }
                         continue;
                     }
                     request => {
@@ -3863,7 +4047,8 @@ async fn run_tui(
                 // only, so the keys live here.
                 "help" => [
                     aivora_tui::commands::help(),
-                    "phím: Enter gửi · Ctrl+C dừng lượt (lần nữa để thoát) · Esc thoát".to_string(),
+                    "phím: Enter gửi · Shift+Tab / bấm nhãn đổi chế độ · Ctrl+C dừng lượt (lần nữa thoát) · Esc thoát"
+                        .to_string(),
                     "cuộn: PgUp/PgDn · Ctrl+U/Ctrl+D · Shift+↑/↓ · Home đầu · End cuối".to_string(),
                     "nhóm / từng mục: bấm dòng ▸/▾ để mở/gập · Ctrl+E mở/gập tất cả".to_string(),
                     "chuột: con lăn 3 dòng · kéo để bôi đen rồi copy tự động · Shift+kéo: chọn của terminal".to_string(),
@@ -3916,6 +4101,24 @@ async fn run_tui(
                     Ok(report) => report,
                     Err(error) => format!("compaction: {error}"),
                 },
+                // The composer answers `/plan` itself, so this arm is what
+                // answers the word if it ever reaches the match: the same
+                // toggle the surface's own `/plan` asks for, said in one line
+                // because the label over the composer carries only the word.
+                "plan" => {
+                    let word = if setup.mode == PermissionMode::Plan {
+                        "ask"
+                    } else {
+                        "plan"
+                    };
+                    if !answer_mode(&event_tx, setup, &backend, skills, args, word) {
+                        // Nothing runs here — a command typed during a turn is
+                        // answered by `slash_while_busy` — but a gate can still
+                        // refuse, and then the word waits like any other ask.
+                        pending_mode = Some(word.to_string());
+                    }
+                    mode_line(setup.mode)
+                }
                 other => format!("unknown command /{other} — try /help"),
             };
             for part in line.lines() {
@@ -4634,6 +4837,9 @@ fn serve_page(
         // same reason: they edit the config file and the prompt, and a page
         // question is handed neither.
         aivora_tui::UiRequest::Skills | aivora_tui::UiRequest::SetSkill { .. } => None,
+        // A posture is answered before it gets here too: the gate and the
+        // prompt live with the loop, not with the page's store.
+        aivora_tui::UiRequest::SetMode { .. } => None,
         aivora_tui::UiRequest::Preview(id) => {
             send_preview(event_tx, store, &id);
             None
@@ -5046,6 +5252,135 @@ mod tests {
     /// arguments: the rules only appear when the caller asks for them.
     fn headless_prompt_at(cwd: &Path, args: &Args) -> String {
         build_system_prompt(args, cwd, &[], &[], PermissionMode::Ask, true).0
+    }
+
+    // -----------------------------------------------------------------
+    // The posture: one vocabulary for the flag, the config file, the
+    // composer's label and the binary's own answer.
+    // -----------------------------------------------------------------
+
+    /// Every posture round-trips through the gate's type and through its own
+    /// word, `plan` included. The flag, the config key and the label all name a
+    /// mode by that word, so a word the binary cannot read back is a posture
+    /// nobody can ask for.
+    #[test]
+    fn every_posture_round_trips_through_its_word_and_the_gate() {
+        let all = [
+            PermissionMode::ReadOnly,
+            PermissionMode::Ask,
+            PermissionMode::AcceptEdits,
+            PermissionMode::FullAccess,
+            PermissionMode::Plan,
+        ];
+        for mode in all {
+            assert_eq!(PermissionMode::from_gate(mode.to_gate()), mode);
+            assert_eq!(PermissionMode::from_word(mode.as_str()), Some(mode));
+            // The gate spells its modes the same way, which is what lets the
+            // answer be a word rather than an enum the surface would have to
+            // link a gate to read.
+            assert_eq!(mode.to_gate().as_str(), mode.as_str());
+        }
+        // The five words, in full: a rename here is a rename of the flag.
+        assert_eq!(
+            all.map(|mode| mode.as_str()),
+            ["read-only", "ask", "accept-edits", "full-access", "plan"]
+        );
+        // A surface may send what it drew, padded; a word nobody knows is not a
+        // posture at all.
+        assert_eq!(
+            PermissionMode::from_word(" plan "),
+            Some(PermissionMode::Plan)
+        );
+        assert_eq!(PermissionMode::from_word("Plan"), None);
+        assert_eq!(PermissionMode::from_word("yolo"), None);
+        assert_eq!(PermissionMode::from_word(""), None);
+    }
+
+    /// Plan mode is a sentence in the system prompt, not a flag beside it: the
+    /// prompt built for it says so and the prompt built for `ask` does not —
+    /// which is why a posture change has to rebuild the prompt to mean anything.
+    #[test]
+    fn the_plan_instruction_rides_in_the_prompt_only_in_plan_mode() {
+        let dir = TempDir::new("plan-prompt");
+        let args = Args::parse_from(["aivora", "--no-context-files"]);
+        let plan = build_system_prompt(&args, &dir.0, &[], &[], PermissionMode::Plan, false).0;
+        let ask = build_system_prompt(&args, &dir.0, &[], &[], PermissionMode::Ask, false).0;
+
+        assert!(plan.contains("Plan mode is on"), "{plan}");
+        assert!(plan.contains("step-by-step plan"), "{plan}");
+        assert!(!ask.contains("Plan mode is on"), "{ask}");
+        // Nothing else about the run moves: the directory the model stands in is
+        // in both, so the posture is an addition and not a different prompt.
+        let cwd = format!("Current working directory: {}", dir.0.display());
+        assert!(plan.contains(&cwd), "{plan}");
+        assert!(ask.contains(&cwd), "{ask}");
+    }
+
+    /// The posture the surface was told, skipping whatever came first. `None` is
+    /// an answer of its own: an ask that changed nothing says nothing about the
+    /// gate, so the label keeps the posture it had.
+    fn mode_sent(event_rx: &std::sync::mpsc::Receiver<aivora_tui::UiEvent>) -> Option<String> {
+        while let Ok(event) = event_rx.try_recv() {
+            if let aivora_tui::UiEvent::Mode(mode) = event {
+                return Some(mode);
+            }
+        }
+        None
+    }
+
+    /// The one line the binary says back instead of a posture.
+    fn line_sent(event_rx: &std::sync::mpsc::Receiver<aivora_tui::UiEvent>) -> Option<String> {
+        while let Ok(event) = event_rx.try_recv() {
+            if let aivora_tui::UiEvent::Line(line) = event {
+                return Some(line);
+            }
+        }
+        None
+    }
+
+    /// A word this build knows moves the gate, rebuilds the prompt that carries
+    /// the plan instruction, and is answered with the posture really in force;
+    /// a word it does not know changes nothing and says so in one line.
+    #[test]
+    fn a_posture_word_moves_the_gate_and_an_unknown_one_only_says_so() {
+        let dir = TempDir::new("mode-ask");
+        let mut setup = page_setup(&dir.0);
+        let backend = prompt_backend(&dir.0, "no posture yet");
+        let args = Args::parse_from(["aivora", "--no-context-files"]);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        assert!(
+            answer_mode(&tx, &mut setup, &backend, &[], &args, "plan"),
+            "nothing is running, so the gate takes the word"
+        );
+        assert_eq!(backend.permission_mode().as_deref(), Some("plan"));
+        assert_eq!(setup.mode, PermissionMode::Plan);
+        // The prompt is the one the next turn sends, and it is a plan prompt.
+        assert!(
+            setup.system_prompt.contains("Plan mode is on"),
+            "{}",
+            setup.system_prompt
+        );
+        assert_eq!(mode_sent(&rx).as_deref(), Some("plan"));
+        let line = mode_line(setup.mode);
+        assert!(line.contains("plan") && line.contains("chỉ đọc"), "{line}");
+
+        // A word nobody knows: the gate keeps its posture, the setup keeps its
+        // word, and the one line is the whole answer — no `Mode` follows it.
+        assert!(!answer_mode(&tx, &mut setup, &backend, &[], &args, "yolo"));
+        assert_eq!(backend.permission_mode().as_deref(), Some("plan"));
+        assert_eq!(setup.mode, PermissionMode::Plan);
+        assert!(
+            setup.system_prompt.contains("Plan mode is on"),
+            "a word that never landed must not rebuild the prompt: {}",
+            setup.system_prompt
+        );
+        let line = line_sent(&rx).expect("an unknown word is answered with a line");
+        assert!(
+            line.contains("không biết") && line.contains("yolo"),
+            "{line}"
+        );
+        assert_eq!(mode_sent(&rx), None, "an unknown word claims no posture");
     }
 
     /// The model is told the directory it stands in, and the git root
