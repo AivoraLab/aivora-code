@@ -436,6 +436,15 @@ fn read_document(config_path: &Path) -> Result<DocumentMut> {
     }
 }
 
+/// Write `doc` to `config_path`, atomically.
+///
+/// The file is the user's, and a run that is killed halfway through a write
+/// would leave a config that no longer parses — the next start-up would then
+/// fail over a key the reader never touched. So the text goes to a temporary
+/// file beside it and is renamed over the target: `rename` replaces the
+/// destination on both Windows and Linux, so a reader sees either the whole old
+/// file or the whole new one, and a crash leaves the old one standing. The
+/// temporary file is removed if the rename is what failed.
 fn write_document(config_path: &Path, doc: &DocumentMut) -> Result<()> {
     if let Some(parent) = config_path
         .parent()
@@ -444,6 +453,28 @@ fn write_document(config_path: &Path, doc: &DocumentMut) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create config directory {}", parent.display()))?;
     }
-    std::fs::write(config_path, doc.to_string())
-        .with_context(|| format!("write config {}", config_path.display()))
+    let temp = temp_path(config_path);
+    std::fs::write(&temp, doc.to_string())
+        .with_context(|| format!("write config {}", temp.display()))?;
+    std::fs::rename(&temp, config_path)
+        .inspect_err(|_| {
+            // A half-written temporary file is not the config, but leaving it
+            // behind would hide the failure from the next attempt.
+            let _ = std::fs::remove_file(&temp);
+        })
+        .with_context(|| format!("replace config {}", config_path.display()))?;
+    Ok(())
+}
+
+/// The file a write goes through before it is the config: a sibling, so the
+/// rename stays on one filesystem — a rename across mount points is a copy, and
+/// a copy is what this is trying to avoid. The process id keeps two runs of the
+/// panel from sharing one temporary file.
+fn temp_path(config_path: &Path) -> std::path::PathBuf {
+    let mut name = config_path.file_name().map_or_else(
+        || std::ffi::OsString::from("aivora.toml"),
+        |name| name.to_os_string(),
+    );
+    name.push(format!(".{}.tmp", std::process::id()));
+    config_path.with_file_name(name)
 }
