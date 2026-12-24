@@ -22,15 +22,50 @@ const SEP: &str = " · ";
 /// The model's name shrinks to this many cells before it gives the line up.
 const MODEL_FLOOR: usize = 12;
 
-/// The title at `width` cells, right-aligned on the composer's top border.
+/// Which part of the title a run of cells belongs to.
 ///
-/// `model` is which profile answers, `thinking` how much it thinks (`low`,
-/// `medium`, `high`, or empty for a profile that sends no effort at all), and
-/// `mode` how the gate is set. `width` is the whole box, borders included, so
-/// the space the title may use is two cells less: the corners belong to the
-/// border. `None` when there is nothing to say or no room to say it: a narrow
-/// box keeps its border instead of a name squeezed into it.
-pub(crate) fn title(model: &str, thinking: &str, mode: &str, width: u16) -> Option<Line<'static>> {
+/// Each of the three facts is a target of its own: the name opens the model
+/// panel, the effort turns the thinking level, the mode turns the gate. The
+/// surface cannot know that from the line alone, because the ladder drops one
+/// of them at a narrow width and cuts another, so which span is which shifts
+/// with the box. Carrying the part with the span is what makes the answer exact
+/// at every width.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Part {
+    /// The model's name, which is also the way into its panel.
+    Model,
+    /// The thinking level in brackets after the name.
+    Thinking,
+    /// The approval mode at the right of the line.
+    Mode,
+}
+
+/// A drawn title and where each of its clickable parts landed: `(part, start,
+/// width)`, counted in cells from the line's first cell.
+///
+/// One alias rather than the tuple spelled out in three places: the pair travels
+/// together everywhere it goes, and a signature that has to be read twice to be
+/// trusted is a signature somebody will get wrong.
+pub(crate) type Titled = Option<(Line<'static>, Vec<(Part, u16, u16)>)>;
+
+/// The title, plus the columns each part that answers a click owns, counted
+/// from the first cell of the line.
+///
+/// A run is `(part, start, width)`: `start` is the column of the part's first
+/// cell within the line as drawn — the line opens with one cell of padding, so
+/// no part ever starts at zero — and `width` is how many cells the part covers.
+/// Both are cells, not chars: a name written in two-cell characters covers two
+/// columns per character, and the caller turns these numbers into a rectangle on
+/// the border, where a rectangle one cell short is a target a reader can miss by
+/// pointing at its last letter.
+///
+/// A part the ladder gave up, and a part that was empty to begin with, is not in
+/// the list at all: a rectangle over cells that were never drawn would be a
+/// target with nothing under it. The list is in the order the parts are drawn,
+/// left to right, taken from the spans that really went to the line, so a name
+/// cut to its floor reports the width of the cut name rather than of the whole
+/// one.
+pub(crate) fn title_parts(model: &str, thinking: &str, mode: &str, width: u16) -> Titled {
     if model.is_empty() && thinking.is_empty() && mode.is_empty() {
         return None;
     }
@@ -64,43 +99,82 @@ pub(crate) fn title(model: &str, thinking: &str, mode: &str, width: u16) -> Opti
         .find_map(|(model, thinking, mode)| assemble(&model, &thinking, &mode, room))
 }
 
-/// The line built from one rung of the ladder, or `None` when it is wider than
-/// the `room` the border spares.
+/// The line built from one rung of the ladder, with the columns the parts on it
+/// own, or `None` when it is wider than the `room` the border spares.
 ///
 /// The model is the bright thing on the border and the separator is muted, so
 /// the reader's eye lands on the name first; the effort sits in brackets right
 /// after it, the way the panel's rows spell it, and the mode wears its own tone.
-fn assemble(model: &str, thinking: &str, mode: &str, room: usize) -> Option<Line<'static>> {
-    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+///
+/// Every span is built together with the part it speaks for, when it speaks for
+/// one: the padding, the single cell that keeps `model[high]` from reading as
+/// part of the model's id, and the separator answer for nothing and come back
+/// with no part beside them.
+fn assemble(model: &str, thinking: &str, mode: &str, room: usize) -> Titled {
+    let mut spans: Vec<(Option<Part>, Span<'static>)> = vec![(None, Span::raw(" "))];
     if !model.is_empty() {
-        spans.push(Span::styled(
-            model.to_string(),
-            Style::default().fg(USER_TEXT.color()),
+        spans.push((
+            Some(Part::Model),
+            Span::styled(model.to_string(), Style::default().fg(USER_TEXT.color())),
         ));
     }
     if !thinking.is_empty() {
         // A cell between the name and its bracket, because `model[high]` reads
         // as part of the model's id.
         if !model.is_empty() {
-            spans.push(Span::raw(" "));
+            spans.push((None, Span::raw(" ")));
         }
-        spans.push(Span::styled(
-            format!("[{}]", thinking.trim()),
-            Style::default().fg(PROMPT.color()),
+        spans.push((
+            Some(Part::Thinking),
+            Span::styled(
+                format!("[{}]", thinking.trim()),
+                Style::default().fg(PROMPT.color()),
+            ),
         ));
     }
     let named = !model.is_empty() || !thinking.is_empty();
     // The separator only parts two things; on its own it would be a stray dot.
     if named && !mode.is_empty() {
-        spans.push(Span::styled(SEP, Style::default().fg(NOTE.color())));
+        spans.push((None, Span::styled(SEP, Style::default().fg(NOTE.color()))));
     }
     if !mode.is_empty() {
-        spans.push(Span::styled(mode.to_string(), mode_style(mode)));
+        spans.push((
+            Some(Part::Mode),
+            Span::styled(mode.to_string(), mode_style(mode)),
+        ));
     }
     // Padding on both sides, so the name does not touch the border's corners.
-    spans.push(Span::raw(" "));
-    let used: usize = spans.iter().map(|span| span.content.width()).sum();
-    (used <= room).then(|| Line::from(spans))
+    spans.push((None, Span::raw(" ")));
+    // A rung that does not fit is not the caller's to trim: it is skipped, and
+    // the next one down is measured instead.
+    let used: usize = spans.iter().map(|(_, span)| span.content.width()).sum();
+    if used > room {
+        return None;
+    }
+    // One walk over the spans in the order they are drawn, carrying the running
+    // column, is what makes the geometry exact: the column a part starts in is
+    // the width of everything drawn before it, whichever rung of the ladder
+    // built the line. Reading it back off the finished line instead would mean
+    // hardcoding which span holds which part, and that changes with the box.
+    // A span of no cells owns no column, so it is not worth a target.
+    let mut parts: Vec<(Part, u16, u16)> = Vec::new();
+    let mut column = 0u16;
+    for (part, span) in &spans {
+        let cells = span.content.width() as u16;
+        if let Some(part) = part {
+            if cells > 0 {
+                parts.push((*part, column, cells));
+            }
+        }
+        column = column.saturating_add(cells);
+    }
+    let line = Line::from(
+        spans
+            .into_iter()
+            .map(|(_, span)| span)
+            .collect::<Vec<Span<'static>>>(),
+    );
+    Some((line, parts))
 }
 
 /// `text` in at most `cells` cells, cut with a trailing `…` when it is longer.
@@ -148,6 +222,13 @@ fn mode_style(mode: &str) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The drawn line on its own, for the tests that read the border as one
+    /// string: [`title_parts`] with the columns dropped. The surface wants both
+    /// halves, which is why the wrapper lives here and not in the module.
+    fn title(model: &str, thinking: &str, mode: &str, width: u16) -> Option<Line<'static>> {
+        title_parts(model, thinking, mode, width).map(|(line, _)| line)
+    }
 
     /// A name long enough to need cutting, and a mode that always fits beside
     /// it once the name is cut.
@@ -293,5 +374,194 @@ mod tests {
         // reader cannot read anywhere else on the frame, the effort is not.
         let tight = title(MODEL, "medium", "read-only", 20).expect("the mode survives");
         assert_eq!(text(&tight), " read-only ");
+    }
+
+    /// The run of `line` that covers the columns `start..start + width`, found
+    /// by walking the drawn text a character at a time.
+    ///
+    /// The walk is in cells rather than chars, because that is what a reported
+    /// column is counted in: a two-cell character covers two columns, and a
+    /// character only counts as inside the run when all of its cells are. This
+    /// is the independent second opinion on the geometry — it reads the line
+    /// the way a reader does, instead of trusting the same numbers that produced
+    /// the report.
+    fn columns(line: &Line<'static>, start: u16, width: u16) -> String {
+        let end = start + width;
+        let mut column = 0u16;
+        let mut out = String::new();
+        for ch in text(line).chars() {
+            let cells = ch.width().unwrap_or(0) as u16;
+            if column >= start && column + cells <= end {
+                out.push(ch);
+            }
+            column += cells;
+        }
+        out
+    }
+
+    /// The part of `parts` that speaks for one of the three facts, if it was
+    /// drawn at all.
+    fn part(parts: &[(Part, u16, u16)], wanted: Part) -> Option<(u16, u16)> {
+        parts
+            .iter()
+            .find(|(part, _, _)| *part == wanted)
+            .map(|(_, start, width)| (*start, *width))
+    }
+
+    /// On a box with room to spare all three parts are reported, in the order
+    /// they are drawn, at the columns their text really occupies: one cell of
+    /// padding, then the name, one cell of gap, the bracket, the separator, and
+    /// the mode. The numbers are the border's, not the spans': a caller that
+    /// gets a column one cell off puts its target over the wrong cell, which
+    /// here would be the separator rather than the gate.
+    #[test]
+    fn a_wide_title_reports_where_each_part_lands() {
+        let (line, parts) = title_parts(MODEL, "medium", "accept-edits", 46).expect("a title");
+        assert_eq!(text(&line), " mistral-medium-3.5 [medium] · accept-edits ");
+        let order: Vec<Part> = parts.iter().map(|(part, _, _)| *part).collect();
+        assert_eq!(
+            order,
+            vec![Part::Model, Part::Thinking, Part::Mode],
+            "the parts come back left to right"
+        );
+
+        let flat = text(&line);
+        let (start, width) = part(&parts, Part::Model).expect("the name is drawn");
+        assert_eq!(start, 1, "the name follows the one cell of padding");
+        assert_eq!(width, 18, "the name is eighteen cells: {start} + {width}");
+        // The column just past the name holds the gap, so the run the reader
+        // sees under the pointer is exactly the name.
+        assert_eq!(
+            &flat[start as usize..(start + width) as usize],
+            MODEL,
+            "the columns under the name hold the name"
+        );
+
+        let (start, width) = part(&parts, Part::Thinking).expect("the bracket is drawn");
+        assert_eq!(start, 20, "the bracket starts after the name and its gap");
+        assert_eq!(width, 8, "the bracket is eight cells: {start} + {width}");
+        assert_eq!(
+            columns(&line, start, width),
+            "[medium]",
+            "the columns under the bracket hold the bracket"
+        );
+
+        let (start, width) = part(&parts, Part::Mode).expect("the mode is drawn");
+        assert_eq!(width, 12, "the mode is twelve cells");
+        assert_eq!(
+            columns(&line, start, width),
+            "accept-edits",
+            "the columns under the mode hold the mode"
+        );
+        // The line ends on its trailing padding, so the mode stops one cell
+        // short of the border's own width.
+        assert_eq!(
+            start + width,
+            line.width() as u16 - 1,
+            "the mode stops where the trailing padding starts"
+        );
+    }
+
+    /// A box too narrow for anything but the gate reports the gate alone. The
+    /// mode still starts at column one, because the padding is drawn either
+    /// way: a target that assumed the mode had the line to itself would sit one
+    /// cell to the left of it.
+    #[test]
+    fn a_narrow_title_reports_the_mode_alone() {
+        let (line, parts) = title_parts(MODEL, "", "read-only", 20).expect("the mode survives");
+        assert_eq!(text(&line), " read-only ");
+        assert_eq!(
+            parts,
+            vec![(Part::Mode, 1, 9)],
+            "only the gate answers here, at column one"
+        );
+        assert_eq!(columns(&line, 1, 9), "read-only", "the padded gate line");
+        assert_eq!(line.width(), 11, "nine cells of mode, a space either side");
+    }
+
+    /// A name cut to its floor reports the columns the cut name takes, not the
+    /// ones the whole name would: the width a caller gets is a width it can put
+    /// under the pointer, and four characters of a version nobody can see are
+    /// not part of the line.
+    #[test]
+    fn a_cut_name_reports_the_columns_it_really_takes() {
+        let (line, parts) = title_parts(MODEL, "", "read-only", 33).expect("a title");
+        assert_eq!(text(&line), " mistral-med… · read-only ");
+        let (start, width) = part(&parts, Part::Model).expect("the name is drawn");
+        assert_eq!(start, 1, "a cut name still follows the padding");
+        assert_eq!(width, MODEL_FLOOR as u16, "the cut name stops at the floor");
+        assert!(
+            width < MODEL.width() as u16,
+            "the reported width is the cut name's, not the whole one's"
+        );
+        let shown = columns(&line, start, width);
+        assert!(shown.ends_with('…'), "the cut is announced: {shown:?}");
+        assert_eq!(
+            UnicodeWidthStr::width(shown.as_str()) as u16,
+            width,
+            "the columns under the name hold everything it shows"
+        );
+        // The mode keeps its nine cells beside the cut name.
+        assert_eq!(part(&parts, Part::Mode), Some((16, 9)));
+    }
+
+    /// The effort is reported only when its bracket is really on the line: a
+    /// profile that sends no effort has no cells for a target to sit on, and
+    /// giving it one would be a target over the separator.
+    #[test]
+    fn the_effort_is_reported_only_when_its_bracket_is_drawn() {
+        let (drawn, parts) = title_parts(MODEL, "high", "accept-edits", 46).expect("a title");
+        let (start, width) = part(&parts, Part::Thinking).expect("the bracket is drawn");
+        assert_eq!(
+            columns(&drawn, start, width),
+            "[high]",
+            "the bracket's text"
+        );
+
+        let (quiet, parts) = title_parts(MODEL, "", "accept-edits", 46).expect("a title");
+        assert_eq!(text(&quiet), " mistral-medium-3.5 · accept-edits ");
+        assert_eq!(
+            part(&parts, Part::Thinking),
+            None,
+            "no bracket, no target for it"
+        );
+        // The two facts left are still reported, and the gate has moved left by
+        // the bracket and its gap that are no longer drawn.
+        assert_eq!(part(&parts, Part::Model), Some((1, 18)));
+        assert_eq!(part(&parts, Part::Mode), Some((22, 12)));
+
+        // The effort is the one the ladder gives up first, so the narrow box
+        // reports the gate alone even with a level to show.
+        let (tight, parts) = title_parts(MODEL, "medium", "read-only", 20).expect("a title");
+        assert_eq!(text(&tight), " read-only ");
+        assert_eq!(parts, vec![(Part::Mode, 1, 9)]);
+    }
+
+    /// A name written in two-cell characters is reported in cells, and the
+    /// parts after it keep their columns: a run measured in chars would leave
+    /// the gate's target twelve cells short of the gate on a name like this one.
+    #[test]
+    fn two_cell_characters_do_not_shift_the_parts_after_them() {
+        let wide = "漢字漢字漢字漢字漢字漢字";
+        let (line, parts) = title_parts(wide, "", "read-only", 40).expect("a title");
+        assert_eq!(text(&line), format!(" {wide} · read-only "));
+        let (start, width) = part(&parts, Part::Model).expect("the name is drawn");
+        assert_eq!(start, 1, "the padding is one cell whatever the name holds");
+        assert_eq!(
+            width, 24,
+            "six two-cell characters cover twenty-four columns"
+        );
+        assert_eq!(columns(&line, start, width), wide, "the name's own columns");
+        let (start, width) = part(&parts, Part::Mode).expect("the mode is drawn");
+        assert_eq!(
+            start, 28,
+            "the gate starts after the name and the separator"
+        );
+        assert_eq!(
+            columns(&line, start, width),
+            "read-only",
+            "the gate's columns"
+        );
+        assert_eq!(line.width(), 38, "the line is measured in cells too");
     }
 }
