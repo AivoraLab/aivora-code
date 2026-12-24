@@ -61,6 +61,7 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         app.mode_link = None;
         app.cancel_link = None;
         app.jump_link = None;
+        app.todo_link = None;
         app.queue_hits.clear();
         app.sticky = None;
         return;
@@ -81,6 +82,12 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     // typing into.
     let strip = app.queue.strip(area.width, app.queue_hovered());
     let strip_rows = strip.len() as u16;
+    // The session's plan, on the tier's first rows: the bar counts the steps and
+    // names the one in hand, and the checklist a press opens prints all of them.
+    // A run with no list gets no rows here, so the frame it draws is the frame it
+    // drew before this tier had a plan in it.
+    let plan = todo_bar::drawn(&app.plan, app.hovered == Some(Hover::TodoBar), area.width);
+    let plan_rows = plan.lines.len() as u16;
     // One blank row between the page and whatever the tier says next. The status
     // sits under the last thing the turn wrote, and without the gap the two read
     // as one paragraph; the row is only spent when there is something to
@@ -91,8 +98,8 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     // no row is spent on saying so.
     let jump = !app.follow;
     let jump_rows = if jump { jump::ROWS } else { 0 };
-    let air = u16::from(!loading.is_empty() || !strip.is_empty() || jump);
-    let loading_rows = (loading.len() as u16 + strip_rows + air + jump_rows).max(1);
+    let air = u16::from(plan_rows > 0 || !loading.is_empty() || !strip.is_empty() || jump);
+    let loading_rows = (plan_rows + loading.len() as u16 + strip_rows + air + jump_rows).max(1);
     // The gate's question needs its own height, and it is never shown beside
     // the composer, so the slot simply takes whichever of the two is asking.
     let approval = app
@@ -314,7 +321,40 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     // and at its right end, the counts the run is actually holding.
     let loading = with_summary(loading, &app.activity.summary(), tiers.loading.width);
     app.cancel_link = None;
-    let top = tiers.loading.y + air;
+    // The plan first, on the rows the tier opens with: it is the session's, out of
+    // the same tier's arithmetic as the three things below it, so the running
+    // line, the queue and the chip keep the rows and the order they had.
+    app.todo_link = None;
+    if plan_rows > 0 {
+        // A frame too short for its own tiers gives rows back to the transcript
+        // first, so the bar takes what is left and the checklist the rest: the
+        // bar is what a press reaches, so it is painted before its items.
+        let room = tiers.loading.bottom().saturating_sub(tiers.loading.y + air);
+        let shown = plan_rows.min(room);
+        if shown > 0 {
+            frame.render_widget(
+                Paragraph::new(
+                    plan.lines
+                        .into_iter()
+                        .take(shown as usize)
+                        .collect::<Vec<_>>(),
+                ),
+                Rect {
+                    y: tiers.loading.y + air,
+                    height: shown,
+                    ..tiers.loading
+                },
+            );
+            // The bar's own cells are the target, never the whole row: a press to
+            // the right of its words is a press on nothing. A frame narrower than
+            // the words gives a narrower target, not a wider frame.
+            let width = plan.width.min(tiers.loading.width);
+            if width > 0 {
+                app.todo_link = Some(Rect::new(tiers.loading.x, tiers.loading.y + air, width, 1));
+            }
+        }
+    }
+    let top = tiers.loading.y + air + plan_rows;
     if !loading.is_empty() {
         frame.render_widget(
             Paragraph::new(loading.clone()),

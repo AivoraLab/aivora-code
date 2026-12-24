@@ -241,17 +241,24 @@ pub(crate) async fn run_repl(
 /// invention. Jobs are process-wide, so the number is taken at the moment the
 /// row would draw it: a command that has finished stops counting without
 /// anybody having to report it.
+///
+/// The list itself comes back to the caller when this event rewrote it, because
+/// the status row is not the only reader: the surface draws the steps, and a
+/// count cannot say which one is in hand. Sending it from here keeps one parse of
+/// the arguments — the call that moves the count is the call that moves the plan.
 pub(crate) fn forward_activity(
     tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
     event: &Event,
     todos: &mut Option<(usize, usize)>,
-) {
+) -> Option<Vec<aivora_tui::TodoItem>> {
+    let mut written = None;
     if let Event::ToolCall {
         name, arguments, ..
     } = event
     {
-        if let Some(progress) = todo_progress(name, arguments) {
-            *todos = Some(progress);
+        if let Some(plan) = todo_plan(name, arguments) {
+            *todos = Some(counted(&plan));
+            written = Some(plan);
         }
     }
     // Only an event that can move a count says anything: a stream of deltas is
@@ -260,24 +267,65 @@ pub(crate) fn forward_activity(
         event,
         Event::ToolCall { .. } | Event::ToolResult { .. } | Event::TurnEnded { .. }
     ) {
-        return;
+        return written;
     }
     let _ = tx.send(aivora_tui::UiEvent::Activity(aivora_tui::Activity {
         todos: *todos,
         jobs: aivora_tools::running_jobs(),
     }));
+    written
 }
 
 /// `(finished, total)` when this call writes the todo list, `None` for every
 /// other call — including a `update_todos` whose arguments never arrived whole.
+///
+/// Compiled for the tests only: a turn counts the plan it has just parsed, so a
+/// second read of the same arguments would be a second chance to disagree with
+/// the list beside it.
+#[cfg(test)]
 pub(crate) fn todo_progress(name: &str, arguments: &serde_json::Value) -> Option<(usize, usize)> {
+    todo_plan(name, arguments).map(|plan| counted(&plan))
+}
+
+/// The plan this call wrote, step by step, or `None` when it wrote none.
+///
+/// The count and the steps are read from one parse for the reason the tool's own
+/// contract gives: the list is replaced whole, so the parts of it cannot disagree
+/// with each other. A step whose status is a word no schema offers reads as
+/// `pending` — the arguments reach a surface before the gate has validated them,
+/// and a step guessed into `completed` would tick a box the run never closed.
+pub(crate) fn todo_plan(
+    name: &str,
+    arguments: &serde_json::Value,
+) -> Option<Vec<aivora_tui::TodoItem>> {
     if name != "update_todos" {
         return None;
     }
     let todos = arguments.get("todos")?.as_array()?;
-    let done = todos
+    Some(
+        todos
+            .iter()
+            .map(|todo| aivora_tui::TodoItem {
+                content: todo
+                    .get("content")
+                    .and_then(|content| content.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                status: aivora_tui::TodoStatus::parse(
+                    todo.get("status")
+                        .and_then(|status| status.as_str())
+                        .unwrap_or_default(),
+                ),
+            })
+            .collect(),
+    )
+}
+
+/// How far a plan has got: the steps marked done, out of all of them.
+fn counted(plan: &[aivora_tui::TodoItem]) -> (usize, usize) {
+    let done = plan
         .iter()
-        .filter(|todo| todo.get("status").and_then(|s| s.as_str()) == Some("completed"))
+        .filter(|item| item.status == aivora_tui::TodoStatus::Completed)
         .count();
-    Some((done, todos.len()))
+    (done, plan.len())
 }

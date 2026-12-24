@@ -26,6 +26,11 @@ every tool call, and durable sessions you can resume.
   `Enter` on an empty composer steers the head into the running turn, `Ctrl+C`
   takes the last one back, and the next line opens its own turn when the running
   one finishes.
+- **The plan is on screen** — a turn that writes a checklist with `update_todos`
+  gets one row above the composer: `≡ 3/7` and the step it is working on, and
+  `≡ 7/7 · xong` when the last one is done. A press on that row, or `Ctrl+T`,
+  opens the whole list with its three states — done, in hand, waiting — and a
+  run that never wrote a list draws no row at all.
 - **Streaming replies** — text and reasoning/thinking deltas stream as
   they arrive; reasoning is kept separate from the visible reply.
   Replies cut off by the output limit are continued automatically.
@@ -44,11 +49,11 @@ every tool call, and durable sessions you can resume.
   background job, which `job_output`, `job_list` and `job_stop` read, list
   and end. Tool results are bounded to 16 KiB / 2,000 lines with truncation
   announced in-band; search respects hidden-file and `.gitignore` rules.
-  A session advertises eleven of these — `read_file`, `read_lines`,
+  A session advertises twelve of these — `read_file`, `read_lines`,
   `write_file`, `edit_file`, `shell`, `search_text`, `find_files`, `list_dir`,
-  `job_output`, `job_list` and `job_stop` — and `--toolset full`, or
-  `toolset = "full"` in the config, adds the rest, because the schemas of
-  thirty-eight cost about three times the prompt of eleven.
+  `update_todos`, `job_output`, `job_list` and `job_stop` — and `--toolset
+  full`, or `toolset = "full"` in the config, adds the rest, because the
+  schemas of thirty-eight cost about three times the prompt of twelve.
 - **Permission gate** — every tool call passes one gate with five modes
   (`read-only`, `ask`, `accept-edits`, `full-access`, `plan`),
   pattern rules such as `bash(git status*)`, session grants

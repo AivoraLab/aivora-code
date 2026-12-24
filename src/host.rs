@@ -574,7 +574,14 @@ pub(crate) async fn run_tui(
                         _ => {}
                     }
                     forward_ui_event(&ui_tx, &envelope.event);
-                    forward_activity(&ui_tx, &envelope.event, &mut todos_emit.lock().unwrap());
+                    // The count goes to the status row, and the list itself to
+                    // the bar above the composer: the two are one write of the
+                    // plan, so the call that moves one moves the other.
+                    if let Some(plan) =
+                        forward_activity(&ui_tx, &envelope.event, &mut todos_emit.lock().unwrap())
+                    {
+                        let _ = ui_tx.send(aivora_tui::UiEvent::Todos(plan));
+                    }
                 },
             )
             .await;

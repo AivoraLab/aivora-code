@@ -74,6 +74,10 @@ pub(crate) enum Hover {
     /// only while the reader is scrolled away from the tail. A press makes the
     /// trip `End` makes: back to the last line, with follow on again.
     JumpToBottom,
+    /// The `≡ x/y` plan bar at the top of the loading tier, while the run holds a
+    /// todo list. A press opens the checklist under it, and a press on the open
+    /// bar folds it away again — the trip `Ctrl+T` makes.
+    TodoBar,
     /// The `Enter chèn ngay` button of the queue strip: a press steers the head
     /// of the queue into the running turn.
     QueueSteer,

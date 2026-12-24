@@ -40,10 +40,25 @@ it is; a finished answer with a missing file is a failed run.";
 pub(crate) const MAX_ROUNDS_NOTE: &str =
     "Lượt bị dừng vì chạm trần vòng tool đã đặt (max_rounds). Gửi tiếp nếu cần làm nốt.";
 
+/// Where a plan goes: the todo list the surface draws above the composer.
+///
+/// One section for every run, because `update_todos` is in the reduced set as
+/// much as in the full one: an instruction to keep a checklist a set never
+/// advertised would be a rule the model cannot follow. The rule also has to say
+/// when *not* to write one — a one-answer question that opens a list spends a
+/// call, a row of the frame and the reader's attention on nothing.
+pub(crate) const PLAN_SYSTEM_PROMPT: &str = "\
+For a task of several steps, keep the steps in update_todos instead of holding them in your head: \
+send the whole list each time, mark exactly one step in_progress, and mark a step completed only \
+after you have seen it work. The list is the plan the user reads beside your answer, so it must \
+say where the run really is. A question one answer settles, a single read, a single edit: answer \
+it without a list.";
+
 /// Replace channel first (`--system-prompt` > SYSTEM.md > built-in),
 /// then the headless rules (batch and piped runs only), where the session
 /// stands, context files (unless `-c`), the skill index, APPEND_SYSTEM.md
-/// files, `--append-system-prompt`, and the plan-mode note last.
+/// files, `--append-system-prompt`, and last the plan rule with the plan-mode
+/// note under it.
 /// Returns the prompt plus the context paths used (for `--debug`).
 pub(crate) fn build_system_prompt(
     args: &Args,
@@ -100,11 +115,17 @@ pub(crate) fn build_system_prompt(
     {
         parts.push(extra.trim().to_string());
     }
+    // Where a plan goes, before the posture's own note: the two are one
+    // instruction at two strengths — a plan the reader can watch, and a posture
+    // that ends in one — and the note reads as the stronger case of the section
+    // above it rather than as a separate rule.
+    parts.push(PLAN_SYSTEM_PROMPT.to_string());
     if mode == PermissionMode::Plan {
         parts.push(
             "Plan mode is on: investigate with read-only tools only, do not modify \
              anything, and finish with a concrete step-by-step plan for the user \
-             to approve."
+             to approve. Record those steps in update_todos as you go, so the plan \
+             you end with is one the user watched being built."
                 .to_string(),
         );
     }

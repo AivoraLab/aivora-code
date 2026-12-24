@@ -311,6 +311,14 @@ impl App {
         {
             return Some(Hover::JumpToBottom);
         }
+        // The plan bar: it is drawn above the running line, and only while the run
+        // holds a list, so a cell over it is a cell over a checklist to open.
+        if self
+            .todo_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            return Some(Hover::TodoBar);
+        }
         // The queue strip is asked last and before nothing: it is drawn where
         // the loading tier is, above the composer, and its own rows are the only
         // things there that answer a press.
@@ -466,6 +474,16 @@ impl App {
             // line comes back into view and follow is on again, which is what
             // makes the page keep up with the turn as it is written.
             self.scroll_to_end();
+            return true;
+        }
+        if self
+            .todo_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            // The bar is the handle for the list it counts: one press opens the
+            // checklist, the next folds it away, and no row of the frame moves
+            // when the two heights differ — the tier gives the page its rows back.
+            self.toggle_todos();
             return true;
         }
         // The queue's buttons and rows. A row is the one message it shows, so a

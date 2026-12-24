@@ -134,8 +134,8 @@ pub(crate) struct Args {
     /// down instead of typed.
     #[arg(long, value_name = "TOKENS", env = "AIVORA_CONTEXT_WINDOW")]
     pub(crate) context_window: Option<u32>,
-    /// Which tools to advertise: `core` (default, the eleven reading, editing,
-    /// searching and job tools) or `full` (all 38). Only `--toolset full` — or
+    /// Which tools to advertise: `core` (default, the twelve reading, editing,
+    /// searching, job and plan tools) or `full` (all 38). Only `--toolset full` — or
     /// `toolset = "full"` in the config — advertises the whole surface. A tool
     /// outside the chosen set is refused as unknown.
     #[arg(long, value_name = "SET")]
@@ -277,8 +277,8 @@ pub(crate) fn exit_error(code: u8, message: impl Into<String>) -> anyhow::Error 
 /// `core` is the default in every mode, a terminal session as much as a
 /// `--print` run: the full surface's 38 schemas cost 5,917 tokens, which is 58%
 /// of the ten thousand a session already carries when it opens — 4.6% of a
-/// 128k window, and `/context` measures it — where `core`'s eleven cost about
-/// 2,000, one more schema than the ten it used to offer. The
+/// 128k window, and `/context` measures it — where `core`'s twelve cost about
+/// 2,000, two more schemas than the ten it used to offer. The
 /// whole surface is opt-in — `--toolset full`, or `toolset = "full"` in the
 /// config — so nothing pays for it by accident.
 ///

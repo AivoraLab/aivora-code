@@ -239,3 +239,42 @@ fn the_prompt_sends_scanning_to_the_tools_and_keeps_scripts_out_of_the_project()
         "and the way out is the system temp directory, cleaned up: {prompt}"
     );
 }
+
+/// A plan goes in the todo list, and a one-answer question does not: the rule is
+/// one section of every prompt, because `update_todos` is in the reduced tool set
+/// as much as in the full one — a run told to keep a checklist it was never
+/// offered would be obeying an instruction it cannot.
+#[test]
+fn the_prompt_says_where_a_plan_goes_and_when_not_to_write_one() {
+    let dir = TempDir::new("plan");
+    let interactive = prompt_at(&dir.0);
+    assert!(
+        interactive.contains(PLAN_SYSTEM_PROMPT),
+        "the rule is in the prompt: {interactive}"
+    );
+    assert!(
+        interactive.contains("update_todos"),
+        "and names the tool that holds it: {interactive}"
+    );
+    assert!(
+        interactive.contains("answer it without a list"),
+        "the short question is excused in as many words: {interactive}"
+    );
+
+    // The posture that ends in a plan says how the plan is built, and it is the
+    // same rule under a stronger name.
+    let args = Args::parse_from(["aivora", "--no-context-files"]);
+    let plan = build_system_prompt(&args, &dir.0, &[], &[], PermissionMode::Plan, false).0;
+    assert!(plan.contains(PLAN_SYSTEM_PROMPT), "{plan}");
+    assert!(plan.contains("Plan mode is on"), "{plan}");
+    assert!(
+        plan.contains("Record those steps in update_todos"),
+        "{plan}"
+    );
+
+    // A headless run carries it too: a batch job of several steps has the same
+    // reader waiting for the same list.
+    let print = Args::parse_from(["aivora", "--no-context-files", "--print", "go"]);
+    let headless = headless_prompt_at(&dir.0, &print);
+    assert!(headless.contains(PLAN_SYSTEM_PROMPT), "{headless}");
+}

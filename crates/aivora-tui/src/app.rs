@@ -194,6 +194,13 @@ impl App {
         }
     }
 
+    /// Open the plan's checklist, or fold it away: what `Ctrl+T` and a press on
+    /// the `≡ x/y` bar both ask for. Nothing happens without a list, because the
+    /// bar is not drawn and there is nothing the key could have meant.
+    pub(crate) fn toggle_todos(&mut self) {
+        self.plan.toggle();
+    }
+
     pub(crate) fn push_entry(&mut self, entry: Entry) {
         self.open_block = None;
         let index = self.entries.len();

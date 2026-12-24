@@ -258,9 +258,12 @@ toolset = "core"   # or "full"; core is the default
 Which tools a run advertises. `core` is the reading, editing and searching
 subset, and it is the default in every mode — a terminal session as much as
 a `--print` run: `read_file`, `read_lines`, `write_file`, `edit_file`,
-`shell`, `search_text`, `find_files`, `list_dir`, and the two job readers
-`job_output` and `job_list`, ten tools in all. `full` is every tool this
-build has, 38 of them, and it is opt-in: `--toolset full`, or
+`shell`, `search_text`, `find_files`, `list_dir`, `update_todos`, and the
+three job tools `job_output`, `job_list` and `job_stop`, twelve in all. The
+plan is in the smallest set because the system prompt asks every run to keep
+one, and a checklist is the one writing-shaped tool that changes nothing on
+disk. `full` is every tool this build has, 38 of them, and it is opt-in:
+`--toolset full`, or
 `toolset = "full"` in the config. The flag also takes `--toolset core`, and
 it wins over the config key.
 
@@ -279,9 +282,10 @@ An unknown word is a usage error, not a fallback: a run that asked for
 comparison and are not one. `core` is the default because the measurement
 says so: the 38 schemas cost 5,917 tokens — 58% of the ten thousand a
 session carries when it opens, 4.6% of a 128k window (see `/context`) —
-while the eleven `core` schemas cost about 2,000. `--toolset full` is the way
-back to the whole surface for work that needs it. (`core` gained `job_stop`, so
-its schemas grew by one; `/context` measures what the run really sends.)
+while the twelve `core` schemas cost about 2,000. `--toolset full` is the way
+back to the whole surface for work that needs it. (`core` gained `job_stop` and
+then `update_todos`, so its schemas grew by two; `/context` measures what the
+run really sends.)
 
 ## Run budget
 

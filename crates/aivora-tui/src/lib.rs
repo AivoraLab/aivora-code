@@ -88,6 +88,9 @@ mod splash;
 mod state;
 mod text;
 mod theme;
+// The plan bar: `≡ 3/7` and the step in hand, on the loading tier's first row,
+// with the checklist a press on it opens.
+mod todo_bar;
 
 pub(crate) use banner::*;
 pub(crate) use composer::*;
@@ -100,7 +103,7 @@ pub(crate) use theme::*;
 
 pub use event_loop::run;
 pub use events::{ApprovalChoice, UiEvent, UiRequest};
-pub use state::{Activity, HeaderInfo, Options};
+pub use state::{Activity, HeaderInfo, Options, TodoItem, TodoStatus};
 
 use bottom_bar::{FooterInput, Window};
 use context_panel::ContextBreakdown;

@@ -32,6 +32,48 @@ impl Activity {
     }
 }
 
+/// One step of the plan the agent wrote with `update_todos`.
+///
+/// The counts in [`Activity`] are the same list summed up; this is the list
+/// itself, item by item, because the bar above the composer names the step being
+/// worked on and the open checklist prints every step. Both come from the same
+/// call — `update_todos` replaces the whole list — so there is nothing to merge
+/// and nothing for the surface to invent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodoItem {
+    /// What the step is, as the agent wrote it.
+    pub content: String,
+    pub status: TodoStatus,
+}
+
+/// The three states a step can be in, as the tool's own schema spells them.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum TodoStatus {
+    /// Not started.
+    #[default]
+    Pending,
+    /// The step the agent says it is working on now.
+    InProgress,
+    /// Done.
+    Completed,
+}
+
+impl TodoStatus {
+    /// The state a written word names.
+    ///
+    /// Anything else reads as `pending`: the arguments reach the surface before
+    /// the gate validates them, so a word no schema offers has to land on the one
+    /// state that claims nothing. A step guessed into `completed` would tick a
+    /// box the run never closed.
+    pub fn parse(word: &str) -> Self {
+        match word {
+            "completed" => TodoStatus::Completed,
+            "in_progress" => TodoStatus::InProgress,
+            _ => TodoStatus::Pending,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct HeaderInfo {
     pub version: String,
@@ -244,6 +286,15 @@ pub(crate) struct App {
     pub(crate) context: Option<ContextBreakdown>,
     /// The todo list and the background jobs the status row sums up.
     pub(crate) activity: Activity,
+    /// The session's plan, item by item, as the last `update_todos` wrote it.
+    /// The bar above the composer names the step it holds as in progress, and the
+    /// checklist that bar opens prints every step; [`Activity`] carries the same
+    /// list summed up for the status row.
+    pub(crate) plan: todo_bar::Plan,
+    /// The `≡ x/y` bar on the last frame, while the run held a list: a press
+    /// there opens the checklist, and a second press folds it again — the trip
+    /// `Ctrl+T` makes. `None` when there is no plan, where no row is spent.
+    pub(crate) todo_link: Option<Rect>,
     /// What the pointer is over, if it is over something that answers a click.
     /// Only a change here asks for a frame: a mouse crossing the screen would
     /// otherwise repaint the whole page for every cell it passed.

@@ -198,6 +198,8 @@ fn run_inner(
         skill_pending: std::collections::BTreeMap::new(),
         context: None,
         activity: Activity::default(),
+        plan: todo_bar::Plan::default(),
+        todo_link: None,
         hovered: None,
         pending_line: None,
         page: None,
@@ -341,6 +343,10 @@ fn run_inner(
                 UiEvent::Skills { skills } => app.take_skills(skills),
                 UiEvent::SkillsApplied { note } => app.take_skills_applied(note),
                 UiEvent::Activity(activity) => app.activity = activity,
+                // The list itself, not its count: the bar above the composer
+                // names the step in hand, and the checklist it opens prints
+                // every one of them.
+                UiEvent::Todos(items) => app.plan.set(items),
                 UiEvent::Thinking(level) => app.header.thinking = level,
                 UiEvent::Mode(mode) => {
                     // The posture the gate is really in, which is not always the
@@ -528,6 +534,9 @@ fn run_inner(
                     KeyCode::Home => app.scroll_to_top(),
                     KeyCode::End if shift || app.input.is_empty() => app.scroll_to_end(),
                     KeyCode::Char('e') if ctrl => app.toggle_all_groups(),
+                    // The plan's checklist, on the same terms the pointer
+                    // opens it: nothing happens when the run holds no list.
+                    KeyCode::Char('t') if ctrl => app.toggle_todos(),
                     _ => {}
                 }
                 if !intro_done {

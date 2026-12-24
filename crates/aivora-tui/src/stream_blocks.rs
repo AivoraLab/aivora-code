@@ -55,6 +55,8 @@ fn app() -> App {
         skill_pending: std::collections::BTreeMap::new(),
         context: None,
         activity: Activity::default(),
+        plan: todo_bar::Plan::default(),
+        todo_link: None,
         hovered: None,
         pending_line: None,
         page: None,
@@ -4458,6 +4460,292 @@ fn the_chip_survives_a_narrow_terminal() {
         );
         if let Some(area) = a.jump_link {
             assert!(area.right() <= width, "{width}x{height}: {area:?}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// The plan bar: the todo list the agent wrote, above the composer.
+// ---------------------------------------------------------------------
+
+/// One step of a plan, as the tool writes it.
+fn step(content: &str, status: TodoStatus) -> TodoItem {
+    TodoItem {
+        content: content.to_string(),
+        status,
+    }
+}
+
+/// A run holding the plan its agent wrote: one step done, one in hand, one still
+/// waiting.
+fn planned_app() -> App {
+    let mut a = app();
+    a.plan.set(vec![
+        step("thêm update_todos vào bộ core", TodoStatus::Completed),
+        step("vẽ thanh todo", TodoStatus::InProgress),
+        step("cập nhật README", TodoStatus::Pending),
+    ]);
+    a.activity = Activity {
+        todos: Some((1, 3)),
+        jobs: 0,
+    };
+    a
+}
+
+/// The bar is one row: it counts the steps, names the one in hand, and spends
+/// nothing on the checklist until the reader asks for it.
+#[test]
+fn the_plan_bar_counts_the_steps_and_names_the_one_in_hand() {
+    let mut a = planned_app();
+    let rows = drawn(&mut a, 80, 30);
+
+    let (count, row) = find(&rows, "≡ 1/3");
+    assert_eq!(count, 0, "the bar opens its row: {rows:#?}");
+    assert!(
+        rows[row as usize].contains("vẽ thanh"),
+        "the step in hand is named: {:?}",
+        rows[row as usize]
+    );
+    // Folded, the list is the one row: no step of it is printed.
+    for hidden in ["thêm update_todos", "cập nhật README"] {
+        assert!(
+            !rows.iter().any(|line| line.contains(hidden)),
+            "{hidden} waits for the press: {rows:#?}"
+        );
+    }
+    // It sits above the composer's own rule.
+    let rules = rules_on_screen(&rows);
+    assert!(
+        usize::from(row) < rules[rules.len() - 2],
+        "the bar is above the box: {rows:#?}"
+    );
+    // The cells of the bar are the target of a press, and no more than they are.
+    let area = a.todo_link.expect("the frame drew the bar");
+    assert_eq!(area.y, row);
+    assert_eq!(
+        usize::from(area.width),
+        rows[row as usize].chars().count(),
+        "the target is the cells the words were drawn on: {rows:#?}"
+    );
+}
+
+/// A session with no plan has no bar, and an emptied list is that session: the
+/// frame is the one this tier drew before it had a plan in it, row for row.
+#[test]
+fn a_run_with_no_plan_spends_no_row_at_all() {
+    let mut none = app();
+    let quiet = drawn(&mut none, 80, 30);
+    assert!(none.todo_link.is_none(), "no bar, nothing to press");
+    assert!(
+        !quiet.iter().any(|row| row.contains("≡")),
+        "and no row spends the mark: {quiet:#?}"
+    );
+
+    // A list that was emptied draws what a session that never wrote one draws.
+    // The count beside the running line is a separate message with a run of its
+    // own, so it is cleared with the list it counted.
+    let mut emptied = planned_app();
+    emptied.plan.set(Vec::new());
+    emptied.activity = Activity::default();
+    assert_eq!(drawn(&mut emptied, 80, 30), quiet, "the row comes back");
+    assert!(emptied.todo_link.is_none(), "nothing to press either");
+
+    // A session that holds a list spends a row on it: the two frames differ.
+    let mut planned = planned_app();
+    assert_ne!(drawn(&mut planned, 80, 30), quiet);
+}
+
+/// A plan whose last step is done says so with its own count instead of naming a
+/// step: there is nothing in hand to name.
+#[test]
+fn a_finished_plan_says_so_with_its_last_count() {
+    let mut a = app();
+    a.plan.set(vec![
+        step("thêm update_todos vào bộ core", TodoStatus::Completed),
+        step("vẽ thanh todo", TodoStatus::Completed),
+    ]);
+    let rows = drawn(&mut a, 80, 30);
+    let (_, row) = find(&rows, "≡ 2/2");
+    assert!(
+        rows[row as usize].contains("xong"),
+        "a finished plan says it is finished: {:?}",
+        rows[row as usize]
+    );
+    assert!(
+        !rows[row as usize].contains("vẽ thanh"),
+        "and names no step in hand: {:?}",
+        rows[row as usize]
+    );
+}
+
+/// A press on the bar opens the checklist under it, and a press on the open bar
+/// folds it away again: the rows are spent and given back, and the page behind
+/// them is the page it was.
+#[test]
+fn a_press_on_the_bar_opens_the_checklist_and_a_second_folds_it() {
+    let mut a = planned_app();
+    let folded = drawn(&mut a, 80, 30);
+    let bar = a.todo_link.expect("the frame drew the bar");
+
+    a.press(bar.x + 2, bar.y);
+    a.release(bar.x + 2, bar.y);
+    assert!(a.plan.open, "the press opened the list");
+
+    let opened = drawn(&mut a, 80, 30);
+    for line in ["✓ thêm update_todos", "▸ vẽ thanh", "· cập nhật README"] {
+        assert!(
+            opened.iter().any(|row| row.contains(line)),
+            "{line} is printed: {opened:#?}"
+        );
+    }
+
+    // The second press folds it, and the frame is the one before the first.
+    let again = a.todo_link.expect("the bar is still drawn");
+    a.press(again.x + 2, again.y);
+    a.release(again.x + 2, again.y);
+    assert!(!a.plan.open, "the same press folded it");
+    assert_eq!(
+        drawn(&mut a, 80, 30),
+        folded,
+        "the rows went back to the page"
+    );
+}
+
+/// The three states are told apart at the cell: a done step ticks green, the step
+/// in hand carries the accent, and a waiting one is the quiet grey of everything
+/// that has not happened yet.
+#[test]
+fn the_three_states_of_the_checklist_read_apart_at_the_cell() {
+    let mut a = planned_app();
+    a.plan.open = true;
+    let terminal = frame(&mut a, 80, 30);
+    let rows = screen(&terminal);
+
+    for (needle, mark, colour) in [
+        ("✓ thêm update_todos", "✓", OK.color()),
+        ("▸ vẽ thanh", "▸", CYAN.color()),
+        ("· cập nhật README", "·", GROUP.color()),
+    ] {
+        let (x, y) = find(&rows, needle);
+        let (glyph, fg, _, _) = cell_at(&terminal, x, y);
+        assert_eq!(glyph, mark, "{rows:#?}");
+        assert_eq!(
+            fg, colour,
+            "{mark} carries its own tone: {:?}",
+            rows[y as usize]
+        );
+    }
+    // The words follow the marks: the step in hand is not drawn in the tone of
+    // one that waits.
+    let (hand, hand_row) = find(&rows, "vẽ thanh");
+    let (waiting, waiting_row) = find(&rows, "cập nhật README");
+    assert_ne!(
+        cell_at(&terminal, hand, hand_row).1,
+        cell_at(&terminal, waiting, waiting_row).1,
+        "the two steps do not read alike: {rows:#?}"
+    );
+}
+
+/// A press beside the bar is a press on the page: the bar is as wide as its own
+/// words, and the rest of the row belongs to the frame.
+#[test]
+fn a_press_beside_the_bar_folds_nothing() {
+    let mut a = planned_app();
+    drawn(&mut a, 80, 30);
+    let bar = a.todo_link.expect("the frame drew the bar");
+
+    let beside = bar.right() + 6;
+    a.press(beside, bar.y);
+    a.release(beside, bar.y);
+    assert!(!a.plan.open, "the press landed on nothing");
+
+    // And a cell over the open checklist is a reading, not a button.
+    a.toggle_todos();
+    let open = drawn(&mut a, 80, 30);
+    let (item, item_row) = find(&open, "· cập nhật README");
+    a.press(item, item_row);
+    a.release(item, item_row);
+    assert!(a.plan.open, "a step's row does not fold the list");
+}
+
+/// The key and the press are one gesture: `Ctrl+T` opens the checklist the bar
+/// opens, and the same key folds it again. A run holding no list has nothing to
+/// open, so the key does nothing at all.
+#[test]
+fn the_control_key_opens_what_the_press_opens() {
+    let mut a = planned_app();
+    a.toggle_todos();
+    assert!(a.plan.open, "the key opened the list");
+    let opened = drawn(&mut a, 80, 30);
+    assert!(
+        opened.iter().any(|row| row.contains("▸ vẽ thanh")),
+        "{opened:#?}"
+    );
+    a.toggle_todos();
+    assert!(!a.plan.open, "and the same key folds it");
+
+    let mut none = app();
+    none.toggle_todos();
+    assert!(!none.plan.open, "there is no bar for the key to open");
+}
+
+/// The tier keeps every line it had, in the order it had them: the plan on top,
+/// then what the turn is doing, then the messages waiting, then the way back to
+/// the tail on the tier's last row.
+#[test]
+fn the_plan_sits_above_the_running_line_the_queue_and_the_chip() {
+    let mut a = planned_app();
+    a.plan.open = true;
+    a.busy = true;
+    a.busy_since = Some(Instant::now());
+    a.status = "working".into();
+    a.queue.push("tin đang chờ".into());
+    // Away from the tail, so the chip is out too.
+    a.follow = false;
+    let rows = drawn(&mut a, 80, 30);
+
+    let (_, bar) = find(&rows, "≡ 1/3");
+    let (_, first) = find(&rows, "✓ thêm update_todos");
+    let (_, last) = find(&rows, "· cập nhật README");
+    let (_, running) = find(&rows, "working");
+    let (_, queued) = find(&rows, "tin đang chờ");
+    let chip = chip_row(&rows) as u16;
+
+    assert!(bar < first, "the bar opens the list: {rows:#?}");
+    assert!(first < last, "the steps keep their order: {rows:#?}");
+    assert!(
+        last < running,
+        "the plan is above the turn's own line: {rows:#?}"
+    );
+    assert!(running < queued, "and the queue under that: {rows:#?}");
+    assert!(
+        queued < chip,
+        "the chip keeps the tier's last row: {rows:#?}"
+    );
+    assert!(
+        rows[chip as usize].contains("Jump to bottom"),
+        "the way back is on it: {rows:#?}"
+    );
+}
+
+/// A narrow frame cuts the bar rather than the frame: every row keeps to the width
+/// it was given, and the target never points outside it.
+#[test]
+fn the_plan_bar_survives_a_narrow_terminal() {
+    for open in [false, true] {
+        let mut a = planned_app();
+        a.plan.open = open;
+        for (width, height) in [(80u16, 30u16), (40, 20), (20, 12), (12, 8), (8, 5), (4, 3)] {
+            let rows = drawn(&mut a, width, height);
+            assert_eq!(rows.len(), height as usize, "{width}x{height}: {rows:#?}");
+            assert!(
+                rows.iter().all(|row| row.chars().count() <= width as usize),
+                "{width}x{height} drew past its own edge: {rows:#?}"
+            );
+            if let Some(area) = a.todo_link {
+                assert!(area.right() <= width, "{width}x{height}: {area:?}");
+                assert!(area.bottom() <= height, "{width}x{height}: {area:?}");
+            }
         }
     }
 }

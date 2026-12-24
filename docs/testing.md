@@ -74,6 +74,13 @@ when the question is "did the parser do the right thing".
 | `the_composer_draws_two_rules_and_no_sides` | the composer is two thin rules with the text in the first column, and no box around it |
 | `the_panel_docks_across_the_row_above_the_footer` | `/context` takes the composer's row at the full width of the terminal, and the composer stands down while it does |
 | `the_status_row_sums_up_what_the_run_is_holding` | the status row carries `todos x/y` and the running job count on the right, and nothing when there is none |
+| `the_plan_bar_counts_the_steps_and_names_the_one_in_hand` | the list the agent wrote is one row, `≡ 1/3 · <the step in hand>`, above the running line, and its target is only the cells its words were drawn on |
+| `a_run_with_no_plan_spends_no_row_at_all` | a session with no list, and one whose list was emptied, draws the frame this tier drew before the bar existed, row for row |
+| `a_press_on_the_bar_opens_the_checklist_and_a_second_folds_it` | the press prints the steps under the bar, the second press gives the rows back, and the frame returns to what it was |
+| `the_control_key_opens_what_the_press_opens` | `Ctrl+T` makes the same trip as the press, and does nothing at all when the run holds no list |
+| `the_three_states_of_the_checklist_read_apart_at_the_cell` | a done step ticks green, the step in hand carries the accent, and a waiting one is the quiet grey of what has not happened |
+| `the_plan_sits_above_the_running_line_the_queue_and_the_chip` | the plan keeps the tier's first rows and the running line, the queue and the way back keep the order they had |
+| `the_plan_bar_survives_a_narrow_terminal` | at 80, 40, 20, 12, 8 and 4 columns, no row leaves the frame and the target never points outside it |
 | `the_sessions_page_opens_and_closes_over_the_conversation` | `/sessions` puts the page up and `Esc` takes it down with the conversation untouched |
 | `a_turn_keeps_arriving_while_the_page_is_open` | a reply and a note written while the page is up are in the transcript once it closes |
 | `the_page_takes_the_keys_it_is_open_for` | a `/` and a letter on the page are a search, and the composer never sees them |

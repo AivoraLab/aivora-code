@@ -170,6 +170,14 @@ pub enum UiEvent {
     /// What the run is doing that deserves a number: the todo list and the
     /// background jobs, both as the binary reads them.
     Activity(Activity),
+    /// The todo list itself, as the last `update_todos` wrote it.
+    ///
+    /// [`UiEvent::Activity`] says how far the run is; this says at what, because
+    /// the bar above the composer names the step in hand and its checklist prints
+    /// every step. It is sent on the calls that can change the list, including the
+    /// one that empties it: an empty list is how a session says it has no plan,
+    /// and the surface draws no bar at all for one.
+    Todos(Vec<TodoItem>),
     /// A line the page says back, such as why an open was refused.
     PageNotice(String),
     /// One session's name, read after the list was sent: the page opens

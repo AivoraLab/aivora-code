@@ -127,8 +127,9 @@ const READ_ONLY_TOOLS: [&str; 27] = [
     "hash_file",
 ];
 
-/// The names of the reduced set: reading, editing, searching, a shell, and the
-/// three job tools that follow a shell which outlived its timeout.
+/// The names of the reduced set: reading, editing, searching, a shell, the
+/// three job tools that follow a shell which outlived its timeout, and the todo
+/// list the surface draws above the composer.
 ///
 /// Every entry is a name [`TOOL_NAMES`] advertises, and none is an alias: the
 /// reduced set is a subset of the same surface, not a different spelling of it.
@@ -141,7 +142,14 @@ const READ_ONLY_TOOLS: [&str; 27] = [
 /// `job_stop` can start a long build and follow it yet has no way to end it — it
 /// can watch a cost it is unable to stop paying. The entries stay in
 /// [`TOOL_NAMES`] order, which is why `job_stop` follows `job_list`.
-const CORE_TOOL_NAMES: [&str; 11] = [
+///
+/// `update_todos` and not the tools it plans with: the plan is one schema that
+/// changes nothing on disk, and the system prompt asks even a reduced run to keep
+/// a checklist — an instruction to call a tool the set never advertised is a
+/// request the model cannot obey. A run offered `update_todos` but no writing
+/// tool can still say what it is about to do; the surface draws that list, which
+/// is why it belongs to the smallest set rather than the largest.
+const CORE_TOOL_NAMES: [&str; 12] = [
     "read_file",
     "write_file",
     "edit_file",
@@ -152,6 +160,7 @@ const CORE_TOOL_NAMES: [&str; 11] = [
     "search_text",
     "find_files",
     "list_dir",
+    "update_todos",
     "read_lines",
 ];
 
@@ -3011,13 +3020,13 @@ mod sets {
         }
     }
 
-    /// The reduced set is eleven named tools, every one of them a name the full
+    /// The reduced set is twelve named tools, every one of them a name the full
     /// set advertises, and it advertises nothing else — the definitions sent are
     /// the same schemas, filtered.
     #[test]
     fn the_reduced_set_is_a_subset_of_the_same_surface() {
         assert_eq!(ToolSet::Core.as_str(), "core");
-        assert_eq!(ToolSet::Core.names().len(), 11);
+        assert_eq!(ToolSet::Core.names().len(), 12);
         for name in CORE_TOOL_NAMES {
             assert!(TOOL_NAMES.contains(&name), "{name} must be a real tool");
             assert!(ToolSet::Core.contains(name), "{name}");
@@ -3031,7 +3040,7 @@ mod sets {
                 "{name} is out of the full set's order"
             );
         }
-        // The eleven the reduced set is meant to hold, under the names this
+        // The twelve the reduced set is meant to hold, under the names this
         // build actually advertises: `grep_files` is `search_text` here.
         for name in [
             "read_file",
@@ -3042,13 +3051,14 @@ mod sets {
             "search_text",
             "find_files",
             "list_dir",
+            "update_todos",
             "job_output",
             "job_list",
             "job_stop",
         ] {
             assert!(ToolSet::Core.contains(name), "{name} is core");
         }
-        for name in ["update_todos", "hash_file", "query_json", "dir_size", "sed"] {
+        for name in ["read_start", "hash_file", "query_json", "dir_size", "sed"] {
             assert!(!ToolSet::Core.contains(name), "{name} is not core");
         }
 
@@ -3085,6 +3095,36 @@ mod sets {
                 "{name}'s schema must not differ between the sets"
             );
         }
+    }
+
+    /// The plan is part of the smallest set: the system prompt asks every run to
+    /// keep a checklist, so a set that never offered `update_todos` would be
+    /// asking for a call the model cannot make — and the surface would have
+    /// nothing to draw above the composer.
+    #[test]
+    fn the_plan_is_offered_by_the_reduced_set() {
+        assert!(CORE_TOOL_NAMES.contains(&"update_todos"));
+        assert!(ToolSet::Core.contains("update_todos"));
+        // Its old spelling, because a saved history may still carry it.
+        assert!(ToolSet::Core.contains("todo"));
+        // And it is sent as the same schema a full run gets: the set filters the
+        // list of tools, it does not reword one of them.
+        let def = ToolSet::Core
+            .definitions()
+            .into_iter()
+            .find(|definition| definition["function"]["name"] == serde_json::json!("update_todos"))
+            .expect("a core run advertises the plan");
+        let full = definitions()
+            .into_iter()
+            .find(|definition| definition["function"]["name"] == serde_json::json!("update_todos"))
+            .expect("a full run advertises it too");
+        assert_eq!(def, full);
+        // The argument that carries the steps, because a plan with no list is a
+        // plan the surface cannot draw.
+        assert_eq!(
+            def["function"]["parameters"]["required"],
+            serde_json::json!(["todos"])
+        );
     }
 
     /// A set is read from a flag or config value, case-insensitively, and an
@@ -3134,7 +3174,9 @@ mod sets {
             ("glob", "find_files", true),
             ("ls", "list_dir", true),
             ("bash", "shell", true),
-            ("todo", "update_todos", false),
+            // The plan is in the reduced set, so the spelling a saved history may
+            // carry for it is offered there too.
+            ("todo", "update_todos", true),
         ] {
             assert_eq!(
                 ToolSet::Full.contains(alias),
