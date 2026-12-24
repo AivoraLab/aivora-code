@@ -11,7 +11,7 @@
 //! sits on, so every form is measured against the width before it is used, and
 //! the widest form that fits is the one that wins.
 
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -102,9 +102,12 @@ pub(crate) fn title_parts(model: &str, thinking: &str, mode: &str, width: u16) -
 /// The line built from one rung of the ladder, with the columns the parts on it
 /// own, or `None` when it is wider than the `room` the border spares.
 ///
-/// The model is the bright thing on the border and the separator is muted, so
-/// the reader's eye lands on the name first; the effort sits in brackets right
-/// after it, the way the panel's rows spell it, and the mode wears its own tone.
+/// The model is the bright thing on the border — bold and lit — and everything
+/// beside it is quieter, so the reader's eye lands on the name first. The effort
+/// sits in brackets right against it in a muted grey: it is a reading, not
+/// something to act on, and the panel is where it changes. The mode wears its own
+/// tone, because it is the one thing on the line that says what the gate will let
+/// through.
 ///
 /// Every span is built together with the part it speaks for, when it speaks for
 /// one: the padding, the single cell that keeps `model[high]` from reading as
@@ -115,7 +118,12 @@ fn assemble(model: &str, thinking: &str, mode: &str, room: usize) -> Titled {
     if !model.is_empty() {
         spans.push((
             Some(Part::Model),
-            Span::styled(model.to_string(), Style::default().fg(USER_TEXT.color())),
+            Span::styled(
+                model.to_string(),
+                Style::default()
+                    .fg(USER_TEXT.color())
+                    .add_modifier(Modifier::BOLD),
+            ),
         ));
     }
     if !thinking.is_empty() {
@@ -128,7 +136,7 @@ fn assemble(model: &str, thinking: &str, mode: &str, room: usize) -> Titled {
             Some(Part::Thinking),
             Span::styled(
                 format!("[{}]", thinking.trim()),
-                Style::default().fg(PROMPT.color()),
+                Style::default().fg(NOTE.color()),
             ),
         ));
     }
@@ -210,10 +218,15 @@ fn elide(text: &str, cells: usize) -> String {
 /// reader should be able to see a `full-access` session at a glance.
 fn mode_style(mode: &str) -> Style {
     let colour = match mode {
+        // The quiet postures: one lets nothing through, the other asks first.
         "read-only" => OK,
+        "ask" => NOTE,
+        // Planning is read-only with a purpose, and blue says so without warning.
+        "plan" => CYAN,
+        // The two that approve on the reader's behalf wear a warning: amber for
+        // edits, red for everything.
         "accept-edits" => PROMPT,
         "full-access" => ERR,
-        "plan" => CYAN,
         _ => NOTE,
     };
     Style::default().fg(colour.color())
@@ -260,8 +273,17 @@ mod tests {
         assert_eq!(text(&line), " mistral-medium-3.5 · accept-edits ");
         assert_eq!(line.width(), 35);
         // The model is the bright thing and the separator is muted, so the
-        // name is what the eye lands on.
+        // name is what the eye lands on — and it is bold, so a reader picks it
+        // out of a row that also carries two states.
         assert_eq!(line.spans[1].style.fg, Some(USER_TEXT.color()));
+        assert!(
+            line.spans[1].style.add_modifier.contains(Modifier::BOLD),
+            "the name is the loudest thing on the border"
+        );
+        assert!(
+            !line.spans[3].style.add_modifier.contains(Modifier::BOLD),
+            "the effort is a reading, not a heading"
+        );
         assert_eq!(line.spans[2].content.as_ref(), SEP);
         assert_eq!(line.spans[2].style.fg, Some(NOTE.color()));
     }
@@ -354,16 +376,20 @@ mod tests {
             }
         }
 
-        // The effort rides right after the name, in brackets and in the tone
-        // the panel's rows use for it, and the name keeps the cells a click
-        // target needs: one cell of padding, then the model.
+        // The effort rides right after the name, in brackets and in a quieter
+        // tone than the name, and the name keeps the cells a click target needs:
+        // one cell of padding, then the model.
         let line = title(MODEL, "medium", "accept-edits", 46).expect("a title");
         assert_eq!(text(&line), " mistral-medium-3.5 [medium] · accept-edits ");
         assert_eq!(line.spans[1].content.as_ref(), MODEL);
         assert_eq!(line.spans[1].style.fg, Some(USER_TEXT.color()));
         assert_eq!(line.spans[2].content.as_ref(), " ");
         assert_eq!(line.spans[3].content.as_ref(), "[medium]");
-        assert_eq!(line.spans[3].style.fg, Some(PROMPT.color()));
+        assert_eq!(
+            line.spans[3].style.fg,
+            Some(NOTE.color()),
+            "the effort is muted: it is read, not acted on"
+        );
 
         // A profile that thinks not at all has no bracket: the title is the two
         // things it did have, exactly as before.

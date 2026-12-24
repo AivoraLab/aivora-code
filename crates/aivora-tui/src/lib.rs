@@ -125,6 +125,10 @@ const ERR: Rgb = Rgb(252, 165, 165);
 const CODE_TEXT: Rgb = Rgb(165, 243, 252);
 /// The prompt marker and the rule under it: warm, so a turn starts clearly.
 const PROMPT: Rgb = Rgb(251, 146, 60);
+/// The key a hint names, inside a sentence that is otherwise muted: a soft blue,
+/// so the eye finds what to press without the sentence becoming a warning. Pale
+/// enough to read on a dark page, and quieter than the cyan the tool names use.
+const HINT_KEY: Rgb = Rgb(125, 211, 252);
 const RULE: Rgb = Rgb(30, 64, 88);
 /// The group summary line and its vertical bar: present, never loud.
 const GROUP: Rgb = Rgb(148, 163, 184);
@@ -3558,10 +3562,13 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) -> TitleLinks
     // Two thin rules, no sides: the box used to close the composer in on both
     // flanks, which read as a second panel beside a page that has none. The
     // rules are what the eye needs — where typing starts and where it stops.
+    // A muted grey rather than the sea's cyan: two full-width rules in a lit
+    // colour were the loudest thing on a page of quiet text, and the box only has
+    // to say where typing starts and stops.
     let mut block = Block::default()
         .borders(Borders::TOP | Borders::BOTTOM)
         .border_type(BorderType::Plain)
-        .border_style(Style::default().fg(Rgb(14, 116, 144).color()));
+        .border_style(Style::default().fg(NOTE.color()));
     // Which model answers, how much it thinks and how the gate is set, on the
     // box's own edge, so the footer below it can be spent on where you are and
     // how full the window is. All three answer a press, and each answers it
@@ -3632,6 +3639,19 @@ struct TitleLinks {
     model: Option<Rect>,
     thinking: Option<Rect>,
     mode: Option<Rect>,
+}
+
+/// The column and width of the running line's stop button.
+///
+/// The button is drawn as two spans — the key that names it and the words that
+/// say what it does — so its cells are the key's plus the words' beside it, found
+/// through the strings the line itself used. Reading it back from the drawing is
+/// what keeps the target on the cells a pointer can see, whatever the status word
+/// or the clock did to the columns before them.
+fn stop_cell(line: &Line<'static>) -> Option<(u16, u16)> {
+    let (column, key) = span_cell(line, bottom_bar::STOP_KEY)?;
+    let words = span_cell(line, bottom_bar::STOP_WORDS).map_or(0, |(_, width)| width);
+    Some((column, key + words))
 }
 
 /// Repaint the span of `line` that starts at `column`, which is where a part of
@@ -3817,7 +3837,11 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     // typing into.
     let strip = app.queue.strip(area.width, app.queue_hovered());
     let strip_rows = strip.len() as u16;
-    let loading_rows = (loading.len() as u16 + strip_rows).max(1);
+    // One blank row between the page and the running line. The status sits under
+    // the last thing the turn wrote, and without the gap the two read as one
+    // paragraph; the row is only spent when there is something to separate.
+    let air = u16::from(!loading.is_empty() || !strip.is_empty());
+    let loading_rows = (loading.len() as u16 + strip_rows + air).max(1);
     // The gate's question needs its own height, and it is never shown beside
     // the composer, so the slot simply takes whichever of the two is asking.
     let approval = app
@@ -4039,10 +4063,12 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     // and at its right end, the counts the run is actually holding.
     let loading = with_summary(loading, &app.activity.summary(), tiers.loading.width);
     app.cancel_link = None;
+    let top = tiers.loading.y + air;
     if !loading.is_empty() {
         frame.render_widget(
             Paragraph::new(loading.clone()),
             Rect {
+                y: top,
                 height: loading.len() as u16,
                 ..tiers.loading
             },
@@ -4051,9 +4077,9 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         // that was drawn rather than measured a second time: a longer status or
         // a clock that reached three digits moves the word, and the target moves
         // with it.
-        app.cancel_link = span_cell(&loading[0], "Ctrl+C huỷ").map(|(x, width)| Rect {
+        app.cancel_link = stop_cell(&loading[0]).map(|(x, width)| Rect {
             x: tiers.loading.x + x,
-            y: tiers.loading.y,
+            y: top,
             width,
             height: 1,
         });
@@ -4063,11 +4089,11 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     // drew them, so a press cannot land one column off the word it is under.
     app.queue_hits.clear();
     if !strip.is_empty() {
-        let top = tiers.loading.y + loading.len() as u16;
+        let queue_top = top + loading.len() as u16;
         frame.render_widget(
             Paragraph::new(strip),
             Rect {
-                y: top,
+                y: queue_top,
                 height: strip_rows,
                 ..tiers.loading
             },
@@ -4076,7 +4102,7 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             app.queue_hits.push((
                 Rect {
                     x: tiers.loading.x + column,
-                    y: top + row,
+                    y: queue_top + row,
                     width,
                     height: 1,
                 },
@@ -8628,6 +8654,54 @@ hai",
         b.release(column, row);
         assert_eq!(b.queue.len(), 2);
         assert_eq!(b.queue.first(), Some("a"));
+    }
+
+    /// The running line keeps a row of air under the page: without it the status
+    /// reads as the last line the turn wrote, and a turn that is still thinking
+    /// looks like it finished on a paragraph.
+    #[test]
+    fn the_running_line_keeps_a_row_of_air_under_the_page() {
+        let mut a = app();
+        a.busy = true;
+        a.busy_since = Some(Instant::now());
+        a.status = "working".into();
+        // A page that fills the frame, so the row above the gap carries text and
+        // "blank" can only mean the row this change adds.
+        for at in 0..30 {
+            a.push_entry(Entry::Assistant(format!("line {at}")));
+        }
+        let rows = drawn(&mut a, 80, 24);
+        let (_, status) = find(&rows, "working");
+        let status = status as usize;
+        assert_eq!(
+            rows[status - 1].trim(),
+            "",
+            "the row above the status is blank"
+        );
+        assert!(
+            rows[status - 2].trim().starts_with("line "),
+            "the gap is a single row, with the page's last line above it: {:?}",
+            rows[status - 2]
+        );
+        // The strip sits under the running line, inside the same tier, so the one
+        // row of air still separates the page from both of them.
+        let mut queued = app();
+        queued.busy = true;
+        queued.busy_since = Some(Instant::now());
+        queued.queue.push("later".into());
+        let rows = drawn(&mut queued, 80, 24);
+        let (_, hint) = find(&rows, "» Queued");
+        let hint = hint as usize;
+        assert!(
+            rows[hint - 1].contains("huỷ"),
+            "the strip follows the running line: {:?}",
+            rows[hint - 1]
+        );
+        assert_eq!(
+            rows[hint - 2].trim(),
+            "",
+            "and the air is above both of them"
+        );
     }
 
     /// An empty queue draws no strip at all, and nothing there answers a press:

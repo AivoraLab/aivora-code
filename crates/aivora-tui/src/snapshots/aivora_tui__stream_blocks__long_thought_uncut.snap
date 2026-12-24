@@ -20,7 +20,7 @@ expression: "top.join(\"\\n\")"
 │ dòng suy nghĩ số 6                                                           │
 │ dòng suy nghĩ số 7                                                           │
 │ dòng suy nghĩ số 8                                                           │
-│ dòng suy nghĩ số 9                                                           │
+
   ↑ đang cuộn · End về cuối
 ────────────────────────────────────────────────────────────────────────────────
   ❯

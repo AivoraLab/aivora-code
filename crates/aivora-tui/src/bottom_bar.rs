@@ -12,7 +12,14 @@ use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::mouse;
-use crate::{ASSIST_TEXT, CYAN, NOTE, PROMPT, RULE};
+use crate::{CYAN, HINT_KEY, NOTE, PROMPT, RULE};
+
+/// The stop button, as two spans and two tones: the key that names it, and the
+/// words that say what it does. The surface finds the button by these strings, so
+/// a rename here is a rename everywhere rather than a click target left pointing
+/// at nothing.
+pub(crate) const STOP_KEY: &str = "Ctrl+C";
+pub(crate) const STOP_WORDS: &str = " huỷ";
 
 /// Frames of the busy spinner. Four cells read as motion without the line
 /// flickering at the speed the frame timer redraws.
@@ -30,6 +37,13 @@ pub(crate) fn spinner_frame(seconds: f32) -> usize {
 /// a row repeating "ready" forever. A reader who scrolled away is always told,
 /// in either state, because a frozen page otherwise looks like a hang.
 ///
+/// The running line is warm on purpose: the spinner and what the turn is doing
+/// are the one thing on the frame that is *happening*, and an orange reads as
+/// activity where a cyan reads as status. Everything the reader does not need to
+/// act on is muted — the clock and the words that say what the key does — and the
+/// key itself is a soft blue, quiet enough to sit in a sentence and bright enough
+/// to find.
+///
 /// The stop button is a target the pointer can answer, so it takes the tint the
 /// other targets take when `cancel_hovered` says the pointer is on it. The line
 /// itself is unchanged either way: the columns a click is resolved against are
@@ -46,19 +60,29 @@ pub(crate) fn loading_lines(
     if busy {
         let spin = SPINNER[frame % SPINNER.len()];
         let seconds = elapsed.unwrap_or_default().as_secs();
-        let stop = if cancel_hovered {
-            Span::styled("Ctrl+C huỷ", mouse::hover_accent())
+        // The key and its words are one button with two tones: under the pointer
+        // both take the tint, so the button reads as one thing and not as a
+        // coloured half beside a grey one.
+        let (stop_key, stop_words) = if cancel_hovered {
+            (
+                Span::styled(STOP_KEY, mouse::hover_accent()),
+                Span::styled(STOP_WORDS, mouse::hover_style()),
+            )
         } else {
-            Span::styled("Ctrl+C huỷ", Style::default().fg(PROMPT.color()))
+            (
+                Span::styled(STOP_KEY, Style::default().fg(HINT_KEY.color())),
+                Span::styled(STOP_WORDS, Style::default().fg(NOTE.color())),
+            )
         };
         out.push(Line::from(vec![
-            Span::styled(format!("  {spin} "), Style::default().fg(CYAN.color())),
-            Span::styled(status.to_string(), Style::default().fg(ASSIST_TEXT.color())),
+            Span::styled(format!("  {spin} "), Style::default().fg(PROMPT.color())),
+            Span::styled(status.to_string(), Style::default().fg(PROMPT.color())),
             Span::styled(
                 format!(" · {seconds}s · "),
                 Style::default().fg(NOTE.color()),
             ),
-            stop,
+            stop_key,
+            stop_words,
         ]));
     }
     if scrolled_away {
@@ -569,8 +593,10 @@ mod tests {
     }
 
     /// The stop button is a target, so it takes the tint the other targets take
-    /// when the pointer is on it — and the line keeps its shape, because the
-    /// columns a click is resolved against are read back from what was drawn.
+    /// when the pointer is on it — both halves of it, because a key in one colour
+    /// beside words in another would read as two things under the pointer. The
+    /// line keeps its shape either way: the columns a click is resolved against
+    /// are read back from what was drawn.
     #[test]
     fn the_stop_button_takes_the_hover_tint_without_moving() {
         let plain = loading_lines(
@@ -590,19 +616,59 @@ mod tests {
             true,
         );
         assert_eq!(flat(&plain[0]), flat(&hovered[0]), "the cells are the same");
-        let style = |line: &Line<'static>| {
+        let part = |line: &Line<'static>, needle: &str| {
             line.spans
                 .iter()
-                .find(|span| span.content.as_ref() == "Ctrl+C huỷ")
-                .expect("the button is on the line")
+                .find(|span| span.content.as_ref() == needle)
+                .unwrap_or_else(|| panic!("{needle} is on the line"))
                 .style
-                .bg
         };
-        assert_eq!(style(&plain[0]), None, "a quiet button paints no ground");
-        assert_eq!(
-            style(&hovered[0]),
-            Some(mouse::hover_style().bg.expect("a tint"))
+        for half in [STOP_KEY, STOP_WORDS] {
+            assert_eq!(part(&plain[0], half).bg, None, "{half} paints no ground");
+            assert_eq!(
+                part(&hovered[0], half).bg,
+                Some(mouse::hover_style().bg.expect("a tint")),
+                "{half} takes the tint"
+            );
+        }
+    }
+
+    /// The running line carries two temperatures: what the turn is doing is warm
+    /// and lit, because it is the only thing on the frame that is happening,
+    /// while what the reader can only read — the clock and the words around the
+    /// key — recedes. The key itself is the one thing in blue.
+    #[test]
+    fn the_running_line_is_warm_where_it_moves_and_muted_where_it_is_read() {
+        let lines = loading_lines(
+            true,
+            "working",
+            Some(Duration::from_secs(2)),
+            false,
+            0,
+            false,
         );
+        let line = &lines[0];
+        let fg = |needle: &str| {
+            line.spans
+                .iter()
+                .find(|span| span.content.as_ref() == needle)
+                .unwrap_or_else(|| panic!("{needle} is on the line"))
+                .style
+                .fg
+        };
+        let spinner = format!("  {} ", SPINNER[0]);
+        assert_eq!(
+            fg(&spinner),
+            Some(PROMPT.color()),
+            "the spinner is the turn"
+        );
+        assert_eq!(fg("working"), Some(PROMPT.color()), "and so is its word");
+        assert_eq!(fg(" · 2s · "), Some(NOTE.color()), "the clock recedes");
+        assert_eq!(fg(STOP_KEY), Some(HINT_KEY.color()), "the key is the blue");
+        assert_eq!(fg(STOP_WORDS), Some(NOTE.color()), "its words recede");
+        // Two temperatures, and never a third colour nobody chose.
+        assert_ne!(PROMPT.color(), HINT_KEY.color());
+        assert_eq!(flat(line), "  ⠋ working · 2s · Ctrl+C huỷ");
     }
 
     /// A token count reads at a glance: no long digit runs on a one-line bar.
