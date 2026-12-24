@@ -60,6 +60,9 @@ mod palette_view;
 mod selection;
 pub mod sessions;
 mod sessions_view;
+// The "Skills" dock: the panel the composer opens with `/skills`, where each
+// discovered pack is switched on or off and what the ones that are on cost.
+pub mod skills_panel;
 mod sticky;
 mod transcript;
 
@@ -768,6 +771,13 @@ pub enum UiRequest {
         context: Option<u64>,
         thinking: model_panel::Thinking,
     },
+    /// Send the discovered skills, with the one switch that decides whether each
+    /// rides in the system prompt, for the `/skills` panel.
+    Skills,
+    /// Switch `name` on or off. `save` writes the decision to the config file,
+    /// and `false` keeps it for this session only — the prompt still changes
+    /// either way, which is what makes the row's tokens worth reading.
+    SetSkill { name: String, on: bool, save: bool },
 }
 
 pub enum UiEvent {
@@ -820,6 +830,17 @@ pub enum UiEvent {
     /// The window the gauge and `/context` measure against, when the panel
     /// changed it: the footer cannot keep measuring a window nobody uses.
     ContextWindow(u64),
+    /// The discovered skills, each with the switch that decides whether it
+    /// rides in the system prompt, for the `/skills` panel.
+    Skills {
+        skills: Vec<skills_panel::Skill>,
+    },
+    /// What the binary did with the `/skills` panel's last ask. `note` is the
+    /// one line the panel prints back — what was written, or why it was refused
+    /// — and the [`UiEvent::Skills`] before it carries the new switches.
+    SkillsApplied {
+        note: Option<String>,
+    },
     /// What the run is doing that deserves a number: the todo list and the
     /// background jobs, both as the binary reads them.
     Activity(Activity),
@@ -1006,6 +1027,22 @@ struct App {
     model_hits: Vec<(Rect, model_panel::Act)>,
     /// Where the `/context` dock drew its one button, while it is open.
     context_hits: Vec<Rect>,
+    /// The "Skills" dock, while it is open over the composer.
+    skills: Option<skills_panel::Panel>,
+    /// The dock's skill rows and foot buttons on the last frame, so a click
+    /// lands where the frame drew: the row under the pointer, and the button
+    /// whose cells it fell in.
+    skill_rows: Vec<(u16, skills_panel::Hit)>,
+    /// Each button of the dock's foot on screen and what a press there asks for.
+    skills_hits: Vec<(Rect, skills_panel::Act)>,
+    /// The screen column the `●`/`○` stands on, while the dock drew one: the
+    /// mark is a button of its own, so a press there toggles at once instead of
+    /// taking the choosing press the rest of the row needs.
+    skills_mark: Option<u16>,
+    /// The switches this dock has made since it opened, by name: what `Enter`
+    /// and `s` write down. A filter can hide the row that changed, so the
+    /// decisions cannot be read back off the frame that is on screen.
+    skill_pending: std::collections::BTreeMap<String, bool>,
     /// Where the model's window went, while the panel is open. The numbers are
     /// the binary's: the surface draws them and asks nothing else.
     context: Option<ContextBreakdown>,
@@ -1189,6 +1226,14 @@ impl App {
             self.selection = None;
             return;
         }
+        // The skills dock is a list and a foot too: a press on it is a click
+        // waiting for its release, and the release says what the cell it landed
+        // on means — a row, its mark, or a button of the foot.
+        if self.skills.is_some() {
+            self.pressed = Some((x, y));
+            self.selection = None;
+            return;
+        }
         if self.palette.is_some() {
             self.pressed = None;
             self.selection = None;
@@ -1235,6 +1280,16 @@ impl App {
             if !moved {
                 if let Some((px, py)) = pressed {
                     self.model_click(px, py);
+                }
+            }
+            return;
+        }
+        if self.skills.is_some() {
+            // The dock covers the composer: a click there is a skill row, its
+            // mark or a button of the foot, and a drag over it selects nothing.
+            if !moved {
+                if let Some((px, py)) = pressed {
+                    self.skills_click(px, py);
                 }
             }
             return;
@@ -1466,6 +1521,7 @@ impl App {
             "/sessions" => self.open_page(),
             "/context" => self.open_context(),
             "/model" => self.open_models(),
+            "/skills" => self.open_skills(),
             _ => return false,
         }
         self.input.clear();
@@ -1520,6 +1576,13 @@ impl App {
         {
             return Some(Hover::PanelKey(u8::try_from(at).unwrap_or(u8::MAX)));
         }
+        if let Some(at) = self
+            .skills_hits
+            .iter()
+            .position(|(rect, _)| mouse::contains(*rect, x, y))
+        {
+            return Some(Hover::SkillsKey(u8::try_from(at).unwrap_or(u8::MAX)));
+        }
         if self
             .context_hits
             .iter()
@@ -1568,6 +1631,10 @@ impl App {
     fn panel_key(&mut self, code: KeyCode) -> bool {
         if self.models.is_some() {
             self.models_key(code);
+            return true;
+        }
+        if self.skills.is_some() {
+            self.skills_key(code);
             return true;
         }
         if self.context.is_none() {
@@ -1668,6 +1735,172 @@ impl App {
             // A click that only moved the marker has said everything it has to
             // say; the frame on the next pass is the answer.
             Some(model_panel::Click::Select(_)) | None => {}
+        }
+    }
+
+    /// Open the "Skills" dock over the composer.
+    ///
+    /// The panel starts empty and asks for the list: a skill is a directory on
+    /// disk and the switch that decides whether it rides in the prompt lives in
+    /// the config file, and this surface reads neither. An empty panel that
+    /// fills in when the answer lands is better than a panel of guesses — the
+    /// same bargain `/model` makes.
+    fn open_skills(&mut self) {
+        self.skills = Some(skills_panel::Panel::new(Vec::new()));
+        self.skill_rows.clear();
+        self.skills_hits.clear();
+        self.skills_mark = None;
+        self.skill_pending.clear();
+        self.hovered = None;
+        self.ask(UiRequest::Skills);
+    }
+
+    /// Close the dock, and forget the decisions it had not written down: the
+    /// panel is gone, and a switch nobody committed is not a switch.
+    fn close_skills(&mut self) {
+        self.skills = None;
+        self.skill_rows.clear();
+        self.skills_hits.clear();
+        self.skills_mark = None;
+        self.skill_pending.clear();
+        self.hovered = None;
+    }
+
+    /// Take the list the binary answered with.
+    ///
+    /// The panel keeps the chosen row by name and clears the note it was
+    /// showing, because both described the list this answer just replaced. The
+    /// switches the reader made are left alone: they are still waiting to be
+    /// written down, and an answer about a toggle that has already landed says
+    /// nothing about the toggle after it.
+    fn take_skills(&mut self, skills: Vec<skills_panel::Skill>) {
+        if let Some(panel) = self.skills.as_mut() {
+            panel.set_skills(skills);
+        }
+    }
+
+    /// The one line the binary said back about a switch.
+    ///
+    /// The panel's own line belongs where the reader asked for something, so the
+    /// dock takes it. An answer about a dock that has already closed still
+    /// reaches the transcript, which is the only place left — a write that was
+    /// refused must not disappear with the frame.
+    fn take_skills_applied(&mut self, note: Option<String>) {
+        match self.skills.as_mut() {
+            Some(panel) => panel.set_note(note),
+            None => {
+                if let Some(note) = note {
+                    self.push_entry(Entry::Note(note));
+                }
+            }
+        }
+    }
+
+    /// One key for the "Skills" dock.
+    ///
+    /// The panel turns a key into the one thing it wants done — flip a row,
+    /// write the set down, keep it for this session, or go away — and this
+    /// carries it out as a question for the binary, which owns the skill
+    /// directories, the config file and the prompt.
+    fn skills_key(&mut self, code: KeyCode) {
+        let Some(action) = self.skills.as_mut().and_then(|panel| panel.key(code)) else {
+            return;
+        };
+        self.skill_action(action);
+    }
+
+    /// The one thing the dock asked for, carried out. A key and a press are two
+    /// ways to say the same thing, so they leave by one door.
+    fn skill_action(&mut self, action: skills_panel::Action) {
+        match action {
+            // Applied to this session at once: the reader watched the count in
+            // the title move, and the prompt the next turn builds is what they
+            // are reading about. `Enter` is what writes it down.
+            skills_panel::Action::Toggle { name } => {
+                let on = self.skill_on(&name);
+                self.skill_pending.insert(name.clone(), on);
+                self.ask(UiRequest::SetSkill {
+                    name,
+                    on,
+                    save: false,
+                });
+            }
+            skills_panel::Action::Save => self.skill_commit(true),
+            skills_panel::Action::SessionOnly => self.skill_commit(false),
+            skills_panel::Action::Close => self.close_skills(),
+        }
+    }
+
+    /// The state `name` was just flipped to.
+    ///
+    /// The panel carries the new answer in its own copy before it says what
+    /// happened, so the surface reads it back instead of assuming the opposite of
+    /// what it last sent: a `●` the reader clicked twice is where the click left
+    /// it, not where the arithmetic says it should be.
+    fn skill_on(&self, name: &str) -> bool {
+        self.skills.as_ref().is_some_and(|panel| {
+            panel
+                .view()
+                .rows
+                .iter()
+                .any(|row| row.name == name && row.enabled)
+        })
+    }
+
+    /// Write the switches this panel made down, and close it: `Enter` saves them
+    /// to the config file and `s` keeps them for this session only.
+    ///
+    /// Only the rows that changed are sent, so a save touches the names the
+    /// reader moved and no others. The panel closes on the way out — the
+    /// decision is made — and whatever the binary says back lands in the
+    /// transcript when there is no dock left to say it in.
+    fn skill_commit(&mut self, save: bool) {
+        let pending: Vec<(String, bool)> = std::mem::take(&mut self.skill_pending)
+            .into_iter()
+            .collect();
+        for (name, on) in pending {
+            self.ask(UiRequest::SetSkill { name, on, save });
+        }
+        self.close_skills();
+    }
+
+    /// A click inside the dock.
+    ///
+    /// The foot answers first, because its buttons are their own cells: a press
+    /// on one runs the key it names. The `●`/`○` answers next — it stands in the
+    /// same column on every row, and a press there flips that row at once. Any
+    /// other cell of a row only chooses it, and a second click on the row it
+    /// chose flips it, which is the pair the model dock makes.
+    fn skills_click(&mut self, x: u16, y: u16) {
+        let pushed = self
+            .skills_hits
+            .iter()
+            .find(|(rect, _)| mouse::contains(*rect, x, y))
+            .map(|(_, act)| *act);
+        if let Some(act) = pushed {
+            let action = self.skills.as_mut().and_then(|panel| panel.press(act));
+            if let Some(action) = action {
+                self.skill_action(action);
+            }
+            return;
+        }
+        let rows = self.skill_rows.clone();
+        let landed = rows.iter().find(|(row, _)| *row == y).map(|(_, hit)| *hit);
+        if let (Some(mark), Some(skills_panel::Hit::Row(row))) = (self.skills_mark, landed) {
+            if x == mark {
+                let action = self
+                    .skills
+                    .as_mut()
+                    .and_then(|panel| panel.press(skills_panel::Act::Toggle { row }));
+                if let Some(action) = action {
+                    self.skill_action(action);
+                }
+                return;
+            }
+        }
+        let clicked = self.skills.as_mut().and_then(|panel| panel.click(y, &rows));
+        if let Some(action) = clicked {
+            self.skill_action(action);
         }
     }
 
@@ -2405,6 +2638,11 @@ fn run_inner(
         model_rows: Vec::new(),
         model_hits: Vec::new(),
         context_hits: Vec::new(),
+        skills: None,
+        skill_rows: Vec::new(),
+        skills_hits: Vec::new(),
+        skills_mark: None,
+        skill_pending: std::collections::BTreeMap::new(),
         context: None,
         activity: Activity::default(),
         hovered: None,
@@ -2523,6 +2761,8 @@ fn run_inner(
                     }
                 }
                 UiEvent::ContextWindow(window) => app.options.context_limit = window,
+                UiEvent::Skills { skills } => app.take_skills(skills),
+                UiEvent::SkillsApplied { note } => app.take_skills_applied(note),
                 UiEvent::Activity(activity) => app.activity = activity,
                 UiEvent::PageNotice(text) => {
                     if let Some(page) = app.page.as_mut() {
@@ -3111,7 +3351,12 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     let dock = app
         .models
         .as_ref()
-        .map(|panel| model_dock_rows(panel, area.width, area.height));
+        .map(|panel| model_dock_rows(panel, area.width, area.height))
+        .or_else(|| {
+            app.skills
+                .as_ref()
+                .map(|panel| skills_dock_rows(panel, area.width, area.height))
+        });
     let input_rows = if approval.is_some() {
         layout::APPROVAL_ROWS
     } else if app.context.is_some() {
@@ -3342,11 +3587,14 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         // read across the terminal says more at a glance than a box in the
         // middle of it.
         draw_context_dock(frame, &breakdown, tiers.input, app);
-    } else if dock.is_some() {
+    } else if app.models.is_some() {
         // The model panel docks where the composer would be, for the same
         // reason `/context` does: one slot, one thing asking for it, the full
         // width of the terminal.
         draw_model_dock(frame, tiers.input, app);
+    } else if app.skills.is_some() {
+        // The skills dock takes the same slot, on the same terms.
+        draw_skills_dock(frame, tiers.input, app);
     } else {
         app.model_link = draw_composer(frame, app, tiers.input, t);
     }
@@ -3526,20 +3774,41 @@ fn draw_context_dock(frame: &mut Frame, breakdown: &ContextBreakdown, area: Rect
         .collect();
 }
 
-/// How many rows the `/model` dock asks for, out of a frame `height` tall.
+/// The room a dock may take out of a frame `height` tall: everything above the
+/// footer and the composer's own row, and never less than a frame and a row.
+fn dock_room(height: u16) -> u16 {
+    height.saturating_sub(layout::FOOTER_ROWS + 1).max(3)
+}
+
+/// How many rows a dock asks for, having been told what its panel draws into the
+/// room it would earn.
 ///
 /// Two passes, because the dock is only as tall as what it holds and what it
 /// holds depends on how tall it is: the first asks the panel how many rows it
-/// would like, the second — in [`draw_model_dock`] — draws into the room that
-/// answer earned. The room is the same one the `/context` dock takes, so neither
-/// can push the footer off the screen, and the arithmetic here is the same
-/// [`dock_frame`] runs, so the row the panel counted is the row it gets.
-fn model_dock_rows(panel: &model_panel::Panel, width: u16, height: u16) -> u16 {
-    let room = height.saturating_sub(layout::FOOTER_ROWS + 1).max(3);
+/// would like, the second — in [`draw_model_dock`] and [`draw_skills_dock`] —
+/// draws into the room that answer earned. The room is the same one the
+/// `/context` dock takes, so neither can push the footer off the screen, and the
+/// arithmetic here is the same [`dock_frame`] runs, so the row the panel counted
+/// is the row it gets.
+fn dock_rows(width: u16, height: u16, wanted: impl Fn(u16, u16) -> usize) -> u16 {
+    let room = dock_room(height);
     let inside = width.saturating_sub(DOCK_FRAME);
     let content = room.saturating_sub(DOCK_FRAME);
-    let wanted = model_panel::lines(&panel.view(), inside, content).len() as u16;
-    (wanted + DOCK_FRAME).min(room)
+    (wanted(inside, content) as u16 + DOCK_FRAME).min(room)
+}
+
+/// How many rows the `/model` dock asks for, out of a frame `height` tall.
+fn model_dock_rows(panel: &model_panel::Panel, width: u16, height: u16) -> u16 {
+    dock_rows(width, height, |inside, content| {
+        model_panel::lines(&panel.view(), inside, content).len()
+    })
+}
+
+/// How many rows the `/skills` dock asks for, on the same terms.
+fn skills_dock_rows(panel: &skills_panel::Panel, width: u16, height: u16) -> u16 {
+    dock_rows(width, height, |inside, content| {
+        skills_panel::lines(&panel.view(), inside, content).len()
+    })
 }
 
 /// The model dock: the row above the footer, the full width of the terminal,
@@ -3600,6 +3869,84 @@ fn draw_model_dock(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     app.model_rows = rows;
     app.model_hits = hits;
+}
+
+/// The skills dock: the row above the footer, the full width of the terminal,
+/// where the composer would otherwise be.
+///
+/// The panel owns what is inside — the count and what it costs, the filter, the
+/// rows and their `●`/`○`, the note and the keys — and this gives it the same
+/// thin frame the other two docks wear and nothing else, because the panel says
+/// its own name once, at the top.
+///
+/// The foot is the one part a click target cannot carry on its own: its six
+/// buttons share a row, and a [`skills_panel::Hit::Foot`] carries only its index.
+/// So the row comes from [`skills_panel::hits`] and the columns from
+/// [`skills_panel::foot_columns`], read together into one rectangle per button,
+/// and the mark's own column is kept for the clicks that skip the choosing press.
+fn draw_skills_dock(frame: &mut Frame, area: Rect, app: &mut App) {
+    if area.height < 3 || area.width < 8 {
+        app.skill_rows.clear();
+        app.skills_hits.clear();
+        app.skills_mark = None;
+        return;
+    }
+    let body = dock_frame(frame, area);
+    if body.width == 0 || body.height == 0 {
+        app.skill_rows.clear();
+        app.skills_hits.clear();
+        app.skills_mark = None;
+        return;
+    }
+    let hovered = match app.hovered {
+        Some(Hover::SkillsKey(at)) => Some(at as usize),
+        _ => None,
+    };
+    let mut rows: Vec<(u16, skills_panel::Hit)> = Vec::new();
+    let mut hits: Vec<(Rect, skills_panel::Act)> = Vec::new();
+    let mut mark = None;
+    if let Some(panel) = app.skills.as_ref() {
+        let view = panel.view();
+        rows = skills_panel::hits(&view, body.width, body.height, body.y);
+        let acts = skills_panel::footer_acts(&view);
+        let columns = skills_panel::foot_columns(&view, body.width, body.height);
+        hits = rows
+            .iter()
+            .filter_map(|(row, hit)| match hit {
+                skills_panel::Hit::Foot(index) => {
+                    let at = *index as usize;
+                    // The button was drawn, so it has cells; one the frame cut
+                    // off whole is not here at all.
+                    let (column, width) = *columns.get(at)?;
+                    Some((
+                        Rect::new(body.x.saturating_add(column), *row, width, 1),
+                        *acts.get(at)?,
+                    ))
+                }
+                skills_panel::Hit::Row(_) => None,
+            })
+            .collect();
+        // Only a list with rows has a mark column to press.
+        if rows
+            .iter()
+            .any(|(_, hit)| matches!(hit, skills_panel::Hit::Row(_)))
+        {
+            mark = Some(body.x.saturating_add(skills_panel::MARK_COLUMN));
+        }
+        frame.render_widget(
+            Paragraph::new(skills_panel::lines_hovered(
+                &view,
+                body.width,
+                body.height,
+                hovered,
+            ))
+            .style(Style::default().bg(Color::Reset)),
+            body,
+        );
+    }
+    app.skill_rows = rows;
+    app.skills_hits = hits;
+    app.skills_mark = mark;
 }
 
 /// Put the activity summary at the right end of the status row.
@@ -3698,6 +4045,11 @@ mod stream_blocks {
             model_rows: Vec::new(),
             model_hits: Vec::new(),
             context_hits: Vec::new(),
+            skills: None,
+            skill_rows: Vec::new(),
+            skills_hits: Vec::new(),
+            skills_mark: None,
+            skill_pending: std::collections::BTreeMap::new(),
             context: None,
             activity: Activity::default(),
             hovered: None,
@@ -7023,6 +7375,313 @@ hai",
                 inside.contains(title),
                 "{dock} says its name inside: {inside}"
             );
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // The Skills dock: the composer's `/skills`, the list the binary answers
+    // with, and the `●`/`○` that is a button of its own.
+    // ---------------------------------------------------------------------
+
+    /// A skill as the binary sends it: the name the model sees, the root it came
+    /// from, what it costs and whether it is on.
+    fn skill(name: &str, source: &str, tokens: u64, enabled: bool) -> skills_panel::Skill {
+        skills_panel::Skill {
+            name: name.to_string(),
+            source: source.to_string(),
+            tokens,
+            enabled,
+        }
+    }
+
+    /// One on, one off, so the title has a fraction to say and both marks are on
+    /// screen.
+    fn two_skills() -> Vec<skills_panel::Skill> {
+        vec![
+            skill("graphify", "repo", 400, true),
+            skill("commit", "global", 120, false),
+        ]
+    }
+
+    /// The next switch the surface asked the binary for, skipping whatever came
+    /// before it: opening the dock asks for the list first.
+    fn next_switch(rx: &std::sync::mpsc::Receiver<UiRequest>) -> (String, bool, bool) {
+        loop {
+            match rx.try_recv() {
+                Ok(UiRequest::SetSkill { name, on, save }) => return (name, on, save),
+                Ok(_) => continue,
+                Err(_) => panic!("no switch was asked for"),
+            }
+        }
+    }
+
+    /// Where the foot's button that asks for `act` was drawn.
+    fn skill_button(a: &App, act: skills_panel::Act) -> Rect {
+        a.skills_hits
+            .iter()
+            .find(|(_, here)| *here == act)
+            .map(|(rect, _)| *rect)
+            .unwrap_or_else(|| panic!("no target for {act:?}"))
+    }
+
+    /// `/skills` with nothing after it is a panel, not a line for the binary: it
+    /// docks where the composer was, and `Esc` gives the composer back.
+    #[test]
+    fn the_skills_panel_opens_from_the_composer_and_esc_closes_it() {
+        let mut a = app();
+        let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+        a.requests = Some(tx);
+        a.input = "/skills".into();
+
+        assert!(a.composer_command("/skills"), "the composer takes it");
+        assert!(a.skills.is_some(), "the panel is open");
+        assert!(a.input.is_empty(), "and the composer let go of the line");
+        assert!(
+            matches!(rx.try_recv(), Ok(UiRequest::Skills)),
+            "the list was asked for: the surface reads no skill directory"
+        );
+
+        // An empty panel says why it is empty instead of drawing nothing.
+        let rows = drawn(&mut a, 100, 30);
+        let joined = rows.join(
+            "
+",
+        );
+        assert!(joined.contains(skills_panel::TITLE), "{joined}");
+        assert!(joined.contains(skills_panel::NO_MATCH), "{joined}");
+        // The dock stands where the composer would have: one slot, one thing.
+        assert!(!rows.iter().any(|row| row.contains("❯")), "{joined}");
+
+        // Every key is the panel's while it is up, `Esc` included.
+        assert!(a.panel_key(KeyCode::Esc));
+        assert!(a.skills.is_none(), "Esc closes it");
+        let rows = drawn(&mut a, 100, 30);
+        let joined = rows.join(
+            "
+",
+        );
+        assert!(!joined.contains(skills_panel::TITLE), "{joined}");
+        // The composer is back in its own slot, rule and all.
+        let (top, bottom) = composer_rules(&rows);
+        assert!(top < bottom, "the composer came back");
+        assert!(!a.panel_key(KeyCode::Esc), "and claims no key once closed");
+    }
+
+    /// The list the binary answers with is what the panel draws, with the count
+    /// and the tokens of the ones that are on in the title.
+    #[test]
+    fn the_answer_fills_the_skill_list_and_the_title_counts_it() {
+        let mut a = app();
+        a.open_skills();
+        a.take_skills(two_skills());
+
+        let rows = drawn(&mut a, 100, 30);
+        let joined = rows.join(
+            "
+",
+        );
+        // One of the two is on, and it costs the prompt what its row says.
+        assert!(joined.contains("Skills · 1/2 bật (~400 tok)"), "{joined}");
+        assert!(joined.contains("graphify"), "{joined}");
+        assert!(joined.contains("commit"), "{joined}");
+        // The mark is the switch: `●` on, `○` off, and the source beside it.
+        assert!(joined.contains("● graphify  repo  ~400 tok"), "{joined}");
+        assert!(joined.contains("○ commit  global  ~120 tok"), "{joined}");
+        // The foot names the keys the panel answers.
+        assert!(joined.contains("Space bật/tắt"), "{joined}");
+
+        // A second answer replaces the list under the reader, chosen row and all.
+        a.take_skills(vec![skill("graphify", "repo", 400, false)]);
+        let rows = drawn(&mut a, 100, 30);
+        let joined = rows.join(
+            "
+",
+        );
+        assert!(joined.contains("Skills · 0/1 bật (~0 tok)"), "{joined}");
+        assert!(!joined.contains("commit"), "the old list is gone: {joined}");
+    }
+
+    /// The foot's buttons are the keys they name, so a press there sends the
+    /// request the keystroke would — and `Enter` writes down what `Space` left
+    /// waiting, for the file rather than for this session.
+    #[test]
+    fn a_click_on_the_foot_asks_for_what_the_button_names() {
+        let mut a = app();
+        let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+        a.requests = Some(tx);
+        a.open_skills();
+        a.take_skills(two_skills());
+        drawn(&mut a, 100, 30);
+        assert!(!a.skills_hits.is_empty(), "the foot has buttons");
+
+        // `Space` turns the chosen row off for this session at once: the file is
+        // not written until `Enter`, and the title follows before the answer.
+        assert!(a.panel_key(KeyCode::Char(' ')));
+        assert_eq!(
+            next_switch(&rx),
+            ("graphify".to_string(), false, false),
+            "a space is this session, not the file: it was on, so it is off"
+        );
+        let rows = drawn(&mut a, 100, 30);
+        let joined = rows.join(
+            "
+",
+        );
+        assert!(joined.contains("Skills · 0/2 bật (~0 tok)"), "{joined}");
+
+        // `Enter` is the button that writes what was left waiting down, and the
+        // dock closes on the way out: the decision is made.
+        drawn(&mut a, 100, 30);
+        let write = skill_button(&a, skills_panel::Act::Key(KeyCode::Enter));
+        a.press(write.x + 1, write.y);
+        a.release(write.x + 1, write.y);
+        assert_eq!(
+            next_switch(&rx),
+            ("graphify".to_string(), false, true),
+            "`Enter` is the file, and the state the row was left in"
+        );
+        assert!(a.skills.is_none(), "and the dock is gone");
+        assert!(a.skills_hits.is_empty(), "with no target left behind");
+
+        // `s` is the same set of decisions, kept for this session.
+        let mut b = app();
+        let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+        b.requests = Some(tx);
+        b.open_skills();
+        b.take_skills(two_skills());
+        drawn(&mut b, 100, 30);
+        assert!(b.panel_key(KeyCode::Char(' ')));
+        assert_eq!(next_switch(&rx), ("graphify".to_string(), false, false));
+        drawn(&mut b, 100, 30);
+        let session = skill_button(&b, skills_panel::Act::Key(KeyCode::Char('s')));
+        b.press(session.x + 1, session.y);
+        b.release(session.x + 1, session.y);
+        assert_eq!(
+            next_switch(&rx),
+            ("graphify".to_string(), false, false),
+            "`s` leaves the file alone"
+        );
+        assert!(b.skills.is_none(), "and the dock is gone");
+    }
+
+    /// The `●`/`○` is a button of its own: a press on that column flips the row
+    /// at once, where a press elsewhere on the row only chooses it first.
+    #[test]
+    fn a_press_on_the_mark_flips_the_row_without_choosing_it_first() {
+        let mut a = app();
+        let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+        a.requests = Some(tx);
+        a.open_skills();
+        a.take_skills(two_skills());
+        drawn(&mut a, 100, 30);
+
+        let mark = a.skills_mark.expect("the dock drew a mark column");
+        // The second row, on its mark: one press is one toggle.
+        let row = a.skill_rows[1].0;
+        a.press(mark, row);
+        a.release(mark, row);
+        assert_eq!(
+            next_switch(&rx),
+            ("commit".to_string(), true, false),
+            "the row the pointer stood on: off, so the press turned it on"
+        );
+        // The row it flipped is the row `Space` now points at.
+        let view = a.skills.as_ref().expect("still open").view();
+        assert_eq!(view.selected, 1);
+
+        // The same column on the first row is the first row's switch.
+        let row = a.skill_rows[0].0;
+        a.press(mark, row);
+        a.release(mark, row);
+        assert_eq!(
+            next_switch(&rx),
+            ("graphify".to_string(), false, false),
+            "the same column is the first row's switch"
+        );
+
+        // A press on the name chooses the row and sends nothing: the pair the
+        // model dock makes, one click to choose and a second to act.
+        let row = a.skill_rows[0].0;
+        a.press(mark + 4, row);
+        a.release(mark + 4, row);
+        assert!(rx.try_recv().is_err(), "choosing is not a change");
+        assert_eq!(a.skills.as_ref().expect("still open").view().selected, 0);
+    }
+
+    /// The pointer lights the button it is on and nothing beside it: the dot
+    /// between two buttons is not part of either, and a skill row is a reading,
+    /// not a target.
+    #[test]
+    fn only_the_button_under_the_pointer_is_tinted() {
+        let mut a = app();
+        a.open_skills();
+        a.take_skills(two_skills());
+        drawn(&mut a, 100, 30);
+
+        let close = skill_button(&a, skills_panel::Act::Key(KeyCode::Esc));
+        // The cells the target names say what the button says.
+        let rows = drawn(&mut a, 100, 30);
+        let line: Vec<char> = rows[close.y as usize].chars().collect();
+        let shown: String = line[close.x as usize..(close.x + close.width) as usize]
+            .iter()
+            .collect();
+        assert_eq!(shown, "Esc đóng");
+
+        assert!(a.hover(close.x + 1, close.y), "a button is news");
+        assert_eq!(a.hovered, Some(Hover::SkillsKey(5)), "the last of the six");
+        let tint = mouse::hover_style().bg;
+        let terminal = frame(&mut a, 100, 30);
+        let (_, _, bg, _) = cell_at(&terminal, close.x + 1, close.y);
+        assert_eq!(Some(bg), tint, "the button is tinted");
+        let (dot, _, bg, _) = cell_at(&terminal, close.x + close.width, close.y);
+        assert_eq!(bg, Color::Reset, "the separator is not part of it: {dot:?}");
+
+        // A row is not hoverable: only the foot answers the pointer, and leaving
+        // the button for a row is the one change worth painting.
+        let row = a.skill_rows[0].0;
+        assert_eq!(a.hover_target(mark_of(&a) + 4, row), None);
+        assert!(a.hover(mark_of(&a) + 4, row), "the button lost the pointer");
+        assert_eq!(a.hovered, None, "and nothing took it");
+        assert!(
+            !a.hover(mark_of(&a) + 6, row),
+            "staying on nothing is not news"
+        );
+        // Nor is the padding past the last button.
+        assert_eq!(a.hover_target(close.right(), close.y), None);
+    }
+
+    /// The column the mark stands on, for a test that needs the row's own cells.
+    fn mark_of(a: &App) -> u16 {
+        a.skills_mark.expect("the dock drew a mark column")
+    }
+
+    /// A dock too small to hold its own frame draws what fits and nothing else:
+    /// a narrow or short terminal is a smaller page, not a panic.
+    #[test]
+    fn the_skills_panel_survives_a_narrow_terminal() {
+        let mut a = app();
+        a.open_skills();
+        a.take_skills(two_skills());
+        for (width, height) in [
+            (100u16, 30u16),
+            (80, 24),
+            (40, 12),
+            (20, 10),
+            (12, 6),
+            (8, 4),
+            (4, 3),
+        ] {
+            let rows = drawn(&mut a, width, height);
+            assert_eq!(rows.len(), height as usize);
+            // Nothing was drawn into a column the terminal does not have.
+            assert!(
+                rows.iter().all(|row| row.chars().count() <= width as usize),
+                "{width}x{height}: {rows:?}"
+            );
+            // A square click in the corner of every one of those frames is a
+            // press somewhere, never a panic: the targets are the ones drawn.
+            a.press(width.saturating_sub(1), height.saturating_sub(1));
+            a.release(width.saturating_sub(1), height.saturating_sub(1));
         }
     }
 }
