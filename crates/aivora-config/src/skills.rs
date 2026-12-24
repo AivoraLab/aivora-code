@@ -6,8 +6,15 @@
 //! matches. The parser is deliberately tiny: `key: value` lines and the
 //! `key: >` / `key: |` block scalars a real `SKILL.md` writes a long
 //! description as, between `---` fences, no YAML dependency.
+//!
+//! A skill is listed when its frontmatter allows it *and* its name is not in
+//! the config's `disabled_skills`; that switch belongs to the user, so the
+//! listing here takes the off names as an argument
+//! ([`format_skills_for_prompt_for`]) and the panel can edit them
+//! ([`set_skill_enabled`]) without a second write path.
 
 use crate::skill_dirs;
+use anyhow::Result;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -347,8 +354,30 @@ const ELLIPSIS: char = '…';
 ///
 /// Order is deterministic: roots in the order they first appear in `skills`,
 /// skills by name within a root.
+///
+/// Nothing is switched off here: this is the listing for a caller that has no
+/// `disabled_skills` to apply. A caller that does — the `/skills` panel, the
+/// run that applies the config — passes it to
+/// [`format_skills_for_prompt_for`], which is the same listing minus the names
+/// it is given.
 pub fn format_skills_for_prompt(skills: &[Skill]) -> String {
-    let enabled: Vec<&Skill> = skills.iter().filter(|s| s.enabled()).collect();
+    format_skills_for_prompt_for(skills, &[])
+}
+
+/// [`format_skills_for_prompt`], without the skills named in `disabled`.
+///
+/// `disabled` is the switch the user owns: the names in the config's
+/// `disabled_skills` plus whatever the current session turned off for itself,
+/// which the caller joins before calling — one list, so a name cannot be on in
+/// one half of the prompt and missing from the other. A skill whose frontmatter
+/// opts out of the prompt stays out either way.
+pub fn format_skills_for_prompt_for(skills: &[Skill], disabled: &[String]) -> String {
+    format_catalog(skills.iter().filter(|s| in_catalog(s, disabled)))
+}
+
+/// The listing itself, over the skills that reach it.
+fn format_catalog<'a>(enabled: impl Iterator<Item = &'a Skill>) -> String {
+    let enabled: Vec<&Skill> = enabled.collect();
     if enabled.is_empty() {
         return String::new();
     }
@@ -374,19 +403,248 @@ pub fn format_skills_for_prompt(skills: &[Skill]) -> String {
         out.push_str(&display_root(&root));
         out.push_str("]\n");
         for skill in group {
-            out.push_str("- ");
-            out.push_str(&skill.name);
-            out.push_str(": ");
-            out.push_str(&truncate_description(&skill.description));
-            if let Some(relative) = unusual_location(&root, skill) {
-                out.push_str(" (");
-                out.push_str(&relative);
-                out.push(')');
-            }
+            out.push_str(&catalog_line(&root, skill));
             out.push('\n');
         }
     }
     out.trim_end().to_string()
+}
+
+/// The line one skill contributes to the catalog: its name, its description, and
+/// — only where the file is not at the plain `<root>/<slug>/SKILL.md` spot — the
+/// relative path to read instead.
+///
+/// It is a function because two things need the exact same bytes: the listing
+/// that goes into the prompt, and the per-skill cost the `/skills` panel shows.
+/// An estimate taken over a line that differs from the printed one is an
+/// estimate of nothing.
+fn catalog_line(root: &Path, skill: &Skill) -> String {
+    let mut line = String::from("- ");
+    line.push_str(&skill.name);
+    line.push_str(": ");
+    line.push_str(&truncate_description(&skill.description));
+    if let Some(relative) = unusual_location(root, skill) {
+        line.push_str(" (");
+        line.push_str(&relative);
+        line.push(')');
+    }
+    line
+}
+
+/// Bytes one token is worth, as the rough estimate every token count in a run
+/// uses. `aivora-agent` holds the same number for `estimate_text_tokens`, which
+/// this crate cannot call — it sits below that crate in the graph — so the rule
+/// is spelled twice and the two spellings have to stay one rule.
+const BYTES_PER_TOKEN: u64 = 4;
+
+/// The estimated tokens of one catalog line: its bytes over
+/// [`BYTES_PER_TOKEN`], rounded up, which is the same estimate the context panel
+/// spends on the whole listing.
+fn line_tokens(line: &str) -> u64 {
+    (line.len() as u64).div_ceil(BYTES_PER_TOKEN)
+}
+
+/// Whether a skill reaches the prompt catalog: its frontmatter has to allow it,
+/// and its name must not be in `disabled`.
+///
+/// Names are compared as written, because that is what the config stores and
+/// what the catalog prints; a skill's name is its identity here, so `PDF` and
+/// `pdf` are two names even on a filesystem that would call them one file.
+fn in_catalog(skill: &Skill, disabled: &[String]) -> bool {
+    skill.enabled() && !disabled.iter().any(|name| name == &skill.name)
+}
+
+/// `skills` without the names in `disabled` — what [`format_skills_for_prompt_for`]
+/// lists, as values rather than as text.
+///
+/// Pure: no file is read and nothing is written, so a panel can ask before it
+/// shows anything and a store can ask again every turn. Order is the input
+/// order, which [`discover_skills`] already sorted by name.
+pub fn enabled_skills(skills: &[Skill], disabled: &[String]) -> Vec<Skill> {
+    skills
+        .iter()
+        .filter(|skill| in_catalog(skill, disabled))
+        .cloned()
+        .collect()
+}
+
+/// One row of the `/skills` panel: a discovered skill as the panel lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillRow {
+    pub name: String,
+    /// `"repo"` for a skill the project's own roots hold, `"global"` for one the
+    /// user's do.
+    pub source: String,
+    /// Estimated tokens of this skill's line in the catalog — what switching it
+    /// off gives back. Counted whether or not it is on, so the panel can say
+    /// what turning it on would cost.
+    pub tokens: u64,
+    pub enabled: bool,
+}
+
+/// Every discovered skill as a panel row, in `skills` order.
+///
+/// `cwd` is the project the panel was opened for, and it is a parameter rather
+/// than the process working directory: the roots that decide `source` are the
+/// ones [`discover_skills`] walked for *that* directory, and a panel reading
+/// `current_dir()` could label a project's own skills global while the run whose
+/// prompt it is describing called them repo.
+///
+/// `disabled` is the same joined list [`format_skills_for_prompt_for`] takes, so
+/// the rows and the prompt always agree about what is on.
+pub fn skill_rows(cwd: &Path, skills: &[Skill], disabled: &[String]) -> Vec<SkillRow> {
+    skills
+        .iter()
+        .map(|skill| {
+            let root = skill_root(&skill.path);
+            SkillRow {
+                name: skill.name.clone(),
+                source: skill_source(cwd, &skill.path).to_string(),
+                tokens: line_tokens(&catalog_line(&root, skill)),
+                enabled: in_catalog(skill, disabled),
+            }
+        })
+        .collect()
+}
+
+/// Which of the four roots a skill came from, as a word the panel prints.
+///
+/// The project's roots are all inside `cwd` (`.aivora/skills`,
+/// `.agents/skills`) and the global ones are not, so the prefix decides it. A
+/// workspace that is itself the home directory is the one spelling where a
+/// global root is inside `cwd`; there the skill is the user's, but the panel
+/// lists the directory the user opened and both answers name a real place.
+fn skill_source(cwd: &Path, path: &Path) -> &'static str {
+    if path.starts_with(cwd) {
+        "repo"
+    } else {
+        "global"
+    }
+}
+
+/// The config key holding the switched-off names: `disabled_skills = ["a", "b"]`.
+const DISABLED_SKILLS_KEY: &str = "disabled_skills";
+
+/// Switch `name` on or off in the config at `config_path`, by editing the one
+/// key that records it: `disabled_skills`.
+///
+/// The write is the same one the model panel does — open the document with
+/// `toml_edit`, change the one item this was asked about, hand it to
+/// [`crate::models`]'s atomic write — so comments, key order and tables this
+/// crate has never heard of survive, and a killed run leaves the old file whole.
+///
+/// `enabled = false` appends the name to the array, creating the array when the
+/// file has none and never twice when the name is already there. `enabled =
+/// true` takes it out, and when that empties the array the key itself goes: an
+/// empty `disabled_skills` and no `disabled_skills` mean the same thing, and the
+/// file reads better without the second spelling. Nothing is written when
+/// nothing changes — switching on a name that was never off must not create a
+/// config file, and must not touch an existing one.
+///
+/// The one thing this does not keep is a comment written directly above the key
+/// in the moment the key is removed: it is the key's own decor, and toml_edit
+/// takes it out with the key.
+pub fn set_skill_enabled(config_path: &Path, name: &str, enabled: bool) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        anyhow::bail!(
+            "a skill is switched on or off by name, and the name given is empty: the panel \
+             passes the name it listed, which is the skill's `name` in its `SKILL.md`"
+        );
+    }
+    let mut doc = crate::models::read_document(config_path)?;
+    let changed = match doc.as_table_mut().get_mut(DISABLED_SKILLS_KEY) {
+        Some(item) => {
+            let Some(array) = item.as_array_mut() else {
+                anyhow::bail!(
+                    "`{DISABLED_SKILLS_KEY}` in {} is not a list of skill names, so no skill can \
+                     be switched there; write it as `{DISABLED_SKILLS_KEY} = [\"name\", ...]` or \
+                     remove the key",
+                    config_path.display()
+                );
+            };
+            match (position_of(array, name), enabled) {
+                // Already in the state that was asked for: nothing to write.
+                (Some(_), false) | (None, true) => false,
+                (Some(index), true) => {
+                    remove_name(array, index);
+                    true
+                }
+                (None, false) => {
+                    push_name(array, name);
+                    true
+                }
+            }
+        }
+        None if enabled => false,
+        None => {
+            let mut array = toml_edit::Array::new();
+            push_name(&mut array, name);
+            doc.as_table_mut()
+                .insert(DISABLED_SKILLS_KEY, toml_edit::Item::Value(array.into()));
+            true
+        }
+    };
+    if !changed {
+        return Ok(());
+    }
+    let emptied = doc
+        .as_table()
+        .get(DISABLED_SKILLS_KEY)
+        .and_then(toml_edit::Item::as_array)
+        .is_some_and(toml_edit::Array::is_empty);
+    if emptied {
+        let _ = doc.as_table_mut().remove(DISABLED_SKILLS_KEY);
+    }
+    crate::models::write_document(config_path, &doc)
+}
+
+/// The index of `name` in `array`, if the array holds it as a string.
+fn position_of(array: &toml_edit::Array, name: &str) -> Option<usize> {
+    array.iter().position(|value| value.as_str() == Some(name))
+}
+
+/// Append `name` to `array`, keeping the layout the user wrote it in.
+///
+/// An array written on one line stays on one line, and a name added to one
+/// written one-per-line starts on a line of its own, indented like its
+/// neighbours: pushing with toml_edit's default decor would put the new name
+/// after the previous one's comma, mid-line. The prefix comes off the last
+/// element, so a comment trailing an element is left where it is either way.
+fn push_name(array: &mut toml_edit::Array, name: &str) {
+    let multiline = array
+        .get(array.len().saturating_sub(1))
+        .and_then(|last| last.decor().prefix().and_then(|prefix| prefix.as_str()))
+        .filter(|prefix| prefix.contains('\n'))
+        .map(str::to_string);
+    match multiline {
+        Some(prefix) => {
+            let mut value = toml_edit::Value::from(name);
+            // The suffix stays default: it is the element's own trailing
+            // comment, and a new element has none.
+            value.decor_mut().set_prefix(prefix);
+            array.push_formatted(value);
+        }
+        None => array.push(name),
+    }
+}
+
+/// Take the value at `index` out of `array`, keeping the layout of what is left.
+///
+/// Removing the first element would otherwise leave the second one's leading
+/// space in place, so `["a", "b"]` lost its `a` as `[ "b"]`. The removed value's
+/// own prefix moves onto the new first element, which is the same whitespace the
+/// array opened with.
+fn remove_name(array: &mut toml_edit::Array, index: usize) {
+    let prefix = array
+        .get(index)
+        .and_then(|value| value.decor().prefix().cloned());
+    array.remove(index);
+    if index == 0 {
+        if let (Some(prefix), Some(first)) = (prefix, array.get_mut(0)) {
+            first.decor_mut().set_prefix(prefix);
+        }
+    }
 }
 
 /// The root a skill's `SKILL.md` was found under: the nearest ancestor whose
