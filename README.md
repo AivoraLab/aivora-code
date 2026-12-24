@@ -42,13 +42,13 @@ every tool call, and durable sessions you can resume.
   answers a common command line in process instead of starting a shell.
   A command that outlives its timeout is not killed: it keeps running as a
   background job, which `job_output`, `job_list` and `job_stop` read, list
-  and end. Tool results are bounded to 50 KB / 2,000 lines with truncation
+  and end. Tool results are bounded to 16 KiB / 2,000 lines with truncation
   announced in-band; search respects hidden-file and `.gitignore` rules.
-  A session advertises ten of these — `read_file`, `read_lines`, `write_file`,
-  `edit_file`, `shell`, `search_text`, `find_files`, `list_dir`, `job_output` and
-  `job_list` — and `--toolset full`, or `toolset = "full"` in the config, adds
-  the rest, because the schemas of thirty-eight cost about three times the prompt
-  of ten.
+  A session advertises eleven of these — `read_file`, `read_lines`,
+  `write_file`, `edit_file`, `shell`, `search_text`, `find_files`, `list_dir`,
+  `job_output`, `job_list` and `job_stop` — and `--toolset full`, or
+  `toolset = "full"` in the config, adds the rest, because the schemas of
+  thirty-eight cost about three times the prompt of eleven.
 - **Permission gate** — every tool call passes one gate with five modes
   (`read-only`, `ask`, `accept-edits`, `full-access`, `plan`),
   pattern rules such as `bash(git status*)`, session grants

@@ -97,7 +97,7 @@ layer, and the binary is the only place that wires everything together.
   gate decides.
 - API keys come from the environment or config references, never from
   source, and are redacted from error paths.
-- Tool output is bounded (50 KB / 2,000 lines) with truncation
+- Tool output is bounded (16 KiB / 2,000 lines) with truncation
   announced in-band, so a runaway command cannot flood the context.
 - Sessions are durable by default; interrupting a turn leaves a
   resumable history rather than a corrupt one.
