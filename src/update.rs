@@ -458,7 +458,8 @@ pub(crate) fn swap_binary(exe: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Remove `<exe>.old` if the last update left one. `true` when it was there.
+/// Remove the `<exe>.old` and `<exe>.new` a previous update left behind. `true`
+/// when there was one.
 ///
 /// An update can rename the old image aside but cannot delete it, because the
 /// process that is running it is still running. The file therefore outlives the
@@ -468,17 +469,32 @@ pub(crate) fn swap_binary(exe: &Path, bytes: &[u8]) -> Result<()> {
 /// for a fallback would find one that is already older than the version being
 /// replaced, with nothing about the name saying so.
 ///
+/// `<exe>.new` is the other half of the same story: it is the copy written before
+/// the rename, and a run that died between writing it and renaming it in leaves it
+/// exactly there. Nothing else ever looks at that name — the next update writes
+/// its own copy over it, and a rename onto an existing file fails on Windows — so
+/// without this it would sit in the installation directory for ever, as a whole
+/// second executable that no version of the program will ever run.
+///
+/// Neither name is the image this process is running: that is `<exe>` itself, and
+/// the old one only becomes readable-in-place once the process that held it has
+/// exited, which is why both are only touched here, at startup.
+///
 /// The answer is "there was one", not "it is gone". A removal can still fail —
 /// something else may hold the file — and reporting that as "there was nothing"
 /// would be a false statement about the state of the directory that is harder to
 /// read in a log than a leftover that the following run tries again.
 pub(crate) fn cleanup_old(exe: &Path) -> bool {
-    let old = sibling(exe, "old");
-    if !old.exists() {
-        return false;
+    let mut found = false;
+    for suffix in ["old", "new"] {
+        let leftover = sibling(exe, suffix);
+        if !leftover.exists() {
+            continue;
+        }
+        found = true;
+        let _ = std::fs::remove_file(&leftover);
     }
-    let _ = std::fs::remove_file(&old);
-    true
+    found
 }
 
 /// `<exe>` with `.old` or `.new` appended: `aivora.exe` becomes
@@ -1052,6 +1068,42 @@ mod tests {
             std::fs::read(&exe).expect("read the executable"),
             b"the new executable",
             "cleaning up the old one leaves the new one in place"
+        );
+    }
+
+    /// A copy an earlier update wrote but never renamed in is what a run that
+    /// died between the two renames leaves behind: the next start removes it,
+    /// alone or beside the image it was replacing.
+    #[test]
+    fn a_leftover_new_executable_is_removed_at_the_next_start() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let exe = dir.path().join("aivora.exe");
+        std::fs::write(&exe, b"the executable").expect("write the executable");
+        let fresh = dir.path().join("aivora.exe.new");
+        std::fs::write(&fresh, b"the update that never landed").expect("write the leftover");
+
+        assert!(cleanup_old(&exe), "the leftover is reported as found");
+        assert!(!fresh.exists(), "and it is gone");
+        assert_eq!(
+            std::fs::read(&exe).expect("read the executable"),
+            b"the executable",
+            "the image at the path is not what a cleanup removes"
+        );
+
+        // Both at once: an update that renamed the old image aside and then died
+        // before the temporary copy took its place.
+        std::fs::write(dir.path().join("aivora.exe.old"), b"the one before")
+            .expect("write the old image");
+        std::fs::write(&fresh, b"the update that never landed").expect("write the leftover");
+        assert!(cleanup_old(&exe));
+        assert!(
+            !dir.path().join("aivora.exe.old").exists(),
+            "the old image still goes"
+        );
+        assert!(!fresh.exists(), "and so does the new one");
+        assert!(
+            !cleanup_old(&exe),
+            "the third call has nothing left to remove"
         );
     }
 
