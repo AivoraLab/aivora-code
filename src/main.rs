@@ -8,10 +8,11 @@ use aivora_agent::{Agent, PreToolVerdict, ToolExecutionMode};
 use aivora_backend::{AgentBackend, BackendError, TurnOutcome};
 use aivora_config::{
     add_profile, agent_dir, config_candidates, config_path, discover_skills,
-    format_skills_for_prompt, hook_dirs, legacy_events_path, load_context_files, load_hooks,
+    format_skills_for_prompt_for, hook_dirs, legacy_events_path, load_context_files, load_hooks,
     load_prompt_files, run_hooks_cancellable, sessions_path, set_context_window, set_model,
-    set_reasoning_effort, skill_dirs, workspace_state_dir, AivoraConfig, Hook, HookEventKind,
-    ModelEntry, ProviderProfile, Skill, DEFAULT_PROFILE_ID,
+    set_reasoning_effort, set_skill_enabled, skill_dirs, skill_rows, workspace_state_dir,
+    AivoraConfig, Hook, HookEventKind, ModelEntry, ProviderProfile, Skill, SkillRow,
+    DEFAULT_PROFILE_ID,
 };
 use aivora_gate::{classify_tool, Gate, GrantSet, Mode as GateMode, ToolKind};
 use aivora_protocol::{
@@ -22,9 +23,10 @@ use aivora_runtime::{
     InProcessBackend, LeaseOutcome, Recorder, SessionInfo, SessionStore, TurnState, WindowFacts,
 };
 use aivora_telemetry::TelemetrySink;
-use aivora_tui::model_panel;
+use aivora_tui::{model_panel, skills_panel};
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -34,6 +36,37 @@ use std::time::Instant;
 use std::str::FromStr;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The switches this run made that the config file does not hold: a skill's name
+/// and whether this session keeps it in the prompt.
+///
+/// The panel's `Space` lands here and nowhere else, so a reader can try a pack
+/// off for one session and leave the file alone; `Enter` is what writes it down.
+/// It is shared rather than owned because three things read it — the prompt the
+/// next session opens with, the `/context` numbers and the list the panel draws —
+/// and they must be reading one set.
+type SkillSwitch = Arc<Mutex<BTreeMap<String, bool>>>;
+
+/// The names the prompt leaves out: the config's own `disabled_skills` and this
+/// session's switch, joined into the one list the prompt and the panel both take.
+///
+/// The session's word wins for the names it has touched, in both directions: a
+/// pack the file switched off can be turned back on for this run, and one the
+/// file keeps on can be put away for it. A name in neither list is on.
+fn disabled_names(cfg: &AivoraConfig, session: &BTreeMap<String, bool>) -> Vec<String> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for name in &cfg.disabled_skills {
+        if session.get(name) != Some(&true) {
+            names.insert(name.clone());
+        }
+    }
+    for (name, on) in session {
+        if !*on {
+            names.insert(name.clone());
+        }
+    }
+    names.into_iter().collect()
+}
 
 const DEFAULT_SYSTEM_PROMPT: &str = "You are Aivora Code, a coding agent running in the \
     user's project directory. Use the tools to read and edit files instead of guessing. \
@@ -510,8 +543,19 @@ async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
     trace.lap("hooks loaded");
     let skills = discover_skills(&cwd);
     trace.lap("skills discovered");
-    let (system_prompt, context_paths) =
-        build_system_prompt(&args, &cwd, &skills, mode, headless_prompt(&args));
+    // The session's own switches, before the prompt is built: the panel writes
+    // into this and the prompt reads it, so the two cannot disagree about which
+    // packs a turn sends.
+    let session_skills: SkillSwitch = Arc::new(Mutex::new(BTreeMap::new()));
+    let disabled = disabled_names(&cfg, &session_skills.lock().unwrap());
+    let (system_prompt, context_paths) = build_system_prompt(
+        &args,
+        &cwd,
+        &skills,
+        &disabled,
+        mode,
+        headless_prompt(&args),
+    );
     trace.lap("system prompt built (context files read)");
 
     // Session selection: --continue, --resume [id-or-prefix], or a
@@ -658,6 +702,7 @@ async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
         api_key,
         model: model.clone(),
         system_prompt,
+        session_skills,
         mode,
         yes: args.yes,
         interactive,
@@ -796,7 +841,7 @@ async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
             context_limit: setup.context_window.map(u64::from).unwrap_or(0),
         };
         return run_tui(
-            backend, &mut setup, &stats, &skills, session, header, options,
+            backend, &mut setup, &stats, &skills, &args, session, header, options,
         )
         .await;
     }
@@ -804,6 +849,8 @@ async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
         backend,
         &stats,
         &skills,
+        &setup.cfg,
+        &setup.session_skills,
         &session,
         &cwd,
         mode,
@@ -1105,6 +1152,7 @@ fn build_system_prompt(
     args: &Args,
     cwd: &Path,
     skills: &[Skill],
+    disabled: &[String],
     mode: PermissionMode,
     headless: bool,
 ) -> (String, Vec<PathBuf>) {
@@ -1136,7 +1184,7 @@ fn build_system_prompt(
         }
     }
 
-    let skill_index = format_skills_for_prompt(skills);
+    let skill_index = format_skills_for_prompt_for(skills, disabled);
     if !skill_index.is_empty() {
         parts.push(skill_index);
     }
@@ -1820,6 +1868,10 @@ async fn run_repl(
     backend: Arc<InProcessBackend>,
     stats: &Arc<Mutex<TurnStats>>,
     skills: &[Skill],
+    // The config's own switches and this session's, joined: the REPL prints the
+    // same rows the panel draws, so it reads the same list.
+    cfg: &AivoraConfig,
+    session_skills: &SkillSwitch,
     session: &str,
     cwd: &Path,
     mode: PermissionMode,
@@ -1898,7 +1950,12 @@ async fn run_repl(
                         Err(e) => eprintln!("error: {:#}", e),
                     }
                 }
-                "context" => match read_context(&backend, skills, stats) {
+                "context" => match read_context(
+                    &backend,
+                    skills,
+                    &disabled_names(cfg, &session_skills.lock().unwrap()),
+                    stats,
+                ) {
                     // The plain table is the REPL's version of the panel: same
                     // rows, no borders, so a terminal without the TUI still
                     // reads the same numbers.
@@ -1909,24 +1966,16 @@ async fn run_repl(
                     }
                     None => println!("{CONTEXT_BUSY}"),
                 },
-                "skills" => {
-                    if skills.is_empty() {
-                        println!("no skills discovered");
-                    }
-                    for skill in skills {
-                        println!(
-                            "- {}{}: {} ({})",
-                            skill.name,
-                            if skill.enabled() { "" } else { " (disabled)" },
-                            skill.description,
-                            skill.path.display()
-                        );
-                    }
-                }
-                "compact" => match backend.compact_now().await {
-                    Ok(report) => println!("{report}"),
-                    Err(error) => println!("compaction: {error}"),
-                },
+                // The plain listing is the REPL's version of the panel: the same
+                // row per skill and the same mark, without the frame.
+                "skills" => println!(
+                    "{}",
+                    skills_listing(
+                        cwd,
+                        skills,
+                        &disabled_names(cfg, &session_skills.lock().unwrap())
+                    )
+                ),
                 other => println!("unknown command /{other} — try /help"),
             }
             continue;
@@ -2250,10 +2299,12 @@ const CONTEXT_BUSY: &str =
 fn context_breakdown(
     facts: WindowFacts,
     skills: &[Skill],
+    disabled: &[String],
     measured: Option<u64>,
 ) -> aivora_tui::context_panel::ContextBreakdown {
-    let skills_tokens =
-        aivora_agent::compaction::estimate_text_tokens(&format_skills_for_prompt(skills));
+    let skills_tokens = aivora_agent::compaction::estimate_text_tokens(
+        &format_skills_for_prompt_for(skills, disabled),
+    );
     aivora_tui::context_panel::ContextBreakdown {
         window: facts.window.map(u64::from),
         system_prompt: facts.system.saturating_sub(skills_tokens),
@@ -2274,6 +2325,7 @@ fn context_breakdown(
 fn read_context(
     backend: &InProcessBackend,
     skills: &[Skill],
+    disabled: &[String],
     stats: &Arc<Mutex<TurnStats>>,
 ) -> Option<aivora_tui::context_panel::ContextBreakdown> {
     let facts = backend.window_facts()?;
@@ -2281,7 +2333,7 @@ fn read_context(
         let stats = stats.lock().unwrap();
         stats.usage_reported.then_some(stats.input_tokens)
     };
-    Some(context_breakdown(facts, skills, measured))
+    Some(context_breakdown(facts, skills, disabled, measured))
 }
 
 /// Answer `/context` on a surface with a transcript: the panel the surface draws
@@ -2290,9 +2342,10 @@ fn tell_context(
     event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
     backend: &InProcessBackend,
     skills: &[Skill],
+    disabled: &[String],
     stats: &Arc<Mutex<TurnStats>>,
 ) {
-    match read_context(backend, skills, stats) {
+    match read_context(backend, skills, disabled, stats) {
         Some(breakdown) => {
             let _ = event_tx.send(aivora_tui::UiEvent::Context(breakdown));
         }
@@ -2482,6 +2535,120 @@ fn answer_models(
     if let Some(window) = window {
         let _ = event_tx.send(aivora_tui::UiEvent::ContextWindow(u64::from(window)));
     }
+}
+
+/// Answer one of the `/skills` panel's questions.
+///
+/// The panel draws and asks; the skill directories, the config file and the
+/// prompt are all here. `save` writes the switch to the file through the one
+/// atomic edit the config crate offers and re-reads what it left behind; without
+/// it the switch lives in this process's own set and outlives neither the run nor
+/// the row. Every answer ends the same way — the list goes back, then the one
+/// line about what happened — because a keypress that changes nothing visible
+/// reads as a bug.
+fn answer_skills(
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    setup: &mut SessionSetup,
+    skills: &[Skill],
+    args: &Args,
+    request: aivora_tui::UiRequest,
+) {
+    let path = panel_config_path(&setup.cfg);
+    let mut note: Option<String> = None;
+    match request {
+        // The list itself, asked for when the dock opens.
+        aivora_tui::UiRequest::Skills => {}
+        aivora_tui::UiRequest::SetSkill { name, on, save } => {
+            let name = name.trim().to_string();
+            let word = if on { "bật" } else { "tắt" };
+            if save {
+                note = Some(match set_skill_enabled(&path, &name, on) {
+                    Ok(()) => format!("{name}: {word} · đã lưu vào {}", path.display()),
+                    Err(error) => format!("chưa ghi được {name}: {error:#}"),
+                });
+                // The file has the last word now, so the session's own word for
+                // that name is spent: an override left behind would outlive the
+                // write it was standing in for.
+                setup.session_skills.lock().unwrap().remove(&name);
+                if let Some(why) = reload_config(setup) {
+                    note = Some(why);
+                }
+            } else {
+                setup
+                    .session_skills
+                    .lock()
+                    .unwrap()
+                    .insert(name.clone(), on);
+                note = Some(format!("{name}: {word} · chỉ phiên này"));
+            }
+            // The prompt is built again from the switches, so the session this
+            // process opens next carries what the reader just decided — and the
+            // `/context` numbers count the catalog the panel is showing.
+            let disabled = disabled_names(&setup.cfg, &setup.session_skills.lock().unwrap());
+            setup.system_prompt = build_system_prompt(
+                args,
+                &setup.cwd,
+                skills,
+                &disabled,
+                setup.mode,
+                headless_prompt(args),
+            )
+            .0;
+        }
+        // Every other question belongs to another dock, and the loop routes it
+        // there: this arm is the type system's, not the caller's.
+        _ => return,
+    }
+    send_skills(event_tx, setup, skills);
+    let _ = event_tx.send(aivora_tui::UiEvent::SkillsApplied { note });
+}
+
+/// The list the panel draws: every discovered skill, in the order discovery
+/// walks them, with the switch the prompt reads.
+fn send_skills(
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    setup: &SessionSetup,
+    skills: &[Skill],
+) {
+    let disabled = disabled_names(&setup.cfg, &setup.session_skills.lock().unwrap());
+    let rows = skill_rows(&setup.cwd, skills, &disabled);
+    let _ = event_tx.send(aivora_tui::UiEvent::Skills {
+        skills: rows.into_iter().map(panel_skill).collect(),
+    });
+}
+
+/// One discovered skill as the panel draws it: the name it is switched by, the
+/// root it came from in one word, what its line costs and whether it is on.
+fn panel_skill(row: SkillRow) -> skills_panel::Skill {
+    skills_panel::Skill {
+        name: row.name,
+        source: row.source,
+        tokens: row.tokens,
+        enabled: row.enabled,
+    }
+}
+
+/// `/skills` on a surface that prints rather than draws: one row per discovered
+/// skill, the mark the panel would show and what the row costs the prompt.
+fn skills_listing(cwd: &Path, skills: &[Skill], disabled: &[String]) -> String {
+    let rows = skill_rows(cwd, skills, disabled);
+    if rows.is_empty() {
+        return "no skills discovered".to_string();
+    }
+    rows.iter()
+        .map(|row| {
+            format!(
+                "{} {} ~{} tok",
+                if row.enabled { "●" } else { "○" },
+                row.name,
+                row.tokens
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        )
 }
 
 /// The models the panel lists, in the order the config puts them.
@@ -2820,7 +2987,17 @@ struct SessionSetup {
     tool_execution: ToolExecutionMode,
     run_budget: Option<std::time::Duration>,
     /// The system prompt that replaces the stored one at the head of history.
+    ///
+    /// It is rebuilt whenever the skill switch moves, so the session this
+    /// process opens *next* — the page switching to another one — carries the
+    /// catalog the reader left on screen. The session already running keeps the
+    /// head of its own history: the runtime owns that conversation, and
+    /// rewriting it under a turn is not this file's to do.
     system_prompt: String,
+    /// The skills this run switched differently from the config file, by name.
+    /// The prompt is built from it, `/context` counts it and the `/skills` panel
+    /// draws it, so all three say the same thing.
+    session_skills: SkillSwitch,
     mode: PermissionMode,
     yes: bool,
     interactive: bool,
@@ -3034,6 +3211,7 @@ struct CancelTarget {
     session: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_tui(
     backend: Arc<InProcessBackend>,
     // Mutably borrowed: the model panel changes the model, the thinking level
@@ -3043,6 +3221,10 @@ async fn run_tui(
     setup: &mut SessionSetup,
     stats: &Arc<Mutex<TurnStats>>,
     skills: &[Skill],
+    // The arguments the run started with, for the system prompt the skills panel
+    // rebuilds: the prompt is the same function's answer, so it is the same
+    // prompt with one part of it missing.
+    args: &Args,
     session: String,
     header: aivora_tui::HeaderInfo,
     options: aivora_tui::Options,
@@ -3175,7 +3357,9 @@ async fn run_tui(
                 // this process discovered, and a page question is handed
                 // neither. The page owns the store; this owns the window.
                 if matches!(request, aivora_tui::UiRequest::Context) {
-                    tell_context(&event_tx, &backend, skills, stats);
+                    let disabled =
+                        disabled_names(&setup.cfg, &setup.session_skills.lock().unwrap());
+                    tell_context(&event_tx, &backend, skills, &disabled, stats);
                     continue;
                 }
                 // The model panel's questions are answered here too: they edit
@@ -3188,6 +3372,14 @@ async fn run_tui(
                     | aivora_tui::UiRequest::SetThinking { .. }
                     | aivora_tui::UiRequest::AddModel { .. } => {
                         answer_models(&event_tx, setup, &backend, request);
+                        continue;
+                    }
+                    // The skills panel's questions are answered here for the same
+                    // reason: they edit the config file and the prompt this
+                    // process builds, and the page's store owns neither.
+                    request @ (aivora_tui::UiRequest::Skills
+                    | aivora_tui::UiRequest::SetSkill { .. }) => {
+                        answer_skills(&event_tx, setup, skills, args, request);
                         continue;
                     }
                     request => {
@@ -3296,14 +3488,17 @@ async fn run_tui(
                 // The composer intercepts `/context` itself; this arm is what
                 // answers the name if it ever reaches the match.
                 "context" => {
-                    tell_context(&event_tx, &backend, skills, stats);
+                    let disabled = disabled_names(&setup.cfg, &setup.session_skills.lock().unwrap());
+                    tell_context(&event_tx, &backend, skills, &disabled, stats);
                     String::new()
                 }
-                "skills" => skills
-                    .iter()
-                    .map(|s| format!("- {}: {}", s.name, s.description))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                // The composer opens the panel for a bare `/skills`, so this
+                // arm answers the name if it ever reaches the match: the same
+                // rows, printed instead of drawn.
+                "skills" => {
+                    let disabled = disabled_names(&setup.cfg, &setup.session_skills.lock().unwrap());
+                    skills_listing(&setup.cwd, skills, &disabled)
+                }
                 "sessions" => {
                     // The page lists the sessions itself now, so no line list
                     // goes into the conversation: the rows are the answer, and
@@ -4026,6 +4221,10 @@ fn serve_page(
         | aivora_tui::UiRequest::SetContext { .. }
         | aivora_tui::UiRequest::SetThinking { .. }
         | aivora_tui::UiRequest::AddModel { .. } => None,
+        // The skills panel's questions are answered before they get here for the
+        // same reason: they edit the config file and the prompt, and a page
+        // question is handed neither.
+        aivora_tui::UiRequest::Skills | aivora_tui::UiRequest::SetSkill { .. } => None,
         aivora_tui::UiRequest::Preview(id) => {
             send_preview(event_tx, store, &id);
             None
@@ -4320,7 +4519,7 @@ mod tests {
             tools: 0,
             conversation: 0,
         };
-        let breakdown = context_breakdown(facts, &[], None);
+        let breakdown = context_breakdown(facts, &[], &[], None);
         assert!(aivora_tui::context_panel::title(&breakdown).starts_with("Context"));
         assert!(aivora_tui::context_panel::plain(&breakdown, 40).len() > 1);
         assert!(CONTEXT_BUSY.starts_with("/context:"), "{CONTEXT_BUSY}");
@@ -4338,7 +4537,7 @@ mod tests {
             tools: 4_000,
             conversation: 50_000,
         };
-        let breakdown = context_breakdown(facts, &[], Some(57_400));
+        let breakdown = context_breakdown(facts, &[], &[], Some(57_400));
 
         assert_eq!(breakdown.window, Some(131_072));
         assert_eq!(breakdown.reserve, 16_384);
@@ -4366,7 +4565,7 @@ mod tests {
             path: PathBuf::from("/home/reader/.aivora/skills/commit/SKILL.md"),
             disable_model_invocation: false,
         }];
-        let listing = format_skills_for_prompt(&skills);
+        let listing = format_skills_for_prompt_for(&skills, &[]);
         let listing_tokens = aivora_agent::compaction::estimate_text_tokens(&listing);
         let system = listing_tokens + 100;
         let facts = WindowFacts {
@@ -4376,7 +4575,7 @@ mod tests {
             tools: 0,
             conversation: 0,
         };
-        let breakdown = context_breakdown(facts, &skills, None);
+        let breakdown = context_breakdown(facts, &skills, &[], None);
         assert_eq!(breakdown.skills, listing_tokens);
         assert_eq!(breakdown.system_prompt + breakdown.skills, system);
         // No provider spoke, so there is nothing measured to pass off as one.
@@ -4390,6 +4589,7 @@ mod tests {
                 tools: 0,
                 conversation: 10,
             },
+            &[],
             &[],
             None,
         );
@@ -4430,13 +4630,13 @@ mod tests {
 
     fn prompt_at(cwd: &Path) -> String {
         let args = Args::parse_from(["aivora", "--no-context-files"]);
-        build_system_prompt(&args, cwd, &[], PermissionMode::Ask, false).0
+        build_system_prompt(&args, cwd, &[], &[], PermissionMode::Ask, false).0
     }
 
     /// The same prompt for a run nobody can answer, and for a batch run's own
     /// arguments: the rules only appear when the caller asks for them.
     fn headless_prompt_at(cwd: &Path, args: &Args) -> String {
-        build_system_prompt(args, cwd, &[], PermissionMode::Ask, true).0
+        build_system_prompt(args, cwd, &[], &[], PermissionMode::Ask, true).0
     }
 
     /// The model is told the directory it stands in, and the git root
@@ -5671,6 +5871,7 @@ mod tests {
             tool_execution: ToolExecutionMode::Sequential,
             run_budget: None,
             system_prompt: String::new(),
+            session_skills: Arc::new(Mutex::new(BTreeMap::new())),
             mode: PermissionMode::Ask,
             yes: false,
             interactive: true,
@@ -5881,7 +6082,7 @@ reasoning_effort = "high"
         // this is a headless run: the decision is the caller's, and the REPL
         // asks for `false`.
         assert!(
-            !build_system_prompt(&repl, &dir.0, &[], PermissionMode::Ask, false)
+            !build_system_prompt(&repl, &dir.0, &[], &[], PermissionMode::Ask, false)
                 .0
                 .contains(HEADLESS_SYSTEM_PROMPT)
         );
@@ -6235,6 +6436,277 @@ reasoning_effort = "high"
         assert!(nudge.next_message(&quiet).is_none());
         assert_eq!(nudge.used(), 0);
         assert_eq!(nudge.reason(), "", "no stale reason survives a None");
+    }
+    // -----------------------------------------------------------------
+    // The Skills panel: what it lists, what it writes, what it counts.
+    // -----------------------------------------------------------------
+
+    /// One discovered skill, as discovery hands it over: the name the model
+    /// sees, what it is for, and the file it stands in.
+    fn discovered(name: &str, description: &str, root: &Path) -> Skill {
+        Skill {
+            name: name.into(),
+            description: description.into(),
+            path: root.join(name).join("SKILL.md"),
+            disable_model_invocation: false,
+        }
+    }
+
+    /// The rows the panel was just sent, skipping whatever else came first.
+    fn skills_sent(
+        event_rx: &std::sync::mpsc::Receiver<aivora_tui::UiEvent>,
+    ) -> Vec<skills_panel::Skill> {
+        loop {
+            match event_rx.try_recv().expect("the panel is sent its rows") {
+                aivora_tui::UiEvent::Skills { skills } => return skills,
+                _ => continue,
+            }
+        }
+    }
+
+    /// The one line the binary says back, after the list that goes with it.
+    fn note_sent(event_rx: &std::sync::mpsc::Receiver<aivora_tui::UiEvent>) -> Option<String> {
+        loop {
+            match event_rx.try_recv().expect("the panel is sent its note") {
+                aivora_tui::UiEvent::SkillsApplied { note } => return note,
+                _ => continue,
+            }
+        }
+    }
+
+    /// One discovered skill becomes one row: the name it is switched by, the root
+    /// it came from in a word, what its line costs and the switch it was given.
+    #[test]
+    fn a_discovered_skill_becomes_the_row_the_panel_draws() {
+        let cwd = Path::new("/tmp/aivora-project");
+        let roots = aivora_config::skill_dirs(cwd);
+        let personal = roots.len().saturating_sub(2);
+        let skills = vec![
+            discovered("rust-review", "review a diff", &roots[personal]),
+            discovered("commit", "write a commit", &roots[0]),
+        ];
+
+        let rows = skill_rows(cwd, &skills, &["commit".to_string()]);
+        let panel: Vec<skills_panel::Skill> = rows.into_iter().map(panel_skill).collect();
+
+        assert_eq!(panel.len(), 2, "{panel:?}");
+        assert_eq!(panel[0].name, "rust-review");
+        assert_eq!(panel[0].source, "repo", "a root inside the project");
+        assert!(panel[0].enabled);
+        assert!(panel[0].tokens > 0, "a line costs something: {panel:?}");
+        assert_eq!(panel[1].name, "commit");
+        assert_eq!(panel[1].source, "global", "a root outside it");
+        assert!(!panel[1].enabled, "the switch reached the row");
+    }
+
+    /// The prompt reads one list, and both switches have their say in it: a pack
+    /// the file keeps on can be put away for this run, and one the file switched
+    /// off can be turned back on for it.
+    #[test]
+    fn the_config_and_the_session_switches_join_both_ways() {
+        let cfg = AivoraConfig {
+            disabled_skills: vec!["off-in-file".to_string()],
+            ..AivoraConfig::default()
+        };
+        let mut session = BTreeMap::new();
+        assert_eq!(
+            disabled_names(&cfg, &session),
+            vec!["off-in-file".to_string()],
+            "the file alone"
+        );
+
+        session.insert("pack".to_string(), false);
+        assert_eq!(
+            disabled_names(&cfg, &session),
+            vec!["off-in-file".to_string(), "pack".to_string()],
+            "off for this run only"
+        );
+
+        session.insert("off-in-file".to_string(), true);
+        assert_eq!(
+            disabled_names(&cfg, &session),
+            vec!["pack".to_string()],
+            "the session's word wins for a pack the file switched off"
+        );
+
+        session.insert("pack".to_string(), true);
+        assert!(
+            disabled_names(&cfg, &session).is_empty(),
+            "nothing is off any more"
+        );
+    }
+
+    /// `s` keeps the decision for this session and leaves the file alone;
+    /// `Enter` writes it down through the atomic edit, and the config the panel
+    /// re-reads is the file's own.
+    #[test]
+    fn a_saved_switch_writes_the_file_and_a_session_switch_does_not() {
+        let dir = TempDir::new("skills-switch");
+        let path = dir.0.join("aivora.toml");
+        std::fs::write(&path, "model = \"m1\"\n").expect("a config");
+        let before = std::fs::read_to_string(&path).expect("read");
+        let mut setup = page_setup(&dir.0);
+        setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+        let roots = aivora_config::skill_dirs(&dir.0);
+        let skills = vec![
+            discovered("graphify", "a knowledge graph of a repository", &roots[0]),
+            discovered("commit", "write a commit", &roots[1]),
+        ];
+        let args = Args::parse_from(["aivora", "--no-context-files"]);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        answer_skills(
+            &tx,
+            &mut setup,
+            &skills,
+            &args,
+            aivora_tui::UiRequest::SetSkill {
+                name: "graphify".into(),
+                on: false,
+                save: false,
+            },
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            before,
+            "a session switch wrote the file"
+        );
+        assert_eq!(
+            setup.session_skills.lock().unwrap().get("graphify"),
+            Some(&false),
+            "the switch is the session's"
+        );
+        let rows = skills_sent(&rx);
+        assert!(
+            !rows[0].enabled,
+            "the list the panel draws follows the switch: {rows:?}"
+        );
+        assert!(
+            note_sent(&rx).is_some_and(|note| note.contains("phiên này")),
+            "the note says which half it wrote"
+        );
+
+        answer_skills(
+            &tx,
+            &mut setup,
+            &skills,
+            &args,
+            aivora_tui::UiRequest::SetSkill {
+                name: "graphify".into(),
+                on: false,
+                save: true,
+            },
+        );
+
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("disabled_skills"), "{text}");
+        assert!(text.contains("graphify"), "{text}");
+        assert!(
+            !setup
+                .session_skills
+                .lock()
+                .unwrap()
+                .contains_key("graphify"),
+            "the file has the last word, so the session's own is spent"
+        );
+        assert!(
+            setup
+                .cfg
+                .disabled_skills
+                .iter()
+                .any(|name| name == "graphify"),
+            "the config was read back from the file: {:?}",
+            setup.cfg.disabled_skills
+        );
+        let rows = skills_sent(&rx);
+        assert!(!rows[0].enabled, "and the row is still off: {rows:?}");
+        assert!(rows[1].enabled, "the other row never moved: {rows:?}");
+    }
+
+    /// Switching a skill off takes its line out of the prompt, and the
+    /// `/context` reading counts the catalog that is really being sent: the
+    /// skills line shrinks by the row's own tokens.
+    #[test]
+    fn switching_a_skill_off_shortens_the_prompt_and_the_context_reading() {
+        let cwd = Path::new("/tmp/aivora-project");
+        let roots = aivora_config::skill_dirs(cwd);
+        let skills = vec![
+            discovered("graphify", "turn a repository into a graph", &roots[0]),
+            discovered("archify", "draw the architecture of a system", &roots[1]),
+        ];
+        let off = vec!["graphify".to_string()];
+
+        let all = format_skills_for_prompt_for(&skills, &[]);
+        let some = format_skills_for_prompt_for(&skills, &off);
+        assert!(some.chars().count() < all.chars().count(), "{some}");
+        assert!(!some.contains("graphify"), "{some}");
+        assert!(some.contains("archify"), "{some}");
+
+        let tokens = |text: &str| aivora_agent::compaction::estimate_text_tokens(text);
+        let facts = |system: u64| WindowFacts {
+            window: Some(200_000),
+            reserve: 16_384,
+            system,
+            tools: 0,
+            conversation: 10,
+        };
+        let before = context_breakdown(facts(tokens(&all)), &skills, &[], None);
+        // The prompt the session opens next with: the same panel, one line less.
+        let after = context_breakdown(facts(tokens(&some)), &skills, &off, None);
+        assert!(
+            after.skills < before.skills,
+            "the catalog costs less: {} vs {}",
+            after.skills,
+            before.skills
+        );
+        assert!(
+            after.system_prompt + after.skills < before.system_prompt + before.skills,
+            "and the prompt itself is shorter"
+        );
+
+        // The head a running session already sent is not rewritten under it, so
+        // the same count is split differently: the skills line still drops by the
+        // row's tokens, which is the number the row and the title both show.
+        let same = context_breakdown(facts(tokens(&all)), &skills, &off, None);
+        assert_eq!(
+            same.system_prompt + same.skills,
+            before.system_prompt + before.skills,
+            "one head, one total"
+        );
+        // The skills line is the catalog's own count, so the difference is what
+        // the listing lost — the row plus whatever else went with it.
+        assert_eq!(
+            before.skills,
+            tokens(&all),
+            "the skills line is the listing"
+        );
+        assert_eq!(same.skills, tokens(&some));
+        assert!(
+            same.skills < before.skills,
+            "{} vs {}",
+            same.skills,
+            before.skills
+        );
+    }
+
+    /// `/skills` on a terminal without the panel: the same rows, the same marks,
+    /// one line each.
+    #[test]
+    fn the_plain_listing_carries_the_mark_the_name_and_the_cost() {
+        let cwd = Path::new("/tmp/aivora-project");
+        let roots = aivora_config::skill_dirs(cwd);
+        let skills = vec![
+            discovered("graphify", "a knowledge graph", &roots[0]),
+            discovered("commit", "write a commit", &roots[1]),
+        ];
+        let listing = skills_listing(cwd, &skills, &["commit".to_string()]);
+        let lines: Vec<&str> = listing.lines().collect();
+        assert_eq!(lines.len(), 2, "{listing}");
+        assert!(lines[0].starts_with("● graphify "), "{listing}");
+        assert!(lines[0].ends_with(" tok"), "{listing}");
+        assert!(lines[1].starts_with("○ commit "), "{listing}");
+        assert_eq!(skills_listing(cwd, &[], &[]), "no skills discovered");
     }
 }
 
