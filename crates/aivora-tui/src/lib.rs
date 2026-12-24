@@ -57,6 +57,7 @@ pub mod model_panel;
 mod mouse;
 pub mod palette;
 mod palette_view;
+mod queue;
 mod selection;
 pub mod sessions;
 mod sessions_view;
@@ -800,6 +801,14 @@ pub enum UiRequest {
     /// and `false` keeps it for this session only — the prompt still changes
     /// either way, which is what makes the row's tokens worth reading.
     SetSkill { name: String, on: bool, save: bool },
+    /// Set the gate's posture to `mode`, spelled the way the config file spells
+    /// it: `ask`, `plan`, `accept-edits`, `full-access`, `read-only`.
+    ///
+    /// The surface cannot set it itself: the gate belongs to the agent, and the
+    /// agent belongs to the binary. It says which word it wants and the binary
+    /// answers with the one now in force as [`UiEvent::Mode`] — a title that
+    /// named a posture the gate never took would be worse than no title.
+    SetMode { mode: String },
 }
 
 pub enum UiEvent {
@@ -891,6 +900,10 @@ pub enum UiEvent {
     /// sees where they are instead of an empty page. Sent right after
     /// [`UiEvent::Session`], in the same kinds the preview uses.
     SessionReplay(Vec<sessions::PreviewLine>),
+    /// The posture the gate is really in, after [`UiRequest::SetMode`] — which
+    /// is not always the one asked for: a turn that owns the gate keeps the
+    /// posture it started with, and the title has to say so.
+    Mode(String),
     TurnDone,
 }
 
@@ -965,6 +978,29 @@ impl Default for Options {
             sticky_prompt: true,
             context_limit: 0,
         }
+    }
+}
+
+/// The postures `Shift+Tab`, the mode label and `/plan` turn through, in the
+/// order a reader walks them.
+///
+/// The default gate comes first the way a session starts, then the posture that
+/// plans without touching anything — one step from the default, because it is
+/// the change a reader makes most often mid-task — then the two that let more
+/// through, and the strictest last: a full circle should be a deliberate trip,
+/// not one keystroke away from the default.
+const MODES: [&str; 5] = ["ask", "plan", "accept-edits", "full-access", "read-only"];
+
+/// The posture after `mode`; the first of the ring when this build does not know
+/// the word the binary reported.
+///
+/// A word nobody here recognises is not a reason to stay put: the label has to
+/// answer a press with something, and landing on the default is the one answer
+/// that never widens what the gate lets through by accident.
+fn next_mode(mode: &str) -> &'static str {
+    match MODES.iter().position(|word| *word == mode) {
+        Some(at) => MODES[(at + 1) % MODES.len()],
+        None => MODES[0],
     }
 }
 
@@ -1045,6 +1081,31 @@ struct App {
     /// one: the other way into the `/model` panel, and the only thing a reader
     /// can click to change which model answers.
     model_link: Option<Rect>,
+    /// The `[high]` bracket beside that name, when the frame drew one: a press
+    /// walks the thinking level, and the name keeps opening the panel.
+    thinking_link: Option<Rect>,
+    /// The gate's posture at the right of that border, when the frame drew one:
+    /// a press turns the ring the way `Shift+Tab` does.
+    mode_link: Option<Rect>,
+    /// The `Ctrl+C huỷ` button on the running line, while a turn runs. A press
+    /// there stops the turn, which is what a reader reaching for the line with a
+    /// pointer means.
+    cancel_link: Option<Rect>,
+    /// Messages typed while a turn ran, oldest first. Nothing is injected into a
+    /// running turn behind the reader's back any more: the turn finishes, then
+    /// the queue has its say.
+    queue: queue::Queue,
+    /// Where the queue strip drew its two buttons and its rows on the last
+    /// frame, so a press lands on the cells the reader pointed at.
+    queue_hits: Vec<(Rect, queue::Slot)>,
+    /// A press asked to stop the turn. The press is answered deep inside the
+    /// surface, where the channel that stops a turn is not in reach, so it
+    /// leaves a flag and the event loop makes the same request `Ctrl+C` does.
+    cancel_requested: bool,
+    /// A press asked to send the head of the queue into the running turn: the
+    /// same flag, for the same reason, and the same door as `Enter` on an empty
+    /// composer.
+    steer_queued: bool,
     /// The "Select Model" dock, while it is open over the composer.
     models: Option<model_panel::Panel>,
     /// The dock's model rows on the last frame, so a click selects the one the
@@ -1215,9 +1276,7 @@ impl App {
             return None;
         }
         if !self.busy {
-            self.busy = true;
-            self.busy_since = Some(Instant::now());
-            self.status = "working".into();
+            self.begin_turn();
         }
         Some(text)
     }
@@ -1556,17 +1615,158 @@ impl App {
     /// sending a line to the binary. Returns whether `text` was one of them.
     ///
     /// `/model` with an id is not one of these: naming the model is a change
-    /// the binary makes, so it leaves the surface the way a prompt does.
+    /// the binary makes, so it leaves the surface the way a prompt does. `/plan`
+    /// is one of them because it is one press with no argument, the same bargain
+    /// `Shift+Tab` makes: the surface says which posture it wants and the binary
+    /// answers with the one the gate took.
     fn composer_command(&mut self, text: &str) -> bool {
         match text {
             "/sessions" => self.open_page(),
             "/context" => self.open_context(),
             "/model" => self.open_models(),
             "/skills" => self.open_skills(),
+            "/plan" => self.toggle_plan(),
             _ => return false,
         }
         self.input.clear();
         true
+    }
+
+    /// Ask for the next posture in the ring: what `Shift+Tab` and a press on the
+    /// label do.
+    ///
+    /// The label is deliberately left alone until the answer lands. The gate
+    /// belongs to the binary, and a title that renamed itself first would claim a
+    /// posture the next tool call was not decided under — for a frame, or for a
+    /// whole turn when one owns the gate.
+    fn turn_mode(&mut self) {
+        let next = next_mode(&self.header.mode);
+        self.ask(UiRequest::SetMode {
+            mode: next.to_string(),
+        });
+    }
+
+    /// `/plan`: into the posture that plans, or back out to the default one.
+    ///
+    /// A toggle rather than a ring step, because it is typed with a purpose: a
+    /// reader who types `/plan` twice meant to leave, not to end up in
+    /// `accept-edits`.
+    fn toggle_plan(&mut self) {
+        let next = if self.header.mode == "plan" {
+            "ask"
+        } else {
+            "plan"
+        };
+        self.ask(UiRequest::SetMode {
+            mode: next.to_string(),
+        });
+    }
+
+    /// Walk the thinking level of the model that answers: `off`, `low`,
+    /// `medium`, `high`, then round again.
+    ///
+    /// The bracket on the border is the shortcut and the `/model` panel is the
+    /// long way round; both send the same request, and the binary owns what it
+    /// writes. With no model named on the border there is nothing to walk.
+    fn turn_thinking(&mut self) {
+        if self.header.model.is_empty() {
+            return;
+        }
+        let next = match self.header.thinking.trim() {
+            "low" => model_panel::Thinking::Medium,
+            "medium" => model_panel::Thinking::High,
+            "high" => model_panel::Thinking::Off,
+            _ => model_panel::Thinking::Low,
+        };
+        self.ask(UiRequest::SetThinking {
+            id: self.header.model.clone(),
+            thinking: next,
+        });
+    }
+
+    /// Put the composer's text in the queue instead of the turn, and say whether
+    /// there was any.
+    ///
+    /// This is the whole of the change from steering: while a turn runs, what the
+    /// reader types is theirs to spend, in the order they typed it. The line
+    /// leaves the box the moment it is queued, so the same cells are free for the
+    /// next thing they want to say.
+    fn queue_input(&mut self) -> bool {
+        let text = self.input.trim().to_string();
+        if text.is_empty() {
+            return false;
+        }
+        self.input.clear();
+        self.queue.push(text);
+        true
+    }
+
+    /// Which cell of the queue strip the pointer is on, if any: the strip tints
+    /// one slot at a time, and it needs the slot rather than a cell.
+    fn queue_hovered(&self) -> Option<queue::Slot> {
+        match self.hovered {
+            Some(Hover::QueueSteer) => Some(queue::Slot::Steer),
+            Some(Hover::QueueDrop) => Some(queue::Slot::Drop),
+            Some(Hover::QueueRow(at)) => Some(queue::Slot::Row(at as usize)),
+            _ => None,
+        }
+    }
+
+    /// What `Ctrl+C` spends before it cancels anything: the last line the
+    /// reader queued.
+    ///
+    /// Returns whether there was one. A message waiting its turn has been sent
+    /// nowhere, so it is the only thing here that can be taken back whole — the
+    /// running turn is what is left to stop once the queue is empty.
+    fn drop_queued(&mut self) -> bool {
+        self.queue.pop_last().is_some()
+    }
+
+    /// Enter, on whatever the composer holds.
+    ///
+    /// Three answers, in the order the reader means them: a command opens a view
+    /// or turns the gate; a line typed while a turn runs waits its turn in the
+    /// queue rather than being injected into a turn whose end the reader cannot
+    /// see; an empty box spends the head of that queue. Nothing here sends
+    /// anything — the caller owns the channel — so this is where the bargain can
+    /// be read and tested.
+    fn submit_composer(&mut self) -> Submission {
+        let text = self.input.trim().to_string();
+        if text.is_empty() {
+            // An empty box is the reader reaching for the queue: its head goes
+            // on, and a turn that is not running starts its clock here.
+            return match self.queue.take_first() {
+                Some(next) => {
+                    if !self.busy {
+                        self.begin_turn();
+                    }
+                    Submission::Line(next)
+                }
+                None => Submission::Nothing,
+            };
+        }
+        if self.composer_command(&text) {
+            return Submission::Handled;
+        }
+        if self.busy {
+            self.queue_input();
+            return Submission::Handled;
+        }
+        match self.submit() {
+            Some(line) => Submission::Line(line),
+            None => Submission::Nothing,
+        }
+    }
+
+    /// Start the clock of a turn the queue is opening.
+    ///
+    /// The three fields `submit` sets for a typed prompt, kept apart so a message
+    /// that leaves the queue opens its turn the same way a typed one does — the
+    /// line has to say how long this turn has been going, not the one before it.
+    fn begin_turn(&mut self) {
+        self.busy = true;
+        self.busy_since = Some(Instant::now());
+        self.status = "working".into();
     }
 
     /// Point the hover at a cell, and report whether that changed anything.
@@ -1654,6 +1854,36 @@ impl App {
         {
             return Some(Hover::ModelTitle);
         }
+        if self
+            .thinking_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            return Some(Hover::ThinkingTitle);
+        }
+        if self
+            .mode_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            return Some(Hover::ModeTitle);
+        }
+        if self
+            .cancel_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            return Some(Hover::CancelRun);
+        }
+        // The queue strip is asked last and before nothing: it is drawn where
+        // the loading tier is, above the composer, and its own rows are the only
+        // things there that answer a press.
+        for (rect, slot) in &self.queue_hits {
+            if mouse::contains(*rect, x, y) {
+                return Some(match slot {
+                    queue::Slot::Steer => Hover::QueueSteer,
+                    queue::Slot::Drop => Hover::QueueDrop,
+                    queue::Slot::Row(at) => Hover::QueueRow(u8::try_from(*at).unwrap_or(u8::MAX)),
+                });
+            }
+        }
         None
     }
 
@@ -1669,9 +1899,9 @@ impl App {
     /// behind it is a reading, not something to type into — and the keys it
     /// answers are the ones it says it does: `Esc`, and `q` for the reader who
     /// learned the splash's habit.
-    fn panel_key(&mut self, code: KeyCode) -> bool {
+    fn panel_key(&mut self, code: KeyCode, ctrl: bool) -> bool {
         if self.models.is_some() {
-            self.models_key(code);
+            self.models_key(code, ctrl);
             return true;
         }
         if self.skills.is_some() {
@@ -1693,11 +1923,20 @@ impl App {
     /// carries it out as a question for the binary, which owns the config file
     /// and the running provider. Nothing here writes anything: the answer comes
     /// back as a list and a note.
-    fn models_key(&mut self, code: KeyCode) {
-        let Some(action) = self.models.as_mut().and_then(|panel| panel.key(code)) else {
-            return;
+    ///
+    /// The one key that never reaches the panel is `Ctrl+F`: the fetch is a
+    /// command, not a letter, and the letter has to stay typeable in the form's
+    /// cells — model ids are words, and `flash` is one of them.
+    fn models_key(&mut self, code: KeyCode, ctrl: bool) {
+        let fetch = ctrl && matches!(code, KeyCode::Char('f') | KeyCode::Char('F'));
+        let action = if fetch {
+            self.models.as_mut().and_then(|panel| panel.fetch())
+        } else {
+            self.models.as_mut().and_then(|panel| panel.key(code))
         };
-        self.model_action(action);
+        if let Some(action) = action {
+            self.model_action(action);
+        }
     }
 
     /// The one thing the panel asked for, carried out.
@@ -2358,6 +2597,55 @@ impl App {
             self.open_models();
             return true;
         }
+        if self
+            .thinking_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            // The bracket beside the name is the shortcut round the panel, and
+            // it walks the level the way the panel's `t` does.
+            self.turn_thinking();
+            return true;
+        }
+        if self
+            .mode_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            // The label says what the gate will let through, so it is also the
+            // place to change it: one press, one step round the ring.
+            self.turn_mode();
+            return true;
+        }
+        if self
+            .cancel_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            // The word on the running line is the same request `Ctrl+C` makes,
+            // and it leaves through the same door: the caller sees the flag.
+            self.cancel_requested = true;
+            return true;
+        }
+        // The queue's buttons and rows. A row is the one message it shows, so a
+        // press drops that one; the two buttons spend the ends of the queue.
+        let hit = self
+            .queue_hits
+            .iter()
+            .find(|(rect, _)| mouse::contains(*rect, x, y))
+            .map(|(_, slot)| *slot);
+        match hit {
+            Some(queue::Slot::Steer) => {
+                self.steer_queued = true;
+                return true;
+            }
+            Some(queue::Slot::Drop) => {
+                self.queue.pop_last();
+                return true;
+            }
+            Some(queue::Slot::Row(at)) => {
+                self.queue.remove(at);
+                return true;
+            }
+            None => {}
+        }
         false
     }
 
@@ -2705,6 +2993,13 @@ fn run_inner(
         sessions_link: None,
         ctx_link: None,
         model_link: None,
+        thinking_link: None,
+        mode_link: None,
+        cancel_link: None,
+        queue: queue::Queue::default(),
+        queue_hits: Vec::new(),
+        cancel_requested: false,
+        steer_queued: false,
         models: None,
         model_rows: Vec::new(),
         model_hits: Vec::new(),
@@ -2739,6 +3034,29 @@ fn run_inner(
         if let Some(line) = app.pending_line.take() {
             if input_tx.send(line).is_err() {
                 return Ok(());
+            }
+        }
+        // A press on the stop button asks for what `Ctrl+C` asks for, and a press
+        // on the queue's own button does what `Enter` on an empty composer does.
+        // The press itself is answered deep inside the surface, where neither
+        // channel is in reach, so it leaves a flag and the request is made here.
+        if app.cancel_requested {
+            app.cancel_requested = false;
+            if app.busy && !cancel_sent {
+                cancel_sent = true;
+                app.status = "cancelling…".into();
+                let _ = cancel_tx.send(());
+            }
+        }
+        if app.steer_queued {
+            app.steer_queued = false;
+            if let Some(next) = app.queue.take_first() {
+                if !app.busy {
+                    app.begin_turn();
+                }
+                if input_tx.send(next).is_err() {
+                    return Ok(());
+                }
             }
         }
         let ms = start.elapsed().as_millis();
@@ -2836,6 +3154,14 @@ fn run_inner(
                 UiEvent::Skills { skills } => app.take_skills(skills),
                 UiEvent::SkillsApplied { note } => app.take_skills_applied(note),
                 UiEvent::Activity(activity) => app.activity = activity,
+                UiEvent::Mode(mode) => {
+                    // The posture the gate is really in, which is not always the
+                    // one asked for: a turn that owns the gate keeps the posture
+                    // it started with. The title carries the answer, so a press
+                    // that changed nothing leaves the label alone instead of
+                    // naming a gate the next call is not decided under.
+                    app.header.mode = mode;
+                }
                 UiEvent::PageNotice(text) => {
                     if let Some(page) = app.page.as_mut() {
                         page.set_notice(Some(text));
@@ -2908,6 +3234,13 @@ fn run_inner(
                     // Nothing folds here: what it did is already one line per
                     // item, and the reader closes it with a click if they want.
                     app.status = "ready".into();
+                    // The queue has its say now that the turn it waited for is
+                    // over: the next line opens a turn of its own, and the clock
+                    // starts with it.
+                    if let Some(next) = app.queue.take_first() {
+                        app.begin_turn();
+                        let _ = input_tx.send(next);
+                    }
                 }
             }
         }
@@ -2974,6 +3307,13 @@ fn run_inner(
                     continue;
                 }
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                    // The tail of the queue is the nearest thing to an undo: it is
+                    // the last line typed and the only one that has been sent
+                    // nowhere yet. Cancelling the turn is what is left once the
+                    // queue is empty.
+                    if app.drop_queued() {
+                        continue;
+                    }
                     if app.busy && !cancel_sent {
                         cancel_sent = true;
                         app.status = "cancelling…".into();
@@ -3047,7 +3387,7 @@ fn run_inner(
                 // The panel owns the keyboard while it is up, and the turn
                 // behind it keeps streaming: it is a reading of the window, not
                 // a place to type into.
-                if app.panel_key(key.code) {
+                if app.panel_key(key.code, ctrl) {
                     continue;
                 }
                 // The palette owns the keys that steer it, before the page
@@ -3082,6 +3422,13 @@ fn run_inner(
                         _ => {}
                     }
                 }
+                // Shift+Tab turns the gate's posture. It sits after the docks
+                // and the page, because both own their keys first: the model
+                // form walks its fields backwards on the same keystroke.
+                if key.code == KeyCode::BackTab {
+                    app.turn_mode();
+                    continue;
+                }
                 match key.code {
                     // The footer says `← sessions`, so the key does what it
                     // says — the same page the link opens, and only while the
@@ -3089,20 +3436,14 @@ fn run_inner(
                     // cursor.
                     KeyCode::Left if app.input.is_empty() => app.open_page(),
                     KeyCode::Enter => {
+                        // Leaving is the loop's own affair: it returns, it does
+                        // not send.
                         let text = app.input.trim().to_string();
                         if text == "/quit" || text == "/exit" {
                             return Ok(());
                         }
-                        // The commands that open a view instead of sending a
-                        // line: a page, the window's breakdown, the list of
-                        // models. They are asked for here so they open while a
-                        // turn is streaming — a reading of the run is not a
-                        // change to it.
-                        if app.composer_command(&text) {
-                            continue;
-                        }
-                        if let Some(text) = app.submit() {
-                            if input_tx.send(text).is_err() {
+                        if let Submission::Line(line) = app.submit_composer() {
+                            if input_tx.send(line).is_err() {
                                 return Ok(());
                             }
                         }
@@ -3194,7 +3535,7 @@ fn banner_lines(app: &App, width: usize, t: f32) -> Vec<Line<'static>> {
 /// Returns the cells the model's name occupies on the top border, when it was
 /// drawn: that name is the way into the "Select Model" panel, and a link has to
 /// name the columns it owns or a click on the mode beside it would open it too.
-fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) -> Option<Rect> {
+fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) -> TitleLinks {
     // The caret blinks on the frame clock, like the rest of the animation.
     let caret = if (t * 1.6) as i32 % 2 == 0 {
         "▌"
@@ -3223,29 +3564,39 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) -> Option<Rec
         .border_style(Style::default().fg(Rgb(14, 116, 144).color()));
     // Which model answers, how much it thinks and how the gate is set, on the
     // box's own edge, so the footer below it can be spent on where you are and
-    // how full the window is.
-    let mut link = None;
-    if let Some(mut title) = composer_title::title(
+    // how full the window is. All three answer a press, and each answers it
+    // differently, so each needs the cells it really owns — the title says where
+    // they are, and this turns that into screen rectangles.
+    let mut links = TitleLinks::default();
+    if let Some((mut title, parts)) = composer_title::title_parts(
         &app.header.model,
         &app.header.thinking,
         &app.header.mode,
         area.width,
     ) {
-        // The name is the link, so it takes the tint every other link takes
-        // when the pointer is over it. The mode beside it is state, not a
-        // target, and keeps its own colour.
-        if app.hovered == Some(Hover::ModelTitle) {
-            if let Some(name) = title.spans.get_mut(1) {
-                name.style = mouse::hover_accent();
+        // The title is right-aligned on the border's last cell, so the line
+        // starts where the border stops being empty.
+        let start = area.right().saturating_sub(title.width() as u16);
+        for (part, column, width) in parts {
+            let (hovered, rect) = match part {
+                composer_title::Part::Model => {
+                    (app.hovered == Some(Hover::ModelTitle), &mut links.model)
+                }
+                composer_title::Part::Thinking => (
+                    app.hovered == Some(Hover::ThinkingTitle),
+                    &mut links.thinking,
+                ),
+                composer_title::Part::Mode => {
+                    (app.hovered == Some(Hover::ModeTitle), &mut links.mode)
+                }
+            };
+            // The tint every other link takes under the pointer: the part's own
+            // cells brighten, and the rest of the border keeps its tone.
+            if hovered {
+                tint_at(&mut title, column, mouse::hover_accent());
             }
-        }
-        // Which columns the name really takes: the title is right-aligned on the
-        // border and the name follows its one cell of padding.
-        if let Some(name) = title.spans.get(1).filter(|_| !app.header.model.is_empty()) {
-            let width = UnicodeWidthStr::width(name.content.as_ref()) as u16;
-            let start = area.right().saturating_sub(title.width() as u16);
-            link = Some(Rect {
-                x: start.saturating_add(1).min(area.right()),
+            *rect = Some(Rect {
+                x: start.saturating_add(column).min(area.right()),
                 y: area.y,
                 width: width.min(area.width),
                 height: 1,
@@ -3254,7 +3605,52 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) -> Option<Rec
         block = block.title(title).title_alignment(Alignment::Right);
     }
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(block), area);
-    link
+    links
+}
+
+/// What Enter on the composer asked for.
+///
+/// The distinction is the whole point of the queue: a line either goes to the
+/// binary now, waits in the queue behind one that is still running, or was never
+/// a line at all because the surface answered it itself.
+#[derive(Debug, PartialEq, Eq)]
+enum Submission {
+    /// Nothing to send: an empty box and an empty queue, or an empty box.
+    Nothing,
+    /// A line for the binary: a new turn, or a steer into the running one.
+    Line(String),
+    /// A view or a posture, already answered here — nothing leaves the surface.
+    Handled,
+}
+
+/// The three places on the composer's top border that answer a press, when the
+/// frame drew them: the model's name, its thinking level, and the gate's
+/// posture. Empty fields are `None`, because a target nobody drew would be a
+/// click that opens a panel from a cell that says something else.
+#[derive(Default)]
+struct TitleLinks {
+    model: Option<Rect>,
+    thinking: Option<Rect>,
+    mode: Option<Rect>,
+}
+
+/// Repaint the span of `line` that starts at `column`, which is where a part of
+/// the title was reported to begin.
+///
+/// The parts are found by column rather than by span index: the ladder above
+/// drops and cuts spans depending on the width, so an index that held the name
+/// on a wide box holds the separator on a narrow one. A column that starts no
+/// span tints nothing, which is the honest answer for a part that was not drawn.
+fn tint_at(line: &mut Line<'static>, column: u16, style: Style) -> bool {
+    let mut at = 0u16;
+    for span in &mut line.spans {
+        if at == column {
+            span.style = style;
+            return true;
+        }
+        at = at.saturating_add(UnicodeWidthStr::width(span.content.as_ref()) as u16);
+    }
+    false
 }
 
 /// The composer's text as it is drawn.
@@ -3397,6 +3793,10 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         app.sessions_link = None;
         app.ctx_link = None;
         app.model_link = None;
+        app.thinking_link = None;
+        app.mode_link = None;
+        app.cancel_link = None;
+        app.queue_hits.clear();
         app.sticky = None;
         return;
     }
@@ -3410,8 +3810,14 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         app.busy_elapsed(),
         !app.follow,
         bottom_bar::spinner_frame(t),
+        app.hovered == Some(Hover::CancelRun),
     );
-    let loading_rows = (loading.len() as u16).max(1);
+    // What waits its turn sits under what is running: the same tier, because
+    // both are about the turn and neither belongs to the composer the reader is
+    // typing into.
+    let strip = app.queue.strip(area.width, app.queue_hovered());
+    let strip_rows = strip.len() as u16;
+    let loading_rows = (loading.len() as u16 + strip_rows).max(1);
     // The gate's question needs its own height, and it is never shown beside
     // the composer, so the slot simply takes whichever of the two is asking.
     let approval = app
@@ -3632,11 +4038,56 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     // The loading tier: nothing at all while idle, so the line stays quiet —
     // and at its right end, the counts the run is actually holding.
     let loading = with_summary(loading, &app.activity.summary(), tiers.loading.width);
+    app.cancel_link = None;
     if !loading.is_empty() {
-        frame.render_widget(Paragraph::new(loading), tiers.loading);
+        frame.render_widget(
+            Paragraph::new(loading.clone()),
+            Rect {
+                height: loading.len() as u16,
+                ..tiers.loading
+            },
+        );
+        // The stop button is a target, and its cells are read back from the line
+        // that was drawn rather than measured a second time: a longer status or
+        // a clock that reached three digits moves the word, and the target moves
+        // with it.
+        app.cancel_link = span_cell(&loading[0], "Ctrl+C huỷ").map(|(x, width)| Rect {
+            x: tiers.loading.x + x,
+            y: tiers.loading.y,
+            width,
+            height: 1,
+        });
+    }
+    // The queue, under the running line: what was typed and is waiting, and the
+    // two buttons that spend it. A button's cells come from the same layout that
+    // drew them, so a press cannot land one column off the word it is under.
+    app.queue_hits.clear();
+    if !strip.is_empty() {
+        let top = tiers.loading.y + loading.len() as u16;
+        frame.render_widget(
+            Paragraph::new(strip),
+            Rect {
+                y: top,
+                height: strip_rows,
+                ..tiers.loading
+            },
+        );
+        for (slot, row, column, width) in app.queue.slots(area.width) {
+            app.queue_hits.push((
+                Rect {
+                    x: tiers.loading.x + column,
+                    y: top + row,
+                    width,
+                    height: 1,
+                },
+                slot,
+            ));
+        }
     }
 
     app.model_link = None;
+    app.thinking_link = None;
+    app.mode_link = None;
     if let Some((tool, arguments, selected)) = &approval {
         let panel = Paragraph::new(approval_lines(
             tool,
@@ -3668,7 +4119,10 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         // The skills dock takes the same slot, on the same terms.
         draw_skills_dock(frame, tiers.input, app);
     } else {
-        app.model_link = draw_composer(frame, app, tiers.input, t);
+        let links = draw_composer(frame, app, tiers.input, t);
+        app.model_link = links.model;
+        app.thinking_link = links.thinking;
+        app.mode_link = links.mode;
     }
 
     // Footer: the right half first, because it is the part that must not be
@@ -4062,6 +4516,25 @@ fn line_text(line: &Line<'static>) -> String {
         .collect()
 }
 
+/// The column and width of the span carrying `needle` on a drawn line, counted
+/// in cells from the line's first cell.
+///
+/// A target is read back from what was painted rather than measured from the
+/// state that built it: a status word that grew, a clock that reached three
+/// digits or a summary appended at the right end all move the cells a press has
+/// to land on, and the line already knows where everything ended up.
+fn span_cell(line: &Line<'static>, needle: &str) -> Option<(u16, u16)> {
+    let mut column = 0u16;
+    for span in &line.spans {
+        let width = UnicodeWidthStr::width(span.content.as_ref()) as u16;
+        if span.content.as_ref() == needle {
+            return Some((column, width));
+        }
+        column = column.saturating_add(width);
+    }
+    None
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
@@ -4113,6 +4586,13 @@ mod stream_blocks {
             sessions_link: None,
             ctx_link: None,
             model_link: None,
+            thinking_link: None,
+            mode_link: None,
+            cancel_link: None,
+            queue: queue::Queue::default(),
+            queue_hits: Vec::new(),
+            cancel_requested: false,
+            steer_queued: false,
             models: None,
             model_rows: Vec::new(),
             model_hits: Vec::new(),
@@ -6800,7 +7280,7 @@ hai",
         assert!(!rows.iter().any(|row| row.contains("❯")), "{joined}");
 
         // Every key is the panel's while it is up, `Esc` included.
-        assert!(a.panel_key(KeyCode::Esc));
+        assert!(a.panel_key(KeyCode::Esc, false));
         assert!(a.models.is_none(), "Esc closes it");
         let rows = drawn(&mut a, 80, 24);
         let joined = rows.join("\n");
@@ -6866,8 +7346,19 @@ hai",
         );
 
         assert_eq!(a.hover_target(rect.x, rect.y), Some(Hover::ModelTitle));
-        // The mode on the same row is state, not a target.
-        assert_eq!(a.hover_target(rect.right() + 3, rect.y), None);
+        // The three things on this row are three targets, because three presses
+        // there mean three different things: the name opens the panel, the
+        // bracket walks the effort, the mode turns the gate.
+        let row = &rows[rect.y as usize];
+        let column = |needle: &str| row[..row.find(needle).expect(needle)].chars().count() as u16;
+        assert_eq!(
+            a.hover_target(column("[medium]"), rect.y),
+            Some(Hover::ThinkingTitle)
+        );
+        assert_eq!(
+            a.hover_target(column("ask"), rect.y),
+            Some(Hover::ModeTitle)
+        );
 
         // Under the pointer the name takes the tint every link takes, and it
         // keeps it only while the pointer is there.
@@ -7006,15 +7497,18 @@ hai",
     #[test]
     fn the_panel_closes_on_esc_and_claims_no_key_before_it_opens() {
         let mut a = app();
-        assert!(!a.panel_key(KeyCode::Esc), "no panel, no claim on the key");
+        assert!(
+            !a.panel_key(KeyCode::Esc, false),
+            "no panel, no claim on the key"
+        );
 
         a.context = Some(breakdown());
-        assert!(a.panel_key(KeyCode::Char('x')));
+        assert!(a.panel_key(KeyCode::Char('x'), false));
         assert!(a.context.is_some(), "a stray key leaves the panel up");
 
-        assert!(a.panel_key(KeyCode::Esc));
+        assert!(a.panel_key(KeyCode::Esc, false));
         assert!(a.context.is_none(), "Esc closes it");
-        assert!(!a.panel_key(KeyCode::Esc));
+        assert!(!a.panel_key(KeyCode::Esc, false));
     }
 
     /// The panel owns the row above the footer, across the whole width, and the
@@ -7417,7 +7911,7 @@ hai",
 
         // `e` opens the form over the chosen row, and its `Enter` is a write over
         // that very table — the id it was filled from travels with it.
-        a.models_key(KeyCode::Char('e'));
+        a.models_key(KeyCode::Char('e'), false);
         let view = a.models.as_ref().expect("the dock is open").view();
         assert_eq!(view.mode, model_panel::Mode::Edit);
         assert_eq!(
@@ -7433,9 +7927,9 @@ hai",
             .field
             != model_panel::Field::Thinking
         {
-            a.models_key(KeyCode::Tab);
+            a.models_key(KeyCode::Tab, false);
         }
-        a.models_key(KeyCode::Enter);
+        a.models_key(KeyCode::Enter, false);
         match rx.try_recv() {
             Ok(UiRequest::UpdateModel {
                 id,
@@ -7454,7 +7948,7 @@ hai",
         }
 
         // `d` asks first: the one press says so on the dock and sends nothing.
-        a.models_key(KeyCode::Char('d'));
+        a.models_key(KeyCode::Char('d'), false);
         assert!(
             matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
             "the first `d` is a question to the reader, not to the binary"
@@ -7467,16 +7961,17 @@ hai",
             "{:?}",
             view.note
         );
-        a.models_key(KeyCode::Char('d'));
+        a.models_key(KeyCode::Char('d'), false);
         assert!(
             matches!(rx.try_recv(), Ok(UiRequest::DeleteModel { id }) if id == "opus"),
             "the second `d` is the delete"
         );
 
-        // `f` in the form is the request, and the answer fills the dock the
-        // reader asked from.
-        a.models_key(KeyCode::Char('e'));
-        a.models_key(KeyCode::Char('f'));
+        // `Ctrl+F` in the form is the request, and the answer fills the dock
+        // the reader asked from. The bare letter types an `f` into the cell, so
+        // it is the chord that asks.
+        a.models_key(KeyCode::Char('e'), false);
+        a.models_key(KeyCode::Char('f'), true);
         match rx.try_recv() {
             Ok(UiRequest::FetchModels {
                 base_url,
@@ -7632,7 +8127,7 @@ hai",
         assert!(!rows.iter().any(|row| row.contains("❯")), "{joined}");
 
         // Every key is the panel's while it is up, `Esc` included.
-        assert!(a.panel_key(KeyCode::Esc));
+        assert!(a.panel_key(KeyCode::Esc, false));
         assert!(a.skills.is_none(), "Esc closes it");
         let rows = drawn(&mut a, 100, 30);
         let joined = rows.join(
@@ -7643,7 +8138,10 @@ hai",
         // The composer is back in its own slot, rule and all.
         let (top, bottom) = composer_rules(&rows);
         assert!(top < bottom, "the composer came back");
-        assert!(!a.panel_key(KeyCode::Esc), "and claims no key once closed");
+        assert!(
+            !a.panel_key(KeyCode::Esc, false),
+            "and claims no key once closed"
+        );
     }
 
     /// The list the binary answers with is what the panel draws, with the count
@@ -7695,7 +8193,7 @@ hai",
 
         // `Space` turns the chosen row off for this session at once: the file is
         // not written until `Enter`, and the title follows before the answer.
-        assert!(a.panel_key(KeyCode::Char(' ')));
+        assert!(a.panel_key(KeyCode::Char(' '), false));
         assert_eq!(
             next_switch(&rx),
             ("graphify".to_string(), false, false),
@@ -7729,7 +8227,7 @@ hai",
         b.open_skills();
         b.take_skills(two_skills());
         drawn(&mut b, 100, 30);
-        assert!(b.panel_key(KeyCode::Char(' ')));
+        assert!(b.panel_key(KeyCode::Char(' '), false));
         assert_eq!(next_switch(&rx), ("graphify".to_string(), false, false));
         drawn(&mut b, 100, 30);
         let session = skill_button(&b, skills_panel::Act::Key(KeyCode::Char('s')));
@@ -7862,5 +8360,285 @@ hai",
             a.press(width.saturating_sub(1), height.saturating_sub(1));
             a.release(width.saturating_sub(1), height.saturating_sub(1));
         }
+    }
+
+    /// The ring has five postures and comes back to where it started, so one
+    /// keystroke never leaves a reader without a way back.
+    #[test]
+    fn the_posture_ring_walks_every_word_and_returns() {
+        let mut word = MODES[0];
+        let mut walked = vec![word];
+        for _ in 0..MODES.len() - 1 {
+            word = next_mode(word);
+            walked.push(word);
+        }
+        assert_eq!(walked, MODES.to_vec(), "every posture once, in order");
+        assert_eq!(next_mode(word), MODES[0], "and round again");
+        // A word this build does not know lands on the default: the one answer
+        // that never widens the gate by accident.
+        assert_eq!(next_mode("some-future-mode"), "ask");
+    }
+
+    /// A channel the surface can be watched through: the requests it makes, in
+    /// the order it makes them.
+    fn watched(a: &mut App) -> std::sync::mpsc::Receiver<UiRequest> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.requests = Some(tx);
+        rx
+    }
+
+    /// The posture `rx` was asked for, if the surface asked for one.
+    fn asked_mode(rx: &std::sync::mpsc::Receiver<UiRequest>) -> Option<String> {
+        match rx.try_recv() {
+            Ok(UiRequest::SetMode { mode }) => Some(mode),
+            _ => None,
+        }
+    }
+
+    /// `Shift+Tab` asks for the next posture and does not relabel anything: the
+    /// gate is the binary's, and the title only says what it was told.
+    #[test]
+    fn shift_tab_asks_for_the_next_posture_and_waits_for_the_answer() {
+        let mut a = app();
+        a.header.mode = "ask".into();
+        let rx = watched(&mut a);
+        a.turn_mode();
+        assert_eq!(asked_mode(&rx).as_deref(), Some("plan"));
+        assert_eq!(a.header.mode, "ask", "the label waits for the gate");
+        // The answer is what moves it, and it is the only thing that does.
+        a.header.mode = "plan".into();
+        a.turn_mode();
+        assert_eq!(asked_mode(&rx).as_deref(), Some("accept-edits"));
+    }
+
+    /// `/plan` is a toggle rather than a step round the ring: typed twice it
+    /// leaves, it does not land in the next posture along.
+    #[test]
+    fn the_plan_command_enters_the_posture_and_leaves_it() {
+        let mut a = app();
+        a.header.mode = "ask".into();
+        let rx = watched(&mut a);
+        a.input = "/plan".into();
+        assert!(a.composer_command("/plan"));
+        assert_eq!(asked_mode(&rx).as_deref(), Some("plan"));
+        assert!(a.input.is_empty(), "the command line is spent");
+        a.header.mode = "plan".into();
+        a.composer_command("/plan");
+        assert_eq!(
+            asked_mode(&rx).as_deref(),
+            Some("ask"),
+            "back to the default, not on to accept-edits"
+        );
+    }
+
+    /// A press on the label turns the gate, a press on the bracket walks the
+    /// effort, and neither reaches for the other's request.
+    #[test]
+    fn the_label_and_the_bracket_answer_their_own_presses() {
+        let mut a = app();
+        a.header.model = "agnes-3.0-flash".into();
+        a.header.thinking = "medium".into();
+        a.header.mode = "ask".into();
+        let rows = drawn(&mut a, 100, 30);
+        let rx = watched(&mut a);
+        let (column, row) = find(&rows, "ask");
+        a.press(column, row);
+        a.release(column, row);
+        assert_eq!(
+            asked_mode(&rx).as_deref(),
+            Some("plan"),
+            "the label turns the ring"
+        );
+        a.header.thinking = "medium".into();
+        let (column, row) = find(&rows, "[medium]");
+        a.press(column, row);
+        a.release(column, row);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(UiRequest::SetThinking {
+                    id,
+                    thinking: model_panel::Thinking::High,
+                }) if id == "agnes-3.0-flash"
+            ),
+            "the bracket walks the effort one step"
+        );
+    }
+
+    /// The stop button on the running line is the same request as the key: the
+    /// press leaves a flag, because the channel that stops a turn is not in
+    /// reach where the press is answered.
+    #[test]
+    fn the_stop_button_asks_for_what_the_key_asks_for() {
+        let mut a = app();
+        a.busy = true;
+        a.status = "working".into();
+        a.busy_since = Some(Instant::now());
+        let rows = drawn(&mut a, 100, 30);
+        let (column, row) = find(&rows, "Ctrl+C huỷ");
+        assert_eq!(a.hover_target(column, row), Some(Hover::CancelRun));
+        assert!(!a.cancel_requested);
+        a.press(column, row);
+        a.release(column, row);
+        assert!(a.cancel_requested, "the press asks for the cancel");
+        // A press anywhere else on that line is not the button.
+        assert_eq!(a.hover_target(0, row), None, "the spinner is not a target");
+    }
+
+    /// A line typed while a turn runs waits in the queue: the box gives it up,
+    /// the turn is not touched, and nothing leaves the surface.
+    #[test]
+    fn a_line_typed_mid_turn_waits_in_the_queue() {
+        let mut a = app();
+        a.busy = true;
+        a.busy_since = Some(Instant::now());
+        let started = a.busy_since;
+        a.input = "  and the tests  ".into();
+        assert_eq!(a.submit_composer(), Submission::Handled);
+        assert_eq!(a.queue.len(), 1);
+        assert_eq!(a.queue.first(), Some("and the tests"), "trimmed");
+        assert!(a.input.is_empty(), "the box is free for the next line");
+        assert_eq!(
+            a.busy_since, started,
+            "the running turn's clock did not restart"
+        );
+    }
+
+    /// An empty box spends the head of the queue: into the turn that is running
+    /// it is a steer, and the clock of that turn keeps running.
+    #[test]
+    fn an_empty_box_steers_the_head_of_the_queue_into_the_running_turn() {
+        let mut a = app();
+        a.busy = true;
+        a.busy_since = Some(Instant::now());
+        let started = a.busy_since;
+        a.queue.push("first".into());
+        a.queue.push("second".into());
+        assert_eq!(
+            a.submit_composer(),
+            Submission::Line("first".into()),
+            "the oldest line goes first"
+        );
+        assert_eq!(a.queue.len(), 1);
+        assert_eq!(a.queue.first(), Some("second"));
+        assert_eq!(a.busy_since, started, "steering is not a new turn");
+    }
+
+    /// With nothing running the same gesture opens a turn of its own, and its
+    /// clock starts with it — the line says how long this turn has run.
+    #[test]
+    fn a_queued_line_opens_its_own_turn_once_the_last_one_ended() {
+        let mut a = app();
+        a.queue.push("next".into());
+        assert_eq!(a.submit_composer(), Submission::Line("next".into()));
+        assert!(a.busy, "the line opens a turn");
+        assert!(a.busy_since.is_some(), "and starts its clock");
+        assert_eq!(a.status, "working");
+        assert!(a.queue.is_empty());
+    }
+
+    /// An empty box and an empty queue ask for nothing: a stray Enter sends
+    /// nothing and starts no turn.
+    #[test]
+    fn an_empty_box_with_nothing_queued_asks_for_nothing() {
+        let mut a = app();
+        assert_eq!(a.submit_composer(), Submission::Nothing);
+        assert!(!a.busy);
+        a.input = "   ".into();
+        assert_eq!(a.submit_composer(), Submission::Nothing, "spaces only");
+        assert!(!a.busy);
+    }
+
+    /// `Ctrl+C` spends the tail of the queue before it cancels anything: the
+    /// line that was sent nowhere is the only thing that can be taken back.
+    #[test]
+    fn the_queue_tail_goes_before_the_running_turn_does() {
+        let mut a = app();
+        a.busy = true;
+        a.busy_since = Some(Instant::now());
+        a.queue.push("keep".into());
+        a.queue.push("drop".into());
+        assert!(a.drop_queued(), "there was a tail to spend");
+        assert_eq!(a.queue.first(), Some("keep"));
+        assert_eq!(a.queue.len(), 1, "the head stays where it was");
+        assert!(a.busy, "and the turn is untouched");
+        assert!(a.drop_queued());
+        assert!(!a.drop_queued(), "an empty queue has nothing to give");
+        assert!(a.busy, "the turn is still the thing to cancel");
+    }
+
+    /// The strip is drawn where the reader typed, and every cell of it that
+    /// answers a press does what its words say: one button steers the head, one
+    /// drops the tail, and a row drops the one message it names.
+    #[test]
+    fn the_queue_strip_lists_what_waits_and_spends_it() {
+        let mut a = app();
+        a.busy = true;
+        a.busy_since = Some(Instant::now());
+        a.queue.push("one".into());
+        a.queue.push("two".into());
+        let rows = drawn(&mut a, 90, 30);
+        assert!(
+            rows.iter().any(|row| row.contains("» Queued")),
+            "the strip says what it is: {rows:?}"
+        );
+        let (_, hint) = find(&rows, "» Queued");
+        let hint = &rows[hint as usize];
+        assert!(hint.contains("Enter chèn ngay"), "{hint:?}");
+        assert!(hint.contains("Ctrl+C huỷ tin cuối"), "{hint:?}");
+        assert!(rows.iter().any(|row| row.contains("> one")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("> two")), "{rows:?}");
+
+        // The two buttons are targets, and so is each row.
+        let (column, row) = find(&rows, "Enter chèn ngay");
+        assert_eq!(a.hover_target(column, row), Some(Hover::QueueSteer));
+        let (column, row) = find(&rows, "Ctrl+C huỷ tin cuối");
+        assert_eq!(a.hover_target(column, row), Some(Hover::QueueDrop));
+        let (column, row) = find(&rows, "> one");
+        assert_eq!(a.hover_target(column, row), Some(Hover::QueueRow(0)));
+
+        // One press steers the head, which the event loop carries out.
+        let (column, row) = find(&rows, "Enter chèn ngay");
+        a.press(column, row);
+        a.release(column, row);
+        assert!(a.steer_queued, "the button asks for the steer");
+        // The loop takes the flag on its next round; the test takes it here so
+        // the next press is judged on its own.
+        a.steer_queued = false;
+
+        // One press on the tail button drops the last message, and is not a
+        // second steer: two buttons, two answers.
+        let (column, row) = find(&rows, "Ctrl+C huỷ tin cuối");
+        a.press(column, row);
+        a.release(column, row);
+        assert_eq!(a.queue.len(), 1);
+        assert_eq!(a.queue.first(), Some("one"));
+        assert!(!a.steer_queued, "the drop button does not steer");
+
+        // A press on a row drops that row, not the one nearest the pointer.
+        let mut b = app();
+        b.busy = true;
+        b.busy_since = Some(Instant::now());
+        b.queue.push("a".into());
+        b.queue.push("b".into());
+        b.queue.push("c".into());
+        let rows = drawn(&mut b, 90, 30);
+        let (column, row) = find(&rows, "> b");
+        b.press(column, row);
+        b.release(column, row);
+        assert_eq!(b.queue.len(), 2);
+        assert_eq!(b.queue.first(), Some("a"));
+    }
+
+    /// An empty queue draws no strip at all, and nothing there answers a press:
+    /// a click on the running line is not a click on a button nobody painted.
+    #[test]
+    fn an_empty_queue_leaves_the_running_line_alone() {
+        let mut a = app();
+        a.busy = true;
+        a.busy_since = Some(Instant::now());
+        let rows = drawn(&mut a, 90, 30);
+        assert!(!rows.iter().any(|row| row.contains("» Queued")), "{rows:?}");
+        assert!(a.queue_hits.is_empty(), "no targets either");
     }
 }
