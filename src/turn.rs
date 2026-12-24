@@ -327,6 +327,8 @@ impl ContinueNudge {
     }
 }
 
+/// Per-turn tallies gathered from protocol events, for the print-mode
+/// result object and the empty-response rule.
 #[derive(Default)]
 pub(crate) struct TurnStats {
     pub(crate) input_tokens: u64,

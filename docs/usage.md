@@ -242,11 +242,27 @@ that allows them.
 
 ```powershell
 aivora config                  # config / agent / sessions / skills / hooks paths
+aivora setup                   # wizard: write a provider profile, five questions
+aivora uninstall               # take the install dir off Path, delete the binary
+aivora uninstall --purge       # ... and %USERPROFILE%\.aivora with it
 aivora version                 # bare version number
 aivora session list            # sessions in this directory, newest first
 aivora session list --all      # sessions from every directory
 aivora session list --json     # JSON array instead of text lines
 ```
+
+`setup` asks five questions and writes one `[providers.<id>]` table through the
+same layer the panels use: atomic, through a symlink, at 0600. The first
+interactive run opens it by itself when there is no profile and neither
+`AIVORA_BASE_URL` nor `AIVORA_API_KEY` is set; it never opens under `--print` or
+without a terminal.
+
+`uninstall` is the way out. It removes the install directory from your user
+`Path`, then deletes the binary once the process running it has exited — Windows
+will not let it go sooner — or hands the job to the setup executable's own
+uninstaller when that is how the tool was installed. Config and sessions stay
+unless you ask for `--purge`; `--yes` answers the confirmation, and is required
+where there is no terminal to ask on.
 
 ## Sessions
 

@@ -1,7 +1,5 @@
 use super::*;
 
-/// Per-turn tallies gathered from protocol events, for the print-mode
-/// result object and the empty-response rule.
 /// Answers one gate ask. Runs on a blocking thread, so it may read
 /// stdin or wait on a UI reply without stalling the turn.
 pub(crate) type Approver = Arc<dyn Fn(&str, &str) -> ApprovalOutcome + Send + Sync>;

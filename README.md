@@ -110,7 +110,7 @@ The same install from a prompt, which resolves the latest release, checks the
 archive against `SHA256SUMS.txt` and unpacks it:
 
 ```powershell
-irm https://raw.githubusercontent.com/AivoraLab/aivora-code/main/scripts/install.ps1 | iex
+irm https://aivoralab.tech/install.ps1 | iex
 ```
 
 The script takes `-Version v0.3.0` to pin a release, and running it again upgrades
@@ -122,6 +122,14 @@ installed, and a new terminal has the new `Path`.
 `aivora update` downloads the latest release and replaces the installed binary
 after checking the download's checksum against `SHA256SUMS.txt`. Add `--check` to
 report whether a newer release exists and change nothing.
+
+To remove it again, `aivora uninstall` takes the install directory off your
+`Path` and deletes the binary after the process that is running it exits — or
+hands the job to the setup executable's own uninstaller when that is how it was
+installed. Your provider profile and sessions survive; `--purge` removes
+`%USERPROFILE%\.aivora` as well, and `--yes` answers the confirmation. The
+repository's `scripts/uninstall.ps1` does the same from a prompt for a machine
+with no working `aivora` left, and takes `-Purge`.
 
 ## Usage
 
@@ -140,7 +148,14 @@ export AIVORA_API_KEY="<your-api-key>"
 aivora --model "<model-id>"
 ```
 
-This starts the terminal UI in the current directory. Type a task, or
+This starts the terminal UI in the current directory. On a machine with neither
+variable set and no provider profile, the first interactive run opens a
+five-question wizard instead of stopping on the missing endpoint: choose a preset
+or paste any OpenAI-compatible URL, confirm it, give the key — the echo is off,
+and you choose whether the config keeps the key or names the variable that does —
+pick a model from the endpoint's own list, and state a context window if you know
+one. `aivora setup` asks the same five questions at any time, and nothing else in
+this section is required after it has run once. Type a task, or
 use a slash command: `/help`, `/model [id]`, `/sessions`, `/context`,
 `/skills`, `/plan`, `/compact`, `/quit`. When the gate asks about a tool
 call, answer `1` to allow
@@ -204,6 +219,7 @@ aivora --resume <session-id>   # exact id or unique prefix
 aivora session list            # sessions in this directory
 aivora session list --all --json
 aivora config                  # config / agent / sessions / skills / hooks paths
+aivora setup                   # wizard: write a provider profile, five questions
 aivora version                 # bare version number
 ```
 
