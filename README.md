@@ -99,6 +99,30 @@ The binary is `target\release\aivora.exe` on Windows
 (`target/release/aivora` elsewhere). The examples below call it
 `aivora`; during development, `cargo run -- <args>` works the same way.
 
+### Install and update
+
+Releases live at <https://github.com/AivoraLab/aivora-code/releases> and carry
+three files. `aivora-<tag>-x86_64-pc-windows-setup.exe` installs without an
+administrator into `%LOCALAPPDATA%\Aivora\bin`, adds that directory to your own
+`Path`, and leaves an uninstaller that takes the entry out again.
+
+The same install from a prompt, which resolves the latest release, checks the
+archive against `SHA256SUMS.txt` and unpacks it:
+
+```powershell
+irm https://raw.githubusercontent.com/AivoraLab/aivora-code/main/scripts/install.ps1 | iex
+```
+
+The script takes `-Version v0.3.0` to pin a release, and running it again upgrades
+in place. Or take `aivora-<tag>-x86_64-pc-windows-msvc.zip`, unpack it and put
+`aivora.exe` wherever you like: nothing is registered and no `Path` is touched.
+Both routes use `%LOCALAPPDATA%\Aivora\bin`, so either upgrades what the other
+installed, and a new terminal has the new `Path`.
+
+`aivora update` downloads the latest release and replaces the installed binary
+after checking the download's checksum against `SHA256SUMS.txt`. Add `--check` to
+report whether a newer release exists and change nothing.
+
 ## Usage
 
 Point the agent at any OpenAI-compatible endpoint. The API key comes
