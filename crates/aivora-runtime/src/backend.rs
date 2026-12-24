@@ -424,6 +424,39 @@ impl InProcessBackend {
             .and_then(|state| state.agent.context_window)
     }
 
+    /// Point the next turn at another thinking level. Empty means "send no
+    /// effort at all", which is how a profile that reasons on request is
+    /// switched off without restarting the session.
+    ///
+    /// Returns false while a turn is running, for the same reason
+    /// [`Self::set_model`] does: the agent belongs to the turn then.
+    pub fn set_reasoning_effort(&self, effort: &str) -> bool {
+        let mut guard = self.shared.state.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        // The provider keeps the configured effort, and every request reads it
+        // unless a per-call override is set; replacing the provider keeps the
+        // endpoint, the key and the client it was built with.
+        state.agent.provider = state.agent.provider.clone().with_reasoning_effort(effort);
+        true
+    }
+
+    /// Resize the window the next turn and `/context` measure against, without
+    /// starting the process again. `None` leaves the agent to size itself from
+    /// what the provider reports, which is what a profile that states no
+    /// `context_limit` asks for.
+    ///
+    /// Returns false while a turn is running, like the two setters above.
+    pub fn set_context_window(&self, window: Option<u32>) -> bool {
+        let mut guard = self.shared.state.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        state.agent.context_window = window;
+        true
+    }
+
     /// Where the window stands right now: the four parts, the window and the
     /// reserve a turn would compact at.
     ///
