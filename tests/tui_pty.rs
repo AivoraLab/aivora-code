@@ -137,13 +137,13 @@ fn tui_starts_and_renders_welcome() {
     assert_eq!(screen.size(), (100, 30), "the pty size is the grid size");
 
     // Two dimensions of content, not one stream of text: the banner sits at
-    // the top of the page and the composer box at the bottom.
+    // the top of the page and the composer at the bottom.
     let (banner_row, _) = screen
         .find("AIVORA CODE")
         .unwrap_or_else(|| panic!("the banner is drawn: {screen}"));
     let composer_row = (0..screen.size().1)
-        .find(|row| screen.row_text(*row).contains('╭'))
-        .expect("the composer border is drawn");
+        .find(|row| screen.row_text(*row).contains('❯'))
+        .expect("the composer is drawn");
     assert!(
         banner_row < composer_row,
         "the banner sits above the composer: {screen}"
