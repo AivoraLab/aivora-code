@@ -65,12 +65,15 @@ when the question is "did the parser do the right thing".
 | `a_steered_message_is_marked_as_one` | a prompt steered into a running turn draws `↳` where a question draws `>` |
 | `the_footer_leads_with_sessions_and_measures_the_window` | the footer opens with `← sessions`, carries the path and the branch, and closes with `ctx 23k/131k`; the session id and the token total are gone |
 | `an_unknown_window_paints_no_gauge` | no `context_limit` in the profile means no gauge at all |
-| `the_panel_draws_the_title_the_mark_and_the_six_parts` | `/context` draws the title's share, the `▼` the reserve puts on the bar, all six parts and `Esc close`, over the page rather than in place of it |
+| `the_panel_draws_the_title_the_mark_and_the_six_parts` | `/context` draws the title's share, the `▼` the reserve puts on the bar, all six parts and `Esc close` |
 | `an_unknown_window_panels_without_a_bar` | with no window the panel keeps the token counts it knows and draws neither a bar nor a mark |
 | `the_panel_closes_on_esc_and_claims_no_key_before_it_opens` | `Esc` closes the panel, and no key is claimed while it is down |
 | `a_click_on_the_gauge_asks_for_the_panel` | a click on the footer's `ctx` gauge asks for `/context` the way typing it does, and a click on the path beside it asks for nothing |
 | `an_unknown_window_arms_no_gauge_link` | no window, no gauge, no link — a click where a gauge would have been opens nothing |
-| `the_composer_names_the_model_and_the_mode` | the model and the approval mode sit on the composer's top border without eating its corner |
+| `the_composer_names_the_model_and_the_mode` | the model and the approval mode sit on the composer's top rule |
+| `the_composer_draws_two_rules_and_no_sides` | the composer is two thin rules with the text in the first column, and no box around it |
+| `the_panel_docks_across_the_row_above_the_footer` | `/context` takes the composer's row at the full width of the terminal, and the composer stands down while it does |
+| `the_status_row_sums_up_what_the_run_is_holding` | the status row carries `todos x/y` and the running job count on the right, and nothing when there is none |
 | `the_sessions_page_opens_and_closes_over_the_conversation` | `/sessions` puts the page up and `Esc` takes it down with the conversation untouched |
 | `a_turn_keeps_arriving_while_the_page_is_open` | a reply and a note written while the page is up are in the transcript once it closes |
 | `the_page_takes_the_keys_it_is_open_for` | a `/` and a letter on the page are a search, and the composer never sees them |
