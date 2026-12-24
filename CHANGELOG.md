@@ -35,6 +35,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its count, and a closing line when the conversation is already past the
   auto-compact mark.
 
+### Changed
+
+- The default tool set is `core`: a terminal session now advertises the ten
+  reading, editing and searching tools, the same set a `--print` run gets,
+  instead of all 38. The full surface's schemas cost 5,917 tokens — 58% of the
+  ten thousand a session carries when it opens — against 1,907 for `core`, and
+  `/context` shows both. Nothing is lost for a run that needs the whole
+  surface: `--toolset full`, or `toolset = "full"` in the config, advertises
+  every tool, and a name outside the chosen set is refused as
+  unknown either way.
+- The skills index names each root once and lists that root's skills under it,
+  instead of repeating an absolute path on every line: the line says the file is
+  `<root>/<slug>/SKILL.md`, and a skill kept somewhere else under its root keeps
+  its own relative path. Each description is cut to 160 characters with `…`, and
+  a directory whose name carries `.bak` is skipped, so a backup left beside a
+  skill cannot shadow the real one. On the machine that prompted this, 48 skills
+  went from 14,510 bytes of index to 6,038.
+
 ## [0.3.0] - 2026-12-23
 
 The page names the question you are reading, and the line at the bottom says
