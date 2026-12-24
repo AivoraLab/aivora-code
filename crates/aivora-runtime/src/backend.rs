@@ -511,6 +511,33 @@ impl InProcessBackend {
         true
     }
 
+    /// Say whether a person is at the other end of this session: reading as it
+    /// answers, able to type back. See `Agent::interactive` for the one rule it
+    /// changes.
+    ///
+    /// The backend cannot know this on its own — it is a fact about the surface,
+    /// not about the session — so the process that opened it says so, once, for
+    /// every turn the session runs afterwards. Returns false while a turn runs,
+    /// for the reason the setters above refuse: the agent belongs to that turn,
+    /// and a turn already under way was started with the answer it had.
+    pub fn set_interactive(&self, interactive: bool) -> bool {
+        let mut guard = self.shared.state.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        state.agent.interactive = interactive;
+        true
+    }
+
+    /// Whether the next turn will treat a question to the reader as the end of a
+    /// turn rather than as a stall. `None` while a turn runs, like the readings
+    /// around it.
+    pub fn interactive(&self) -> Option<bool> {
+        let guard = self.shared.state.lock().unwrap();
+        let state = guard.as_ref()?;
+        Some(state.agent.interactive)
+    }
+
     /// The posture the next call will be decided under, in the same words
     /// [`Self::set_permission_mode`] takes. `None` while a turn runs, for the
     /// reason the setters refuse: the gate is out of the lock with it.
@@ -999,5 +1026,36 @@ mod tests {
             aivora_agent::compaction::estimate_tool_tokens(&definitions)
         );
         assert!(facts.tools > 0, "a definition costs tokens");
+    }
+
+    /// Whether a reader is present reaches the agent the next turn is run by, so
+    /// the stall rule reads the surface's answer and not the default.
+    #[test]
+    fn the_reader_the_surface_reports_reaches_the_agent() {
+        let backend = backend_with(vec![Message::system("one")]);
+        assert_eq!(
+            backend.interactive(),
+            Some(false),
+            "a new session says nothing"
+        );
+        assert!(backend.set_interactive(true));
+        assert_eq!(backend.interactive(), Some(true));
+        let guard = backend.shared.state.lock().unwrap();
+        let state = guard.as_ref().expect("no turn is running");
+        assert!(state.agent.interactive, "the turn is started with it");
+    }
+
+    /// And a turn that is already running keeps the answer it started with: its
+    /// agent is out of the lock, and a rule that changed under it would judge the
+    /// turn by a fact that arrived after it began.
+    #[test]
+    fn a_running_turn_keeps_the_reader_it_started_with() {
+        let backend = backend_with(vec![Message::system("one")]);
+        let running = backend.shared.state.lock().unwrap().take();
+        assert!(running.is_some(), "the state is the turn's now");
+        assert!(!backend.set_interactive(true));
+        assert_eq!(backend.interactive(), None);
+        *backend.shared.state.lock().unwrap() = running;
+        assert_eq!(backend.interactive(), Some(false));
     }
 }

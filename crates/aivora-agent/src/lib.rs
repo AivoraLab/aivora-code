@@ -46,7 +46,9 @@
 //! [`stall::STALL_NUDGE`], at most [`stall::MAX_STALL_NUDGES`] times (see
 //! [`stall`]). It lives in this loop rather than in a surface so every surface
 //! has it, and the cap is what keeps it a nudge instead of a loop: past it the
-//! run keeps the answer it has.
+//! run keeps the answer it has. The question is only a stall where it cannot be
+//! answered: a run with a reader at the keyboard ends a turn on a question by
+//! design, so [`Agent::interactive`] is what a surface sets to say so.
 //!
 //! Repeated reads: the same read of the same unchanged file is answered from
 //! what the turn already holds, with a note saying so, instead of reading the
@@ -305,6 +307,17 @@ pub struct Agent {
     /// [`stall`]. Defaults to [`stall::MAX_STALL_NUDGES`], and 0 ends every run
     /// where the model ended it.
     pub stall_nudges: usize,
+    /// Whether a person is at the other end of this run: reading as it answers,
+    /// able to type back. False by default, which is the reading a run nobody is
+    /// watching has and the one the nudge is safest for.
+    ///
+    /// It changes one rule (see [`stall::StallNudge::with_interactive`]): a turn
+    /// that ends by asking the reader something is a finished turn here, because
+    /// the answer is one keystroke away, and a stall in a headless run, because
+    /// there is nobody to give it. A surface sets it for the runs it drives —
+    /// the full screen and a REPL on a terminal are interactive, `--print` and a
+    /// REPL reading a pipe are not.
+    pub interactive: bool,
     /// Called once per tool call, before its result is emitted, so a surface
     /// can patch the outcome or ask the batch to stop (see
     /// [`ToolCallOutcome::terminate`]).
@@ -379,6 +392,7 @@ impl Agent {
             tool_execution: ToolExecutionMode::default(),
             run_budget: None,
             stall_nudges: stall::MAX_STALL_NUDGES,
+            interactive: false,
             after_tool_call: None,
             steering: SteeringQueue::new(),
             queue_mode: QueueMode::default(),
@@ -546,7 +560,9 @@ impl Agent {
     /// A turn that finished with the work still open gets one more run of its
     /// own, carrying [`stall::STALL_NUDGE`], but only when nothing the user
     /// typed is waiting: a message from the reader outranks a nudge, and a run
-    /// spends at most [`stall::MAX_STALL_NUDGES`] of them per request.
+    /// spends at most [`stall::MAX_STALL_NUDGES`] of them per request. A run with
+    /// somebody reading it does not treat a question as work still open; see
+    /// [`Agent::interactive`].
     async fn run_turn_then_follow_ups(
         &mut self,
         history: &mut Vec<Message>,
@@ -554,7 +570,8 @@ impl Agent {
         emit: &mut (dyn FnMut(Event) + Send),
         host: &dyn Host,
     ) -> Result<TurnReport> {
-        let mut nudge = stall::StallNudge::new(self.stall_nudges);
+        let mut nudge =
+            stall::StallNudge::new(self.stall_nudges).with_interactive(self.interactive);
         // The request the run was started with decides one of the stall rules:
         // a nudge asks for a check in its own words, and once it has replaced the
         // request, judging the nudge would make every turn look like it was asked

@@ -187,7 +187,8 @@ fn the_headless_rules_say_how_to_report_a_skipped_check() {
 // -----------------------------------------------------------------
 
 /// The prompt says which platform this run is on and which shell `shell` will
-/// start there — the build's own, not both with a warning.
+/// start there — the build's own, not both with a warning, and not the platform's
+/// guess where the platform has two.
 #[test]
 fn the_prompt_names_the_shell_this_build_runs() {
     let dir = TempDir::new("shell");
@@ -197,23 +198,77 @@ fn the_prompt_names_the_shell_this_build_runs() {
         prompt.contains(&format!("Platform: {}", std::env::consts::OS)),
         "the platform is named: {prompt}"
     );
-    if cfg!(windows) {
-        assert!(prompt.contains("PowerShell"), "{prompt}");
-        assert!(
-            prompt.contains("$env:"),
-            "PowerShell's own variable syntax is the example: {prompt}"
-        );
-        assert!(
-            prompt.contains("no `&&`"),
-            "a model writing `cmd` chaining would lose the line: {prompt}"
-        );
-    } else {
+    let chosen = aivora_tools::shell_kind();
+    assert!(
+        prompt.contains(chosen.name()),
+        "the shell the tool starts is the one named: {prompt}"
+    );
+    if chosen == aivora_tools::ShellKind::PosixSh {
         assert!(prompt.contains("`sh -c`"), "{prompt}");
         assert!(
             !prompt.contains("PowerShell"),
             "a Unix session must not be told to write PowerShell: {prompt}"
         );
+    } else {
+        assert!(
+            prompt.contains("$env:"),
+            "PowerShell's own variable syntax is the example: {prompt}"
+        );
+        assert!(
+            prompt.contains("cmd.exe"),
+            "and the shell it is not is named: {prompt}"
+        );
     }
+}
+
+/// The `&&` rule is the chosen shell's, not the platform's: the same Windows
+/// build says `&&` chains two commands where it runs PowerShell 7 and says it
+/// does not where it runs the 5.1, because the answer comes from the one place
+/// that decides which program is started.
+#[test]
+fn the_and_and_rule_is_the_one_the_chosen_shell_reads() {
+    let dir = TempDir::new("chaining");
+    let prompt = prompt_at(&dir.0);
+    let chosen = aivora_tools::shell_kind();
+
+    match chosen {
+        aivora_tools::ShellKind::PowerShell7 => {
+            assert!(
+                prompt.contains("`&&` and `||` chain two commands"),
+                "the 7 reads them, so the prompt allows them: {prompt}"
+            );
+            assert!(!prompt.contains("no `&&`"), "{prompt}");
+        }
+        aivora_tools::ShellKind::WindowsPowerShell51 => {
+            assert!(
+                prompt.contains("no `&&`"),
+                "the 5.1 cannot parse them, and the prompt says so: {prompt}"
+            );
+            assert!(
+                prompt.contains("two statements are separated with `;`"),
+                "and says what to write instead: {prompt}"
+            );
+            assert!(
+                !prompt.contains("`&&` and `||` chain two commands"),
+                "a rule the shell does not read must not be there: {prompt}"
+            );
+        }
+        aivora_tools::ShellKind::PosixSh => {
+            assert!(
+                prompt.contains("`;` or `&&` separates two statements"),
+                "sh reads both: {prompt}"
+            );
+            assert!(!prompt.contains("PowerShell"), "{prompt}");
+        }
+    }
+
+    // Whichever shell this is, the claim and the choice agree: the prompt
+    // promises `&&` exactly where the shell it names reads it.
+    assert_eq!(
+        prompt.contains("`&&` and `||` chain two commands"),
+        chosen.chains_with_and_or() && chosen != aivora_tools::ShellKind::PosixSh,
+        "the prompt and the spawn are one decision: {prompt}"
+    );
 }
 
 /// Scanning, counting and reading are the file tools' job, and a scratch script

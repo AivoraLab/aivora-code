@@ -345,6 +345,13 @@ pub(crate) async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
     )?;
     trace.lap("backend ready (startup done)");
 
+    // Whether a turn may end on a question is decided here, by the surface that
+    // is about to drive it: a REPL and the full screen have a reader who can
+    // answer one, and `--print` has nobody, so its questions stay stalls the run
+    // has to finish itself. The backend cannot know which it is, and the agent
+    // needs the answer before its first turn.
+    backend.set_interactive(interactive);
+
     if let Some(prompt) = args.print.clone() {
         let text = Arc::new(Mutex::new(String::new()));
         let stream_json = output_format == OutputFormat::StreamJson;

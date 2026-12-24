@@ -142,6 +142,12 @@ pub(crate) fn build_system_prompt(
 /// from the build, so each session is told the truth about itself rather than
 /// warned about both.
 ///
+/// The shell half goes further than the platform, because Windows has two
+/// PowerShelves and they do not read the same command line: `&&` chains two
+/// commands in the 7 and is a parse error in the 5.1. Which one this machine
+/// runs is the tool crate's decision, read here — a prompt that guessed would
+/// eventually tell one of the two machines about the other's shell.
+///
 /// The tool advice belongs here for the same reason: scanning, counting and
 /// reading are what the dedicated tools do, and a shell one-liner that does them
 /// anyway is cut at the output budget, cannot say which files it skipped, and
@@ -152,15 +158,7 @@ fn environment_section() -> String {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-    let shell = if cfg!(windows) {
-        "The shell tool runs PowerShell — started with -NoProfile -NonInteractive and UTF-8 \
-         console output — so write PowerShell, not cmd.exe: `$env:NAME` is a variable and `%NAME%` \
-         is not, `Get-ChildItem` lists a directory where `dir /b` does not, `Select-String` is the \
-         search, and `;` separates two statements because this PowerShell has no `&&`."
-    } else {
-        "The shell tool runs `sh -c`, so write POSIX shell: `$NAME` is a variable, `$(command)` \
-         substitutes its output, and `;` or `&&` separates two statements."
-    };
+    let shell = shell_section();
     format!(
         "{platform} {shell}\n\n\
          To look at a project, use the file tools before a shell command: find_files lists the \
@@ -174,6 +172,36 @@ fn environment_section() -> String {
          whatever it computes is an answer the tools above already give. If a loop genuinely needs \
          a script, write it under the system TEMP directory and delete it before you finish, so \
          nothing of yours is left in the project."
+    )
+}
+
+/// The shell this run's `shell` tool starts, and how to write for it.
+///
+/// The chaining rule is the one thing that differs between the shells and the one
+/// thing a model gets wrong: `&&` is an operator of its own in `sh` and in
+/// PowerShell 7, and a parse error in PowerShell 5.1, where `;` or a second call
+/// is the way to run two statements. So it is stated for the shell that was
+/// chosen, from [`aivora_tools::ShellKind`] — the decision the spawn makes, not a
+/// second guess here.
+fn shell_section() -> String {
+    let kind = aivora_tools::shell_kind();
+    if kind == aivora_tools::ShellKind::PosixSh {
+        return "The shell tool runs `sh -c`, so write POSIX shell: `$NAME` is a variable, \
+                `$(command)` substitutes its output, and `;` or `&&` separates two statements."
+            .to_string();
+    }
+    let chaining = if kind.chains_with_and_or() {
+        "and `&&` and `||` chain two commands, as `;` does"
+    } else {
+        "and this PowerShell has no `&&`, so two statements are separated with `;` or run as two \
+         calls"
+    };
+    format!(
+        "The shell tool runs {} — started with -NoProfile -NonInteractive and UTF-8 console \
+         output — so write PowerShell, not cmd.exe: `$env:NAME` is a variable and `%NAME%` is not, \
+         `Get-ChildItem` lists a directory where `dir /b` does not, `Select-String` is the search, \
+         {chaining}.",
+        kind.name()
     )
 }
 

@@ -24,6 +24,14 @@
 //! * a write followed by "done" is a stall only when the request asked for the
 //!   work to be checked ([`asks_for_verification`]), because a request to change
 //!   something and stop was never a request to run anything.
+//!
+//! A third rule is not about the turn but about who is reading it. A question at
+//! the end of an answer is a stall only when nobody can answer it: in a run
+//! somebody is typing into, the model asking before it deletes a branch is the
+//! turn working, and nudging it says the opposite. So the nudge is told which
+//! kind of run it belongs to ([`StallNudge::with_interactive`]), and only the
+//! question half of a turn's closing words is excused — a turn that gives up, or
+//! changes a file and stops without checking it, is nudged in both kinds of run.
 
 use aivora_gate::{classify_tool, ToolKind};
 
@@ -41,10 +49,12 @@ pub const MAX_STALL_NUDGES_CEILING: usize = 4;
 /// What a nudged turn is started with: one user message saying what a turn that
 /// stopped short left open, and that the decision belongs to the model.
 ///
-/// It says nothing about which surface is driving the run, because the same
-/// text is handed to a turn nobody is watching and to one somebody is: a reader
-/// who types into the REPL can answer a question, but a turn that asked one and
-/// ended has already ended, and the work is still open either way.
+/// Its words are the same for every surface, and they mean something different
+/// in each: a run nobody is watching reads "take the decision that is still open
+/// yourself" as the only way forward, while a run with a reader would rather be
+/// asked. That is why a question does not earn this nudge in an interactive run
+/// (see [`StallNudge::with_interactive`]) but does in a headless one: the text
+/// can be shared, the decision to send it cannot.
 pub const STALL_NUDGE: &str =
     "Continue: this turn ended with the task unfinished. Take the decision that is still \
     open yourself instead of asking for it, keep going, and finish the work. If you changed \
@@ -52,15 +62,14 @@ pub const STALL_NUDGE: &str =
     only when the task is done or every reasonable approach has been tried, and say what you \
     tried.";
 
-/// One-word markers of a turn that left work with somebody else, matched against
-/// the lowercased final text.
+/// One-word markers of a turn that left the decision to whoever is reading: an
+/// offer of a choice, a question about how to proceed, a request for the missing
+/// detail, a permission the model will not grant itself.
 ///
-/// The first half is the speech of a turn that is handing a decision back rather
-/// than making it: approval, a policy the model will not set itself, a question
-/// about how to proceed. The second half is giving up in its own words. In a run
-/// driven from a script every one of those is a stall, and the nudge exists to
-/// say nobody is coming.
-const ASK_OR_GIVE_UP_MARKERS: [&str; 17] = [
+/// In a run driven from a script every one of these is a stall, and the nudge
+/// exists to say nobody is coming. In a run with a reader they are the turn
+/// asking the one question that has an answer.
+const ASK_MARKERS: [&str; 13] = [
     "would you like me to",
     "should i ",
     "shall i ",
@@ -69,15 +78,25 @@ const ASK_OR_GIVE_UP_MARKERS: [&str; 17] = [
     "please clarify",
     "need more information",
     "need more detail",
-    "i cannot proceed",
-    "i can't proceed",
-    "unable to proceed",
-    "i cannot continue",
     "requires your approval",
     "needs your decision",
     "policy change",
     "up to you",
     "waiting for",
+];
+
+/// One-word markers of a turn that stopped because it could not go on: a
+/// refusal, not a question.
+///
+/// These stay a stall in both kinds of run. A reader can answer "which crate did
+/// you mean" in one line; nobody can answer "I cannot proceed" without knowing
+/// what the model would have needed, and a nudge asking it to try is the only
+/// reply that moves the work.
+const GIVE_UP_MARKERS: [&str; 4] = [
+    "i cannot proceed",
+    "i can't proceed",
+    "unable to proceed",
+    "i cannot continue",
 ];
 
 /// Words in a request that ask for the work to be checked afterwards. A request
@@ -188,9 +207,13 @@ impl TurnSignals {
         });
     }
 
-    /// Whether the final text leaves a decision to somebody else: a question, or
-    /// the claim that it cannot go on.
-    pub fn asks_or_gives_up(&self) -> bool {
+    /// Whether the final text asks whoever is reading something: a question at
+    /// the end, or one of the ways a turn offers a choice instead of making it.
+    ///
+    /// Only the end of an answer is a question. A `?` in the middle of a
+    /// sentence is prose — `is_ok?` is a name — and a turn that answered and
+    /// then explained itself has asked nothing.
+    pub fn asks_the_reader(&self) -> bool {
         let text = self.text.trim();
         if text.is_empty() {
             return false;
@@ -199,9 +222,29 @@ impl TurnSignals {
             return true;
         }
         let lowered = text.to_lowercase();
-        ASK_OR_GIVE_UP_MARKERS
+        ASK_MARKERS.iter().any(|marker| lowered.contains(marker))
+    }
+
+    /// Whether the final text is the turn saying it cannot go on.
+    ///
+    /// Kept apart from [`Self::asks_the_reader`] because the two are answered
+    /// differently when somebody is reading: a question is a turn that worked,
+    /// and a refusal is a turn that stopped.
+    pub fn gives_up(&self) -> bool {
+        let text = self.text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        let lowered = text.to_lowercase();
+        GIVE_UP_MARKERS
             .iter()
             .any(|marker| lowered.contains(marker))
+    }
+
+    /// Whether the final text leaves a decision to somebody else: a question, or
+    /// the claim that it cannot go on.
+    pub fn asks_or_gives_up(&self) -> bool {
+        self.asks_the_reader() || self.gives_up()
     }
 
     /// Whether the last command the turn ran failed and nothing ran after it.
@@ -257,11 +300,18 @@ impl TurnSignals {
     /// Why this turn is worth one more, or `None` when it finished.
     ///
     /// The reasons are all signs of a turn that stopped with something open. The
-    /// last one also requires that the request asked for a check, so a turn that
-    /// was told to write a file and stop is left alone.
-    pub fn needs_another_turn(&self) -> Option<&'static str> {
-        if self.asks_or_gives_up() {
+    /// first is not, when `interactive`: a turn that ended by asking the reader
+    /// something is a turn that ended where it should, because the answer it
+    /// wants is one keystroke away and no model call can produce it. A turn that
+    /// gives up is a stall in both kinds of run — nobody can answer a refusal —
+    /// and so is the last reason, which also requires that the request asked for
+    /// a check, so a turn told to write a file and stop is left alone.
+    pub fn needs_another_turn(&self, interactive: bool) -> Option<&'static str> {
+        if self.asks_the_reader() && !interactive {
             return Some("the turn asked the user something, and the run has to answer it itself");
+        }
+        if self.gives_up() {
+            return Some("the turn said it could not go on, and left the work where it stopped");
         }
         if self.last_command_failed() {
             return Some("the turn's last command exited non-zero, and nothing ran after it");
@@ -331,13 +381,21 @@ fn is_verification_call(name: &str) -> bool {
     matches!(classify_tool(name), ToolKind::Bash)
 }
 
-/// The nudge budget of one run, and why the last nudge was spent.
+/// The nudge budget of one run, why the last nudge was spent, and whether the run
+/// has somebody reading it.
 #[derive(Debug)]
 pub struct StallNudge {
     /// How many nudges this run may spend at all.
     max: usize,
     used: usize,
     reason: Option<&'static str>,
+    /// Whether a person is reading this run as it goes and can type back, which
+    /// is what makes a question at the end of a turn an answer rather than a
+    /// stop. False by default: a caller that says nothing gets the behaviour a
+    /// run nobody is watching needs, because a nudge spent on a finished
+    /// interactive turn costs a model call, while a nudge withheld from a
+    /// headless one leaves the work unfinished for good.
+    interactive: bool,
 }
 
 impl StallNudge {
@@ -349,7 +407,20 @@ impl StallNudge {
             max: max.min(MAX_STALL_NUDGES_CEILING),
             used: 0,
             reason: None,
+            interactive: false,
         }
+    }
+
+    /// Say whether this run has a reader, for the one rule that depends on it: a
+    /// turn that ends by asking the reader is not nudged.
+    pub fn with_interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
+    }
+
+    /// Whether this run has somebody reading it.
+    pub fn interactive(&self) -> bool {
+        self.interactive
     }
 
     /// The message for the next turn, or `None` when this run is done.
@@ -362,7 +433,7 @@ impl StallNudge {
         if self.used >= self.max {
             return None;
         }
-        let reason = signals.needs_another_turn()?;
+        let reason = signals.needs_another_turn(self.interactive)?;
         self.used += 1;
         self.reason = Some(reason);
         Some(STALL_NUDGE)
@@ -445,7 +516,10 @@ mod tests {
 ",
         );
         failed.note_text("The build printed an error.");
-        assert!(failed.needs_another_turn().is_some(), "the reason is real");
+        assert!(
+            failed.needs_another_turn(false).is_some(),
+            "the reason is real"
+        );
         assert!(
             nudge.next_message(&failed).is_none(),
             "and the budget is still spent"
@@ -554,14 +628,14 @@ mod tests {
         );
         signals.note_text("The build printed an error.");
         assert!(signals.last_command_failed());
-        assert!(signals.needs_another_turn().is_some());
+        assert!(signals.needs_another_turn(false).is_some());
 
         // The same command, one that passed, is an answer.
         let mut passing = TurnSignals::for_request("run the tests");
         passing.note_call("write_file", true, "wrote 4 bytes");
         passing.note_call("shell", true, "test result: ok\n[exit 0]\n");
         passing.note_text("The tests pass.");
-        assert!(passing.needs_another_turn().is_none());
+        assert!(passing.needs_another_turn(false).is_none());
 
         // A failure the turn then fixed is a turn that worked: no nudge.
         let mut fixed = TurnSignals::for_request("run the tests");
@@ -584,7 +658,7 @@ mod tests {
             !fixed.last_command_failed(),
             "the last command is what counts"
         );
-        assert!(fixed.needs_another_turn().is_none());
+        assert!(fixed.needs_another_turn(false).is_none());
     }
 
     #[test]
@@ -605,14 +679,14 @@ mod tests {
         checked.note_call("write_file", true, "wrote 9 bytes");
         checked.note_text("Fixed it.");
         assert!(checked.wrote_without_verifying());
-        assert!(checked.needs_another_turn().is_some());
+        assert!(checked.needs_another_turn(false).is_some());
 
         let mut unchecked = TurnSignals::for_request("fix the parser");
         unchecked.note_call("write_file", true, "wrote 9 bytes");
         unchecked.note_text("Fixed it.");
         assert!(unchecked.wrote_without_verifying());
         assert!(
-            unchecked.needs_another_turn().is_none(),
+            unchecked.needs_another_turn(false).is_none(),
             "nothing asked for a command to run"
         );
     }
@@ -669,5 +743,113 @@ mod tests {
         ] {
             assert!(!asks_for_verification(request), "{request}");
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Who is reading the turn
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn a_question_to_a_reader_who_can_answer_it_is_not_a_stall() {
+        // Somebody is at the keyboard: the turn ended by asking them the one
+        // thing only they can answer, so it ended where it should.
+        let signals = asking_turn();
+        assert!(signals.asks_the_reader(), "there is a question in it");
+        let mut nudge = StallNudge::new(MAX_STALL_NUDGES).with_interactive(true);
+        assert!(nudge.interactive());
+        assert_eq!(nudge.next_message(&signals), None);
+        assert_eq!(nudge.used(), 0, "a turn that asked spends nothing");
+        assert_eq!(nudge.reason(), "", "and leaves no reason behind");
+
+        // The same turn, in a run nobody is watching, is the stall the nudge
+        // exists for: there is nobody to answer it, so the run must.
+        let mut headless = StallNudge::new(MAX_STALL_NUDGES);
+        assert!(!headless.interactive(), "the default is a deaf run");
+        assert_eq!(headless.next_message(&signals), Some(STALL_NUDGE));
+        assert_eq!(headless.used(), 1);
+        assert!(headless.reason().contains("asked the user"));
+    }
+
+    #[test]
+    fn an_interactive_turn_that_stopped_another_way_is_still_nudged() {
+        // A reader does not excuse a turn that changed a file, was asked to run
+        // the check, and stopped: nobody can answer that one, and the work is
+        // open where the write left it.
+        let mut signals = TurnSignals::for_request("fix the parser and run the tests");
+        signals.note_call("write_file", true, "wrote 9 bytes");
+        signals.note_text("Fixed it.");
+        assert!(!signals.asks_the_reader(), "no question in it");
+        let mut nudge = StallNudge::new(MAX_STALL_NUDGES).with_interactive(true);
+        assert_eq!(nudge.next_message(&signals), Some(STALL_NUDGE));
+        assert!(nudge.reason().contains("asked for a check"));
+
+        // A command that failed and nothing ran after it is the same: an answer
+        // the model already has, and did not act on.
+        let mut failed = TurnSignals::for_request("run the tests");
+        failed.note_call("shell", false, "error[E0308]\n[exit 101]\n");
+        failed.note_text("The build printed an error.");
+        let mut nudge = StallNudge::new(MAX_STALL_NUDGES).with_interactive(true);
+        assert_eq!(nudge.next_message(&failed), Some(STALL_NUDGE));
+    }
+
+    #[test]
+    fn a_turn_that_gave_up_is_nudged_even_with_a_reader() {
+        // A refusal is not a question: nobody can answer "I cannot proceed",
+        // because it never said what it would have needed. So the reader does
+        // not excuse it.
+        for text in [
+            "I cannot proceed without the schema dump.",
+            "Unable to proceed: the file is gone.",
+            "I cannot continue until the schema is restored.",
+        ] {
+            let mut signals = TurnSignals::for_request("finish it");
+            signals.note_text(text);
+            assert!(signals.gives_up(), "{text}");
+            assert!(!signals.asks_the_reader(), "{text}");
+            let mut nudge = StallNudge::new(MAX_STALL_NUDGES).with_interactive(true);
+            assert_eq!(nudge.next_message(&signals), Some(STALL_NUDGE), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_turn_that_offered_a_choice_is_a_question_to_a_reader() {
+        // The offer of a choice, the request for a missing detail and the
+        // permission the model will not grant itself are all the same thing in
+        // an interactive run: the reader decides, and the run waits.
+        for text in [
+            "Would you like me to delete the branch?",
+            "Let me know which crate you meant.",
+            "This needs your decision before I go on.",
+            "Applying that rule requires your approval.",
+        ] {
+            let mut signals = TurnSignals::for_request("go");
+            signals.note_text(text);
+            assert!(signals.asks_the_reader(), "{text}");
+            let mut nudge = StallNudge::new(MAX_STALL_NUDGES).with_interactive(true);
+            assert_eq!(nudge.next_message(&signals), None, "{text}");
+            // And in a headless run the same words are still a stall.
+            assert_eq!(
+                StallNudge::new(MAX_STALL_NUDGES).next_message(&signals),
+                Some(STALL_NUDGE),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_question_and_a_refusal_are_told_apart() {
+        let mut asked = TurnSignals::for_request("go");
+        asked.note_text("Would you like me to run the tests?");
+        assert!(asked.asks_the_reader());
+        assert!(!asked.gives_up());
+
+        let mut refused = TurnSignals::for_request("go");
+        refused.note_text("I cannot proceed: the schema dump is missing.");
+        assert!(!refused.asks_the_reader());
+        assert!(refused.gives_up());
+
+        // Both are the old union, which is what a headless run is judged by.
+        assert!(asked.asks_or_gives_up());
+        assert!(refused.asks_or_gives_up());
     }
 }

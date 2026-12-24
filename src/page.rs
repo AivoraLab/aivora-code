@@ -753,6 +753,11 @@ pub(crate) fn serve_page(
             };
             match setup.open(want, store.clone(), None) {
                 Ok((next, header)) => {
+                    // This page is a screen with a reader at it, and a backend
+                    // does not know that when it is opened. Without this the turn
+                    // after a switch would treat a question to the reader as a
+                    // stall and answer it on their behalf.
+                    let _ = next.set_interactive(true);
                     // The session being left keeps its lease through the old
                     // runtime, which lives until this loop lets it go: release it
                     // by hand so the next process to want that session does not

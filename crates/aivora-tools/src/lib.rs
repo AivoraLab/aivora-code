@@ -415,17 +415,27 @@ fn shell_description(set: ToolSet) -> String {
              answers a question about where a name appears."
         }
     };
+    // Which PowerShell the Windows half describes is the same decision the
+    // spawn makes: the 7 where it is installed, the 5.1 elsewhere, and a build
+    // that is not Windows never starts either. That last case is told the rule
+    // that holds for both — `;` separates statements in each of them — because a
+    // cross-platform description has no machine to ask.
+    let chaining = match shell_kind() {
+        ShellKind::PowerShell7 => "`&&` and `||` chain two commands",
+        ShellKind::WindowsPowerShell51 | ShellKind::PosixSh => {
+            "two statements are joined with `;` because this PowerShell has no `&&`"
+        }
+    };
     format!(
         "{head} On Windows the line is PowerShell — quoting, `$env:NAME` and pipelines are \
-         PowerShell's, a cmd.exe spelling such as `%NAME%` is not, and two statements are joined \
-         with `;` because this PowerShell has no `&&`. Output is capped at about \
-         16 KiB: the head and the tail are kept, the middle is dropped, and the whole output is \
-         saved to a file under Aivora's state directory, named in the result. An output that is \
-         not text is not shown at all: its size is reported and its bytes are only in that file. \
-         Default timeout 120s, max 600s via timeoutMs: a command that runs past it is not killed \
-         — it keeps running as a background job and the result names its id for job_output, \
-         job_list and job_stop. API-key, token and secret environment variables (*_API_KEY, \
-         *_TOKEN, *_SECRET) are not passed to the command."
+         PowerShell's, a cmd.exe spelling such as `%NAME%` is not, and {chaining}. Output is \
+         capped at about 16 KiB: the head and the tail are kept, the middle is dropped, and the \
+         whole output is saved to a file under Aivora's state directory, named in the result. \
+         An output that is not text is not shown at all: its size is reported and its bytes are \
+         only in that file. Default timeout 120s, max 600s via timeoutMs: a command that runs \
+         past it is not killed — it keeps running as a background job and the result names its \
+         id for job_output, job_list and job_stop. API-key, token and secret environment \
+         variables (*_API_KEY, *_TOKEN, *_SECRET) are not passed to the command."
     )
 }
 
@@ -2296,6 +2306,169 @@ const SHELL_OUTPUT_BUDGET: usize = 16 * 1024;
 /// right way round — the model should learn where the rest of its output is.
 const SHELL_CUT_NOTICE: usize = 400;
 
+// ---------------------------------------------------------------------
+// shell: which program runs the command line
+//
+// Windows has two PowerShelves and they do not read the same command line, so
+// the platform alone does not say what a `shell` call can be asked to do. The
+// choice is made once, from `PATH`, and everything that has to say something
+// about the shell — the spawn below, the tool description, the system prompt —
+// reads that one answer instead of guessing it separately.
+
+/// The shell one `shell` call starts on this machine.
+///
+/// Which one there is decides what a command line may say. PowerShell 7 and
+/// later, run as `pwsh`, reads `&&` and `||` as chain operators of its own; the
+/// 5.1 that ships with Windows reads neither, and a line using one is a parse
+/// error there. Everything that describes the shell — the description the model
+/// chooses the tool by, and the system prompt's own paragraph — is built from
+/// this, so nothing tells the model about a shell it will not get.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellKind {
+    /// PowerShell 7 or later, run as `pwsh`.
+    PowerShell7,
+    /// Windows PowerShell 5.1, run as `powershell.exe`.
+    WindowsPowerShell51,
+    /// `sh -c`, on every platform that is not Windows.
+    PosixSh,
+}
+
+impl ShellKind {
+    /// The shell as the model writes for it, for a sentence that has to name it
+    /// rather than name the platform.
+    pub fn name(self) -> &'static str {
+        match self {
+            ShellKind::PowerShell7 => "pwsh (PowerShell 7 or later)",
+            ShellKind::WindowsPowerShell51 => "Windows PowerShell 5.1 (powershell.exe)",
+            ShellKind::PosixSh => "sh",
+        }
+    }
+
+    /// Whether `&&` and `||` chain two commands in this shell.
+    pub fn chains_with_and_or(self) -> bool {
+        !matches!(self, ShellKind::WindowsPowerShell51)
+    }
+}
+
+/// The shell [`bash_cancel`] starts here.
+pub fn shell_kind() -> ShellKind {
+    #[cfg(windows)]
+    {
+        match powershell_program() {
+            WindowsPowerShell::Seven => ShellKind::PowerShell7,
+            WindowsPowerShell::Five => ShellKind::WindowsPowerShell51,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        ShellKind::PosixSh
+    }
+}
+
+/// The two PowerShelves a Windows `shell` call can start.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsPowerShell {
+    /// `pwsh`: PowerShell 7 and later, installed on top of Windows.
+    Seven,
+    /// `powershell.exe`: the 5.1 that ships with Windows.
+    Five,
+}
+
+#[cfg(windows)]
+impl WindowsPowerShell {
+    /// The program name a [`Command`] is given.
+    fn program(self) -> &'static str {
+        match self {
+            WindowsPowerShell::Seven => "pwsh",
+            WindowsPowerShell::Five => "powershell",
+        }
+    }
+}
+
+/// The names a Windows `PATH` is searched for, most wanted first: a machine with
+/// PowerShell 7 installed has the 5.1 as well, and only the 7 reads `&&`.
+#[cfg(windows)]
+const POWERSHELL_PROGRAMS: [&str; 2] = ["pwsh", "powershell"];
+
+/// Which of [`POWERSHELL_PROGRAMS`] `path` holds.
+///
+/// A file is the whole test: the question is whether the name resolves, since a
+/// directory called `pwsh` is not a program. Both spellings are looked for
+/// because a Windows search of `PATH` adds `.exe` to a name without one, so
+/// `pwsh` and `pwsh.exe` are one program and a listing only ever shows one of
+/// them. The `path` is a parameter rather than a read of the environment so this
+/// can be tested against a directory built for the test.
+#[cfg(windows)]
+fn powershell_programs_on(path: Option<&std::ffi::OsStr>) -> Vec<&'static str> {
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(path).collect();
+    POWERSHELL_PROGRAMS
+        .into_iter()
+        .filter(|program| {
+            dirs.iter().any(|dir| {
+                dir.join(program).is_file() || dir.join(format!("{program}.exe")).is_file()
+            })
+        })
+        .collect()
+}
+
+/// Which PowerShell to run, out of the ones the search found.
+///
+/// Apart from the search so the preference can be tested by name instead of by
+/// what this machine happens to have installed. The order is decided here and
+/// not by the order of the directories: a machine with both runs the 7 whether
+/// or not its install comes first on `PATH`. A machine with neither falls back on
+/// the 5.1, which every Windows install has — a fallback that cannot be picked is
+/// worse than a slower shell, and the 5.1 is the one that can be counted on.
+#[cfg(windows)]
+fn choose_powershell(found: &[&str]) -> WindowsPowerShell {
+    if found.contains(&"pwsh") {
+        WindowsPowerShell::Seven
+    } else {
+        WindowsPowerShell::Five
+    }
+}
+
+/// The PowerShell this process runs `shell` with, decided once and remembered.
+///
+/// A search of `PATH` and nothing more. Starting a candidate to ask its version
+/// would be a process spent on a question that is answered once for the life of
+/// the process, and a `pwsh` that is on `PATH` but will not start is a broken
+/// install the turn already reports, in its own words, when it tries to run one.
+#[cfg(windows)]
+fn powershell_program() -> WindowsPowerShell {
+    static CHOSEN: std::sync::OnceLock<WindowsPowerShell> = std::sync::OnceLock::new();
+    *CHOSEN.get_or_init(|| {
+        choose_powershell(&powershell_programs_on(std::env::var_os("PATH").as_deref()))
+    })
+}
+
+/// The switches every Windows `shell` call passes, before the encoded script.
+///
+/// `-NoProfile` so a profile of the reader's cannot change what a command does,
+/// `-NonInteractive` so nothing waits for an answer nobody can give, and
+/// `-EncodedCommand` so the script arrives as base64 UTF-16LE that the host
+/// decodes itself. The same three for both PowerShelves: they are the oldest
+/// argument this tool has, and the 7 accepts them as the 5.1 does.
+#[cfg(windows)]
+const POWERSHELL_SWITCHES: [&str; 3] = ["-NoProfile", "-NonInteractive", "-EncodedCommand"];
+
+/// The command one Windows `shell` call runs.
+///
+/// The shell is passed in rather than looked up here, so the one decision in
+/// [`powershell_program`] is also the one the argument list can be tested
+/// against.
+#[cfg(windows)]
+fn windows_shell_command(shell: WindowsPowerShell, command: &str) -> Command {
+    let mut c = Command::new(shell.program());
+    c.args(POWERSHELL_SWITCHES);
+    c.arg(encoded_command(&powershell_script(command)));
+    c
+}
+
 /// The script one Windows `shell` call runs: the console settings first, then
 /// the command exactly as it was written.
 ///
@@ -2569,10 +2742,13 @@ fn bash_cancel(
         // short setup script and the whole script travels as base64 UTF-16LE
         // (`-EncodedCommand`), which PowerShell decodes itself, so there is no
         // second round of quote processing between the model and the process.
-        let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
-        c.arg(encoded_command(&powershell_script(command)));
-        c
+        //
+        // Which PowerShell is the machine's answer, asked once and remembered
+        // (see `powershell_program`): the 7 where it is installed, because `&&`
+        // is an operator there and the model writes it, and the 5.1 that ships
+        // with Windows everywhere else. The script and the encoding do not
+        // depend on the choice, only the program that is started.
+        windows_shell_command(powershell_program(), command)
     };
     #[cfg(not(windows))]
     let mut cmd = {
@@ -3195,8 +3371,9 @@ mod sets {
 #[cfg(all(test, windows))]
 mod shell_line {
     use super::{
-        bash_cancel, encoded_command, engine_runs, powershell_script, strip_clixml,
-        windows_shell_owns,
+        bash_cancel, choose_powershell, encoded_command, engine_runs, powershell_program,
+        powershell_programs_on, powershell_script, strip_clixml, windows_shell_command,
+        windows_shell_owns, WindowsPowerShell,
     };
 
     /// The line the tests carry: a space, a double quote, a pipe, `$_` and
@@ -3314,5 +3491,111 @@ mod shell_line {
     fn plain_output_is_left_alone() {
         let raw = b"error: unexpected argument '--nonsense' found\n";
         assert_eq!(&*strip_clixml(raw), &raw[..]);
+    }
+
+    // -----------------------------------------------------------------
+    // Which PowerShell one call starts
+    // -----------------------------------------------------------------
+
+    /// A machine with both runs the 7, in whatever order its directories are
+    /// listed: `&&` is why, and only the 7 reads it.
+    #[test]
+    fn the_powershell_7_wins_over_the_5_1_that_ships_with_windows() {
+        assert_eq!(
+            choose_powershell(&["powershell", "pwsh"]),
+            WindowsPowerShell::Seven
+        );
+        assert_eq!(
+            choose_powershell(&["powershell.exe", "pwsh.exe"]),
+            WindowsPowerShell::Five,
+            "a name the search does not know is not pwsh"
+        );
+        assert_eq!(choose_powershell(&["pwsh"]), WindowsPowerShell::Seven);
+    }
+
+    /// A machine without it runs the 5.1 rather than nothing.
+    #[test]
+    fn without_pwsh_the_5_1_that_ships_with_windows_is_used() {
+        assert_eq!(choose_powershell(&[]), WindowsPowerShell::Five);
+        assert_eq!(choose_powershell(&["powershell"]), WindowsPowerShell::Five);
+    }
+
+    /// The search finds the name a listing shows with `.exe` on it, and does not
+    /// mistake a directory that shares the name for the program.
+    #[test]
+    fn a_program_is_found_under_its_name_and_with_the_extension_a_search_adds() {
+        let dir = std::env::temp_dir().join(format!("aivora-pwsh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pwsh")).expect("a directory named like the program");
+        let path = dir.clone().into_os_string();
+        assert!(
+            powershell_programs_on(Some(path.as_os_str())).is_empty(),
+            "a directory called pwsh is not a program"
+        );
+        std::fs::write(dir.join("pwsh.exe"), b"").expect("write the program");
+        assert_eq!(
+            powershell_programs_on(Some(path.as_os_str())),
+            vec!["pwsh"],
+            "the extension a Windows search adds is the same program"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Both are started with the same three switches, and the script still
+    /// arrives as the one encoded argument it always was: choosing the program
+    /// changed the program and nothing else.
+    #[test]
+    fn every_powershell_call_passes_the_same_switches_and_script() {
+        for (shell, program) in [
+            (WindowsPowerShell::Seven, "pwsh"),
+            (WindowsPowerShell::Five, "powershell"),
+        ] {
+            let command = windows_shell_command(shell, "echo hi");
+            assert_eq!(command.get_program().to_string_lossy(), program);
+            let args: Vec<String> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args.len(), 4, "{program}");
+            assert_eq!(
+                args[..3],
+                ["-NoProfile", "-NonInteractive", "-EncodedCommand"],
+                "{program}"
+            );
+            assert_eq!(
+                args[3],
+                encoded_command(&powershell_script("echo hi")),
+                "the same script, encoded the same way: {program}"
+            );
+        }
+    }
+
+    /// The shell the model is told about is the shell that gets started, and the
+    /// `&&` rule said about it is the one it reads: one decision, read twice.
+    #[test]
+    fn the_shell_named_to_the_model_is_the_one_that_is_started() {
+        let chosen = powershell_program();
+        let expected = match chosen {
+            WindowsPowerShell::Seven => crate::ShellKind::PowerShell7,
+            WindowsPowerShell::Five => crate::ShellKind::WindowsPowerShell51,
+        };
+        assert_eq!(crate::shell_kind(), expected);
+        let program = match expected {
+            crate::ShellKind::PowerShell7 => "pwsh",
+            crate::ShellKind::WindowsPowerShell51 => "powershell",
+            crate::ShellKind::PosixSh => unreachable!("a Windows build never starts sh"),
+        };
+        assert_eq!(
+            windows_shell_command(chosen, "")
+                .get_program()
+                .to_string_lossy(),
+            program
+        );
+        assert_eq!(
+            crate::shell_kind().chains_with_and_or(),
+            expected == crate::ShellKind::PowerShell7,
+            "only the 7 reads &&, and that is what the prompt is told"
+        );
+        assert!(crate::shell_kind().name().contains("PowerShell"));
     }
 }
