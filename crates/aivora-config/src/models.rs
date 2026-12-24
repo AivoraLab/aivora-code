@@ -426,7 +426,10 @@ fn unknown_profile(config_path: &Path, id: &str, known: &str) -> anyhow::Error {
 ///
 /// Only [`add_profile`] can reach the missing case; the editing functions report
 /// an unknown profile, which is the honest answer for a file that is not there.
-fn read_document(config_path: &Path) -> Result<DocumentMut> {
+/// The skills edit reaches it too — a config that holds no `disabled_skills` key
+/// is a config that names no switched-off skill — and creates the file only when
+/// it has something to write, which is why it is shared rather than copied.
+pub(crate) fn read_document(config_path: &Path) -> Result<DocumentMut> {
     match std::fs::read_to_string(config_path) {
         Ok(text) => text
             .parse::<DocumentMut>()
@@ -438,6 +441,9 @@ fn read_document(config_path: &Path) -> Result<DocumentMut> {
 
 /// Write `doc` to `config_path`, atomically.
 ///
+/// Every in-place edit of the config goes through here, the skills panel's
+/// included: one temporary sibling plus one rename, whatever was changed.
+///
 /// The file is the user's, and a run that is killed halfway through a write
 /// would leave a config that no longer parses — the next start-up would then
 /// fail over a key the reader never touched. So the text goes to a temporary
@@ -445,7 +451,7 @@ fn read_document(config_path: &Path) -> Result<DocumentMut> {
 /// destination on both Windows and Linux, so a reader sees either the whole old
 /// file or the whole new one, and a crash leaves the old one standing. The
 /// temporary file is removed if the rename is what failed.
-fn write_document(config_path: &Path, doc: &DocumentMut) -> Result<()> {
+pub(crate) fn write_document(config_path: &Path, doc: &DocumentMut) -> Result<()> {
     if let Some(parent) = config_path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
