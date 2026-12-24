@@ -51,19 +51,20 @@ impl Part {
         }
     }
 
-    /// The colour that stands for it, taken from the transcript's own ocean
-    /// family (`lib.rs` keeps the constants private): cyan for what the agent
-    /// was told, teal for what it can call, sky for what it may load, green for
-    /// what was said, and the two rule greys for what is left — dim first, so
-    /// the reserve reads as quieter than the room after it.
+    /// The colour that stands for it: blue, amber, violet and green for the
+    /// four parts that hold something, then two greys for what is left — the
+    /// darker one for the room after the conversation, the lighter one for the
+    /// reserve held back for the answer. Every one of them is bright enough to
+    /// see on the dark page, and far enough from its neighbours on the bar to
+    /// be told apart by someone who cannot tell blue from violet.
     pub fn color(self) -> Color {
         match self {
-            Part::SystemPrompt => Color::Rgb(56, 214, 238),
-            Part::ToolDefinitions => Color::Rgb(14, 116, 144),
-            Part::Skills => Color::Rgb(125, 211, 252),
-            Part::Conversation => Color::Rgb(134, 239, 172),
-            Part::Free => Color::Rgb(30, 64, 88),
-            Part::CompactionBuffer => Color::Rgb(51, 85, 110),
+            Part::SystemPrompt => Color::Rgb(97, 175, 239),
+            Part::ToolDefinitions => Color::Rgb(229, 192, 123),
+            Part::Skills => Color::Rgb(198, 120, 221),
+            Part::Conversation => Color::Rgb(152, 195, 121),
+            Part::Free => Color::Rgb(70, 78, 92),
+            Part::CompactionBuffer => Color::Rgb(139, 147, 161),
         }
     }
 
@@ -585,6 +586,46 @@ mod tests {
         assert_eq!(tiny.buffer(), 8_000);
         assert_eq!(tiny.auto_compact_at(), Some(0));
         assert_eq!(tiny.free(), 0);
+    }
+
+    /// The six parts are six colours, and the swatch on a legend row is the
+    /// colour its cells have on the bar: a reader who matches the two is
+    /// looking at one palette, not two.
+    #[test]
+    fn every_part_has_its_own_colour_and_the_legend_matches_the_bar() {
+        let b = measured();
+        let mut seen: Vec<Color> = Vec::new();
+        for part in Part::ALL {
+            assert!(
+                !seen.contains(&part.color()),
+                "{:?} reuses a colour",
+                part.label()
+            );
+            seen.push(part.color());
+        }
+        let cells = bar_cells(&b, 40);
+        for slot in b.slots() {
+            let row = legend_row(&slot, &b);
+            assert_eq!(
+                row.spans[0].style.fg,
+                Some(slot.part.color()),
+                "the swatch of {} is not its bar colour",
+                slot.part.label()
+            );
+        }
+        // Every part that holds something is on the bar it fits in.
+        for part in [
+            Part::SystemPrompt,
+            Part::ToolDefinitions,
+            Part::Skills,
+            Part::Conversation,
+        ] {
+            assert!(
+                cells.iter().any(|cell| cell.part == part),
+                "{:?} never reaches a 40-cell bar",
+                part.label()
+            );
+        }
     }
 
     /// No window means no percentage, no bar and no threshold: the panel says
