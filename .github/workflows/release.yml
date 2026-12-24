@@ -102,11 +102,61 @@ jobs:
           & .\target\release\aivora.exe --version
           & .\target\release\aivora.exe --help
 
+      # Inno Setup is installed here rather than borrowed from the runner image: the
+      # script asks for x64compatible, the Inno Setup 6.3 spelling of an x86-64
+      # install, and an image carries whatever version it was built with.
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          choco install innosetup --yes --no-progress
+
+      - name: Build the per-user installer
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          SETUP: aivora-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-setup.exe
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          # The compiler is looked for where the package puts it, and only then on
+          # PATH: the package does not promise a shim.
+          $iscc = $null
+          foreach ($base in @("${env:ProgramFiles(x86)}", $env:ProgramFiles)) {
+            if (-not $base) {
+              continue
+            }
+            $candidate = Join-Path $base "Inno Setup 6\ISCC.exe"
+            if (Test-Path $candidate) {
+              $iscc = $candidate
+              break
+            }
+          }
+          if (-not $iscc) {
+            $found = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($found) {
+              $iscc = $found.Source
+            }
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe was not found: Inno Setup 6 is not where the package installs it."
+          }
+          # The script names its output after the version with a leading v, which is
+          # the release asset name for the tag itself, so the tag goes in without its
+          # v and the file arrives already named for the release. The runner's path
+          # has no spaces in it, so the define needs no further quoting.
+          & $iscc "/DMyAppVersion=$($env:TAG.Substring(1))" "/DSourceExe=$(Join-Path $pwd 'target\release\aivora.exe')" "installer\aivora.iss"
+          if (-not (Test-Path $env:SETUP)) {
+            throw "The compiler succeeded but $($env:SETUP) is not there."
+          }
+
       - name: Package release artifacts
         shell: pwsh
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           ASSET: ${{ steps.meta.outputs.asset }}
+          SETUP: aivora-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-setup.exe
         run: |
           $ErrorActionPreference = "Stop"
           $stage = Join-Path $pwd "dist"
@@ -118,8 +168,14 @@ jobs:
             }
           }
           Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $env:ASSET
-          $hash = (Get-FileHash -Algorithm SHA256 $env:ASSET).Hash.ToLowerInvariant()
-          "$hash  $($env:ASSET)" | Set-Content -Path SHA256SUMS.txt -Encoding ascii
+          # One line per uploaded file: the archive the zip names, then the installer
+          # built from the same binary, so both can be checked against this file
+          # before either is run.
+          $sums = foreach ($file in @($env:ASSET, $env:SETUP)) {
+            $hash = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          $sums | Set-Content -Path SHA256SUMS.txt -Encoding ascii
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -127,13 +183,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
           ASSET: ${{ steps.meta.outputs.asset }}
+          SETUP: aivora-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-setup.exe
           PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           $ghArgs = @(
             "release", "create", $env:TAG,
-            $env:ASSET, "SHA256SUMS.txt",
+            $env:ASSET, $env:SETUP, "SHA256SUMS.txt",
             "--title", $env:TAG,
             "--generate-notes"
           )
