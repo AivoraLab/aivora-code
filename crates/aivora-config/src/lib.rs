@@ -37,7 +37,10 @@ pub use models::{
     add_profile, parse_context_window, set_context_window, set_model, set_reasoning_effort,
     ModelEntry, DEFAULT_PROFILE_ID,
 };
-pub use skills::{discover_skills, format_skills_for_prompt, Skill};
+pub use skills::{
+    discover_skills, enabled_skills, format_skills_for_prompt, format_skills_for_prompt_for,
+    set_skill_enabled, skill_rows, Skill, SkillRow,
+};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -269,6 +272,21 @@ pub struct AivoraConfig {
     /// Default permission mode and gate rules (`[permissions]`).
     #[serde(default)]
     pub permissions: PermissionsConfig,
+    /// Skills the user switched off, by name
+    /// (`disabled_skills = ["name", ...]`).
+    ///
+    /// A name here is left out of the prompt catalog and out of the tokens that
+    /// catalog is charged for, which is the one thing a skill costs before it is
+    /// read. The list belongs to the user's file rather than to this crate's
+    /// defaults, and the panel writes it with
+    /// [`set_skill_enabled`]; a session can switch a name off for itself too,
+    /// and the caller joins the two before asking for a listing.
+    ///
+    /// Names are matched as written against a skill's frontmatter `name`; a name
+    /// no skill has is harmless, and stays in the file so a skill reinstalled
+    /// later comes back off.
+    #[serde(default)]
+    pub disabled_skills: Vec<String>,
     /// File this config was read from, for `--debug` / `aivora config`.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
