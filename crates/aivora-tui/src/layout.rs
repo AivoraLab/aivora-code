@@ -7,7 +7,8 @@
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 
-/// The composer's border, above and below its text.
+/// The composer's two rules, above and below its text. There are no side
+/// borders any more, so these are rows and not columns.
 pub(crate) const COMPOSER_BORDER: u16 = 2;
 /// The `  ❯ ` marker the composer draws before the first line of text.
 pub(crate) const COMPOSER_MARKER: u16 = 4;
@@ -58,10 +59,17 @@ pub(crate) fn input_rows(text: &str, width: u16) -> u16 {
     if text.is_empty() {
         return 1;
     }
-    let body = width.saturating_sub(COMPOSER_BORDER + COMPOSER_MARKER);
+    let body = width.saturating_sub(COMPOSER_MARKER);
     // The same wrapper the transcript uses, so the box the reader types into
     // breaks lines exactly where the page does.
     crate::transcript::wrap(text, body.max(1) as usize).len() as u16
+}
+
+/// The rows the `/context` dock takes: its own content between two rules,
+/// never so tall that the transcript loses its last row.
+pub(crate) fn context_rows(area_height: u16, content: u16) -> u16 {
+    let room = area_height.saturating_sub(FOOTER_ROWS + 1).max(3);
+    (content + COMPOSER_BORDER).min(room)
 }
 
 /// The composer's height: the wrapped input, clamped to the frame's share of
@@ -76,6 +84,20 @@ pub(crate) fn composer_height(text: &str, width: u16, area_height: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dock asks for its content plus two rules, and gives rows back to the
+    /// transcript rather than pushing it off a short frame.
+    #[test]
+    fn the_context_dock_shrinks_before_the_transcript_does() {
+        assert_eq!(context_rows(40, 11), 13);
+        // A frame of twenty rows still has room for all of it.
+        assert_eq!(context_rows(20, 11), 13);
+        // A frame of ten: four rules and bars, the dock takes what is left
+        // above the footer and one row of transcript.
+        assert_eq!(context_rows(10, 11), 8);
+        assert_eq!(context_rows(4, 11), 3);
+        assert_eq!(context_rows(2, 11), 3);
+    }
 
     /// The tiers stack in order and fill the frame exactly: the transcript
     /// gets everything the three bars do not need.
