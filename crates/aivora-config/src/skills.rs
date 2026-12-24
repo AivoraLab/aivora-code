@@ -64,7 +64,7 @@ fn collect_skill_files(
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
 ) {
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPTH || is_backup_dir(dir) {
         return;
     }
     let entries = match std::fs::read_dir(dir) {
@@ -97,6 +97,22 @@ fn collect_skill_files(
             out.push(path);
         }
     }
+}
+
+/// A directory whose name carries `.bak` holds a copy of a skill, not a skill.
+///
+/// A pack manager that saves the previous version beside the live one leaves
+/// `reverse-engineer-anything.bak-6.8.0-20261209` next to
+/// `reverse-engineer-anything`, with the same frontmatter `name`. Discovery
+/// keys skills by that name, so the copy would either win outright or shadow
+/// the real one, and the model would read stale instructions while the live
+/// `SKILL.md` sat unread. The walk therefore skips these subtrees and nothing
+/// else: the backup stays on disk for the user to restore or delete.
+fn is_backup_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.to_lowercase().contains(".bak"))
+        .unwrap_or(false)
 }
 
 fn parse_skill_file(path: &Path) -> Option<Skill> {
@@ -159,25 +175,299 @@ fn unquote(value: &str) -> String {
     }
 }
 
+/// The directory name every skill root ends with (see [`crate::skill_dirs`]).
+/// The prompt listing reads the root back out of a skill's path by it.
+const SKILLS_DIR_NAME: &str = "skills";
+
+/// How many chars of a description reach the prompt, ellipsis included.
+///
+/// Descriptions in the wild run to 756 bytes; the model only needs enough to
+/// decide whether a skill applies, and this listing is paid for on every
+/// session's first token.
+const MAX_DESCRIPTION_CHARS: usize = 160;
+
+/// Marks a description that was cut, so a truncated line never reads as the
+/// skill's whole description.
+const ELLIPSIS: char = '…';
+
 /// System-prompt section listing enabled skills, or "" when there are
-/// none. Name + description tell the model when a skill applies; the
-/// path lets it read the full instructions with the read tool.
+/// none. Name + description tell the model when a skill applies; the file
+/// it has to read is `<root>/<slug>/SKILL.md`, so the listing prints each
+/// root once and the skills under it, instead of repeating an absolute
+/// path on every line.
+///
+/// Order is deterministic: roots in the order they first appear in `skills`,
+/// skills by name within a root.
 pub fn format_skills_for_prompt(skills: &[Skill]) -> String {
     let enabled: Vec<&Skill> = skills.iter().filter(|s| s.enabled()).collect();
     if enabled.is_empty() {
         return String::new();
     }
-    let mut out = String::from(
-        "Available skills. When a task matches a skill's description, \
-         read its SKILL.md file first and follow it:\n",
-    );
+    let mut groups: Vec<(PathBuf, Vec<&Skill>)> = Vec::new();
     for skill in enabled {
-        out.push_str(&format!(
-            "- {}: {} ({})\n",
-            skill.name,
-            skill.description,
-            skill.path.display()
-        ));
+        let root = skill_root(&skill.path);
+        match groups.iter_mut().find(|(known, _)| *known == root) {
+            Some((_, group)) => group.push(skill),
+            None => groups.push((root, vec![skill])),
+        }
+    }
+    let mut out = String::from(
+        "Available skills. Every skill is one file, `<root>/<slug>/SKILL.md`, \
+         under one of the roots below, and its `slug` is the name on its line. \
+         When a task matches a skill's description, read that file and follow \
+         it. A line that ends in a path keeps its SKILL.md elsewhere under its \
+         root.\n",
+    );
+    for (root, mut group) in groups {
+        group.sort_by(|a, b| a.name.cmp(&b.name));
+        out.push('\n');
+        out.push('[');
+        out.push_str(&display_root(&root));
+        out.push_str("]\n");
+        for skill in group {
+            out.push_str("- ");
+            out.push_str(&skill.name);
+            out.push_str(": ");
+            out.push_str(&truncate_description(&skill.description));
+            if let Some(relative) = unusual_location(&root, skill) {
+                out.push_str(" (");
+                out.push_str(&relative);
+                out.push(')');
+            }
+            out.push('\n');
+        }
     }
     out.trim_end().to_string()
+}
+
+/// The root a skill's `SKILL.md` was found under: the nearest ancestor whose
+/// directory name is `skills`, which all four roots end with.
+///
+/// Nothing is hardcoded, so a root added later (or a test's temp tree) groups
+/// correctly on its own. A path that has no such ancestor falls back to the
+/// file's own directory, which still names a place the file can be read from.
+fn skill_root(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors().skip(1) {
+        let is_root = ancestor
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name == SKILLS_DIR_NAME)
+            .unwrap_or(false);
+        if is_root {
+            return ancestor.to_path_buf();
+        }
+    }
+    path.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+/// A root as the header prints it. An empty root — a bare `SKILL.md` path with
+/// no directory at all — would otherwise print as `[]`.
+fn display_root(root: &Path) -> String {
+    if root.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        root.display().to_string()
+    }
+}
+
+/// The relative path to print beside a skill whose file is not at the plain
+/// `<root>/<name>/SKILL.md` spot — `ui-forge/skill/SKILL.md`, say. Without it
+/// the model would open the file the header implies, find nothing, and lose
+/// the skill.
+fn unusual_location(root: &Path, skill: &Skill) -> Option<String> {
+    let relative = skill.path.strip_prefix(root).ok()?;
+    let expected = Path::new(&skill.name).join("SKILL.md");
+    if relative == expected.as_path() {
+        return None;
+    }
+    Some(relative.display().to_string())
+}
+
+/// Cut a description to [`MAX_DESCRIPTION_CHARS`], ellipsis included; a
+/// description that already fits is returned unchanged.
+///
+/// The budget is counted in chars, not bytes: a Vietnamese description with
+/// diacritics or an emoji is several bytes per char, so a byte offset would
+/// panic or split a character in half. The cut is a char boundary by
+/// construction, and is pulled back to the previous space when that keeps most
+/// of the budget, so a word is not left half-written.
+fn truncate_description(description: &str) -> String {
+    if description.chars().count() <= MAX_DESCRIPTION_CHARS {
+        return description.to_string();
+    }
+    // One char of the budget belongs to the ellipsis.
+    let budget = MAX_DESCRIPTION_CHARS - 1;
+    let cut = description
+        .char_indices()
+        .nth(budget)
+        .map(|(index, _)| index)
+        .unwrap_or(description.len());
+    let head = description[..cut].trim_end();
+    let head = match head.rfind(char::is_whitespace) {
+        Some(at) if at + 1 >= budget / 2 => head[..at].trim_end(),
+        _ => head,
+    };
+    let mut out = String::with_capacity(head.len() + ELLIPSIS.len_utf8());
+    out.push_str(head);
+    out.push(ELLIPSIS);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "aivora-skills-unit-{}-{}-{}",
+            tag,
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_skill(dir: &Path, name: &str, description: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("SKILL.md");
+        std::fs::write(
+            &path,
+            format!("---\nname: {name}\ndescription: \"{description}\"\n---\nbody\n"),
+        )
+        .unwrap();
+        path
+    }
+
+    fn skill(name: &str, description: &str, path: PathBuf) -> Skill {
+        Skill {
+            name: name.to_string(),
+            description: description.to_string(),
+            path,
+            disable_model_invocation: false,
+        }
+    }
+
+    /// A backup of a skill sits beside the real one with the same frontmatter
+    /// name, so discovery would hand the model whichever copy it read last —
+    /// here the stale one, because `.` sorts before the path separator.
+    #[test]
+    fn a_backup_directory_is_not_discovered_as_a_skill() {
+        let dir = temp_dir("bak");
+        let root = dir.join(".aivora").join("skills");
+        let name = format!("kept-once-{}", std::process::id());
+        let live = write_skill(&root.join(&name), &name, "the live copy");
+        write_skill(
+            &root.join(format!("{name}.bak-6.8.0-20261209")),
+            &name,
+            "the stale copy",
+        );
+
+        let skills = discover_skills(&dir);
+        let ours: Vec<&Skill> = skills.iter().filter(|s| s.path.starts_with(&dir)).collect();
+        assert_eq!(ours.len(), 1, "only the live copy is a skill: {ours:?}");
+        assert_eq!(ours[0].path, live, "the backup tree is skipped");
+        assert_eq!(ours[0].description, "the live copy");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One header per root, and the skill lines below it carry no absolute
+    /// path: that repetition was most of the listing's cost.
+    #[test]
+    fn the_listing_groups_skills_under_one_header_per_root() {
+        let root = PathBuf::from("C:/home/reader/.agents/skills");
+        let other = PathBuf::from("C:/home/reader/.aivora/skills");
+        let skills = vec![
+            skill("pdf", "work with PDFs", root.join("pdf").join("SKILL.md")),
+            skill(
+                "archify",
+                "draw diagrams",
+                root.join("archify").join("SKILL.md"),
+            ),
+            skill(
+                "ui-forge",
+                "forge a ui",
+                root.join("ui-forge").join("skill").join("SKILL.md"),
+            ),
+            skill(
+                "commit",
+                "write a commit message",
+                other.join("commit").join("SKILL.md"),
+            ),
+        ];
+
+        let listing = format_skills_for_prompt(&skills);
+        assert!(
+            listing.contains("<root>/<slug>/SKILL.md"),
+            "the listing names the layout: {listing}"
+        );
+
+        let root_header = format!("[{}]", root.display());
+        let other_header = format!("[{}]", other.display());
+        assert_eq!(listing.matches(&root_header).count(), 1, "{listing}");
+        assert_eq!(listing.matches(&other_header).count(), 1, "{listing}");
+
+        let root_text = root.display().to_string();
+        for line in listing.lines().filter(|line| line.starts_with("- ")) {
+            assert!(
+                !line.contains(&root_text) && !line.contains(&other.display().to_string()),
+                "a skill line repeats its root: {line}"
+            );
+        }
+
+        assert!(listing.contains("- archify: draw diagrams"), "{listing}");
+        // Roots in first-appearance order, names sorted inside a root.
+        let archify = listing.find("- archify: ").unwrap();
+        let pdf = listing.find("- pdf: ").unwrap();
+        assert!(archify < pdf, "sorted by name: {listing}");
+        assert!(listing.find(&root_header).unwrap() < listing.find(&other_header).unwrap());
+
+        // A file that is not at `<root>/<name>/SKILL.md` says where it is.
+        let nested = Path::new("ui-forge")
+            .join("skill")
+            .join("SKILL.md")
+            .display()
+            .to_string();
+        assert!(
+            listing.contains(&format!("- ui-forge: forge a ui ({nested})")),
+            "{listing}"
+        );
+        assert!(
+            !listing.contains("- pdf: work with PDFs ("),
+            "a skill at <root>/<slug>/SKILL.md needs no path of its own: {listing}"
+        );
+
+        assert_eq!(format_skills_for_prompt(&[]), "");
+    }
+
+    /// 160 chars, counted in chars: a Vietnamese description must not be cut
+    /// mid-character, and one that already fits is left alone.
+    #[test]
+    fn a_long_description_is_cut_to_the_budget_without_breaking_a_char() {
+        let unit = "Xử lý tiếng Việt có dấu và emoji 🦀 trong mô tả. ";
+        let long: String = unit.repeat(7).chars().take(300).collect();
+        assert_eq!(long.chars().count(), 300);
+
+        let cut = truncate_description(&long);
+        assert!(cut.chars().count() <= MAX_DESCRIPTION_CHARS, "{cut}");
+        assert!(
+            cut.ends_with(ELLIPSIS),
+            "cut descriptions are marked: {cut}"
+        );
+        // Valid UTF-8, and a prefix of the original: the cut split no char.
+        let bytes = cut.as_bytes();
+        assert!(String::from_utf8(bytes.to_vec()).is_ok());
+        let head = cut.trim_end_matches(ELLIPSIS);
+        assert!(long.starts_with(head), "{head} is not a prefix of {long}");
+        assert!(cut.chars().count() > MAX_DESCRIPTION_CHARS / 2, "{cut}");
+
+        let short = "Ngắn gọn: ghép PDF 🦀";
+        assert_eq!(truncate_description(short), short);
+        let exact: String = unit.repeat(4).chars().take(MAX_DESCRIPTION_CHARS).collect();
+        assert_eq!(truncate_description(&exact), exact, "160 chars still fits");
+    }
 }
