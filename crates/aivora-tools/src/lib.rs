@@ -128,20 +128,27 @@ const READ_ONLY_TOOLS: [&str; 27] = [
 ];
 
 /// The names of the reduced set: reading, editing, searching, a shell, and the
-/// two job tools that follow a shell which outlived its timeout.
+/// three job tools that follow a shell which outlived its timeout.
 ///
 /// Every entry is a name [`TOOL_NAMES`] advertises, and none is an alias: the
 /// reduced set is a subset of the same surface, not a different spelling of it.
 /// A write that no core name covers is still a write the model can make with
 /// `write_file` or `shell`, which is the point of comparing the two sets on
 /// work of the same kind.
-const CORE_TOOL_NAMES: [&str; 10] = [
+///
+/// All three job tools, not two: a command that outlives its timeout hands back
+/// an id and keeps running, so a run offered `job_output` and `job_list` but not
+/// `job_stop` can start a long build and follow it yet has no way to end it — it
+/// can watch a cost it is unable to stop paying. The entries stay in
+/// [`TOOL_NAMES`] order, which is why `job_stop` follows `job_list`.
+const CORE_TOOL_NAMES: [&str; 11] = [
     "read_file",
     "write_file",
     "edit_file",
     "shell",
     "job_output",
     "job_list",
+    "job_stop",
     "search_text",
     "find_files",
     "list_dir",
@@ -2218,13 +2225,13 @@ mod sets {
         }
     }
 
-    /// The reduced set is ten named tools, every one of them a name the full set
-    /// advertises, and it advertises nothing else — the definitions sent are the
-    /// same schemas, filtered.
+    /// The reduced set is eleven named tools, every one of them a name the full
+    /// set advertises, and it advertises nothing else — the definitions sent are
+    /// the same schemas, filtered.
     #[test]
     fn the_reduced_set_is_a_subset_of_the_same_surface() {
         assert_eq!(ToolSet::Core.as_str(), "core");
-        assert_eq!(ToolSet::Core.names().len(), 10);
+        assert_eq!(ToolSet::Core.names().len(), 11);
         for name in CORE_TOOL_NAMES {
             assert!(TOOL_NAMES.contains(&name), "{name} must be a real tool");
             assert!(ToolSet::Core.contains(name), "{name}");
@@ -2238,8 +2245,8 @@ mod sets {
                 "{name} is out of the full set's order"
             );
         }
-        // The ten the comment in the issue names, under the names this build
-        // actually advertises: `grep_files` is `search_text` here.
+        // The eleven the reduced set is meant to hold, under the names this
+        // build actually advertises: `grep_files` is `search_text` here.
         for name in [
             "read_file",
             "read_lines",
@@ -2251,6 +2258,7 @@ mod sets {
             "list_dir",
             "job_output",
             "job_list",
+            "job_stop",
         ] {
             assert!(ToolSet::Core.contains(name), "{name} is core");
         }
