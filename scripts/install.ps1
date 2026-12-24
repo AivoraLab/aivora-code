@@ -6,7 +6,7 @@
 .DESCRIPTION
     One line, in any Windows PowerShell 5.1 or PowerShell 7 prompt:
 
-        irm https://raw.githubusercontent.com/AivoraLab/aivora-code/main/scripts/install.ps1 | iex
+        irm https://aivoralab.tech/install.ps1 | iex
 
     The script resolves a release, downloads its archive and SHA256SUMS.txt, checks
     the archive's SHA-256 against the line for its own name, and only then unpacks
@@ -180,21 +180,38 @@ function Install-Aivora {
         # Only the user Path is read and rewritten. The machine Path needs an
         # administrator, and an install that asks for one is not a per-user install;
         # writing it would also change the Path of every other account on the machine.
-        $current = [Environment]::GetEnvironmentVariable('Path', 'User')
-        if (-not $current) { $current = '' }
-        $onPath = $false
-        foreach ($segment in ($current -split ';')) {
-            # Windows ignores case and a trailing separator in a directory name, so
-            # the comparison has to as well, or a re-run would add a second copy.
-            if ($segment.TrimEnd('\') -ieq $bin.TrimEnd('\')) { $onPath = $true; break }
-        }
-        if ($onPath) {
-            Write-Host "$bin is already on your Path."
-        } else {
-            $updated = $bin
-            if ($current.TrimEnd(';')) { $updated = $current.TrimEnd(';') + ';' + $bin }
-            [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
-            Write-Host "Added $bin to your Path."
+        #
+        # Read through the registry rather than [Environment], because the two are not
+        # the same value: .NET's reader hands back a REG_EXPAND_SZ already expanded, and
+        # its writer stores a plain string. An entry another installer wrote as
+        # %USERPROFILE%\tools would come back as this account's absolute path and stop
+        # being a per-user entry at all. DoNotExpandEnvironmentNames with ExpandString
+        # is the pair that leaves every other entry exactly as it was found.
+        $current = ''
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        try {
+            if ($key) {
+                $stored = $key.GetValue('Path', $null,
+                    [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                if ($stored) { $current = [string] $stored }
+            }
+            $onPath = $false
+            foreach ($segment in ($current -split ';')) {
+                # Windows ignores case and a trailing separator in a directory name, so
+                # the comparison has to as well, or a re-run would add a second copy.
+                if ($segment.TrimEnd('\') -ieq $bin.TrimEnd('\')) { $onPath = $true; break }
+            }
+            if ($onPath) {
+                Write-Host "$bin is already on your Path."
+            } else {
+                $updated = $bin
+                if ($current.TrimEnd(';')) { $updated = $current.TrimEnd(';') + ';' + $bin }
+                $key.SetValue('Path', $updated,
+                    [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                Write-Host "Added $bin to your Path."
+            }
+        } finally {
+            if ($key) { $key.Close() }
         }
         # This session's Path was read when the shell started, so it is patched here
         # too. Every other open shell keeps the copy it began with; a new terminal
