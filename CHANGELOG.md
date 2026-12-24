@@ -7,56 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- `/context` puts a panel over the conversation that says where the model's
-  window went: `Context  43% (57k of 131k tokens)` on the title row, the mark
-  `auto-compact at 87% ▼` above a bar cut into six parts — system prompt, tool
-  definitions, skills, conversation, free space and the compaction buffer — and
-  one legend row per part carrying its share and its token count. `Esc` closes
-  it and leaves the page as it was. A panel with fewer rows to spend keeps the
-  title, the mark and the bar and gives up the legend, so a short frame never
-  shows a box with nothing in it.
-- The auto-compact mark is the reserve the agent actually compacts with, not a
-  fixed percentage: a session whose window is smaller than the default reserve
-  lands on its own share of that window instead of the 87% a 131k window gives,
-  and a conversation already past the mark says so rather than reading as a bar
-  with room left. A window nobody resolved is not guessed at — no bar, no mark,
-  and the title says the window is unknown — and a window smaller than what the
-  conversation already holds leaves free space and the reserve at zero, so the
-  bar reads full instead of stretching an overflow that is not there.
-- The footer's `ctx` gauge is a link: a click on the gauge's own columns asks
-  for `/context`, the way typing it does, and a click on the path beside it asks
-  for nothing. A run with no window paints no gauge at all, so there is never a
-  link over a blank.
-- `/context` on the REPL prints the same breakdown as text: the title, the mark
-  over a bar drawn in `█` for what is spent, `░` for the room before the
-  threshold and `▒` for the reserve, then one row per part with its share and
-  its count, and a closing line when the conversation is already past the
-  auto-compact mark.
-
-### Changed
-
-- The default tool set is `core`: a terminal session now advertises the ten
-  reading, editing and searching tools, the same set a `--print` run gets,
-  instead of all 38. The full surface's schemas cost 5,917 tokens — 58% of the
-  ten thousand a session carries when it opens — against 1,907 for `core`, and
-  `/context` shows both. Nothing is lost for a run that needs the whole
-  surface: `--toolset full`, or `toolset = "full"` in the config, advertises
-  every tool, and a name outside the chosen set is refused as
-  unknown either way.
-- The skills index names each root once and lists that root's skills under it,
-  instead of repeating an absolute path on every line: the line says the file is
-  `<root>/<slug>/SKILL.md`, and a skill kept somewhere else under its root keeps
-  its own relative path. Each description is cut to 160 characters with `…`, and
-  a directory whose name carries `.bak` is skipped, so a backup left beside a
-  skill cannot shadow the real one. On the machine that prompted this, 48 skills
-  went from 14,510 bytes of index to 6,038.
-
 ## [0.3.0] - 2026-12-23
 
-The page names the question you are reading, and the line at the bottom says
-how full the model's window is.
+A working session: the page names the question you are reading, the line at the
+bottom says how full the model's window is, and `/context` opens that window up
+into six parts.
 
 ### Added
 
@@ -259,6 +214,36 @@ how full the model's window is.
   cannot grow the process; one read stays inside the shared 50,000-byte budget
   and names the `sinceByte` that continues it. Cancelling the turn, and the end
   of the run, stop every job the session started.
+- `/context` opens a dock above the footer that says where the model's window
+  went: `Context  43% (57k of 131k tokens)` on the title row, the mark
+  `auto-compact at 87% ▼` above a bar cut into six parts — system prompt, tool
+  definitions, skills, conversation, free space and the compaction buffer — and
+  one legend row per part carrying its share and its token count. `Esc` closes
+  it and leaves the page as it was. A panel with fewer rows to spend keeps the
+  title, the mark and the bar and gives up the legend, so a short frame never
+  shows a box with nothing in it.
+- The auto-compact mark is the reserve the agent actually compacts with, not a
+  fixed percentage: a session whose window is smaller than the default reserve
+  lands on its own share of that window instead of the 87% a 131k window gives,
+  and a conversation already past the mark says so rather than reading as a bar
+  with room left. A window nobody resolved is not guessed at — no bar, no mark,
+  and the title says the window is unknown — and a window smaller than what the
+  conversation already holds leaves free space and the reserve at zero, so the
+  bar reads full instead of stretching an overflow that is not there.
+- The footer's `ctx` gauge is a link: a click on the gauge's own columns asks
+  for `/context`, the way typing it does, and a click on the path beside it asks
+  for nothing. A run with no window paints no gauge at all, so there is never a
+  link over a blank.
+- `/context` on the REPL prints the same breakdown as text: the title, the mark
+  over a bar drawn in `█` for what is spent, `░` for the room before the
+  threshold and `▒` for the reserve, then one row per part with its share and
+  its count, and a closing line when the conversation is already past the
+  auto-compact mark.
+- The status row carries the run's own counts at its right end: `todos 3/7` when
+  the session has a todo list, `2 jobs` while commands are still running in the
+  background, and nothing at all when there is neither. Both are read — the list
+  from the last `update_todos` the agent wrote, the jobs from the ones the run
+  still holds — so an idle row is an empty row rather than a row of zeros.
 
 ### Changed
 
@@ -338,6 +323,33 @@ has a queue for "after this turn" as well as "into this turn".
   `.aivora/events.sqlite` inside a workspace is copied out, verified and only
   then removed; a copy that fails deletes nothing and keeps writing where the
   rows are, so a failed move never costs a session's history.
+- The default tool set is `core`: a terminal session now advertises the ten
+  reading, editing and searching tools, the same set a `--print` run gets,
+  instead of all 38. The full surface's schemas cost 5,917 tokens — 58% of the
+  ten thousand a session carries when it opens — against 1,907 for `core`, and
+  `/context` shows both. Nothing is lost for a run that needs the whole
+  surface: `--toolset full`, or `toolset = "full"` in the config, advertises
+  every tool, and a name outside the chosen set is refused as
+  unknown either way.
+- The skills index names each root once and lists that root's skills under it,
+  instead of repeating an absolute path on every line: the line says the file is
+  `<root>/<slug>/SKILL.md`, and a skill kept somewhere else under its root keeps
+  its own relative path. Each description is cut to 160 characters with `…`, and
+  a directory whose name carries `.bak` is skipped, so a backup left beside a
+  skill cannot shadow the real one. On the machine that prompted this, 48 skills
+  went from 14,510 bytes of index to 6,038.
+- The composer is two thin rules instead of a box: the sides closed it in on both
+  flanks and read as a second panel beside a page that has none. The model and
+  the approval mode stay on the top rule, and the typed text starts in the first
+  column, which is the width the page above it uses too.
+- `/context` docks across the whole row above the footer, borrowing the composer's
+  slot while it is up and giving it back on `Esc`, so the bar is read at the
+  terminal's full width instead of in a box in the middle of it.
+- The six parts of the breakdown each have a colour of their own — blue for the
+  system prompt, amber for the tool definitions, violet for the skills, green for
+  the conversation, and a darker grey for the room left and a lighter one for the
+  reserve — so the bar says which stretch is which without reading the legend,
+  whose swatch is the colour of the stretch it names.
 
 ### Fixed
 
@@ -347,6 +359,10 @@ has a queue for "after this turn" as well as "into this turn".
 - A provider failure or cancel mid-turn can no longer leave an assistant
   message whose tool calls have no results: the history is repaired before the
   turn reports the error.
+- A skill whose `SKILL.md` writes its description as a YAML block
+  (`description: >-` over several indented lines) reached the prompt as the
+  literal string `>-`, which told the model nothing about the skill; the
+  frontmatter parser now folds or keeps those lines as the header asks.
 
 ### Build
 
