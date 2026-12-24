@@ -485,6 +485,41 @@ impl InProcessBackend {
         true
     }
 
+    /// Set the posture the gate decides the next tool call under, spelled the
+    /// way the config file spells it: `ask`, `plan`, `accept-edits`,
+    /// `full-access`, `read-only`.
+    ///
+    /// The word travels instead of the gate's own type on purpose. A surface
+    /// already speaks in these words — the CLI flag, the config key and the
+    /// label on the composer's border are all this vocabulary — and handing the
+    /// type across would make every caller link the gate just to name a mode it
+    /// never inspects. The one thing that does have to be a gate concept, the
+    /// parse, stays here: an unknown word changes nothing and says so.
+    ///
+    /// Returns false while a turn runs, like the setters above: the agent
+    /// belongs to that turn, and its gate is deciding calls the user already
+    /// saw the posture for. Returns false for a word this build does not know.
+    pub fn set_permission_mode(&self, word: &str) -> bool {
+        let Ok(mode) = word.trim().parse() else {
+            return false;
+        };
+        let mut guard = self.shared.state.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        state.agent.gate.set_mode(mode);
+        true
+    }
+
+    /// The posture the next call will be decided under, in the same words
+    /// [`Self::set_permission_mode`] takes. `None` while a turn runs, for the
+    /// reason the setters refuse: the gate is out of the lock with it.
+    pub fn permission_mode(&self) -> Option<String> {
+        let guard = self.shared.state.lock().unwrap();
+        let state = guard.as_ref()?;
+        Some(state.agent.gate.mode().as_str().to_string())
+    }
+
     /// Where the window stands right now: the four parts, the window and the
     /// reserve a turn would compact at.
     ///
@@ -901,6 +936,49 @@ mod tests {
         assert!(!backend.set_system_prompt("two"));
         *backend.shared.state.lock().unwrap() = running;
         assert_eq!(history_of(&backend)[0].content.as_deref(), Some("one"));
+    }
+
+    /// The posture is the gate's own, not a note beside it: after the word
+    /// lands, the gate the next call is decided by is the one that says so. A
+    /// surface that only relabelled its own title would let the call through.
+    #[test]
+    fn a_new_posture_reaches_the_gate_the_call_is_decided_by() {
+        let backend = backend_with(vec![Message::system("one"), Message::user("hello")]);
+        assert_eq!(backend.permission_mode().as_deref(), Some("ask"));
+        assert!(backend.set_permission_mode("plan"));
+        assert_eq!(backend.permission_mode().as_deref(), Some("plan"));
+        let guard = backend.shared.state.lock().unwrap();
+        let state = guard.as_ref().expect("no turn is running");
+        assert_eq!(state.agent.gate.mode().as_str(), "plan");
+        drop(guard);
+        // And back again: the ring the reader turns runs both ways.
+        assert!(backend.set_permission_mode("full-access"));
+        assert_eq!(backend.permission_mode().as_deref(), Some("full-access"));
+    }
+
+    /// A word this build does not know changes nothing and says so: a typo in
+    /// a flag must not quietly leave the gate where it was while the title
+    /// claims otherwise.
+    #[test]
+    fn an_unknown_posture_is_refused_and_leaves_the_gate_alone() {
+        let backend = backend_with(vec![Message::system("one")]);
+        assert!(!backend.set_permission_mode("plan-ish"));
+        assert!(!backend.set_permission_mode(""));
+        assert_eq!(backend.permission_mode().as_deref(), Some("ask"));
+    }
+
+    /// A turn owns the gate, so there is no posture under the lock to change,
+    /// and none to read either: the call refuses instead of reaching into a
+    /// turn whose calls were already decided under the old one.
+    #[test]
+    fn a_running_turn_keeps_the_posture_it_started_with() {
+        let backend = backend_with(vec![Message::system("one")]);
+        let running = backend.shared.state.lock().unwrap().take();
+        assert!(running.is_some(), "the state is the turn's now");
+        assert!(!backend.set_permission_mode("plan"));
+        assert_eq!(backend.permission_mode(), None);
+        *backend.shared.state.lock().unwrap() = running;
+        assert_eq!(backend.permission_mode().as_deref(), Some("ask"));
     }
 
     /// The tool definitions ride in every request, and they are counted: a
