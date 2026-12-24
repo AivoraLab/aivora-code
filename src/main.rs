@@ -2486,15 +2486,33 @@ fn answer_models(
 
 /// The models the panel lists, in the order the config puts them.
 fn panel_models(cfg: &AivoraConfig) -> Vec<model_panel::Model> {
-    cfg.models().iter().map(panel_model).collect()
+    cfg.models()
+        .iter()
+        .map(|entry| panel_model(entry, &base_url_of(cfg, &entry.id)))
+        .collect()
+}
+
+/// The endpoint a profile sends to, as the file states it.
+///
+/// The panel's rows carry it so the add form can offer the URLs the config
+/// already holds instead of making the reader retype one; the id is what picks
+/// between the named tables and the legacy `[provider]` one, exactly the way
+/// [`AivoraConfig::models`] did when it built the row.
+fn base_url_of(cfg: &AivoraConfig, id: &str) -> String {
+    cfg.providers
+        .get(id)
+        .or(cfg.provider.as_ref())
+        .map(|profile| profile.base_url.clone())
+        .unwrap_or_default()
 }
 
 /// One configured profile as the panel draws it: the id it runs under, the model
-/// it sends, its window, and how much it thinks.
-fn panel_model(entry: &ModelEntry) -> model_panel::Model {
+/// it sends, the endpoint behind it, its window, and how much it thinks.
+fn panel_model(entry: &ModelEntry, base_url: &str) -> model_panel::Model {
     model_panel::Model {
         id: entry.id.clone(),
         model: entry.model.clone(),
+        base_url: base_url.to_string(),
         // The panel's rows count in the same tokens the footer does; the config
         // stores a `u32` because a window larger than that is not a window.
         context: entry.context.map(u64::from),
@@ -5692,8 +5710,8 @@ reasoning_effort = "high"
 "#;
 
     /// One configured profile becomes one row: the id the panel lists, the model
-    /// it sends, its window in the tokens the footer counts, and the effort as
-    /// the panel's ring of four.
+    /// it sends, the endpoint behind it, its window in the tokens the footer
+    /// counts, and the effort as the panel's ring of four.
     #[test]
     fn a_profile_becomes_the_row_the_panel_draws() {
         let dir = TempDir::new("panel-map");
@@ -5705,6 +5723,9 @@ reasoning_effort = "high"
         assert_eq!(models.len(), 1, "{models:?}");
         assert_eq!(models[0].id, "deepseek");
         assert_eq!(models[0].model, "deepseek-chat");
+        // The endpoint comes along, because the add form offers the URLs the
+        // config already sends to instead of making the reader retype one.
+        assert_eq!(models[0].base_url, "https://api.deepseek.com/v1");
         assert_eq!(models[0].context, Some(131_072));
         assert_eq!(models[0].thinking, model_panel::Thinking::High);
 
@@ -5716,7 +5737,8 @@ reasoning_effort = "high"
             context: None,
             thinking: String::new(),
         };
-        let row = panel_model(&bare);
+        let row = panel_model(&bare, "http://localhost:1234/v1");
+        assert_eq!(row.base_url, "http://localhost:1234/v1");
         assert_eq!(row.context, None);
         assert_eq!(row.thinking, model_panel::Thinking::Off);
         assert_eq!(row.thinking.as_config(), "");
