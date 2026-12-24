@@ -36,7 +36,7 @@ mod walk;
 /// A command that outlived its `shell` timeout is a whole process group; the
 /// session that started it is the only one who knows it exists, so it ends them
 /// before it exits rather than leaving them orphaned.
-pub use jobs::stop_all_jobs;
+pub use jobs::{running as running_jobs, stop_all_jobs};
 /// The directory this user's Aivora keeps its own files in, which is where a cut
 /// command output is spilled. Exported because it is the one place that spells the
 /// directory out: a caller that needs to point Aivora's state somewhere else — a
