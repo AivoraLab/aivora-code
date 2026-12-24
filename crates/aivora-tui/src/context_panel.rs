@@ -379,51 +379,153 @@ pub fn legend_row(slot: &Slot, breakdown: &ContextBreakdown) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The dock's foot: the one button it draws, and the one thing in the panel a
+/// click can answer.
+pub const FOOTER: &str = "Esc close";
+
+/// What a press on the panel asks for. One button, so one answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Act {
+    /// [`FOOTER`]: the panel goes away.
+    Close,
+}
+
+/// One place in the panel that answers a press.
+///
+/// Rows are counted from the panel's own first row and columns from its first
+/// column, so the caller adds the origin it drew the panel at; a frame that
+/// hands these coordinates back to the pointer cannot be off by the frame around
+/// them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Hit {
+    pub row: u16,
+    pub column: u16,
+    pub width: u16,
+    pub act: Act,
+}
+
+/// The panel's foot as a click target, when the height left room for it.
+///
+/// Nothing else in the panel answers a press — the bar and the legend are a
+/// reading, not a control — so this is the whole of the panel's hit list, and an
+/// empty answer means the frame had no foot to point at.
+pub fn footer_hits(breakdown: &ContextBreakdown, width: u16, height: u16) -> Vec<Hit> {
+    let (_, footer) = draw(breakdown, width, height, false);
+    let Some(row) = footer else {
+        return Vec::new();
+    };
+    // A panel narrower than the words cuts them, so the target is what was
+    // drawn and not what the constants say.
+    let wide = (width as usize).min(FOOTER.chars().count()) as u16;
+    if wide == 0 {
+        return Vec::new();
+    }
+    vec![Hit {
+        row,
+        column: 0,
+        width: wide,
+        act: Act::Close,
+    }]
+}
+
 /// Every row of the panel, given the width and height it was handed.
 ///
 /// Four rows always fit — the title, the mark, the bar and the keys — and the
 /// legend is what the height decides: a short panel keeps the bar and drops the
-/// legend rows, never the other way round. No row runs past `width`, and a panel
-/// with no room at all draws nothing.
+/// legend rows, never the other way round. Every row fills exactly `width`
+/// columns, so the inside of the frame is one rectangle and no row ends short of
+/// it, and a panel with no room at all draws nothing.
 pub fn panel(breakdown: &ContextBreakdown, width: u16, height: u16) -> Vec<Line<'static>> {
+    draw(breakdown, width, height, false).0
+}
+
+/// The panel with the pointer on its foot.
+///
+/// The button takes the tint every link takes, and its `Esc` keeps the accent so
+/// the eye lands on the key rather than on the word beside it; the rest of the
+/// panel is a reading and never changes under the pointer.
+pub fn panel_hovered(
+    breakdown: &ContextBreakdown,
+    width: u16,
+    height: u16,
+    hovered: bool,
+) -> Vec<Line<'static>> {
+    draw(breakdown, width, height, hovered).0
+}
+
+/// The rows, and which of them carries the foot's button.
+///
+/// The drawing and the hit list are two readings of this one function, which is
+/// what keeps a target on the row the frame drew — the same bargain
+/// `model_panel` makes with its `Plan`.
+fn draw(
+    breakdown: &ContextBreakdown,
+    width: u16,
+    height: u16,
+    hovered: bool,
+) -> (Vec<Line<'static>>, Option<u16>) {
     let width = width as usize;
     let height = height as usize;
     if width == 0 || height == 0 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let mut rows: Vec<Line<'static>> = Vec::new();
-    rows.push(clip(title(breakdown), width));
+    rows.push(fill(title_row(breakdown, width), width));
     if let Some(mark) = threshold(breakdown) {
-        rows.push(clip(
-            marked(mark, threshold_column(breakdown, width as u16), width),
+        rows.push(fill(
+            clip(
+                marked(mark, threshold_column(breakdown, width as u16), width),
+                width,
+            ),
             width,
         ));
     }
-    rows.push(bar(breakdown, width as u16));
+    rows.push(fill(bar(breakdown, width as u16), width));
     // One row for the legend and one for the keys has to survive, so the legend
     // is what a short panel gives up.
     for slot in breakdown.slots() {
         if rows.len() + 2 > height {
             break;
         }
-        rows.push(fit(legend_row(&slot, breakdown), width));
+        rows.push(fill(fit(legend_row(&slot, breakdown), width), width));
     }
-    if rows.len() < height {
-        rows.push(fit(
-            Line::from(vec![
-                Span::styled(
-                    "Esc",
-                    Style::default()
-                        .fg(Color::Rgb(56, 214, 238))
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" close", Style::default().fg(Color::Rgb(148, 163, 184))),
-            ]),
-            width,
-        ));
-    }
+    let footer = (rows.len() < height).then(|| {
+        let at = rows.len() as u16;
+        rows.push(fill(fit(footer_row(hovered), width), width));
+        at
+    });
     rows.truncate(height);
-    rows
+    (rows, footer)
+}
+
+/// The foot's button: `Esc close`, in the accent and the quiet grey or, under
+/// the pointer, in the tint every click target takes.
+fn footer_row(hovered: bool) -> Line<'static> {
+    let (key, rest) = if hovered {
+        (crate::mouse::hover_accent(), crate::mouse::hover_style())
+    } else {
+        (
+            Style::default()
+                .fg(Color::Rgb(56, 214, 238))
+                .add_modifier(Modifier::BOLD),
+            Style::default().fg(Color::Rgb(148, 163, 184)),
+        )
+    };
+    Line::from(vec![Span::styled("Esc", key), Span::styled(" close", rest)])
+}
+
+/// Pad a row out to `width` columns.
+///
+/// Every row of the dock fills the box it was given, so the frame's inside is
+/// one rectangle: a row that stopped at its last letter would leave the band of a
+/// hovered foot ragged against nothing.
+fn fill(mut line: Line<'static>, width: usize) -> Line<'static> {
+    let used = line.width();
+    if used < width {
+        line.spans
+            .push(Span::styled(" ".repeat(width - used), Style::default()));
+    }
+    line
 }
 
 /// A styled row cut to `width` columns, with an ellipsis when something was
@@ -518,16 +620,29 @@ fn plain_bar(breakdown: &ContextBreakdown, width: usize) -> String {
 
 /// Cut a line to `width` columns without splitting a character.
 fn clip(line: String, width: usize) -> Line<'static> {
+    Line::from(Span::styled(
+        clip_text(line, width),
+        Style::default().fg(Color::Rgb(240, 249, 255)),
+    ))
+}
+
+/// The same cut, as text, for the one row that is not the quiet white.
+fn clip_text(line: String, width: usize) -> String {
     if line.chars().count() <= width {
-        return Line::from(Span::styled(
-            line,
-            Style::default().fg(Color::Rgb(240, 249, 255)),
-        ));
+        return line;
     }
     let cut: String = line.chars().take(width.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+/// The panel's own sentence: `Context  5% (57k of 1.05M tokens)`, in the accent
+/// and bold, so the frame says what it is showing before the bar says how much.
+fn title_row(breakdown: &ContextBreakdown, width: usize) -> Line<'static> {
     Line::from(Span::styled(
-        format!("{cut}…"),
-        Style::default().fg(Color::Rgb(240, 249, 255)),
+        clip_text(title(breakdown), width),
+        Style::default()
+            .fg(Color::Rgb(56, 214, 238))
+            .add_modifier(Modifier::BOLD),
     ))
 }
 
@@ -745,5 +860,133 @@ mod tests {
         }
         assert!(panel(&measured(), 0, 12).is_empty());
         assert!(panel(&measured(), 40, 0).is_empty());
+    }
+
+    /// Every row fills the width it was handed — the dock's inside is one
+    /// rectangle — and the foot's target never points outside it.
+    #[test]
+    fn every_row_fills_the_width_and_the_foot_stays_inside() {
+        for width in [20u16, 40, 80] {
+            for height in [4u16, 9, 12] {
+                let rows = panel(&measured(), width, height);
+                assert!(rows.len() <= height as usize, "width {width}");
+                for row in &rows {
+                    let text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
+                    assert_eq!(
+                        text.chars().count(),
+                        width as usize,
+                        "width {width}, height {height}: {text:?}"
+                    );
+                }
+                for hit in footer_hits(&measured(), width, height) {
+                    assert!(
+                        hit.row < rows.len() as u16,
+                        "width {width}: row {}",
+                        hit.row
+                    );
+                    assert!(
+                        u32::from(hit.column) + u32::from(hit.width) <= u32::from(width),
+                        "width {width}: {hit:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The foot is the panel's one control: it stands on the last row the height
+    /// left for it, says what it does, and a press there is `Close`.
+    #[test]
+    fn the_foot_is_the_one_click_target_and_it_closes() {
+        let hits = footer_hits(&measured(), 40, 12);
+        assert_eq!(hits.len(), 1, "one button, one target");
+        assert_eq!(hits[0].act, Act::Close);
+        assert_eq!(hits[0].column, 0);
+        assert_eq!(hits[0].width, FOOTER.chars().count() as u16);
+        let rows = panel(&measured(), 40, 12);
+        assert_eq!(
+            hits[0].row as usize,
+            rows.len() - 1,
+            "the foot is the last row the height paid for"
+        );
+        let text: String = rows[hits[0].row as usize]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(text.starts_with(FOOTER), "{text:?}");
+
+        // A panel too short to hold a foot has no target, and neither has a
+        // panel with no room at all.
+        assert!(
+            footer_hits(&measured(), 40, 3).is_empty(),
+            "the bar took it"
+        );
+        assert!(footer_hits(&measured(), 0, 12).is_empty());
+        assert!(footer_hits(&measured(), 40, 0).is_empty());
+        // A sliver still names its button, cut to what the frame can hold.
+        let narrow = footer_hits(&measured(), 4, 12);
+        assert_eq!(narrow.len(), 1, "a narrow dock still answers `Esc`");
+        assert!(narrow[0].width <= 4);
+    }
+
+    /// The foot takes the tint under the pointer, and nothing else in the panel
+    /// changes: the bar and the legend are a reading, not a control.
+    #[test]
+    fn only_the_foot_is_tinted_under_the_pointer() {
+        let tint = crate::mouse::hover_style().bg;
+        assert!(tint.is_some());
+        for row in panel(&measured(), 40, 12) {
+            assert!(
+                row.spans.iter().all(|span| span.style.bg.is_none()),
+                "no pointer, no tint"
+            );
+        }
+
+        let lit = panel_hovered(&measured(), 40, 12, true);
+        let hint = footer_hits(&measured(), 40, 12)[0];
+        for (at, row) in lit.iter().enumerate() {
+            let painted: usize = row
+                .spans
+                .iter()
+                .filter(|span| span.style.bg == tint)
+                .map(|span| span.content.chars().count())
+                .sum();
+            if at as u16 == hint.row {
+                assert_eq!(
+                    painted, hint.width as usize,
+                    "the button is the tinted part"
+                );
+            } else {
+                assert_eq!(painted, 0, "row {at} is not a target");
+            }
+        }
+        // The key keeps the accent under the tint, so the eye lands on `Esc`.
+        assert_eq!(
+            lit[hint.row as usize].spans[0].style.fg,
+            crate::mouse::hover_accent().fg
+        );
+        assert_eq!(lit[hint.row as usize].spans[0].content.as_ref(), "Esc");
+    }
+
+    /// The frame says what it is showing in the accent, inside the border: this
+    /// dock writes no title on the border for the same reason the model dock does
+    /// not — the panel says its own name where the reader is already looking.
+    #[test]
+    fn the_title_inside_the_frame_is_the_accent() {
+        let rows = panel(&measured(), 40, 12);
+        assert_eq!(
+            rows[0].spans[0].content.as_ref(),
+            "Context  43% (57k of 131k tokens)"
+        );
+        assert_eq!(
+            rows[0].spans[0].style.fg,
+            Some(Color::Rgb(56, 214, 238)),
+            "the accent, the same one the model dock's title takes"
+        );
+        assert!(rows[0].spans[0].style.add_modifier.contains(Modifier::BOLD));
+        // The mark under it is what the panel read, not the panel saying what it
+        // is: it keeps the quiet white and the smaller voice.
+        assert_ne!(rows[1].spans[0].style.fg, Some(Color::Rgb(56, 214, 238)));
+        assert!(!rows[1].spans[0].style.add_modifier.contains(Modifier::BOLD));
     }
 }
