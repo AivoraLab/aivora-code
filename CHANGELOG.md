@@ -7,6 +7,97 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-24
+
+A distribution release with a round of fixes behind it: this build can install
+itself, and the panels that write the config keep what the config already was.
+
+### Added
+
+- `aivora update`, and `aivora update --check` for the reader who wants the
+  answer before letting anything replace their executable. The update asks the
+  release endpoint for the latest tag, compares it with the version compiled in,
+  downloads this platform's archive, checks it against the checksum the release
+  publishes, and only then replaces the running file. A digest that does not
+  match touches nothing.
+- The replacement is a rename dance, and that is why an update can work where a
+  running executable cannot be written over: the current image moves aside to
+  `<exe>.old`, the new one takes the path it left, and a failure puts the old one
+  back. The next start removes the file left aside, the first moment it is unused.
+- A check for a newer release that cannot slow a start: one task beside the app,
+  a short timeout, the answer kept a day under the agent's directory, silence on
+  every failure, and nothing at all under `AIVORA_NO_UPDATE_CHECK`. What is newer
+  arrives as one line in the transcript, so the first frame is already on screen.
+- `scripts/install.ps1` for a machine with no installer to run: one line fetches
+  the release, verifies it against the checksums, places the executable under the
+  user's own directory and appends that directory to the user's `Path` when it is
+  not there. No elevation, nothing written outside the directories it owns.
+- A per-user Windows installer (`installer/aivora.iss`, published as
+  `aivora-<tag>-x86_64-pc-windows-setup.exe`): no administrator prompt, the same
+  directory on `Path`, and an uninstall that removes exactly that entry while
+  leaving every other segment of the value untouched.
+- `job_stop` in the reduced tool set, now eleven tools. A shell call that outlives
+  its timeout hands back a job id and keeps running, so the default surface could
+  follow such a job and had no way to end it.
+
+### Fixed
+
+- A config written through a symlink is written through it, not over it: the
+  destination is resolved first, so the link survives and the file it names gets
+  the edit. The file's mode is kept across the write, and one created from
+  nothing is born `0600` rather than left to the umask.
+- The thinking level on the composer's border asked for the wrong row: it sent the
+  model's name where a profile's id belongs, so the change could only land when
+  the two happened to match. A run started with a model and no profile can change
+  its level too — the session takes it and nothing is written.
+- A skill switched mid-turn was lost: the rebuilt prompt reached the session, the
+  runtime refused because a turn owned the history, and the refusal was dropped.
+  It is kept as `pending_system_prompt` and delivered when that turn ends, before
+  the next one opens.
+- A profile id the file does not hold is a miss again, even when the config keeps
+  the legacy provider table: the fallback answered every unknown name with those
+  values, so an edit of a profile that never existed started from them.
+- The context window is resolved in the order the reader set it: the flag, then
+  the profile's override, then the global config key, then what this build knows
+  about the model. Clearing an override falls back through those tiers instead of
+  jumping to a guess.
+- Text outside a console's legacy code page arrived as mojibake — the box glyphs,
+  the arrows, every Vietnamese letter. Both of its pages are claimed for UTF-8 as
+  the process starts and handed back when it ends, in every mode and not only the
+  full screen.
+- A message typed into a running turn is its own item: the `↳` the transcript
+  gives it, a blank row clear of the block of steps it interrupted, and the same
+  treatment in a stored session's preview as in the live page. The store keeps
+  both kinds as an ordinary user message, so where a line landed is what tells
+  them apart.
+
+### Changed
+
+- The banner is three short rows beside the mascot with a row of air above it,
+  instead of a row per command and whatever spilled underneath.
+- The running line carries two temperatures: what the turn is doing is warm, the
+  clock and the words around the key recede, and the key is the one thing in
+  blue. It keeps a row of air above it, so it no longer reads as the last line of
+  the paragraph before it.
+- The composer draws its two rules in a muted grey rather than the sea's cyan,
+  closes on a cell of that rule so the border runs past its last label, and puts
+  its marker in the first column — the same edge the rule and the footer start
+  from.
+- The footer says where you are in one muted tone, and its context gauge is a bar
+  from the first frame: an unread window is a window with nothing spent, and the
+  dash it used to draw said less while making the row change shape after the
+  first answer.
+- The tab this app runs in is named after it while it is running, and the shell's
+  own title comes back when it leaves.
+- Documentation caught up with the build: the output budget is the 16 KiB it has
+  been, and the reduced set is the eleven tools it now holds.
+
+### Build
+
+- A tag publishes three files — the archive, the per-user installer, and one
+  checksums file speaking for both — and a release whose installer does not build
+  fails the job rather than shipping something its own update cannot install.
+
 ## [0.3.0] - 2026-12-24
 
 A working session: the page names the question you are reading, the line at the
@@ -694,7 +785,8 @@ First release.
 - Windows-first build; CI runs format, clippy, check, and tests on
   Windows and Ubuntu for every push.
 
-[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/AivoraLab/aivora-code/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/AivoraLab/aivora-code/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/AivoraLab/aivora-code/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/AivoraLab/aivora-code/compare/v0.2.2...v0.2.3
