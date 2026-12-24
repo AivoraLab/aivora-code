@@ -65,6 +65,7 @@ dependencies = [
  "aivora-tui",
  "anyhow",
  "clap",
+ "crossterm",
  "reqwest",
  "serde_json",
  "tempfile",

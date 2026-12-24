@@ -1,0 +1,735 @@
+use super::*;
+
+/// Endpoints the wizard's first step offers, in the order it shows them.
+///
+/// The table exists because a base URL is the one thing a reader cannot be
+/// expected to know by heart, and every row is decided the same way: an
+/// OpenAI-compatible endpoint (the only protocol this build speaks), the id a
+/// `--provider` flag will select it by, and whether a key is needed at all. That
+/// last field is what step 3 reads to allow an empty key: a local server answers
+/// without one, and a file that named a variable for it would send an empty
+/// bearer to a machine that never asked.
+#[derive(Debug)]
+pub(crate) struct Preset {
+    /// The profile id this row is written under, so `--provider <id>` selects
+    /// it later.
+    pub(crate) id: &'static str,
+    /// What the row is called on screen.
+    pub(crate) label: &'static str,
+    /// The endpoint step 2 offers as the default answer for this row.
+    pub(crate) base_url: &'static str,
+    /// One line saying what the row is, so the choice is not made on a name
+    /// alone.
+    pub(crate) note: &'static str,
+    /// Whether an endpoint at this base URL needs a key.
+    pub(crate) needs_key: bool,
+}
+
+pub(crate) const PRESETS: &[Preset] = &[
+    Preset {
+        id: "deepseek",
+        label: "DeepSeek",
+        base_url: "https://api.deepseek.com/v1",
+        note: "endpoint của DeepSeek, cần key",
+        needs_key: true,
+    },
+    Preset {
+        id: "openai",
+        label: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        note: "endpoint công khai lớn, cần key",
+        needs_key: true,
+    },
+    Preset {
+        id: "openrouter",
+        label: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        note: "cổng tổng hợp nhiều nhà cung cấp model, cần key",
+        needs_key: true,
+    },
+    Preset {
+        id: "local",
+        label: "Máy cục bộ",
+        base_url: "http://localhost:1234/v1",
+        note: "endpoint local, không cần key",
+        needs_key: false,
+    },
+];
+
+/// The variable name a profile without one falls back to.
+///
+/// Written here rather than reached for, because it is the shape of the file
+/// being written: a profile that states no variable is read as naming this one,
+/// and the wizard should say the same word the run will, instead of leaving the
+/// reader to find out from a "missing API key" line. It is the same literal the
+/// config crate's default spells, and a key-needing endpoint saved without a name
+/// would otherwise have no name at all.
+const DEFAULT_API_KEY_ENV: &str = "AIVORA_API_KEY";
+
+/// What the five steps collected, before any of it is a profile.
+///
+/// The answers and nothing else: turning them into a profile is a function a
+/// test can call, which is why the questions live at the bottom of this file and
+/// the decisions live here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Answers {
+    /// Which row of [`PRESETS`] step 1 chose; `PRESETS.len()` is the custom
+    /// endpoint past the table.
+    pub(crate) preset: usize,
+    /// What step 2 typed. Empty means "the base URL of the row chosen".
+    pub(crate) base_url: String,
+    /// The variable step 3 chose to name, when it chose to name one.
+    pub(crate) api_key_env: String,
+    /// The key step 3 took, when it chose to keep the key in the file.
+    pub(crate) api_key: String,
+    /// The model step 4 settled on: an id the listing offered or a typed one.
+    pub(crate) model: String,
+    /// Step 5's window, already parsed. `None` writes no key at all.
+    pub(crate) context: Option<u32>,
+}
+
+/// The preset `index` names, and `None` for the custom row past the table.
+pub(crate) fn preset_at(index: usize) -> Option<&'static Preset> {
+    PRESETS.get(index)
+}
+
+/// Whether this run should open the wizard on its own.
+///
+/// A first run has a config file with nothing in it, and every surface would then
+/// report a missing endpoint — a sentence about a file the reader has not been
+/// shown how to write. So the wizard opens exactly where the run can ask: a
+/// screen and a keyboard (`stdin_is_terminal`), no `--print` (a script answers
+/// nothing), nothing configured yet, and neither a base URL nor a key already
+/// given — those two flags are read from the environment as well, so a run that
+/// names its endpoint either way has said what the wizard would ask, and asking
+/// it again would be ignoring the answer.
+///
+/// A subcommand is the other thing that answers for itself: `aivora setup` is the
+/// wizard asked for by name.
+///
+/// Pure on purpose: a decision a test can make without a terminal.
+pub(crate) fn should_run(args: &Args, cfg: &AivoraConfig, stdin_is_terminal: bool) -> bool {
+    args.command.is_none()
+        && args.print.is_none()
+        && stdin_is_terminal
+        && cfg.models().is_empty()
+        && args.base_url.is_none()
+        && args.api_key.is_none()
+}
+
+/// Refuse the wizard where it has nothing to ask on.
+///
+/// `aivora setup` is questions and a keyboard: print mode has already claimed
+/// stdout for its result object, and a redirected stdin has nobody at it. Both
+/// refusals name the command, because the reader who asked for the wizard wants
+/// the wizard, not a paragraph about terminals — and both point at the way round
+/// the refusal, which is a terminal to run it in, or the config file written by
+/// hand.
+pub(crate) fn check_terminal(
+    print: bool,
+    stdin_is_terminal: bool,
+    stdout_is_terminal: bool,
+) -> Result<()> {
+    if print {
+        return Err(exit_error(
+            2,
+            "setup là một wizard trên terminal và không chạy cùng --print: chạy `aivora setup` \
+             riêng, rồi dùng --print sau đó",
+        ));
+    }
+    if !stdin_is_terminal || !stdout_is_terminal {
+        return Err(exit_error(
+            2,
+            format!(
+                "setup cần một terminal: stdin hoặc stdout đang được chuyển hướng. Chạy `aivora \
+                 setup` trong terminal, hoặc viết thẳng [providers.<id>] vào {}",
+                config_path().display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The endpoint the answers describe: what step 2 typed, else the row's own.
+fn endpoint_of(answers: &Answers) -> String {
+    let typed = answers.base_url.trim();
+    if !typed.is_empty() {
+        return typed.to_string();
+    }
+    preset_at(answers.preset)
+        .map(|preset| preset.base_url.to_string())
+        .unwrap_or_default()
+}
+
+/// An id for an endpoint no row of the table names.
+///
+/// A custom base URL has no name of its own, and the id is a file key the reader
+/// will see and can change later, so one is derived from the host rather than
+/// asked for: `https://api.example.com/v1` is `example`, a bare
+/// `http://192.168.1.5:8080/v1` is `192-168-1-5`, and a host that yields nothing
+/// readable ends up as `custom`. The last label before the public one is the
+/// word a person recognises; the whole host is the only thing an address has.
+fn custom_id(base_url: &str) -> String {
+    let host = base_url
+        .split_once("://")
+        .map_or(base_url, |(_, rest)| rest);
+    let host = host.split(['/', '?', '#']).next().unwrap_or_default();
+    // Credentials in a URL come before the host and are never part of the id.
+    let host = host.rsplit_once('@').map_or(host, |(_, rest)| rest);
+    let host = host.split(':').next().unwrap_or_default();
+    let labels: Vec<&str> = host.split('.').filter(|label| !label.is_empty()).collect();
+    let numeric = labels
+        .iter()
+        .all(|label| label.chars().all(|ch| ch.is_ascii_digit()));
+    let stem = if numeric {
+        host.replace('.', "-")
+    } else {
+        match labels.len() {
+            0 => String::new(),
+            1 => labels[0].to_string(),
+            count => labels[count - 2].to_string(),
+        }
+    };
+    // The id is a TOML table key and a flag argument at once: anything that is
+    // neither a letter, a digit nor a hyphen would have to be quoted in one and
+    // escaped in the other.
+    let id: String = stem
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let id = id.trim_matches('-').to_string();
+    if id.is_empty() {
+        "custom".to_string()
+    } else {
+        id
+    }
+}
+
+/// Turn the answers into the id and the profile that are written.
+///
+/// Pure: no file, no terminal, no clock. The decisions here are the ones a test
+/// should be able to read off — which base URL wins, which id the profile is
+/// saved under, and which of the two key fields carries the key.
+pub(crate) fn profile_from(answers: &Answers) -> (String, ProviderProfile) {
+    let base_url = endpoint_of(answers);
+    let preset = preset_at(answers.preset);
+    let id = match preset {
+        Some(preset) => preset.id.to_string(),
+        None => custom_id(&base_url),
+    };
+    let api_key = answers.api_key.trim().to_string();
+    let mut api_key_env = answers.api_key_env.trim().to_string();
+    // One of the two, never both: `api_key_for` reads the named variable first
+    // and falls back to the key in the file, so a profile that carried both would
+    // have a key that is silently never read.
+    if !api_key.is_empty() {
+        api_key_env = String::new();
+    }
+    // An endpoint that wants a key and was given neither still gets a name, so
+    // the run says "set AIVORA_API_KEY" — something to do — instead of refusing a
+    // profile with no key and no way to find one. An endpoint that needs none
+    // keeps the empty name, which is the file saying exactly that.
+    if api_key.is_empty() && api_key_env.is_empty() && preset.is_some_and(|preset| preset.needs_key)
+    {
+        api_key_env = DEFAULT_API_KEY_ENV.to_string();
+    }
+    let profile = ProviderProfile {
+        // The table key, so an edit cannot rename the profile it is editing.
+        id: id.clone(),
+        base_url,
+        api_key_env,
+        api_key,
+        model: answers.model.trim().to_string(),
+        context_limit: answers.context,
+        referer: String::new(),
+        title: String::new(),
+        reasoning_effort: String::new(),
+    };
+    (id, profile)
+}
+
+/// Write `profile` under `id`: a new profile the first time, an edit the second.
+///
+/// Both calls are the config crate's own writers — the file is read, one table is
+/// changed, and a sibling temporary file is renamed over it with the old
+/// permissions kept — so nothing here opens the file itself. `add_profile`
+/// refuses an id the file already holds, and that refusal is also the answer to
+/// "is this profile already there"; an existing profile is the one case the first
+/// call cannot write, so the second call is its fallback.
+pub(crate) fn save(config_path: &Path, id: &str, profile: &ProviderProfile) -> Result<()> {
+    match add_profile(config_path, id, profile) {
+        Ok(()) => Ok(()),
+        // The add's error is the one reported when the edit fails too: both calls
+        // read the same file first, so whatever stopped them — a syntax error, a
+        // permission, a `providers` that is not a table — is said by the call that
+        // tried to write the profile from nothing, and saying it twice would only
+        // bury it.
+        Err(already) => update_profile(config_path, id, profile).map_err(|_| already),
+    }
+}
+
+/// The ids `base_url` lists, each with the window it states, or the one line that
+/// says why there are none.
+pub(crate) type ModelListing<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Vec<(String, Option<u32>)>, String>> + Send + 'a>,
+>;
+
+/// Where step 4's list of models comes from.
+///
+/// A trait rather than a call, so the step can be driven with an answer that did
+/// not come from the network: a run hands over [`Endpoints`], and a test hands
+/// over a canned listing. Nothing in the wizard opens a socket by itself, which
+/// is the property that keeps the tests off the network.
+pub(crate) trait ModelSource {
+    fn list<'a>(&'a self, base_url: &'a str, api_key: &'a str) -> ModelListing<'a>;
+}
+
+/// The endpoint's own `/models` listing.
+///
+/// The same walk the model panel makes — both URLs it tries, the context window
+/// each entry states, and the same eight second ceiling — because a wizard that
+/// gave up sooner than the panel would report an endpoint as unlisted while the
+/// panel was still waiting for it.
+pub(crate) struct Endpoints;
+
+impl ModelSource for Endpoints {
+    fn list<'a>(&'a self, base_url: &'a str, api_key: &'a str) -> ModelListing<'a> {
+        Box::pin(async move {
+            let urls = models_urls(base_url);
+            if urls.is_empty() {
+                return Err("chưa có base url: không biết hỏi /models ở đâu".to_string());
+            }
+            match tokio::time::timeout(MODELS_FETCH_TIMEOUT, fetch_model_ids(&urls, api_key)).await
+            {
+                Ok(answer) => answer,
+                Err(_) => Err(format!(
+                    "tải /models quá {}s không xong: endpoint không trả lời",
+                    MODELS_FETCH_TIMEOUT.as_secs()
+                )),
+            }
+        })
+    }
+}
+
+/// What step 4 does with whatever came back.
+///
+/// The one rule that keeps the wizard alive: a listing that failed, timed out or
+/// came back empty is not an error to stop on, it is the reason the step offers
+/// to take a model id by hand. The returned line is what the reader is shown
+/// before the question — the endpoint's own words when it gave any, so a 401 and
+/// a timeout are told apart.
+pub(crate) fn model_choices(
+    listing: Result<Vec<(String, Option<u32>)>, String>,
+) -> (Vec<(String, Option<u32>)>, Option<String>) {
+    match listing {
+        Ok(ids) if !ids.is_empty() => (ids, None),
+        Ok(_) => (
+            Vec::new(),
+            Some("endpoint không liệt kê model nào: gõ tay mã model".to_string()),
+        ),
+        Err(why) => (Vec::new(), Some(format!("{why} — gõ tay mã model"))),
+    }
+}
+
+/// Run the five steps, write the profile they describe, and say where it went.
+///
+/// Returns the key this process should run with, when step 3 named a variable
+/// that is not set here and the reader pasted one for the run: that key is not in
+/// the file and not in the environment, so the caller is the only one that can
+/// carry it to the provider.
+pub(crate) async fn run_wizard(
+    cfg: &AivoraConfig,
+    source: &dyn ModelSource,
+) -> Result<Option<String>> {
+    println!("\naivora-code {} — cấu hình lần đầu", VERSION);
+    println!("Năm bước; câu hỏi nào có giá trị trong ngoặc thì Enter là dùng giá trị đó.\n");
+
+    // 1. Which endpoint, from the table or a custom one.
+    let preset = ask_preset()?;
+    // 2. The URL, defaulted to the row's own.
+    let base_url = ask_base_url(preset)?;
+    // 3. The key: the name of a variable, or the key itself.
+    let (api_key_env, api_key, run_key) = ask_key(preset)?;
+    let mut answers = Answers {
+        preset,
+        base_url,
+        api_key_env,
+        api_key,
+        ..Answers::default()
+    };
+    // 4. The model, asked with the key the run will use rather than a second
+    // guess at where it comes from.
+    let key = listing_key(cfg, &answers, &run_key);
+    let (model, stated) = ask_model(source, &answers.base_url, &key).await?;
+    answers.model = model;
+    // 5. The window, with what the endpoint stated as a hint rather than as a
+    // value: a number the reader did not type must not end up in the file.
+    answers.context = ask_context(stated)?;
+
+    let (id, profile) = profile_from(&answers);
+    let path = config_path();
+    save(&path, &id, &profile)?;
+    println!(
+        "đã lưu profile `{id}` (model {}) vào {} — lần chạy sau dùng luôn profile này",
+        profile.model,
+        path.display()
+    );
+    Ok((!run_key.is_empty()).then_some(run_key))
+}
+
+/// The key step 4's fetch goes out with.
+///
+/// Resolved by the config crate's own rule — the variable the profile names when
+/// it is set, else the key in the file — so the listing and the run that follows
+/// it cannot disagree about where a key comes from. A key pasted for this run
+/// wins over both, because it is the one the reader just typed; an endpoint that
+/// needs no key resolves to nothing, and the fetch goes out without one.
+fn listing_key(cfg: &AivoraConfig, answers: &Answers, run_key: &str) -> String {
+    if !run_key.is_empty() {
+        return run_key.to_string();
+    }
+    let (_, profile) = profile_from(answers);
+    cfg.api_key_for(Some(&profile)).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------
+// The questions
+//
+// Everything below is terminal I/O, and only the wizard's own entry points call
+// it: the decisions above are testable without a keyboard, and a test never
+// reaches a prompt.
+// ---------------------------------------------------------------------
+
+/// Step 1: which row, or a custom endpoint past the table.
+///
+/// The first row is the default answer, because the question is a choice between
+/// endpoints a reader has usually already decided about, and Enter should not
+/// demand a number for the most common one.
+fn ask_preset() -> Result<usize> {
+    let last = PRESETS.len() + 1;
+    println!("1/5 chọn nhà cung cấp:");
+    for (index, preset) in PRESETS.iter().enumerate() {
+        println!(
+            "  {}. {:<12} {} — {}",
+            index + 1,
+            preset.label,
+            preset.base_url,
+            preset.note
+        );
+    }
+    println!("  {last}. Custom OpenAI-compatible — tự nhập base url");
+    loop {
+        let typed = read_line(&format!("chọn [1-{last}, Enter = 1]: "))?;
+        let typed = typed.trim();
+        if typed.is_empty() {
+            return Ok(0);
+        }
+        match typed.parse::<usize>() {
+            Ok(choice) if (1..=last).contains(&choice) => return Ok(choice - 1),
+            _ => println!("chọn một số từ 1 đến {last}"),
+        }
+    }
+}
+
+/// Step 2: the base URL.
+///
+/// The row's own URL is the default and a custom row has none, so the question
+/// repeats until there is something to save: an endpoint is the one thing the
+/// wizard cannot guess, and a profile written without one is a config file the
+/// loader refuses.
+fn ask_base_url(preset: usize) -> Result<String> {
+    let default = preset_at(preset).map_or("", |preset| preset.base_url);
+    loop {
+        let prompt = if default.is_empty() {
+            "2/5 base url (OpenAI-compatible, ví dụ https://api.example.com/v1): ".to_string()
+        } else {
+            format!("2/5 base url [Enter = {default}]: ")
+        };
+        let typed = read_line(&prompt)?;
+        let typed = typed.trim();
+        let url = if typed.is_empty() { default } else { typed };
+        if url.is_empty() {
+            println!("cần một base url: endpoint là thứ duy nhất không đoán được");
+            continue;
+        }
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            println!("base url phải bắt đầu bằng http:// hoặc https://");
+            continue;
+        }
+        return Ok(url.to_string());
+    }
+}
+
+/// Step 3: the key, where it is kept, and whether this run already has one.
+///
+/// Two answers because they are two different promises: the name of a variable is
+/// a line in the file that says where the key lives and leaves the key out of the
+/// file entirely, while the key itself is one the config layer writes into a file
+/// only its owner can read (`0600` on Unix). The empty answer is the third case
+/// and exists for the endpoint that needs no key at all.
+///
+/// Returns `(api_key_env, api_key, run_key)`, where `run_key` is a key pasted only
+/// for this process — the named variable being unset is the one situation where
+/// the wizard's own next step would otherwise go out without a key.
+fn ask_key(preset: usize) -> Result<(String, String, String)> {
+    let needs_key = preset_at(preset).is_none_or(|preset| preset.needs_key);
+    println!("\n3/5 API key");
+    if !needs_key {
+        println!("endpoint local không cần key: bỏ trống cả hai là được.");
+    }
+    loop {
+        let choice = read_line(
+            "  (a) ghi tên biến môi trường, hay (b) ghi thẳng key vào config? [a/b, Enter = a]: ",
+        )?;
+        match choice.trim().to_ascii_lowercase().as_str() {
+            "" | "a" => {
+                let typed = read_line("  tên biến môi trường [Enter = AIVORA_API_KEY]: ")?;
+                let name = if typed.trim().is_empty() {
+                    DEFAULT_API_KEY_ENV.to_string()
+                } else {
+                    typed.trim().to_string()
+                };
+                // A pasted key at this question is the mistake worth catching
+                // here rather than in the file: the loader refuses the whole
+                // config for it, and losing five answers to a file that cannot be
+                // read back is the worse way to learn it.
+                if !env_name_shape(&name) {
+                    println!(
+                        "  một tên biến chỉ gồm chữ, số và dấu gạch dưới và không bắt đầu bằng \
+                         số — nếu vừa dán key vào đây thì chọn (b)"
+                    );
+                    continue;
+                }
+                // The variable is this process's only way to a key the file does
+                // not hold, so an unset one is said out loud — and worth one
+                // optional question, since a key typed here is the difference
+                // between a configured run and a run that stops on 401.
+                let mut run_key = String::new();
+                if std::env::var(&name).map_or(true, |value| value.is_empty()) {
+                    println!("  biến {name} chưa được đặt trong môi trường này");
+                    let pasted = read_secret(
+                        "  dán key để dùng cho lần chạy này (không ghi vào file, Enter = bỏ qua): ",
+                    )?;
+                    run_key = pasted.trim().to_string();
+                }
+                return Ok((name, String::new(), run_key));
+            }
+            "b" => {
+                let key = read_secret("  dán API key (không hiện ký tự): ")?;
+                let key = key.trim().to_string();
+                if key.is_empty() && needs_key {
+                    println!("  cần một key: endpoint này sẽ trả 401 nếu không có");
+                    continue;
+                }
+                return Ok((String::new(), key, String::new()));
+            }
+            _ => println!("  chọn a hoặc b"),
+        }
+    }
+}
+
+/// Whether `name` can be the name of an environment variable.
+///
+/// The loader's rule written a second time, and only to be able to repeat a
+/// question: the loader's own refusal is a whole-file error, which is the right
+/// answer for a file being read and the wrong one for a question being answered —
+/// by the time it is raised, the four answers before this one are gone. Its shape
+/// is what is restated: ASCII letters, digits and underscores, not starting with a
+/// digit.
+fn env_name_shape(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Step 4: the model, from the endpoint's list where it has one.
+///
+/// A model id is required, because a run without one is a usage error a few lines
+/// after this returns, and this is the only place that can ask for it. A number
+/// is a row of the list and anything else is the id itself, so an endpoint that
+/// has no `/models` and a model called `1` both work.
+///
+/// Returns the id and the window the chosen row stated, which step 5 shows as a
+/// hint: the endpoint said it, not the reader.
+async fn ask_model(
+    source: &dyn ModelSource,
+    base_url: &str,
+    api_key: &str,
+) -> Result<(String, Option<u32>)> {
+    let (ids, note) = if ask_yes("4/5 hỏi /models để lấy danh sách model? [Y/n]: ")? {
+        println!("đang hỏi {base_url} ...");
+        model_choices(source.list(base_url, api_key).await)
+    } else {
+        (
+            Vec::new(),
+            Some("đã bỏ qua /models: gõ tay mã model".to_string()),
+        )
+    };
+    if let Some(note) = &note {
+        println!("{note}");
+    }
+    for (index, (id, window)) in ids.iter().enumerate() {
+        match window {
+            Some(window) => println!("  {}. {id} ({window} token)", index + 1),
+            None => println!("  {}. {id}", index + 1),
+        }
+    }
+    loop {
+        let typed = read_line("  mã model (số trong danh sách, hoặc id): ")?;
+        let typed = typed.trim();
+        if let Ok(choice) = typed.parse::<usize>() {
+            if let Some((id, window)) = choice.checked_sub(1).and_then(|row| ids.get(row)) {
+                return Ok((id.clone(), *window));
+            }
+        }
+        if !typed.is_empty() {
+            return Ok((typed.to_string(), None));
+        }
+        println!("  cần một mã model: chạy không có model thì không có gì để gửi");
+    }
+}
+
+/// Step 5: the window, typed the way a person says it (`128k`, `200000`, `1m`).
+///
+/// Empty is `None`, which writes no key at all: a profile that states nothing is
+/// sized from the endpoint, that is the documented default, and a wizard that
+/// wrote a number back would freeze today's answer into the file. The parse is
+/// the config crate's — the same function the panel's field uses — so the two
+/// cannot accept different shapes.
+fn ask_context(stated: Option<u32>) -> Result<Option<u32>> {
+    loop {
+        let prompt = match stated {
+            Some(window) => format!(
+                "5/5 context window, ví dụ 128k (Enter = mặc định của hệ thống; endpoint báo \
+                 {window}): "
+            ),
+            None => "5/5 context window, ví dụ 128k (Enter = mặc định của hệ thống): ".to_string(),
+        };
+        let typed = read_line(&prompt)?;
+        match parse_context_window(&typed) {
+            Ok(window) => return Ok(window),
+            // The crate's message already says what shape it wanted and what it
+            // got, so the step repeats the question rather than inventing a second
+            // sentence about the same mistake.
+            Err(error) => println!("{error:#}"),
+        }
+    }
+}
+
+/// Ask a yes/no question, with `y` as the answer and Enter as the default.
+fn ask_yes(prompt: &str) -> Result<bool> {
+    loop {
+        let typed = read_line(prompt)?;
+        match typed.trim().to_ascii_lowercase().as_str() {
+            "" | "y" | "yes" | "c" | "có" => return Ok(true),
+            "n" | "no" | "không" => return Ok(false),
+            _ => println!("  trả lời y hoặc n"),
+        }
+    }
+}
+
+/// Ask one question and read the answer the terminal echoes back.
+fn read_line(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    if std::io::stdin().lock().read_line(&mut line)? == 0 {
+        // End of input is not an answer: a wizard that read it as "the default"
+        // would write a profile nobody described.
+        return Err(exit_error(2, "setup: hết dữ liệu nhập (stdin đã đóng)"));
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Ask one question and read the answer without the terminal echoing it.
+///
+/// The echo is the terminal's, so the terminal is what gets told: raw mode is what
+/// turns it off, and it comes from the console crate the full-screen surface
+/// already drives, one frame earlier. Each accepted character is answered with a
+/// `*`, so the reader can see that something arrived while nothing of the key
+/// itself reaches the screen. Esc empties the answer and ends it, which is how a
+/// pasted value is taken back, and Ctrl+C cancels the wizard.
+///
+/// Where raw mode is refused — a console that is a terminal but will not give up
+/// its mode — the key is still read, by the same line reader the other questions
+/// use, after one warning on stderr saying it will appear on screen. Stopping
+/// there would leave a machine that can be configured unconfigured; a key typed in
+/// the open is at least a decision the reader made after being told.
+fn read_secret(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let Some(_raw) = RawMode::on() else {
+        eprintln!("warning: không bật được chế độ ẩn ký tự: key sẽ hiện trên màn hình");
+        return read_line("");
+    };
+    let mut typed = String::new();
+    loop {
+        let crossterm::event::Event::Key(key) = crossterm::event::read()? else {
+            // A resize or a mouse report is not a character: the answer is
+            // whatever was typed, and drawing it is the surface's business.
+            continue;
+        };
+        // A key event has a press and a release on some consoles; only the press
+        // is a character, and counting both would double every letter.
+        if key.kind != crossterm::event::KeyEventKind::Press {
+            continue;
+        }
+        match key.code {
+            crossterm::event::KeyCode::Enter => break,
+            crossterm::event::KeyCode::Backspace => {
+                if typed.pop().is_some() {
+                    print!("\u{8} \u{8}");
+                    std::io::stdout().flush()?;
+                }
+            }
+            crossterm::event::KeyCode::Esc => {
+                typed.clear();
+                break;
+            }
+            crossterm::event::KeyCode::Char('c')
+                if key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
+            {
+                return Err(exit_error(130, "setup đã bị huỷ"));
+            }
+            crossterm::event::KeyCode::Char(ch) => {
+                typed.push(ch);
+                print!("*");
+                std::io::stdout().flush()?;
+            }
+            _ => {}
+        }
+    }
+    println!();
+    Ok(typed)
+}
+
+/// Raw mode for as long as this value lives.
+///
+/// A guard rather than a call after the read: every way out of [`read_secret`] —
+/// Enter, Esc, a Ctrl+C, an error from the console — has to put the terminal back,
+/// and the one path that forgets leaves the next prompt reading keys the console
+/// was still supposed to be echoing.
+struct RawMode;
+
+impl RawMode {
+    fn on() -> Option<Self> {
+        crossterm::terminal::enable_raw_mode().ok().map(|()| Self)
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}

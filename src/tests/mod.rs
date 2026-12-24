@@ -9,6 +9,7 @@ mod page_rows;
 mod page_store;
 mod page_switch;
 mod prompt;
+mod setup;
 mod skills_cmd;
 mod startup_slash;
 mod turn_notes;

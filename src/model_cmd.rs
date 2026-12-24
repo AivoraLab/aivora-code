@@ -515,7 +515,11 @@ fn send_models(event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>, setup: &
 /// endpoint from leaving it saying it is still waiting for the rest of the
 /// session. Eight seconds is longer than any listing endpoint answers in and
 /// shorter than a reader's patience.
-const MODELS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+///
+/// Shared with the first-run wizard, which asks the same endpoint the same
+/// question: two ceilings would mean an endpoint the panel calls slow and the
+/// wizard calls missing.
+pub(crate) const MODELS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Ask the endpoint at `base_url` what it lists, off the loop.
 ///

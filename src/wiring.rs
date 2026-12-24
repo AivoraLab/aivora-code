@@ -1,8 +1,41 @@
 use super::*;
 
+/// What to say when the wizard's profile landed in a file this run does not
+/// read.
+///
+/// The search order takes the first config that exists, whole, so a project file
+/// shadows the agent dir rather than merging with it. Both files are named
+/// because the fix is a decision only the reader can make: put the profile where
+/// the run looks, or take the project file away.
+pub(crate) fn shadowed_profile_message(written: &Path, read: Option<&Path>) -> String {
+    match read {
+        Some(read) => format!(
+            "setup wrote a provider profile to {}, but this run reads {} instead, and that file \
+             names no provider. Add [providers.<id>] to {}, or remove it so the run falls back on \
+             {}",
+            written.display(),
+            read.display(),
+            read.display(),
+            written.display()
+        ),
+        None => format!(
+            "setup wrote a provider profile to {}, but the run read no config file at all and \
+             still sees no provider. Check that {} is readable",
+            written.display(),
+            written.display()
+        ),
+    }
+}
+
 pub(crate) async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
     if let Some(command) = &args.command {
-        if args.print.is_some() || args.resume.is_some() || args.continue_ {
+        // `aivora setup` reads a keyboard, so it refuses `--print` itself, in
+        // words that name the command to run instead — which the shared sentence
+        // below cannot do, and which is the one thing a reader who typed that
+        // combination can act on. Everything else keeps the shared refusal.
+        let setup_carries_print = matches!(command, Command::Setup) && args.print.is_some();
+        if args.resume.is_some() || args.continue_ || (args.print.is_some() && !setup_carries_print)
+        {
             return Err(exit_error(
                 2,
                 "a subcommand cannot be combined with --print/--resume/--continue",
@@ -12,8 +45,36 @@ pub(crate) async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
     }
 
     let cwd = resolve_cwd(&args)?;
-    let cfg = AivoraConfig::load_from(&cwd).map_err(|e| exit_error(2, format!("{e:#}")))?;
+    let mut cfg = AivoraConfig::load_from(&cwd).map_err(|e| exit_error(2, format!("{e:#}")))?;
     trace.lap("config loaded");
+    // A first run has a config with nothing in it, and the next thing this
+    // function would do is report the endpoint it does not have. The wizard is the
+    // answer to that report, so it is asked here — before the gap becomes an error
+    // — and only on the surface that can ask, which is what `should_run` decides.
+    // Whatever it writes is read back into `cfg` before anything else uses it, so
+    // the run carries on into the screen it was started for instead of asking the
+    // reader to start over.
+    let mut wrote_profile = false;
+    let wizard_key = if should_run(&args, &cfg, std::io::stdin().is_terminal()) {
+        let key = run_wizard(&cfg, &Endpoints).await?;
+        cfg = AivoraConfig::load_from(&cwd).map_err(|e| exit_error(2, format!("{e:#}")))?;
+        wrote_profile = true;
+        trace.lap("first profile written (config reloaded)");
+        key
+    } else {
+        None
+    };
+    // A profile written where this run does not read it is not a profile. The
+    // search order takes the first config that exists, whole, so a project file
+    // shadows the agent dir rather than merging with it — and the sentence below
+    // would then name the file the wizard just wrote, which is the one file the
+    // reader has already done what it asks. Name the file actually read instead.
+    if wrote_profile && cfg.models().is_empty() {
+        return Err(exit_error(
+            2,
+            shadowed_profile_message(&config_path(), cfg.source_path.as_deref()),
+        ));
+    }
     let profile = cfg
         .profile(args.provider.as_deref())
         .map_err(|e| exit_error(2, format!("{:#}", e)))?;
@@ -32,13 +93,17 @@ pub(crate) async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
                 2,
                 format!(
                     "missing provider endpoint: pass --base-url, set \
-                     AIVORA_BASE_URL, or configure a provider profile in {}",
+                     AIVORA_BASE_URL, or configure a provider profile in {} — \
+                     `aivora setup` writes one from five questions",
                     config_path().display()
                 ),
             )
         })?;
-    let api_key = match &args.api_key {
-        Some(k) => k.clone(),
+    // A key the wizard took for this run only comes first: it exists exactly when
+    // `--api-key` was not given, and it is the key the reader typed a moment ago,
+    // which no later tier knows about.
+    let api_key = match wizard_key.or_else(|| args.api_key.clone()) {
+        Some(k) => k,
         None => cfg
             .api_key_for(profile)
             .map_err(|e| exit_error(2, format!("{e:#}")))?,

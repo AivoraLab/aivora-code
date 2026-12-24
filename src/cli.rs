@@ -165,6 +165,8 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: SessionCommand,
     },
+    /// Write a provider profile with a guided first-run wizard.
+    Setup,
 }
 
 #[derive(Subcommand, Debug)]

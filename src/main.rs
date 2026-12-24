@@ -10,10 +10,10 @@ use aivora_backend::{AgentBackend, BackendError, TurnOutcome};
 use aivora_config::{
     add_profile, agent_dir, config_candidates, config_path, discover_skills,
     format_skills_for_prompt_for, hook_dirs, legacy_events_path, load_context_files, load_hooks,
-    load_prompt_files, remove_profile, run_hooks_cancellable, sessions_path, set_context_window,
-    set_model, set_reasoning_effort, set_skill_enabled, skill_dirs, skill_rows, update_profile,
-    workspace_state_dir, AivoraConfig, Hook, HookEventKind, ModelEntry, ProviderProfile, Skill,
-    SkillRow, DEFAULT_PROFILE_ID,
+    load_prompt_files, parse_context_window, remove_profile, run_hooks_cancellable, sessions_path,
+    set_context_window, set_model, set_reasoning_effort, set_skill_enabled, skill_dirs, skill_rows,
+    update_profile, workspace_state_dir, AivoraConfig, Hook, HookEventKind, ModelEntry,
+    ProviderProfile, Skill, SkillRow, DEFAULT_PROFILE_ID,
 };
 use aivora_gate::{classify_tool, Gate, GrantSet, Mode as GateMode, ToolKind};
 use aivora_protocol::{
@@ -48,6 +48,7 @@ mod release;
 mod repl;
 mod report;
 mod session;
+mod setup;
 mod skills_cmd;
 mod slash;
 mod subcommand;
@@ -64,6 +65,7 @@ use release::*;
 use repl::*;
 use report::*;
 use session::*;
+use setup::*;
 use skills_cmd::*;
 use slash::*;
 use subcommand::*;

@@ -90,5 +90,21 @@ pub(crate) async fn run_subcommand(args: &Args, command: &Command) -> Result<u8>
             }
             Ok(0)
         }
+        // The wizard as a command: the same five steps the first interactive run
+        // offers by itself, asked for by name — to change an endpoint, or to
+        // configure a machine whose first run was given its flags instead. It
+        // reads a keyboard, so it is refused before the first question wherever
+        // there is none.
+        Command::Setup => {
+            check_terminal(
+                args.print.is_some(),
+                std::io::stdin().is_terminal(),
+                std::io::stdout().is_terminal(),
+            )?;
+            let cwd = resolve_cwd(args)?;
+            let cfg = AivoraConfig::load_from(&cwd).map_err(|e| exit_error(2, format!("{e:#}")))?;
+            run_wizard(&cfg, &Endpoints).await?;
+            Ok(0)
+        }
     }
 }

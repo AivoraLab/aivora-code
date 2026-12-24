@@ -76,6 +76,12 @@ serde_json.workspace = true
 # providers share the same pinned client; this is the same dependency, one crate
 # closer to the surface that needs it.
 reqwest.workspace = true
+# The first-run wizard asks for the API key without letting the terminal echo it,
+# and the echo is switched off at the console: raw mode is the only portable way
+# to do that, and it is the same crate the full-screen surface already drives —
+# one frame earlier, before the TUI claims the screen. Not a new crate in the
+# graph, only a second place that names it.
+crossterm.workspace = true
 # An update arrives as the one archive a release carries for this platform, so
 # the binary has to be able to open a zip and take a single file out of it. No
 # default features — they would drag in crypto, bzip2, lzma and zstd for formats
