@@ -14,6 +14,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::mouse::{self, Hover};
 use crate::sessions::{Attention, Column, Kind, ListLine, Page, Place, PreviewRow, Row, Sort};
 use crate::{
     ASSIST_TEXT, CYAN, ERR, GROUP, NOTE, OK, PROMPT, RULE, SELECT_BG, SELECT_TEXT, TOOL_DETAIL,
@@ -168,12 +169,17 @@ pub(crate) struct Here<'a> {
 }
 
 /// Draw the page into `area` and report what it painted.
+///
+/// `hover` is what the pointer is over, if it is over something the page answers
+/// a click on: the row it names is painted as the place a press would land, and
+/// a row it does not name is painted exactly as it always was.
 pub(crate) fn draw(
     frame: &mut Frame,
     area: Rect,
     page: &mut Page,
     here: Here<'_>,
     now: i64,
+    hover: Option<Hover>,
 ) -> Layout {
     // A frame with no cells has nowhere to put a glyph, and the model still has
     // to be told how tall the list it cannot show would be.
@@ -188,7 +194,7 @@ pub(crate) fn draw(
     // would let `top` point past the last line the frame can show.
     page.clamp_to(plan.body.height as usize);
 
-    let painted = paint(frame.buffer_mut(), &plan, page, here, now);
+    let painted = paint(frame.buffer_mut(), &plan, page, here, now, hover);
     // The help screen stands where the columns were, so nothing on it is a
     // folder or a session: the frame reports no place to click at all, and a
     // pointer over the keys cannot open what it is only reading about.
@@ -311,6 +317,71 @@ impl Plan {
     }
 }
 
+/// How the row being painted is tinted: by nothing, by the cursor that is on it,
+/// or by the pointer that rests over it.
+///
+/// The three are one ladder because only one answer is ever true of a row: the
+/// pointer outranks the cursor, so a reader who points at the row their cursor
+/// is already on sees where the mouse is rather than a band mixing the two.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Band {
+    /// Neither the cursor nor the pointer is on this row.
+    Plain,
+    /// The cursor is on it: the selection's band, laid under the row's own tones.
+    Selected,
+    /// The pointer is over it: the pointer's tint, which re-tones the whole row.
+    Hovered,
+}
+
+impl Band {
+    /// The band one row is drawn in. `hovered` is the caller's answer to whether
+    /// the row it is drawing is the row the pointer names.
+    fn of(picked: bool, hovered: bool) -> Band {
+        match (hovered, picked) {
+            (true, _) => Band::Hovered,
+            (false, true) => Band::Selected,
+            (false, false) => Band::Plain,
+        }
+    }
+
+    /// One run of the row, in the tone the band gives it.
+    ///
+    /// The pointer's band replaces the run's own colour instead of tinting it:
+    /// what the reader is looking at then is the row as one target, not the
+    /// difference between two of its words.
+    fn tint(self, style: Style) -> Style {
+        match self {
+            Band::Plain => style,
+            Band::Selected => style.bg(SELECT_BG.color()),
+            Band::Hovered => mouse::hover_style(),
+        }
+    }
+
+    /// The one glyph that names the row — a folder's state mark, a session's
+    /// state glyph, the fold mark of a run of steps — which the pointer lights in
+    /// the accent while the rest of the row goes bright under it.
+    fn accent(self, style: Style) -> Style {
+        match self {
+            Band::Hovered => mouse::hover_accent(),
+            _ => self.tint(style),
+        }
+    }
+
+    /// What the whole row is cleared to before its runs are written, or nothing
+    /// when this row wears no band.
+    ///
+    /// Clearing first is what makes the band one strip across the column: the
+    /// runs then write their own tones over it, and every cell no run reached —
+    /// the blank cells after a short name, the gap before the rule — is left in
+    /// the band's colour rather than in the page's blank.
+    fn strip(self) -> Option<Style> {
+        match self {
+            Band::Plain => None,
+            _ => Some(self.tint(ink(SELECT_TEXT))),
+        }
+    }
+}
+
 /// The rows one frame painted, before they are wrapped in a [`Layout`].
 struct Painted {
     /// Screen rows of the sessions, and the index into `visible()` each is.
@@ -324,7 +395,14 @@ struct Painted {
 
 /// Paint the planned page and report the screen row of every session row and
 /// folder row it drew, so a click can land on the one under the pointer.
-fn paint(buf: &mut Buffer, plan: &Plan, page: &Page, here: Here<'_>, now: i64) -> Painted {
+fn paint(
+    buf: &mut Buffer,
+    plan: &Plan,
+    page: &Page,
+    here: Here<'_>,
+    now: i64,
+    hover: Option<Hover>,
+) -> Painted {
     // The page sits on top of the transcript, so its whole rect is cleared
     // first, margins included: whatever was there must not read as part of this
     // page.
@@ -380,12 +458,12 @@ fn paint(buf: &mut Buffer, plan: &Plan, page: &Page, here: Here<'_>, now: i64) -
     }
 
     let folders = match plan.folders {
-        Some(rect) => draw_folders(buf, rect, page),
+        Some(rect) => draw_folders(buf, rect, page, hover),
         None => Vec::new(),
     };
-    let rows = draw_list(buf, plan.list, page, here, now);
+    let rows = draw_list(buf, plan.list, page, here, now, hover);
     let preview_text = match plan.preview {
-        Some(rect) => draw_preview(buf, rect, page, here),
+        Some(rect) => draw_preview(buf, rect, page, here, hover),
         None => Rect::new(0, 0, 0, 0),
     };
     if plan.foot_y >= plan.body.top() && plan.foot_y < plan.bottom {
@@ -516,7 +594,12 @@ fn put_filter(
 
 /// The folder column: `All` and every project, each with the mark its sessions
 /// are asking for and how many there are, the chosen row marked with `›`.
-fn draw_folders(buf: &mut Buffer, rect: Rect, page: &Page) -> Vec<(u16, usize)> {
+fn draw_folders(
+    buf: &mut Buffer,
+    rect: Rect,
+    page: &Page,
+    hover: Option<Hover>,
+) -> Vec<(u16, usize)> {
     let mut painted = Vec::new();
     if rect.width == 0 || rect.height == 0 {
         return painted;
@@ -532,13 +615,23 @@ fn draw_folders(buf: &mut Buffer, rect: Rect, page: &Page) -> Vec<(u16, usize)> 
         }
         let y = rect.y.saturating_add(at as u16);
         let chosen = at == page.folder_at();
+        // A folder row is a target of its own, so the pointer tints the one row
+        // it names and nothing else: the `›` still says which folder the list is
+        // filtered to, hovered or not.
+        let band = match hover == Some(Hover::Folder(y)) {
+            true => Band::Hovered,
+            false => Band::Plain,
+        };
+        if let Some(strip) = band.strip() {
+            blank(buf, Rect::new(rect.x, y, rect.width, 1), strip);
+        }
         if chosen {
             let marker = if live {
                 ink(CYAN)
             } else {
                 ink(GROUP).add_modifier(Modifier::DIM)
             };
-            put(buf, y, rect.x, 1, "›", marker);
+            put(buf, y, rect.x, 1, "›", band.tint(marker));
         }
 
         // The count is right-aligned against the rule, so a reader can run down
@@ -547,7 +640,7 @@ fn draw_folders(buf: &mut Buffer, rect: Rect, page: &Page) -> Vec<(u16, usize)> 
         let count = folder.count.to_string();
         let count_w = count.width();
         if width <= count_w {
-            put(buf, y, rect.x, rect.width, &count, ink(GROUP));
+            put(buf, y, rect.x, rect.width, &count, band.tint(ink(GROUP)));
             painted.push((y, at));
             continue;
         }
@@ -558,12 +651,12 @@ fn draw_folders(buf: &mut Buffer, rect: Rect, page: &Page) -> Vec<(u16, usize)> 
         if label_w == 0 {
             // Too narrow for a name and a mark: the count is the part that
             // still says something true.
-            put(buf, y, rect.x, rect.width, &count, ink(GROUP));
+            put(buf, y, rect.x, rect.width, &count, band.tint(ink(GROUP)));
             painted.push((y, at));
             continue;
         }
 
-        let label_style = if chosen {
+        let label_style = band.tint(if chosen {
             if live {
                 ink(SELECT_TEXT)
             } else {
@@ -571,12 +664,26 @@ fn draw_folders(buf: &mut Buffer, rect: Rect, page: &Page) -> Vec<(u16, usize)> 
             }
         } else {
             ink(NOTE)
-        };
+        });
         let label = fit(&folder.label, label_w);
         put(buf, y, label_x, label_w as u16, &label, label_style);
         let mark = folder.attention.glyph().to_string();
-        put(buf, y, mark_x, 1, &mark, glyph_ink(folder.attention));
-        put(buf, y, count_x, count_w as u16, &count, ink(GROUP));
+        put(
+            buf,
+            y,
+            mark_x,
+            1,
+            &mark,
+            band.accent(glyph_ink(folder.attention)),
+        );
+        put(
+            buf,
+            y,
+            count_x,
+            count_w as u16,
+            &count,
+            band.tint(ink(GROUP)),
+        );
         painted.push((y, at));
     }
     painted
@@ -591,6 +698,7 @@ fn draw_list(
     page: &Page,
     here: Here<'_>,
     now: i64,
+    hover: Option<Hover>,
 ) -> Vec<(u16, usize)> {
     let mut painted = Vec::new();
     if rect.width == 0 || rect.height == 0 {
@@ -639,11 +747,16 @@ fn draw_list(
                     break;
                 };
                 let picked = *at == page.selected();
-                if picked {
+                // The pointer's row is the row drawn at the screen row it names.
+                // A hover on a row this frame did not paint — one the scroll
+                // pushed away, or the blank line a short list leaves — names
+                // nothing here, so it tints nothing.
+                let hovered = matches!(hover, Some(Hover::Session(hovered)) if hovered == y);
+                let band = Band::of(picked, hovered);
+                if let Some(strip) = band.strip() {
                     // The band covers the whole column rather than the words,
-                    // so the chosen row does not read as a ragged edge.
-                    let band = Rect::new(rect.x, y, rect.width, 1);
-                    blank(buf, band, ink(SELECT_TEXT).bg(SELECT_BG.color()));
+                    // so the row does not read as a ragged edge.
+                    blank(buf, Rect::new(rect.x, y, rect.width, 1), strip);
                 }
                 // A child is drawn one level in under the session that started
                 // it, and the branch mark leads the row where a top-level row
@@ -655,10 +768,10 @@ fn draw_list(
                 let branch = branch_of(*place);
                 let mut indent = 0;
                 if !branch.is_empty() {
-                    let style = match picked {
-                        true => ink(NOTE).bg(SELECT_BG.color()).add_modifier(Modifier::DIM),
+                    let style = band.tint(match picked {
+                        true => ink(NOTE).add_modifier(Modifier::DIM),
                         false => ink(NOTE),
-                    };
+                    });
                     let branch_x = rect.x.saturating_add(INDENT);
                     put(buf, y, branch_x, BRANCH_W, branch, style);
                     indent = INDENT + BRANCH_W;
@@ -666,21 +779,15 @@ fn draw_list(
                 let glyph_x = rect.x.saturating_add(indent);
                 let attention = attention_of(page, row, here);
                 let glyph = attention.glyph().to_string();
-                let glyph_style = if picked {
-                    glyph_ink(attention).bg(SELECT_BG.color())
-                } else {
-                    glyph_ink(attention)
-                };
+                // The state glyph is what names the row, so it keeps the accent
+                // under the pointer while the rest of the row goes bright.
+                let glyph_style = band.accent(glyph_ink(attention));
                 put(buf, y, glyph_x, 1, &glyph, glyph_style);
                 // The session this process is driving is marked ahead of its
                 // name, so the reader knows which row they came from without
                 // reading the titles.
                 if row.id == here.id {
-                    let mark_style = if picked {
-                        ink(CYAN).bg(SELECT_BG.color())
-                    } else {
-                        ink(CYAN)
-                    };
+                    let mark_style = band.tint(ink(CYAN));
                     put(
                         buf,
                         y,
@@ -714,18 +821,14 @@ fn draw_list(
                     true => (name_room - folded_w, folded),
                     false => (name_room, String::new()),
                 };
-                let muted = if picked {
-                    ink(SELECT_TEXT)
-                        .bg(SELECT_BG.color())
-                        .add_modifier(Modifier::DIM)
-                } else {
-                    ink(NOTE)
-                };
-                let text_style = if picked {
-                    ink(SELECT_TEXT).bg(SELECT_BG.color())
-                } else {
-                    ink(USER_TEXT)
-                };
+                let muted = band.tint(match picked {
+                    true => ink(SELECT_TEXT).add_modifier(Modifier::DIM),
+                    false => ink(NOTE),
+                });
+                let text_style = band.tint(match picked {
+                    true => ink(SELECT_TEXT),
+                    false => ink(USER_TEXT),
+                });
                 let name = fit(row.name(), name_w);
                 let name_used = name.width();
                 put(
@@ -790,7 +893,13 @@ fn draw_header(buf: &mut Buffer, y: u16, x: u16, width: u16, label: &str, count:
 /// The rect it answers with is where the conversation's own rows land. The rows
 /// above it belong to the session rather than to the conversation, so a click
 /// that is turned back into a drawn row has to start counting from there.
-fn draw_preview(buf: &mut Buffer, rect: Rect, page: &Page, here: Here<'_>) -> Rect {
+fn draw_preview(
+    buf: &mut Buffer,
+    rect: Rect,
+    page: &Page,
+    here: Here<'_>,
+    hover: Option<Hover>,
+) -> Rect {
     let nothing = Rect::new(0, 0, 0, 0);
     if rect.width == 0 || rect.height == 0 {
         return nothing;
@@ -872,7 +981,7 @@ fn draw_preview(buf: &mut Buffer, rect: Rect, page: &Page, here: Here<'_>) -> Re
             break;
         }
         let at = text.y.saturating_add(offset);
-        draw_preview_row(buf, at, text.x, text.width, row);
+        draw_preview_row(buf, at, text.x, text.width, row, hover);
     }
     text
 }
@@ -881,17 +990,42 @@ fn draw_preview(buf: &mut Buffer, rect: Rect, page: &Page, here: Here<'_>) -> Re
 /// reader's own words behind the prompt's mark, the answer as plain speech, a
 /// step and a note indented and muted, and a run of steps as one summary the
 /// reader can open.
-fn draw_preview_row(buf: &mut Buffer, y: u16, x: u16, width: u16, row: &PreviewRow) {
+///
+/// Only a row that answers a click takes the pointer's tint: a run of two or
+/// more steps folds, and everything else here — a prompt, an answer, a step
+/// drawn out in the open — is prose, which the pointer leaves exactly as it was.
+fn draw_preview_row(
+    buf: &mut Buffer,
+    y: u16,
+    x: u16,
+    width: u16,
+    row: &PreviewRow,
+    hover: Option<Hover>,
+) {
+    let band = match row {
+        // A one-step run is a summary the reader cannot fold, so it is a fact to
+        // read rather than a place to press, and it is not offered as one.
+        PreviewRow::Steps { count, .. } if *count >= 2 && hover == Some(Hover::Preview(y)) => {
+            Band::Hovered
+        }
+        _ => Band::Plain,
+    };
+    if let Some(strip) = band.strip() {
+        blank(buf, Rect::new(x, y, width, 1), strip);
+    }
     match row {
         PreviewRow::Line { kind, text } => match kind {
             Kind::User => {
                 // The mark in the prompt's colour and the words in the tone
                 // speech is read in, so a stored prompt is told apart from the
                 // answer without reading a word of either.
-                let spans = [(USER_MARK, ink(PROMPT)), (text.as_str(), ink(USER_TEXT))];
+                let spans = [
+                    (USER_MARK, band.tint(ink(PROMPT))),
+                    (text.as_str(), band.tint(ink(USER_TEXT))),
+                ];
                 put_spans(buf, y, x, width, &spans);
             }
-            Kind::Agent => put(buf, y, x, width, text, ink(ASSIST_TEXT)),
+            Kind::Agent => put(buf, y, x, width, text, band.tint(ink(ASSIST_TEXT))),
             Kind::Tool | Kind::ToolResult | Kind::Note => {
                 // A step, its answer and a harness note are detail: they sit
                 // under the turn they belong to, in the muted tones of detail
@@ -901,7 +1035,7 @@ fn draw_preview_row(buf: &mut Buffer, y: u16, x: u16, width: u16, row: &PreviewR
                     _ => TOOL_DETAIL,
                 };
                 let line = format!("{STEP_INDENT}{text}");
-                put(buf, y, x, width, &line, ink(tone));
+                put(buf, y, x, width, &line, band.tint(ink(tone)));
             }
         },
         PreviewRow::Steps { count, open, .. } => {
@@ -910,14 +1044,17 @@ fn draw_preview_row(buf: &mut Buffer, y: u16, x: u16, width: u16, row: &PreviewR
             } else {
                 ('▸', " bước · bấm để mở")
             };
-            // The count is the one number worth reading on this row, so it is
-            // the one run drawn in the brighter tone inside the muted summary.
-            let lead = format!("{mark} Đã chạy ");
+            // The mark spelling out that the row opens is the row's own glyph,
+            // so it is the one run the pointer leaves in the accent; the count is
+            // the one number worth reading, and the rest is the muted summary.
+            let lead = " Đã chạy ";
+            let glyph = mark.to_string();
             let number = count.to_string();
             let spans = [
-                (lead.as_str(), ink(GROUP)),
-                (number.as_str(), ink(USER_TEXT)),
-                (hint, ink(GROUP)),
+                (glyph.as_str(), band.accent(ink(GROUP))),
+                (lead, band.tint(ink(GROUP))),
+                (number.as_str(), band.tint(ink(USER_TEXT))),
+                (hint, band.tint(ink(GROUP))),
             ];
             put_spans(buf, y, x, width, &spans);
         }
@@ -1308,6 +1445,7 @@ mod tests {
     use super::*;
     use crate::sessions::{Preview, PreviewLine, State};
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
     use ratatui::Terminal;
 
     /// The clock every test draws against: a real second since the epoch, so
@@ -1405,12 +1543,39 @@ mod tests {
         busy: bool,
         now: i64,
     ) -> (Terminal<TestBackend>, Layout) {
+        render_live_hover(page, width, height, current, busy, now, None)
+    }
+
+    /// The page with the pointer over one place: `hover` is what the surface
+    /// hands `draw` while the mouse rests on a row it answers a click on.
+    fn render_hover(
+        page: &mut Page,
+        width: u16,
+        height: u16,
+        current: &str,
+        now: i64,
+        hover: Option<Hover>,
+    ) -> (Terminal<TestBackend>, Layout) {
+        render_live_hover(page, width, height, current, false, now, hover)
+    }
+
+    /// The frame with both the turn and the pointer said, which is the whole of
+    /// what `draw` takes beyond the page itself.
+    fn render_live_hover(
+        page: &mut Page,
+        width: u16,
+        height: u16,
+        current: &str,
+        busy: bool,
+        now: i64,
+        hover: Option<Hover>,
+    ) -> (Terminal<TestBackend>, Layout) {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
         let mut layout = Layout::empty();
         terminal
             .draw(|frame| {
                 let area = frame.area();
-                layout = draw(frame, area, page, Here { id: current, busy }, now);
+                layout = draw(frame, area, page, Here { id: current, busy }, now, hover);
             })
             .expect("draw");
         (terminal, layout)
@@ -1460,6 +1625,32 @@ mod tests {
     /// only thing that tells two rows apart.
     fn style_at(terminal: &Terminal<TestBackend>, x: u16, y: u16) -> Style {
         terminal.backend().buffer()[(x, y)].style()
+    }
+
+    /// The style of every cell of one row of a window, in column order, so two
+    /// frames can be compared where only a colour tells them apart.
+    fn row_styles(terminal: &Terminal<TestBackend>, x: u16, y: u16, width: u16) -> Vec<Style> {
+        let buffer = terminal.backend().buffer();
+        let room = width.min(buffer.area.width.saturating_sub(x));
+        (x..x.saturating_add(room))
+            .map(|x| buffer[(x, y)].style())
+            .collect()
+    }
+
+    /// The style of every cell of a rect, row by row, for the same reason as
+    /// [`row_styles`] — over a whole column rather than one line of it.
+    fn area_styles(terminal: &Terminal<TestBackend>, area: Rect) -> Vec<Style> {
+        let buffer = terminal.backend().buffer();
+        (area.top()..area.bottom())
+            .flat_map(|y| (area.left()..area.right()).map(move |x| (x, y)))
+            .map(|(x, y)| buffer[(x, y)].style())
+            .collect()
+    }
+
+    /// The tint the pointer leaves behind it, as every cell of the row it is on
+    /// carries it.
+    fn tint() -> Option<Color> {
+        mouse::hover_style().bg
     }
 
     /// Where the vertical rules stand on one row.
@@ -2970,6 +3161,324 @@ mod tests {
             assert!(layout.folders.is_empty(), "no folder column in one column");
             assert!(layout.rows.is_empty(), "no list column in one column");
             assert_eq!(screen(&terminal).len(), height as usize);
+        }
+    }
+
+    /// The row the pointer rests on is tinted the whole way across its column,
+    /// its state glyph kept in the accent, and no neighbour is touched. A band
+    /// four words long would read as highlighted text rather than as the row a
+    /// press would land on.
+    #[test]
+    fn a_hovered_session_row_is_one_strip_and_the_rows_beside_it_are_not() {
+        let mut page = Page::new(registry(), "s1");
+        let (plain, layout) = render(&mut page, 120, 30, "s1", NOW);
+        // `s2` is a session of its own, with another session above it and a
+        // group header below it: three answers in one check.
+        let y = painted_row(&layout, &page, "s2");
+
+        let mut page = Page::new(registry(), "s1");
+        let (terminal, _) = render_hover(&mut page, 120, 30, "s1", NOW, Some(Hover::Session(y)));
+        let rules = rule_columns(&terminal, y);
+        let list_x = rules[0] + 1;
+        let list_w = rules[1] - rules[0] - 1;
+
+        let row = row_styles(&terminal, list_x, y, list_w);
+        assert!(
+            row.iter().all(|style| style.bg == tint()),
+            "the band runs the width of the column, blank cells and all: {row:?}"
+        );
+        // The glyph that names the row keeps its shape and takes the accent; the
+        // text under the band is the hover's own bright tone.
+        assert_eq!(
+            cells(&terminal, list_x, y, 1),
+            "○",
+            "the glyph is unchanged"
+        );
+        assert_eq!(
+            style_at(&terminal, list_x, y).fg,
+            mouse::hover_accent().fg,
+            "the state glyph is the accent"
+        );
+        assert_eq!(
+            style_at(&terminal, list_x + 4, y).fg,
+            mouse::hover_style().fg,
+            "the name is the band's bright text"
+        );
+        assert!(
+            cells(&terminal, list_x, y, list_w).contains("sửa footer"),
+            "and it is still the row it was"
+        );
+
+        for other in [y - 1, y + 1] {
+            assert_eq!(
+                row_styles(&terminal, list_x, other, list_w),
+                row_styles(&plain, list_x, other, list_w),
+                "row {other} is not the pointer's, so it did not move"
+            );
+        }
+    }
+
+    /// A folder row is a target in its own right: the pointer tints the one it
+    /// names, the folder's state mark in the accent, and leaves the `All` above
+    /// it and the next project below it exactly as they were.
+    #[test]
+    fn a_hovered_folder_row_is_tinted_alone_with_its_mark_in_the_accent() {
+        let mut page = Page::new(registry(), "s1");
+        let (plain, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let y = layout
+            .folders
+            .iter()
+            .map(|(row, _)| *row)
+            .nth(2)
+            .expect("a third folder row");
+
+        let mut page = Page::new(registry(), "s1");
+        let (terminal, _) = render_hover(&mut page, 120, 30, "s1", NOW, Some(Hover::Folder(y)));
+        let rules = rule_columns(&terminal, y);
+        let (x, width) = (1u16, rules[0] - 1);
+
+        let row = row_styles(&terminal, x, y, width);
+        assert!(
+            row.iter().all(|style| style.bg == tint()),
+            "the folder row is one strip up to the rule: {row:?}"
+        );
+        assert!(
+            cells(&terminal, x, y, width).contains("aivora-router"),
+            "and it is the folder the pointer named"
+        );
+        let mark = column_of(&terminal, y, (x, width), "○");
+        assert_eq!(
+            style_at(&terminal, mark, y).fg,
+            mouse::hover_accent().fg,
+            "the mark the folder is known by is the accent"
+        );
+
+        for other in [y - 1, y + 1] {
+            assert_eq!(
+                row_styles(&terminal, x, other, width),
+                row_styles(&plain, x, other, width),
+                "row {other} is another folder, so it did not move"
+            );
+        }
+    }
+
+    /// The preview is a column of prose with one kind of row that answers a
+    /// click in it: a run of steps that folds. That row takes the pointer's
+    /// tint, with the fold mark in the accent; the prompt and the answer above
+    /// and below it keep every cell they had.
+    #[test]
+    fn only_the_preview_row_that_takes_a_click_takes_the_pointer() {
+        /// A prompt, three steps folded into one row, and an answer: three drawn
+        /// rows, of which the middle one folds.
+        fn steps() -> Preview {
+            preview(
+                "s1",
+                "glm-5",
+                &[
+                    (Kind::User, "kiểm tra giúp anh"),
+                    (Kind::Tool, "read_file src/main.rs"),
+                    (Kind::Tool, "shell cargo test"),
+                    (Kind::Tool, "shell cargo clippy"),
+                    (Kind::Agent, "xong rồi"),
+                ],
+            )
+        }
+
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(steps());
+        let (plain, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let at = layout.preview_text;
+        let (prompt, summary, answer) = (at.y, at.y + 1, at.y + 2);
+
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(steps());
+        let (terminal, _) =
+            render_hover(&mut page, 120, 30, "s1", NOW, Some(Hover::Preview(summary)));
+        let row = row_styles(&terminal, at.x, summary, at.width);
+        assert!(
+            row.iter().all(|style| style.bg == tint()),
+            "the summary is tinted across the column: {row:?}"
+        );
+        assert_eq!(
+            cells(&terminal, at.x, summary, 1),
+            "▸",
+            "the fold mark is still the row's first cell"
+        );
+        assert_eq!(
+            style_at(&terminal, at.x, summary).fg,
+            mouse::hover_accent().fg,
+            "and the pointer keeps it in the accent"
+        );
+        assert!(
+            cells(&terminal, at.x, summary, at.width).contains("bấm để mở"),
+            "the row still says what it does"
+        );
+
+        // Prose answers nothing, so a pointer over it changes nothing at all.
+        for row in [prompt, answer] {
+            let mut page = Page::new(registry(), "s1");
+            page.set_preview(steps());
+            let (terminal, _) =
+                render_hover(&mut page, 120, 30, "s1", NOW, Some(Hover::Preview(row)));
+            assert_eq!(
+                row_styles(&terminal, at.x, row, at.width),
+                row_styles(&plain, at.x, row, at.width),
+                "the prose on row {row} is not a click target"
+            );
+        }
+
+        // Open, the run draws its steps underneath: they are prose too, so only
+        // the summary above them — now a `▾` — takes the pointer.
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(steps());
+        assert!(page.click_preview(1), "the summary row takes the click");
+        let (plain, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let (x, width) = (layout.preview_text.x, layout.preview_text.width);
+        let summary = layout.preview_text.y + 1;
+        for row in [summary + 1, summary + 2, summary + 3] {
+            let mut page = Page::new(registry(), "s1");
+            page.set_preview(steps());
+            assert!(page.click_preview(1));
+            let (terminal, _) =
+                render_hover(&mut page, 120, 30, "s1", NOW, Some(Hover::Preview(row)));
+            assert_eq!(
+                row_styles(&terminal, x, row, width),
+                row_styles(&plain, x, row, width),
+                "a step drawn out in the open is detail, not a target: row {row}"
+            );
+        }
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(steps());
+        assert!(page.click_preview(1));
+        let (terminal, _) =
+            render_hover(&mut page, 120, 30, "s1", NOW, Some(Hover::Preview(summary)));
+        assert_eq!(cells(&terminal, x, summary, 1), "▾");
+        assert_eq!(
+            style_at(&terminal, x, summary).fg,
+            mouse::hover_accent().fg,
+            "the open run keeps its mark in the accent too"
+        );
+
+        // A one-step run cannot fold, so it is a fact to read rather than a place
+        // to press, and the pointer leaves it alone.
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(preview(
+            "s1",
+            "glm-5",
+            &[(Kind::Tool, "read_file src/main.rs")],
+        ));
+        let (plain, layout) = render(&mut page, 120, 30, "s1", NOW);
+        assert!(cells(&plain, layout.preview_text.x, layout.preview_text.y, 1) == "▾");
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(preview(
+            "s1",
+            "glm-5",
+            &[(Kind::Tool, "read_file src/main.rs")],
+        ));
+        let (terminal, _) = render_hover(
+            &mut page,
+            120,
+            30,
+            "s1",
+            NOW,
+            Some(Hover::Preview(layout.preview_text.y)),
+        );
+        assert_eq!(
+            row_styles(
+                &terminal,
+                layout.preview_text.x,
+                layout.preview_text.y,
+                layout.preview_text.width
+            ),
+            row_styles(
+                &plain,
+                layout.preview_text.x,
+                layout.preview_text.y,
+                layout.preview_text.width
+            ),
+            "a run of one step has nothing to open, so it is not offered"
+        );
+    }
+
+    /// The pointer outranks the cursor on a row both of them are on: the reader
+    /// sees where the mouse is, not a band mixing the selection into it.
+    #[test]
+    fn the_pointer_outranks_the_cursor_when_both_are_on_one_row() {
+        let mut page = Page::new(registry(), "s1");
+        let (plain, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let y = painted_row(&layout, &page, "s1");
+        assert_eq!(
+            style_at(&plain, layout.list.x, y).bg,
+            Some(SELECT_BG.color()),
+            "the cursor's row wears the selection band"
+        );
+
+        let mut page = Page::new(registry(), "s1");
+        let (terminal, _) = render_hover(&mut page, 120, 30, "s1", NOW, Some(Hover::Session(y)));
+        let rules = rule_columns(&terminal, y);
+        let list_x = rules[0] + 1;
+        let list_w = rules[1] - rules[0] - 1;
+        let row = row_styles(&terminal, list_x, y, list_w);
+        assert!(
+            row.iter().all(|style| style.bg == tint()),
+            "the pointer's tint replaces the band rather than mixing with it: {row:?}"
+        );
+        // The mark that says "you are here" is part of the row rather than one of
+        // the glyphs that name it, so it goes bright with the rest.
+        assert_eq!(
+            cells(&terminal, list_x, y, 5),
+            "○ ▸ q",
+            "the tint moved no glyph of the row"
+        );
+        assert_eq!(
+            style_at(&terminal, list_x + 2, y).fg,
+            mouse::hover_style().fg,
+            "the mark follows the row's own tone"
+        );
+    }
+
+    /// A frame with no pointer on it is the frame the page always painted: not
+    /// one cell of the three columns wears the tint, the cursor keeps its band,
+    /// and a hover that names nothing — a header, a row the scroll pushed away,
+    /// and the variants this page draws nothing for — changes no style at all.
+    #[test]
+    fn a_frame_with_nothing_under_the_pointer_paints_what_it_always_did() {
+        let mut page = Page::new(registry(), "s1");
+        let (plain, layout) = render(&mut page, 120, 30, "s1", NOW);
+        let regions = [layout.folders_area, layout.list, layout.preview];
+        for area in regions {
+            assert!(!area.is_empty(), "the columns are drawn in {area:?}");
+            assert!(
+                area_styles(&plain, area)
+                    .iter()
+                    .all(|style| style.bg != tint()),
+                "no cell of {area:?} wears the pointer's tint"
+            );
+        }
+
+        // A hover that names nothing at all. The first row of the list is a group
+        // header, which holds no session: a short list's blank rows and the rows
+        // a scroll pushed away are the same answer.
+        let hoverless = [
+            Some(Hover::Session(layout.list.y)),
+            Some(Hover::Session(u16::MAX)),
+            Some(Hover::Folder(u16::MAX)),
+            Some(Hover::Preview(u16::MAX)),
+            Some(Hover::SessionsLink),
+            Some(Hover::Gauge),
+            Some(Hover::Pin),
+            None,
+        ];
+        for hover in hoverless {
+            let mut page = Page::new(registry(), "s1");
+            let (terminal, _) = render_hover(&mut page, 120, 30, "s1", NOW, hover);
+            for area in regions {
+                assert_eq!(
+                    area_styles(&terminal, area),
+                    area_styles(&plain, area),
+                    "{hover:?} leaves every cell of {area:?} as it was"
+                );
+            }
         }
     }
 }
