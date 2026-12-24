@@ -9,6 +9,9 @@ rust-version.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+# Editing the user's config file in place: `toml` can only rewrite the whole
+# document from a struct, which would drop every comment and unknown key.
+toml_edit.workspace = true
 anyhow.workspace = true
 dirs.workspace = true
 
