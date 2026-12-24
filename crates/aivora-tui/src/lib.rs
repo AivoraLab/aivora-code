@@ -61,7 +61,7 @@ mod transcript;
 
 use bottom_bar::{FooterInput, Window};
 use context_panel::ContextBreakdown;
-use mouse::{Regions, Target, WHEEL_STEP};
+use mouse::{Hover, Regions, Target, WHEEL_STEP};
 use selection::Selection;
 use transcript::{Entry, ToolResult};
 
@@ -943,6 +943,10 @@ struct App {
     context: Option<ContextBreakdown>,
     /// The todo list and the background jobs the status row sums up.
     activity: Activity,
+    /// What the pointer is over, if it is over something that answers a click.
+    /// Only a change here asks for a frame: a mouse crossing the screen would
+    /// otherwise repaint the whole page for every cell it passed.
+    hovered: Option<Hover>,
     /// A command the surface itself asked for — a click on a link — waiting for
     /// the event loop to hand it over as if it had been typed.
     pending_line: Option<String>,
@@ -1288,6 +1292,7 @@ impl App {
     fn open_page(&mut self) {
         self.page = Some(sessions::Page::new(Vec::new(), &self.header.session));
         self.preview_asked = None;
+        self.hovered = None;
         self.ask(UiRequest::List);
     }
 
@@ -1301,10 +1306,69 @@ impl App {
         self.ask(UiRequest::Context);
     }
 
+    /// Point the hover at a cell, and report whether that changed anything.
+    ///
+    /// `false` is the answer that matters: the caller can then read the next
+    /// event without painting, and a pointer travelling inside one region — or
+    /// across the transcript — costs nothing at all.
+    fn hover(&mut self, x: u16, y: u16) -> bool {
+        let next = self.hover_target(x, y);
+        if next == self.hovered {
+            return false;
+        }
+        self.hovered = next;
+        true
+    }
+
+    /// What a pointer at this cell is over, if it is over something a click
+    /// answers. The page owns the frame while it is open, so it is asked first
+    /// and nothing behind it is hoverable.
+    fn hover_target(&self, x: u16, y: u16) -> Option<Hover> {
+        if self.page.is_some() {
+            if mouse::contains(self.page_folders_area, x, y) {
+                return self
+                    .page_folders
+                    .iter()
+                    .find(|(row, _)| *row == y)
+                    .map(|(row, _)| Hover::Folder(*row));
+            }
+            if mouse::contains(self.page_preview_text, x, y) {
+                return Some(Hover::Preview(y));
+            }
+            if mouse::contains(self.page_list, x, y) {
+                return self
+                    .page_rows
+                    .iter()
+                    .find(|(row, _)| *row == y)
+                    .map(|(row, _)| Hover::Session(*row));
+            }
+            return None;
+        }
+        if let Some((_, rect)) = self.sticky {
+            if mouse::contains(rect, x, y) {
+                return Some(Hover::Pin);
+            }
+        }
+        if self
+            .sessions_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            return Some(Hover::SessionsLink);
+        }
+        if self
+            .ctx_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            return Some(Hover::Gauge);
+        }
+        None
+    }
+
     /// Close the panel. The conversation behind it never moved, so there is
     /// nothing to restore.
     fn close_context(&mut self) {
         self.context = None;
+        self.hovered = None;
     }
 
     /// Whether the panel took this key. It is modal while it is up — the page
@@ -1324,6 +1388,7 @@ impl App {
     /// Close the page and put the reader back at the tail of the conversation.
     fn close_page(&mut self) {
         self.page = None;
+        self.hovered = None;
         self.page_rows.clear();
         self.preview_asked = None;
         self.scroll_to_end();
@@ -2042,6 +2107,7 @@ fn run_inner(
         ctx_link: None,
         context: None,
         activity: Activity::default(),
+        hovered: None,
         pending_line: None,
         page: None,
         page_rows: Vec::new(),
@@ -2054,6 +2120,10 @@ fn run_inner(
         preview_asked: None,
     };
 
+    // Whether the next round owes the terminal a frame. A pointer moving inside
+    // one region sets nothing here: the frame it would paint is the frame
+    // already on screen.
+    let mut skip_draw = false;
     loop {
         // A click on a link asks for a command. It leaves the surface the same
         // way a typed line does, so there is one path out.
@@ -2212,15 +2282,18 @@ fn run_inner(
             }
         }
 
-        terminal.draw(|frame| {
-            if !intro_done {
-                draw_splash(frame, &app.header.version, ms, t);
-            } else {
-                draw_app(frame, &mut app, t);
-                let area = frame.area();
-                fx.process_effects(delta.into(), frame.buffer_mut(), area);
-            }
-        })?;
+        if !skip_draw {
+            terminal.draw(|frame| {
+                if !intro_done {
+                    draw_splash(frame, &app.header.version, ms, t);
+                } else {
+                    draw_app(frame, &mut app, t);
+                    let area = frame.area();
+                    fx.process_effects(delta.into(), frame.buffer_mut(), area);
+                }
+            })?;
+        }
+        skip_draw = false;
 
         // The console mode is shared: re-assert it before every read, or a
         // child process that touched it silently kills the mouse.
@@ -2228,6 +2301,14 @@ fn run_inner(
         if event::poll(Duration::from_millis(16))? {
             let ev = event::read()?;
             if let Event::Mouse(mouse) = ev {
+                // A pointer crossing the frame is news only when it arrives
+                // somewhere new: inside one target, or over nothing, the frame
+                // already on screen is the right one, and repainting it would
+                // cost a whole page for every cell the mouse passed over.
+                if mouse.kind == MouseEventKind::Moved && !app.hover(mouse.column, mouse.row) {
+                    skip_draw = true;
+                    continue;
+                }
                 if app.page.is_some() {
                     // On the page the wheel moves the list and a click picks a
                     // row; the conversation underneath takes no mouse at all.
@@ -2623,7 +2704,7 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             // the page says so with `◎` on the session that asked it.
             page.set_waiting(app.approval.is_some());
             let here = sessions_view::Here { id: &current, busy };
-            let layout = sessions_view::draw(frame, area, page, here, now);
+            let layout = sessions_view::draw(frame, area, page, here, now, app.hovered);
             app.page_rows = layout.rows;
             app.page_folders = layout.folders;
             app.page_folders_area = layout.folders_area;
@@ -2836,7 +2917,20 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         };
         if rect.height > 0 {
             frame.render_widget(Clear, rect);
-            let visible: Vec<Line<'static>> = pin_lines.into_iter().skip(hidden).collect();
+            let mut visible: Vec<Line<'static>> = pin_lines.into_iter().skip(hidden).collect();
+            if app.hovered == Some(Hover::Pin) {
+                // The pin is a link back to the prompt it replaces, so it takes
+                // the tint a link takes — the arrow keeping the accent.
+                for line in visible.iter_mut() {
+                    for (index, span) in line.spans.iter_mut().enumerate() {
+                        span.style = if index == 0 {
+                            mouse::hover_accent()
+                        } else {
+                            mouse::hover_style()
+                        };
+                    }
+                }
+            }
             frame.render_widget(
                 Paragraph::new(visible.clone()).style(Style::default().bg(Color::Reset)),
                 rect,
@@ -2921,6 +3015,8 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             branch: &app.header.branch,
             window,
             sessions: true,
+            hover_sessions: app.hovered == Some(Hover::SessionsLink),
+            hover_gauge: app.hovered == Some(Hover::Gauge),
         },
         tiers.bottom.width,
     );
@@ -3109,6 +3205,7 @@ mod stream_blocks {
             ctx_link: None,
             context: None,
             activity: Activity::default(),
+            hovered: None,
             pending_line: None,
             page: None,
             page_rows: Vec::new(),
@@ -5912,5 +6009,125 @@ hai",
             jobs: 1,
         };
         assert_eq!(one.summary(), "1 job");
+    }
+
+    /// The pointer is news only when it arrives somewhere new: the same region
+    /// twice, or the transcript, owes the terminal nothing.
+    #[test]
+    fn a_pointer_costs_a_frame_only_when_it_changes_target() {
+        let mut a = app();
+        a.header.cwd = "/d/Kaiyo/Project/aivora-code".into();
+        a.options.context_limit = 131_072;
+        a.last_usage = Some((40_000, 17_000));
+        drawn(&mut a, 100, 30);
+        let gauge = a.ctx_link.expect("the gauge is a link");
+        let hint = a.sessions_link.expect("the hint is a link");
+
+        assert!(a.hover(gauge.x, gauge.y), "arriving somewhere is news");
+        assert_eq!(a.hovered, Some(Hover::Gauge));
+        assert!(!a.hover(gauge.x + 2, gauge.y), "moving inside it is not");
+        assert!(!a.hover(gauge.x, gauge.y), "nor staying put");
+        assert!(a.hover(hint.x + 1, hint.y), "another link is news");
+        assert_eq!(a.hovered, Some(Hover::SessionsLink));
+        // The path between the two links is over nothing: news once, and then
+        // never again while the pointer stays out there.
+        assert!(a.hover(40, hint.y));
+        assert_eq!(a.hovered, None);
+        assert!(!a.hover(41, hint.y));
+        assert!(!a.hover(20, 5), "the transcript is over nothing too");
+    }
+
+    /// A run with no gauge and no path on the row arms no hover at all, so a
+    /// pointer crossing that footer never asks for a frame.
+    #[test]
+    fn an_idle_footer_has_nowhere_to_hover() {
+        let mut a = app();
+        drawn(&mut a, 100, 30);
+        assert!(a.ctx_link.is_none(), "no window, no gauge");
+        assert!(a.sessions_link.is_none(), "no path, no link");
+        assert!(!a.hover(95, 29));
+        assert_eq!(a.hovered, None);
+    }
+
+    /// The hint's words take the tint and the separator behind them does not:
+    /// the ` · ` belongs to the path it separates.
+    #[test]
+    fn the_sessions_hint_is_tinted_without_its_separator() {
+        let mut a = app();
+        a.header.cwd = "/d/Kaiyo/Project/aivora-code".into();
+        drawn(&mut a, 100, 30);
+        let hint = a.sessions_link.expect("the hint is a link");
+
+        a.hovered = Some(Hover::SessionsLink);
+        let terminal = frame(&mut a, 100, 30);
+        let row = hint.y;
+        let (symbol, _, bg, _) = cell_at(&terminal, hint.x, row);
+        assert_eq!(symbol, "←", "the arrow is the first thing on the row");
+        assert_eq!(bg, Color::Rgb(38, 47, 58), "the words are tinted");
+
+        let after = hint.x + "← sessions".chars().count() as u16;
+        let (symbol, _, bg, _) = cell_at(&terminal, after, row);
+        assert_eq!(symbol, " ");
+        assert_eq!(bg, Color::Reset, "the separator is not part of the link");
+    }
+
+    /// The gauge takes the tint on its own columns, and its name keeps the
+    /// accent, so the link reads as one thing under the pointer.
+    #[test]
+    fn the_gauge_is_tinted_under_the_pointer() {
+        let mut a = app();
+        a.header.cwd = "/d/Kaiyo/Project/aivora-code".into();
+        a.options.context_limit = 131_072;
+        a.last_usage = Some((40_000, 17_000));
+        drawn(&mut a, 100, 30);
+        let gauge = a.ctx_link.expect("the gauge is a link");
+        let (symbol, _, bg, _) = cell_at(&frame(&mut a, 100, 30), gauge.x, gauge.y);
+        assert_eq!((symbol.as_str(), bg), ("c", Color::Reset), "unhovered");
+
+        a.hovered = Some(Hover::Gauge);
+        let (symbol, fg, bg, _) = cell_at(&frame(&mut a, 100, 30), gauge.x, gauge.y);
+        assert_eq!(symbol, "c");
+        assert_eq!(bg, Color::Rgb(38, 47, 58));
+        assert_eq!(fg, Color::Rgb(56, 214, 238), "the name keeps the accent");
+    }
+
+    /// The pin is a link back to the prompt it stands for, so it takes the tint
+    /// — and only while the pointer is on it.
+    #[test]
+    fn the_pin_takes_the_tint_while_the_pointer_is_on_it() {
+        let mut a = scrolled_app();
+        drawn(&mut a, 80, 30);
+        let (_, row) = a.prompt_rows[1];
+        a.follow = false;
+        a.top = row + 8;
+        drawn(&mut a, 80, 30);
+        let pin = a.sticky.expect("the pin is up").1;
+
+        let (_, _, bg, _) = cell_at(&frame(&mut a, 80, 30), pin.x + 1, pin.y);
+        assert_eq!(bg, Color::Reset, "no pointer, no tint");
+
+        assert!(a.hover(pin.x + 1, pin.y), "the pin is a target");
+        assert_eq!(a.hovered, Some(Hover::Pin));
+        let (_, _, bg, _) = cell_at(&frame(&mut a, 80, 30), pin.x + 1, pin.y);
+        assert_eq!(bg, Color::Rgb(38, 47, 58));
+    }
+
+    /// The dock promises nothing: it closes on `Esc` and takes no click, so a
+    /// pointer over it is over nothing.
+    #[test]
+    fn the_dock_is_not_hoverable() {
+        let mut a = app();
+        a.header.cwd = "/d/Kaiyo/Project/aivora-code".into();
+        a.options.context_limit = 131_072;
+        a.context = Some(breakdown());
+        drawn(&mut a, 100, 30);
+        // The composer gave its row up to the dock, and the dock promises
+        // nothing: a pointer over it is over nothing.
+        assert!(!a.hover(4, 27));
+        assert_eq!(a.hovered, None);
+        // The footer under it is still the footer, so its links still answer.
+        let gauge = a.ctx_link.expect("the gauge is still a link");
+        assert!(a.hover(gauge.x, gauge.y));
+        assert_eq!(a.hovered, Some(Hover::Gauge));
     }
 }
