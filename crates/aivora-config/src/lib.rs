@@ -306,7 +306,7 @@ impl AivoraConfig {
                     if !matches!(toolset, "full" | "core") {
                         anyhow::bail!(
                             "parse config {}: toolset = {toolset:?} is not a tool set; use \
-                             \"full\" (the default, every tool) or \"core\" (reading, editing \
+                             \"full\" (every tool) or \"core\" (the default: reading, editing \
                              and searching only)",
                             p.display()
                         );
