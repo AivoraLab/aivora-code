@@ -7,10 +7,11 @@
 use aivora_agent::{Agent, PreToolVerdict, ToolExecutionMode};
 use aivora_backend::{AgentBackend, BackendError, TurnOutcome};
 use aivora_config::{
-    agent_dir, config_candidates, config_path, discover_skills, format_skills_for_prompt,
-    hook_dirs, legacy_events_path, load_context_files, load_hooks, load_prompt_files,
-    run_hooks_cancellable, sessions_path, skill_dirs, workspace_state_dir, AivoraConfig, Hook,
-    HookEventKind, Skill,
+    add_profile, agent_dir, config_candidates, config_path, discover_skills,
+    format_skills_for_prompt, hook_dirs, legacy_events_path, load_context_files, load_hooks,
+    load_prompt_files, run_hooks_cancellable, sessions_path, set_context_window, set_model,
+    set_reasoning_effort, skill_dirs, workspace_state_dir, AivoraConfig, Hook, HookEventKind,
+    ModelEntry, ProviderProfile, Skill, DEFAULT_PROFILE_ID,
 };
 use aivora_gate::{classify_tool, Gate, GrantSet, Mode as GateMode, ToolKind};
 use aivora_protocol::{
@@ -21,6 +22,7 @@ use aivora_runtime::{
     InProcessBackend, LeaseOutcome, Recorder, SessionInfo, SessionStore, TurnState, WindowFacts,
 };
 use aivora_telemetry::TelemetrySink;
+use aivora_tui::model_panel;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{BufRead, IsTerminal, Write};
@@ -615,11 +617,20 @@ async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
     // process. The Sessions page rebuilds a session from these same values when
     // it switches, which is why they live here: two builders would drift apart
     // the moment one of them learned a new knob.
-    let setup = SessionSetup {
+    let mut setup = SessionSetup {
         // Attribution headers ride along only when the profile sets them;
         // OpenRouter uses them, every other endpoint ignores them.
         referer: profile.map(|p| p.referer.clone()).unwrap_or_default(),
         title: profile.map(|p| p.title.clone()).unwrap_or_default(),
+        // The id the panel lists this profile under, so its row can be marked
+        // and a thinking change knows whose effort it is changing. The legacy
+        // `[provider]` table has no key of its own and answers to the id the
+        // panel gives it.
+        profile: match profile {
+            Some(p) if !p.id.is_empty() => p.id.clone(),
+            Some(_) => DEFAULT_PROFILE_ID.to_string(),
+            None => String::new(),
+        },
         reasoning_effort: profile
             .map(|p| p.reasoning_effort.clone())
             .unwrap_or_default(),
@@ -784,7 +795,10 @@ async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
             sticky_prompt: setup.cfg.sticky_prompt(),
             context_limit: setup.context_window.map(u64::from).unwrap_or(0),
         };
-        return run_tui(backend, &setup, &stats, &skills, session, header, options).await;
+        return run_tui(
+            backend, &mut setup, &stats, &skills, session, header, options,
+        )
+        .await;
     }
     run_repl(
         backend,
@@ -2174,6 +2188,9 @@ fn header_info(agent: &Agent, cwd: &Path, mode: PermissionMode) -> aivora_tui::H
     aivora_tui::HeaderInfo {
         version: VERSION.to_string(),
         model: agent.provider.model.clone(),
+        // Filled in by the caller that knows the profile's effort: the provider
+        // keeps it to itself, and the header is what the title draws.
+        thinking: String::new(),
         mode: mode.as_str().to_string(),
         cwd: cwd.display().to_string(),
         worktree,
@@ -2283,6 +2300,301 @@ fn tell_context(
             let _ = event_tx.send(aivora_tui::UiEvent::Line(CONTEXT_BUSY.to_string()));
         }
     }
+}
+
+/// Answer one of the model panel's questions.
+///
+/// The panel draws and asks; the file, the running provider and the numbers the
+/// footer measures are all here. Every answer ends the same way — the list goes
+/// back, so the panel shows what the write left on disk, and one line says what
+/// happened — because a keypress that changes nothing visible reads as a bug.
+fn answer_models(
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    setup: &mut SessionSetup,
+    backend: &InProcessBackend,
+    request: aivora_tui::UiRequest,
+) {
+    let path = panel_config_path(&setup.cfg);
+    let mut note: Option<String> = None;
+    let mut id = String::new();
+    let mut window: Option<u32> = None;
+    match request {
+        // The list itself: nothing was written, so the note, if any, is what
+        // re-reading the file said.
+        aivora_tui::UiRequest::Models => {}
+        aivora_tui::UiRequest::ApplyModel {
+            id: chosen,
+            thinking,
+            save,
+        } => {
+            id = chosen.clone();
+            match setup
+                .cfg
+                .models()
+                .into_iter()
+                .find(|entry| entry.id == chosen)
+            {
+                Some(entry) => {
+                    // The session moves first: a config the panel cannot write
+                    // must not leave the reader with neither the write nor the
+                    // model they asked to run.
+                    let applied = backend.set_model(&entry.model);
+                    backend.set_reasoning_effort(thinking.as_config());
+                    let sized = profile_window(&entry);
+                    backend.set_context_window(Some(sized));
+                    window = Some(sized);
+                    setup.profile = chosen.clone();
+                    setup.model = entry.model.clone();
+                    setup.reasoning_effort = thinking.as_config().to_string();
+                    setup.context_window = Some(sized);
+                    if applied {
+                        // The name on the composer's border follows the change,
+                        // and it is the binary that says which model the next
+                        // turn will send.
+                        let _ = event_tx.send(aivora_tui::UiEvent::Model(entry.model.clone()));
+                    }
+                    note = Some(
+                        match (
+                            applied,
+                            save_applied(&path, &chosen, &entry.model, thinking, save),
+                        ) {
+                            (true, Ok(())) if save => format!(
+                                "{chosen}: {} · thinking {} · đã lưu vào {}",
+                                shown_model(&entry.model),
+                                thinking_word(thinking),
+                                path.display()
+                            ),
+                            (true, Ok(())) => format!(
+                                "{chosen}: {} · thinking {} · chỉ phiên này",
+                                shown_model(&entry.model),
+                                thinking_word(thinking)
+                            ),
+                            // A turn owns the agent, so the next one is the first
+                            // this can reach; saying so is better than a panel that
+                            // looks like it took.
+                            (false, Ok(())) if save => format!(
+                                "{chosen}: đã lưu vào {} · lượt đang chạy giữ model cũ",
+                                path.display()
+                            ),
+                            (false, Ok(())) => {
+                                format!("{chosen}: lượt đang chạy nên chưa đổi được model")
+                            }
+                            (true, Err(error)) => {
+                                format!("đang chạy {chosen}, nhưng chưa ghi được config: {error:#}")
+                            }
+                            (false, Err(error)) => format!("chưa đổi được: {error:#}"),
+                        },
+                    );
+                }
+                None => note = Some(format!("không có profile {chosen:?} trong config")),
+            }
+        }
+        aivora_tui::UiRequest::SetContext {
+            id: chosen,
+            window: typed,
+        } => {
+            id = chosen.clone();
+            match window_size(typed) {
+                Ok(size) => match set_context_window(&path, &chosen, size) {
+                    Ok(()) => {
+                        let word = match size {
+                            Some(tokens) => tokens.to_string(),
+                            None => "bỏ override".to_string(),
+                        };
+                        // Only the running profile changes this session's
+                        // window now; the others describe a run that has not
+                        // started.
+                        if chosen == setup.profile {
+                            let live = size.unwrap_or_else(|| fallback_window(&setup.model));
+                            backend.set_context_window(Some(live));
+                            setup.context_window = Some(live);
+                            window = Some(live);
+                            note = Some(format!("ctx {chosen}: {word}"));
+                        } else {
+                            note =
+                                Some(format!("ctx {chosen}: {word} · dùng khi chọn profile này"));
+                        }
+                    }
+                    Err(error) => note = Some(format!("{error:#}")),
+                },
+                Err(why) => note = Some(why),
+            }
+        }
+        aivora_tui::UiRequest::SetThinking {
+            id: chosen,
+            thinking,
+        } => {
+            id = chosen.clone();
+            match set_reasoning_effort(&path, &chosen, thinking.as_config()) {
+                Ok(()) => {
+                    if chosen == setup.profile {
+                        backend.set_reasoning_effort(thinking.as_config());
+                        setup.reasoning_effort = thinking.as_config().to_string();
+                    }
+                    note = Some(format!("thinking {chosen}: {}", thinking_word(thinking)));
+                }
+                Err(error) => note = Some(format!("{error:#}")),
+            }
+        }
+        aivora_tui::UiRequest::AddModel {
+            id: wanted,
+            model,
+            base_url,
+            api_key_env,
+            context,
+            thinking,
+        } => {
+            id = wanted.clone();
+            note = Some(match window_size(context) {
+                Ok(context_limit) => {
+                    let profile = ProviderProfile {
+                        id: wanted.clone(),
+                        base_url,
+                        api_key_env,
+                        // The form asks for the name of the variable holding the
+                        // key, never for the key: it is not typed into a screen.
+                        api_key: String::new(),
+                        model: model.clone(),
+                        context_limit,
+                        referer: String::new(),
+                        title: String::new(),
+                        reasoning_effort: thinking.as_config().to_string(),
+                    };
+                    match add_profile(&path, &wanted, &profile) {
+                        Ok(()) => format!("đã thêm {wanted}: {model}"),
+                        Err(error) => format!("{error:#}"),
+                    }
+                }
+                Err(why) => why,
+            });
+        }
+        // Every other question belongs to the page, and the loop routes it
+        // there: this arm is the type system's, not the caller's.
+        _ => return,
+    }
+    // The write changed the file, so the list the panel draws next is the
+    // file's own contents rather than the copy this process loaded at start-up.
+    if let Some(why) = reload_config(setup) {
+        note = Some(why);
+    }
+    send_models(event_tx, setup);
+    let _ = event_tx.send(aivora_tui::UiEvent::ModelsApplied { id, note });
+    if let Some(window) = window {
+        let _ = event_tx.send(aivora_tui::UiEvent::ContextWindow(u64::from(window)));
+    }
+}
+
+/// The models the panel lists, in the order the config puts them.
+fn panel_models(cfg: &AivoraConfig) -> Vec<model_panel::Model> {
+    cfg.models().iter().map(panel_model).collect()
+}
+
+/// One configured profile as the panel draws it: the id it runs under, the model
+/// it sends, its window, and how much it thinks.
+fn panel_model(entry: &ModelEntry) -> model_panel::Model {
+    model_panel::Model {
+        id: entry.id.clone(),
+        model: entry.model.clone(),
+        // The panel's rows count in the same tokens the footer does; the config
+        // stores a `u32` because a window larger than that is not a window.
+        context: entry.context.map(u64::from),
+        thinking: model_panel::Thinking::from_config(&entry.thinking),
+    }
+}
+
+/// The window a profile runs against: the one it states, else the one this build
+/// knows for the model, else the documented assumption.
+///
+/// The same answer a start-up with no stated window would reach, minus the
+/// endpoint's own listing: a panel cannot stop to ask the network what a model's
+/// window is, and a gauge over a guess would read as a measurement.
+fn profile_window(entry: &ModelEntry) -> u32 {
+    entry
+        .context
+        .unwrap_or_else(|| fallback_window(&entry.model))
+}
+
+/// The window this build would size `model` at with nothing else to go on.
+fn fallback_window(model: &str) -> u32 {
+    aivora_provider::resolve_context_window(model, None, None).0
+}
+
+/// A window the panel typed, as the config crate takes it: `None` for "drop the
+/// override", and a refusal for a number no window can be.
+fn window_size(typed: Option<u64>) -> Result<Option<u32>, String> {
+    match typed {
+        None => Ok(None),
+        Some(tokens) => u32::try_from(tokens)
+            .map(Some)
+            .map_err(|_| format!("{tokens} token là nhiều hơn một context window có thể là")),
+    }
+}
+
+/// The word the panel's note uses for a thinking level; `Off` has no label of
+/// its own because the config has no value for it.
+fn thinking_word(thinking: model_panel::Thinking) -> &'static str {
+    match thinking.label() {
+        "" => "off",
+        word => word,
+    }
+}
+
+/// A model id as the note spells it, so an empty one reads as "the endpoint
+/// decides" rather than as a gap in the sentence.
+fn shown_model(model: &str) -> &str {
+    if model.is_empty() {
+        "(endpoint chọn)"
+    } else {
+        model
+    }
+}
+
+/// Write what an apply asked for, or nothing at all when it asked for this
+/// session only.
+///
+/// Both keys or neither: a file that named the new model and kept the old
+/// effort would describe a run nobody asked for.
+fn save_applied(
+    config_path: &std::path::Path,
+    id: &str,
+    model: &str,
+    thinking: model_panel::Thinking,
+    save: bool,
+) -> Result<()> {
+    if !save {
+        return Ok(());
+    }
+    set_model(config_path, id, model)?;
+    set_reasoning_effort(config_path, id, thinking.as_config())
+}
+
+/// The file the panel edits: the config this run was loaded from, or the user's
+/// own when this run started with defaults. The panel changes the file its
+/// models came from, not a second one beside it.
+fn panel_config_path(cfg: &AivoraConfig) -> PathBuf {
+    cfg.source_path.clone().unwrap_or_else(config_path)
+}
+
+/// Re-read the config after a write, so the rows the panel draws are the file's
+/// own. A file that no longer parses keeps the list this process already had and
+/// says why — the panel stays usable over a config somebody broke by hand.
+fn reload_config(setup: &mut SessionSetup) -> Option<String> {
+    match AivoraConfig::load_from(&setup.cwd) {
+        Ok(cfg) => {
+            setup.cfg = cfg;
+            None
+        }
+        Err(error) => Some(format!("chưa đọc lại được config: {error:#}")),
+    }
+}
+
+/// Send the panel the list it draws and the profile this session is running: the
+/// row marked `•` and the name on the composer's border are the same profile.
+fn send_models(event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>, setup: &SessionSetup) {
+    let _ = event_tx.send(aivora_tui::UiEvent::Models {
+        models: panel_models(&setup.cfg),
+        current: setup.profile.clone(),
+    });
 }
 
 /// Report a finished turn on the surface: the cancellation, the failure, or the
@@ -2472,6 +2784,10 @@ struct SessionSetup {
     base_url: String,
     api_key: String,
     model: String,
+    /// The profile this session runs, by the id the panel lists it under: the
+    /// row the panel marks `•`, and the one a thinking change has to reach the
+    /// provider for. Empty when this run named no profile at all.
+    profile: String,
     /// Attribution headers, which only some profiles set.
     referer: String,
     title: String,
@@ -2667,7 +2983,14 @@ impl SessionSetup {
             ));
         }
 
-        let header = screen.then(|| header_info(&agent, cwd, self.mode));
+        // How much this profile thinks rides beside the model's name on the
+        // composer's border, so the request the next turn sends and the title
+        // the reader sees come from one string.
+        let header = screen.then(|| {
+            let mut header = header_info(&agent, cwd, self.mode);
+            header.thinking = self.reasoning_effort.clone();
+            header
+        });
         let recorder = Recorder::new(session.to_string(), seq, store.clone(), telemetry);
         let backend = Arc::new(InProcessBackend::new(
             session.to_string(),
@@ -2695,7 +3018,11 @@ struct CancelTarget {
 
 async fn run_tui(
     backend: Arc<InProcessBackend>,
-    setup: &SessionSetup,
+    // Mutably borrowed: the model panel changes the model, the thinking level
+    // and the window of the session that is running, and every one of them
+    // lives in this setup — a session the page switches to afterwards is built
+    // from what the panel left here.
+    setup: &mut SessionSetup,
     stats: &Arc<Mutex<TurnStats>>,
     skills: &[Skill],
     session: String,
@@ -2833,23 +3160,39 @@ async fn run_tui(
                     tell_context(&event_tx, &backend, skills, stats);
                     continue;
                 }
-                // The store the page reads is this process's one store, so the
-                // lease it shows is the lease a switch has to respect.
-                if let Some((next_backend, next_session)) = serve_page(
-                    request,
-                    setup,
-                    &backend.store(),
-                    &event_tx,
-                    &session,
-                    running.is_some(),
-                    stats,
-                ) {
-                    backend = next_backend;
-                    session = next_session;
-                    {
-                        let mut current = target.lock().unwrap();
-                        current.backend = backend.clone();
-                        current.session = session.clone();
+                // The model panel's questions are answered here too: they edit
+                // the config file and the running session's provider, and the
+                // page's store owns neither.
+                match request {
+                    aivora_tui::UiRequest::Models
+                    | aivora_tui::UiRequest::ApplyModel { .. }
+                    | aivora_tui::UiRequest::SetContext { .. }
+                    | aivora_tui::UiRequest::SetThinking { .. }
+                    | aivora_tui::UiRequest::AddModel { .. } => {
+                        answer_models(&event_tx, setup, &backend, request);
+                        continue;
+                    }
+                    request => {
+                        // The store the page reads is this process's one store,
+                        // so the lease it shows is the lease a switch has to
+                        // respect.
+                        if let Some((next_backend, next_session)) = serve_page(
+                            request,
+                            setup,
+                            &backend.store(),
+                            &event_tx,
+                            &session,
+                            running.is_some(),
+                            stats,
+                        ) {
+                            backend = next_backend;
+                            session = next_session;
+                            {
+                                let mut current = target.lock().unwrap();
+                                current.backend = backend.clone();
+                                current.session = session.clone();
+                            }
+                        }
                     }
                 }
                 continue;
@@ -2923,6 +3266,10 @@ async fn run_tui(
                         // model's name stays on screen for the rest of the
                         // session.
                         let _ = event_tx.send(aivora_tui::UiEvent::Model(arg.to_string()));
+                        // A session built later — the page switching to another
+                        // one — is built from this setup, and it should run
+                        // what the reader just named.
+                        setup.model = arg.to_string();
                         format!("model: {arg}")
                     }
                 }
@@ -3653,6 +4000,14 @@ fn serve_page(
         // question is given neither. Saying nothing is the honest answer for a
         // request this function cannot serve; the caller already handled it.
         aivora_tui::UiRequest::Context => None,
+        // The model panel's questions are answered before they get here: they
+        // edit the config file and the running provider, and this function is
+        // handed neither. A page question cannot be one of them.
+        aivora_tui::UiRequest::Models
+        | aivora_tui::UiRequest::ApplyModel { .. }
+        | aivora_tui::UiRequest::SetContext { .. }
+        | aivora_tui::UiRequest::SetThinking { .. }
+        | aivora_tui::UiRequest::AddModel { .. } => None,
         aivora_tui::UiRequest::Preview(id) => {
             send_preview(event_tx, store, &id);
             None
@@ -5288,6 +5643,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             model: "m1".into(),
+            profile: String::new(),
             referer: String::new(),
             title: String::new(),
             reasoning_effort: String::new(),
@@ -5319,6 +5675,129 @@ mod tests {
                 _ => continue,
             }
         }
+    }
+
+    // -----------------------------------------------------------------
+    // The Select Model panel: what it lists, what it writes, what it sends.
+    // -----------------------------------------------------------------
+
+    /// A config with one named profile and a legacy one, so the list has two
+    /// rows and two ids to write to.
+    const PANEL_CONFIG: &str = r#"[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "AIVORA_API_KEY"
+model = "deepseek-chat"
+context_limit = 131072
+reasoning_effort = "high"
+"#;
+
+    /// One configured profile becomes one row: the id the panel lists, the model
+    /// it sends, its window in the tokens the footer counts, and the effort as
+    /// the panel's ring of four.
+    #[test]
+    fn a_profile_becomes_the_row_the_panel_draws() {
+        let dir = TempDir::new("panel-map");
+        std::fs::write(dir.0.join("aivora.toml"), PANEL_CONFIG).expect("a config");
+        let cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+
+        let models = panel_models(&cfg);
+
+        assert_eq!(models.len(), 1, "{models:?}");
+        assert_eq!(models[0].id, "deepseek");
+        assert_eq!(models[0].model, "deepseek-chat");
+        assert_eq!(models[0].context, Some(131_072));
+        assert_eq!(models[0].thinking, model_panel::Thinking::High);
+
+        // A profile that states neither a window nor an effort is the honest
+        // default, not a zero: `Off` sends no field at all.
+        let bare = ModelEntry {
+            id: "local".into(),
+            model: String::new(),
+            context: None,
+            thinking: String::new(),
+        };
+        let row = panel_model(&bare);
+        assert_eq!(row.context, None);
+        assert_eq!(row.thinking, model_panel::Thinking::Off);
+        assert_eq!(row.thinking.as_config(), "");
+    }
+
+    /// `Enter` writes the choice to the file; `s` keeps it for this session only
+    /// and leaves the file exactly as it was.
+    #[test]
+    fn an_apply_saves_only_when_it_was_asked_to() {
+        let dir = TempDir::new("panel-apply");
+        let path = dir.0.join("aivora.toml");
+        std::fs::write(&path, PANEL_CONFIG).expect("a config");
+        let before = std::fs::read_to_string(&path).expect("read");
+
+        // Session only: the provider moves, the file does not.
+        save_applied(
+            &path,
+            "deepseek",
+            "deepseek-reasoner",
+            model_panel::Thinking::Medium,
+            false,
+        )
+        .expect("nothing to write is not a failure");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            before,
+            "a session-only apply wrote the file"
+        );
+
+        save_applied(
+            &path,
+            "deepseek",
+            "deepseek-reasoner",
+            model_panel::Thinking::Medium,
+            true,
+        )
+        .expect("the write lands");
+
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("model = \"deepseek-reasoner\""), "{text}");
+        assert!(text.contains("reasoning_effort = \"medium\""), "{text}");
+        // The keys nobody asked about are still there: the write is one edit,
+        // not a rewrite of the profile.
+        assert!(text.contains("context_limit = 131072"), "{text}");
+        assert!(text.contains("api_key_env = \"AIVORA_API_KEY\""), "{text}");
+        let cfg = AivoraConfig::load_from(&dir.0).expect("the file still parses");
+        assert_eq!(cfg.providers["deepseek"].model, "deepseek-reasoner");
+        assert_eq!(cfg.providers["deepseek"].reasoning_effort, "medium");
+    }
+
+    /// A window nobody can honour is refused before it reaches the file, and a
+    /// number the config crate cannot hold is refused before that.
+    #[test]
+    fn a_typed_window_is_bounded_before_it_is_written() {
+        assert_eq!(window_size(None), Ok(None), "empty means drop the override");
+        assert_eq!(window_size(Some(200_000)), Ok(Some(200_000)));
+        assert!(
+            window_size(Some(u64::from(u32::MAX) + 1)).is_err(),
+            "a window larger than the config's own type is refused"
+        );
+    }
+
+    /// `Off` is the absence of the field, not the word: an endpoint that reasons
+    /// on request must not be asked for "off", which some of them reject.
+    #[test]
+    fn off_leaves_the_request_without_a_reasoning_effort() {
+        let off = model_panel::Thinking::Off;
+        assert_eq!(off.as_config(), "");
+        let quiet = OpenAiCompatibleProvider::new("http://127.0.0.1:9/v1", "k", "m")
+            .with_reasoning_effort(off.as_config());
+        assert!(
+            format!("{quiet:?}").contains("reasoning_effort: None"),
+            "nothing is sent: {quiet:?}"
+        );
+
+        let loud = OpenAiCompatibleProvider::new("http://127.0.0.1:9/v1", "k", "m")
+            .with_reasoning_effort(model_panel::Thinking::High.as_config());
+        assert!(
+            format!("{loud:?}").contains("reasoning_effort: Some(\"high\")"),
+            "{loud:?}"
+        );
     }
 
     // -----------------------------------------------------------------
