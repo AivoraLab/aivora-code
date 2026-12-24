@@ -9,10 +9,10 @@ use aivora_backend::{AgentBackend, BackendError, TurnOutcome};
 use aivora_config::{
     add_profile, agent_dir, config_candidates, config_path, discover_skills,
     format_skills_for_prompt_for, hook_dirs, legacy_events_path, load_context_files, load_hooks,
-    load_prompt_files, run_hooks_cancellable, sessions_path, set_context_window, set_model,
-    set_reasoning_effort, set_skill_enabled, skill_dirs, skill_rows, workspace_state_dir,
-    AivoraConfig, Hook, HookEventKind, ModelEntry, ProviderProfile, Skill, SkillRow,
-    DEFAULT_PROFILE_ID,
+    load_prompt_files, remove_profile, run_hooks_cancellable, sessions_path, set_context_window,
+    set_model, set_reasoning_effort, set_skill_enabled, skill_dirs, skill_rows, update_profile,
+    workspace_state_dir, AivoraConfig, Hook, HookEventKind, ModelEntry, ProviderProfile, Skill,
+    SkillRow, DEFAULT_PROFILE_ID,
 };
 use aivora_gate::{classify_tool, Gate, GrantSet, Mode as GateMode, ToolKind};
 use aivora_protocol::{
@@ -2521,6 +2521,98 @@ fn answer_models(
                 Err(why) => why,
             });
         }
+        aivora_tui::UiRequest::UpdateModel {
+            id: wanted,
+            original,
+            model,
+            base_url,
+            api_key_env,
+            context,
+            thinking,
+        } => {
+            id = wanted.clone();
+            let existing = profile_of(&setup.cfg, &original);
+            note = Some(match window_size(context) {
+                Ok(context_limit) => {
+                    let profile = edited_profile(
+                        existing.as_ref(),
+                        &wanted,
+                        &model,
+                        &base_url,
+                        &api_key_env,
+                        context_limit,
+                        thinking,
+                    );
+                    match update_profile(&path, &original, &profile) {
+                        Ok(()) => {
+                            // The row that was running is still running: the
+                            // session's model, window and effort move with the
+                            // write, because a panel that saved one thing and
+                            // ran another would be describing two runs.
+                            if original == setup.profile {
+                                let applied = backend.set_model(&model);
+                                backend.set_reasoning_effort(thinking.as_config());
+                                let sized = profile_window_of(&model, context_limit);
+                                backend.set_context_window(Some(sized));
+                                window = Some(sized);
+                                setup.profile = wanted.clone();
+                                setup.model = model.clone();
+                                setup.reasoning_effort = thinking.as_config().to_string();
+                                setup.context_window = Some(sized);
+                                if applied {
+                                    let _ =
+                                        event_tx.send(aivora_tui::UiEvent::Model(model.clone()));
+                                }
+                            }
+                            match original == wanted {
+                                true => format!(
+                                    "đã sửa {wanted}: {} · thinking {}",
+                                    shown_model(&model),
+                                    thinking_word(thinking)
+                                ),
+                                // The table moved, so the note says both names:
+                                // the one the reader was looking at and the one
+                                // the next list will show.
+                                false => format!(
+                                    "đã đổi tên {original} thành {wanted}: {}",
+                                    shown_model(&model)
+                                ),
+                            }
+                        }
+                        Err(error) => format!("{error:#}"),
+                    }
+                }
+                Err(why) => why,
+            });
+        }
+        aivora_tui::UiRequest::DeleteModel { id: wanted } => {
+            id = wanted.clone();
+            note = Some(match delete_refusal(&setup.cfg, &setup.profile, &wanted) {
+                Some(why) => why,
+                None => match remove_profile(&path, &wanted) {
+                    // The session keeps the model it is running: a profile is
+                    // what the next run selects, and taking the row away is not a
+                    // reason to change what is answering now.
+                    Ok(()) if wanted == setup.profile => format!(
+                        "đã xoá {wanted} · phiên này vẫn chạy {}",
+                        shown_model(&setup.model)
+                    ),
+                    Ok(()) => format!("đã xoá {wanted}"),
+                    Err(error) => format!("{error:#}"),
+                },
+            });
+        }
+        // The one question this function answers without a write: the endpoint's
+        // own list. It goes out on a task of its own so the surface keeps
+        // reading keys while the network is slow, and the answer arrives as a
+        // list or as the line that says why there is none.
+        aivora_tui::UiRequest::FetchModels {
+            base_url,
+            api_key_env,
+        } => {
+            ask_endpoint_for_models(event_tx, &setup.cfg, base_url, api_key_env);
+            return;
+        }
         // Every other question belongs to the page, and the loop routes it
         // there: this arm is the type system's, not the caller's.
         _ => return,
@@ -2549,6 +2641,7 @@ fn answer_models(
 fn answer_skills(
     event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
     setup: &mut SessionSetup,
+    backend: &InProcessBackend,
     skills: &[Skill],
     args: &Args,
     request: aivora_tui::UiRequest,
@@ -2594,6 +2687,11 @@ fn answer_skills(
                 headless_prompt(args),
             )
             .0;
+            // The session already running gets the same prompt at the head of its
+            // own history: the row the reader just switched says what the next
+            // turn sends, not what the next *session* sends. A turn that is
+            // running owns that history, and the runtime refuses on its behalf.
+            backend.set_system_prompt(&setup.system_prompt);
         }
         // Every other question belongs to another dock, and the loop routes it
         // there: this arm is the type system's, not the caller's.
@@ -2655,8 +2753,29 @@ fn skills_listing(cwd: &Path, skills: &[Skill], disabled: &[String]) -> String {
 fn panel_models(cfg: &AivoraConfig) -> Vec<model_panel::Model> {
     cfg.models()
         .iter()
-        .map(|entry| panel_model(entry, &base_url_of(cfg, &entry.id)))
+        .map(|entry| panel_model(entry, cfg))
         .collect()
+}
+
+/// Profile `id`, whichever of the two shapes the file spells it in: the named
+/// table, or the legacy `[provider]` that stands in for
+/// [`DEFAULT_PROFILE_ID`].
+///
+/// The panel lists [`ModelEntry`]s, which are a reading of four fields; an edit
+/// has to write the whole table back, so it starts from the profile rather than
+/// from the row, or the fields the form does not show would be dropped.
+fn profile_of(cfg: &AivoraConfig, id: &str) -> Option<ProviderProfile> {
+    cfg.providers
+        .get(id)
+        .or(cfg.provider.as_ref())
+        .cloned()
+        .or_else(|| {
+            // A legacy profile is listed under its stand-in id, so that id has to
+            // find it when the file has no `[providers]` table at all.
+            (id == DEFAULT_PROFILE_ID)
+                .then(|| cfg.provider.clone())
+                .flatten()
+        })
 }
 
 /// The endpoint a profile sends to, as the file states it.
@@ -2666,25 +2785,90 @@ fn panel_models(cfg: &AivoraConfig) -> Vec<model_panel::Model> {
 /// between the named tables and the legacy `[provider]` one, exactly the way
 /// [`AivoraConfig::models`] did when it built the row.
 fn base_url_of(cfg: &AivoraConfig, id: &str) -> String {
-    cfg.providers
-        .get(id)
-        .or(cfg.provider.as_ref())
-        .map(|profile| profile.base_url.clone())
+    profile_of(cfg, id)
+        .map(|profile| profile.base_url)
+        .unwrap_or_default()
+}
+
+/// The name of the environment variable a profile reads its key from. The form
+/// edits it, and a `/models` fetch is authorised with it, so it travels with the
+/// row the way the endpoint does.
+fn api_key_env_of(cfg: &AivoraConfig, id: &str) -> String {
+    profile_of(cfg, id)
+        .map(|profile| profile.api_key_env)
         .unwrap_or_default()
 }
 
 /// One configured profile as the panel draws it: the id it runs under, the model
-/// it sends, the endpoint behind it, its window, and how much it thinks.
-fn panel_model(entry: &ModelEntry, base_url: &str) -> model_panel::Model {
+/// it sends, the endpoint behind it, the variable its key comes from, its window,
+/// and how much it thinks.
+fn panel_model(entry: &ModelEntry, cfg: &AivoraConfig) -> model_panel::Model {
     model_panel::Model {
         id: entry.id.clone(),
         model: entry.model.clone(),
-        base_url: base_url.to_string(),
+        base_url: base_url_of(cfg, &entry.id),
+        api_key_env: api_key_env_of(cfg, &entry.id),
         // The panel's rows count in the same tokens the footer does; the config
         // stores a `u32` because a window larger than that is not a window.
         context: entry.context.map(u64::from),
         thinking: model_panel::Thinking::from_config(&entry.thinking),
     }
+}
+
+/// The profile an edit writes back: the six values the form holds, over the
+/// profile the file already has.
+///
+/// The form shows six of the eight keys a profile may hold, and
+/// [`update_profile`] writes the whole table — a key the profile leaves empty is
+/// removed. So the three the form cannot show (`api_key`, `referer`, `title`) are
+/// carried over from what the file holds: an edit that changed a model's name
+/// must not silently drop the key it needs to reach the endpoint.
+fn edited_profile(
+    existing: Option<&ProviderProfile>,
+    id: &str,
+    model: &str,
+    base_url: &str,
+    api_key_env: &str,
+    context_limit: Option<u32>,
+    thinking: model_panel::Thinking,
+) -> ProviderProfile {
+    ProviderProfile {
+        id: id.to_string(),
+        base_url: base_url.to_string(),
+        api_key_env: api_key_env.to_string(),
+        api_key: existing.map(|p| p.api_key.clone()).unwrap_or_default(),
+        model: model.to_string(),
+        context_limit,
+        referer: existing.map(|p| p.referer.clone()).unwrap_or_default(),
+        title: existing.map(|p| p.title.clone()).unwrap_or_default(),
+        reasoning_effort: thinking.as_config().to_string(),
+    }
+}
+
+/// The window an edited profile runs against: the one the form typed, else the
+/// one this build knows for the model — the same fallback chain a start-up uses,
+/// minus the endpoint's listing, which a panel has no time to wait for.
+fn profile_window_of(model: &str, context_limit: Option<u32>) -> u32 {
+    context_limit.unwrap_or_else(|| fallback_window(model))
+}
+
+/// Why the panel may not delete `id`, or `None` when it may.
+///
+/// A config with one profile in it is the one case that is refused: taking it
+/// away leaves a run with no model at all, and the note says so rather than
+/// letting the reader find out from the next start-up. Everything else goes —
+/// including the profile the session is running, which keeps running it: the
+/// table is what the next run selects from, and deleting a row is not a reason to
+/// change the answer to this turn.
+fn delete_refusal(cfg: &AivoraConfig, current: &str, id: &str) -> Option<String> {
+    if cfg.models().len() > 1 {
+        return None;
+    }
+    Some(if id == current {
+        format!("không xoá được {id}: đây là model duy nhất đang chạy")
+    } else {
+        format!("không xoá được {id}: đây là model duy nhất trong config")
+    })
 }
 
 /// The window a profile runs against: the one it states, else the one this build
@@ -2780,6 +2964,225 @@ fn send_models(event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>, setup: &
         models: panel_models(&setup.cfg),
         current: setup.profile.clone(),
     });
+}
+
+/// How long a `/models` fetch may take before the panel is told it timed out.
+///
+/// The form is on screen while this runs, so the bound is what keeps a slow
+/// endpoint from leaving it saying it is still waiting for the rest of the
+/// session. Eight seconds is longer than any listing endpoint answers in and
+/// shorter than a reader's patience.
+const MODELS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Ask the endpoint at `base_url` what it lists, off the loop.
+///
+/// The surface keeps taking keys while this runs: the request goes out on a task
+/// of its own, its whole life is bounded by [`MODELS_FETCH_TIMEOUT`], and the
+/// answer is one [`aivora_tui::UiEvent::ModelsFetched`] — the ids, or the one line
+/// that says why there are none. Nothing here writes anything, so a fetch that
+/// fails leaves the reader's form exactly as it was typed.
+fn ask_endpoint_for_models(
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    cfg: &AivoraConfig,
+    base_url: String,
+    api_key_env: String,
+) {
+    let urls = models_urls(&base_url);
+    if urls.is_empty() {
+        let _ = event_tx.send(aivora_tui::UiEvent::ModelsFetched {
+            ids: Vec::new(),
+            note: Some("chưa có base url: điền ô base url rồi bấm f lần nữa".to_string()),
+        });
+        return;
+    }
+    let api_key = match fetch_api_key(cfg, &api_key_env) {
+        Ok(key) => key,
+        Err(why) => {
+            let _ = event_tx.send(aivora_tui::UiEvent::ModelsFetched {
+                ids: Vec::new(),
+                note: Some(why),
+            });
+            return;
+        }
+    };
+    let event_tx = event_tx.clone();
+    tokio::spawn(async move {
+        let (ids, note) = match tokio::time::timeout(
+            MODELS_FETCH_TIMEOUT,
+            fetch_model_ids(&urls, &api_key),
+        )
+        .await
+        {
+            Err(_) => (
+                Vec::new(),
+                Some(format!(
+                    "tải /models quá {}s không xong: endpoint không trả lời",
+                    MODELS_FETCH_TIMEOUT.as_secs()
+                )),
+            ),
+            Ok(Ok(ids)) if ids.is_empty() => (
+                Vec::new(),
+                Some("endpoint không liệt kê model nào".to_string()),
+            ),
+            Ok(Ok(ids)) => (ids, None),
+            Ok(Err(why)) => (Vec::new(), Some(why)),
+        };
+        let _ = event_tx.send(aivora_tui::UiEvent::ModelsFetched { ids, note });
+    });
+}
+
+/// The key a `/models` fetch goes out with.
+///
+/// The form names an environment variable, and a variable that is not set is the
+/// mistake worth reporting: the request would go out without the key it needs,
+/// come back 401, and say nothing about why. The resolution itself is the config
+/// crate's — [`AivoraConfig::api_key_for`] is where "the variable, else the
+/// profile's own key" is decided, and a second copy of that rule would be a second
+/// answer — so this only has to say which variable and which inline key the form
+/// named. An endpoint that needs no key at all (a local server) names no variable
+/// and carries no key, and that is the one case where an empty string is right.
+fn fetch_api_key(cfg: &AivoraConfig, api_key_env: &str) -> Result<String, String> {
+    let name = api_key_env.trim();
+    let inline = cfg
+        .providers
+        .values()
+        .chain(cfg.provider.iter())
+        .find(|profile| profile.api_key_env.trim() == name)
+        .map(|profile| profile.api_key.clone())
+        .unwrap_or_default();
+    // The two fields `api_key_for` reads, and nothing beside them: the form has
+    // no endpoint and no model to give it.
+    let named = ProviderProfile {
+        id: String::new(),
+        base_url: String::new(),
+        api_key_env: name.to_string(),
+        api_key: inline,
+        model: String::new(),
+        context_limit: None,
+        referer: String::new(),
+        title: String::new(),
+        reasoning_effort: String::new(),
+    };
+    cfg.api_key_for(Some(&named))
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// The URLs a `/models` fetch tries, in the order it tries them.
+///
+/// A profile's `base_url` is the endpoint itself, and vendors disagree about
+/// whether the listing sits at `<base>/models` or one path further in at
+/// `<base>/v1/models`. So the URL as the file states it goes first and the `/v1`
+/// form one behind it — except when the base URL already ends in `/v1`, which is
+/// the file saying which of the two it means. A profile that points at the chat
+/// endpoint has its listing beside `/chat/completions`, not under it, so that
+/// tail is dropped first.
+fn models_urls(base_url: &str) -> Vec<String> {
+    let base = base_url.trim().trim_end_matches('/');
+    let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+    if base.is_empty() {
+        return Vec::new();
+    }
+    let mut urls = vec![format!("{base}/models")];
+    if !base.ends_with("/v1") {
+        urls.push(format!("{base}/v1/models"));
+    }
+    urls
+}
+
+/// `GET` each of `urls` until one answers with a listing this build can read.
+///
+/// A refusal is not the end of the walk: a base URL without `/v1` answers 404 at
+/// `<base>/models` on an OpenAI-compatible gateway, and that 404 is exactly what
+/// the second URL is for. Only when every URL has had its turn does the caller
+/// get a line, and that line names what each of them said.
+async fn fetch_model_ids(
+    urls: &[String],
+    api_key: &str,
+) -> Result<Vec<(String, Option<u32>)>, String> {
+    let client = reqwest::Client::new();
+    let mut refusals: Vec<String> = Vec::new();
+    for url in urls {
+        let mut request = client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json");
+        if !api_key.is_empty() {
+            request = request.bearer_auth(api_key);
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                refusals.push(format!("{url}: {error}"));
+                continue;
+            }
+        };
+        if !response.status().is_success() {
+            refusals.push(format!("{url} trả về HTTP {}", response.status()));
+            continue;
+        }
+        match response.text().await {
+            Ok(body) => match parse_models(&body) {
+                Ok(ids) => return Ok(ids),
+                Err(why) => refusals.push(format!("{url}: {why}")),
+            },
+            Err(error) => refusals.push(format!("{url}: {error}")),
+        }
+    }
+    Err(format!("không tải được /models — {}", refusals.join(" · ")))
+}
+
+/// The model ids a `/models` body lists, each with the window it states.
+///
+/// The shape is the OpenAI-compatible one — `{"data": [{"id": ...}]}` — and the
+/// window is `context_length` where OpenRouter states it and `max_context_length`
+/// where others do, as a number or as a numeric string. Everything else is
+/// skipped rather than refused: an entry with no id names no model, a body with
+/// no `data` array is not a listing at all, and a body that is not JSON is a
+/// proxy's error page. The caller turns all three into the one line it prints.
+fn parse_models(body: &str) -> Result<Vec<(String, Option<u32>)>, String> {
+    let listing: serde_json::Value =
+        serde_json::from_str(body).map_err(|error| format!("body không phải JSON: {error}"))?;
+    let data = listing
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "JSON không có mảng data: không phải một /models listing".to_string())?;
+    let mut ids: Vec<(String, Option<u32>)> = Vec::new();
+    for entry in data {
+        let Some(id) = entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        // The same id twice is one row: a reader choosing between two identical
+        // rows is being asked a question with one answer.
+        if ids.iter().any(|(seen, _)| seen == id) {
+            continue;
+        }
+        ids.push((id.to_string(), entry_window(entry)));
+    }
+    Ok(ids)
+}
+
+/// The window one listing entry states, from either of the two names vendors use
+/// for it, in the order tried so the more specific one wins.
+fn entry_window(entry: &serde_json::Value) -> Option<u32> {
+    ["context_length", "max_context_length"]
+        .iter()
+        .find_map(|field| entry.get(*field).and_then(window_number))
+}
+
+/// A window a listing states, as a `u32`, and `None` for anything that is not one
+/// — a count of zero is not a window, and a number too large for a `u32` is not
+/// one either.
+fn window_number(value: &serde_json::Value) -> Option<u32> {
+    let tokens = match value {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    }?;
+    u32::try_from(tokens).ok().filter(|tokens| *tokens > 0)
 }
 
 /// Report a finished turn on the surface: the cancellation, the failure, or the
@@ -3370,7 +3773,10 @@ async fn run_tui(
                     | aivora_tui::UiRequest::ApplyModel { .. }
                     | aivora_tui::UiRequest::SetContext { .. }
                     | aivora_tui::UiRequest::SetThinking { .. }
-                    | aivora_tui::UiRequest::AddModel { .. } => {
+                    | aivora_tui::UiRequest::AddModel { .. }
+                    | aivora_tui::UiRequest::UpdateModel { .. }
+                    | aivora_tui::UiRequest::DeleteModel { .. }
+                    | aivora_tui::UiRequest::FetchModels { .. } => {
                         answer_models(&event_tx, setup, &backend, request);
                         continue;
                     }
@@ -3379,7 +3785,7 @@ async fn run_tui(
                     // process builds, and the page's store owns neither.
                     request @ (aivora_tui::UiRequest::Skills
                     | aivora_tui::UiRequest::SetSkill { .. }) => {
-                        answer_skills(&event_tx, setup, skills, args, request);
+                        answer_skills(&event_tx, setup, &backend, skills, args, request);
                         continue;
                     }
                     request => {
@@ -4220,7 +4626,10 @@ fn serve_page(
         | aivora_tui::UiRequest::ApplyModel { .. }
         | aivora_tui::UiRequest::SetContext { .. }
         | aivora_tui::UiRequest::SetThinking { .. }
-        | aivora_tui::UiRequest::AddModel { .. } => None,
+        | aivora_tui::UiRequest::AddModel { .. }
+        | aivora_tui::UiRequest::UpdateModel { .. }
+        | aivora_tui::UiRequest::DeleteModel { .. }
+        | aivora_tui::UiRequest::FetchModels { .. } => None,
         // The skills panel's questions are answered before they get here for the
         // same reason: they edit the config file and the prompt, and a page
         // question is handed neither.
@@ -5884,6 +6293,29 @@ mod tests {
         }
     }
 
+    /// A backend over a conversation that is one system prompt, so a call that
+    /// rewrites the head of the history has something to rewrite. The provider
+    /// points at a port nothing listens on: nothing in these tests sends a
+    /// request.
+    fn prompt_backend(cwd: &Path, prompt: &str) -> InProcessBackend {
+        let store = Arc::new(Mutex::new(
+            SessionStore::open(&cwd.join("sessions.db")).expect("a session store"),
+        ));
+        let provider = OpenAiCompatibleProvider::new("http://127.0.0.1:1/v1", "sk-test", "m1");
+        let agent = Agent::new(provider, None);
+        let recorder = Recorder::new("s-prompt".to_string(), 0, store.clone(), None);
+        InProcessBackend::new(
+            "s-prompt".to_string(),
+            cwd.to_path_buf(),
+            store,
+            agent,
+            vec![Message::system(prompt)],
+            recorder,
+            Vec::new(),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+    }
+
     /// The rows the page was just sent, skipping whatever else came first.
     fn rows_sent(
         event_rx: &std::sync::mpsc::Receiver<aivora_tui::UiEvent>,
@@ -5927,6 +6359,9 @@ reasoning_effort = "high"
         // The endpoint comes along, because the add form offers the URLs the
         // config already sends to instead of making the reader retype one.
         assert_eq!(models[0].base_url, "https://api.deepseek.com/v1");
+        // The variable the key comes from travels too: the form edits it, and a
+        // `/models` fetch is authorised with it.
+        assert_eq!(models[0].api_key_env, "AIVORA_API_KEY");
         assert_eq!(models[0].context, Some(131_072));
         assert_eq!(models[0].thinking, model_panel::Thinking::High);
 
@@ -5938,8 +6373,28 @@ reasoning_effort = "high"
             context: None,
             thinking: String::new(),
         };
-        let row = panel_model(&bare, "http://localhost:1234/v1");
+        let local = AivoraConfig {
+            providers: [(
+                "local".to_string(),
+                ProviderProfile {
+                    id: "local".to_string(),
+                    base_url: "http://localhost:1234/v1".to_string(),
+                    api_key_env: "LOCAL_API_KEY".to_string(),
+                    api_key: String::new(),
+                    model: String::new(),
+                    context_limit: None,
+                    referer: String::new(),
+                    title: String::new(),
+                    reasoning_effort: String::new(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..AivoraConfig::default()
+        };
+        let row = panel_model(&bare, &local);
         assert_eq!(row.base_url, "http://localhost:1234/v1");
+        assert_eq!(row.api_key_env, "LOCAL_API_KEY");
         assert_eq!(row.context, None);
         assert_eq!(row.thinking, model_panel::Thinking::Off);
         assert_eq!(row.thinking.as_config(), "");
@@ -6554,10 +7009,15 @@ reasoning_effort = "high"
         ];
         let args = Args::parse_from(["aivora", "--no-context-files"]);
         let (tx, rx) = std::sync::mpsc::channel();
+        // The session is running with a prompt of its own, so a switch that only
+        // reached the *next* session would leave this one answering from the
+        // catalog it started with.
+        let backend = prompt_backend(&dir.0, "skills: graphify and commit");
 
         answer_skills(
             &tx,
             &mut setup,
+            &backend,
             &skills,
             &args,
             aivora_tui::UiRequest::SetSkill {
@@ -6577,6 +7037,19 @@ reasoning_effort = "high"
             Some(&false),
             "the switch is the session's"
         );
+        // The prompt the turn after this one sends is the rebuilt one, not the
+        // one the session started with — and the runtime takes it at the head of
+        // the running history, which is what makes the two the same prompt. The
+        // runtime's own tests cover what it does with the head; here it is enough
+        // that the call reaches a backend that still holds one.
+        assert_ne!(
+            setup.system_prompt, "skills: graphify and commit",
+            "the prompt was not built again"
+        );
+        assert!(
+            backend.set_system_prompt(&setup.system_prompt),
+            "the running session has no system head to rewrite"
+        );
         let rows = skills_sent(&rx);
         assert!(
             !rows[0].enabled,
@@ -6590,6 +7063,7 @@ reasoning_effort = "high"
         answer_skills(
             &tx,
             &mut setup,
+            &backend,
             &skills,
             &args,
             aivora_tui::UiRequest::SetSkill {
@@ -6707,6 +7181,422 @@ reasoning_effort = "high"
         assert!(lines[0].ends_with(" tok"), "{listing}");
         assert!(lines[1].starts_with("○ commit "), "{listing}");
         assert_eq!(skills_listing(cwd, &[], &[]), "no skills discovered");
+    }
+
+    // -----------------------------------------------------------------
+    // The model panel's three new answers: an edit, a delete and the
+    // endpoint's own listing.
+    // -----------------------------------------------------------------
+
+    /// Two profiles the panel can edit, one of them carrying the three keys its
+    /// form cannot show.
+    const PANEL_EDITABLE: &str = r#"[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_KEY"
+api_key = "sk-inline"
+referer = "https://aivora.example"
+title = "Aivora"
+model = "deepseek-chat"
+context_limit = 131072
+reasoning_effort = "high"
+
+[providers.other]
+base_url = "https://api.example.com/v1"
+api_key_env = "OTHER_KEY"
+model = "gpt-5"
+"#;
+
+    /// Everything the panel was sent, in the order it was sent.
+    fn events_sent(event_rx: &std::sync::mpsc::Receiver<aivora_tui::UiEvent>) -> Vec<String> {
+        let mut seen = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            seen.push(match event {
+                aivora_tui::UiEvent::Models { models, current } => {
+                    format!("models {} current {current}", models.len())
+                }
+                aivora_tui::UiEvent::ModelsApplied { id, note } => {
+                    format!("applied {id} {}", note.unwrap_or_default())
+                }
+                aivora_tui::UiEvent::Model(model) => format!("model {model}"),
+                aivora_tui::UiEvent::ContextWindow(window) => format!("window {window}"),
+                aivora_tui::UiEvent::ModelsFetched { ids, note } => {
+                    format!("fetched {} {}", ids.len(), note.unwrap_or_default())
+                }
+                _ => "other".to_string(),
+            });
+        }
+        seen
+    }
+
+    /// `Enter` on the edit form writes over the profile the form was filled from:
+    /// the six cells the reader can see, and the three the form cannot show, which
+    /// an overwrite of the whole table would otherwise drop.
+    #[test]
+    fn an_edit_writes_over_the_profile_the_form_came_from() {
+        let dir = TempDir::new("panel-edit");
+        let path = dir.0.join("aivora.toml");
+        std::fs::write(&path, PANEL_EDITABLE).expect("a config");
+        let mut setup = page_setup(&dir.0);
+        setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+        setup.profile = "deepseek".to_string();
+        setup.model = "deepseek-chat".to_string();
+        let backend = prompt_backend(&dir.0, "skills: none");
+        assert!(
+            backend.set_model("deepseek-chat"),
+            "the session is running it"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        answer_models(
+            &tx,
+            &mut setup,
+            &backend,
+            aivora_tui::UiRequest::UpdateModel {
+                id: "deepseek".to_string(),
+                original: "deepseek".to_string(),
+                model: "deepseek-reasoner".to_string(),
+                base_url: "https://api.deepseek.com/v1".to_string(),
+                api_key_env: "DEEPSEEK_KEY".to_string(),
+                context: Some(65_536),
+                thinking: model_panel::Thinking::Medium,
+            },
+        );
+
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("model = \"deepseek-reasoner\""), "{text}");
+        assert!(text.contains("api_key_env = \"DEEPSEEK_KEY\""), "{text}");
+        assert!(text.contains("context_limit = 65536"), "{text}");
+        assert!(text.contains("reasoning_effort = \"medium\""), "{text}");
+        // The keys the form has no cell for survive the overwrite.
+        assert!(text.contains("api_key = \"sk-inline\""), "{text}");
+        assert!(
+            text.contains("referer = \"https://aivora.example\""),
+            "{text}"
+        );
+        assert!(text.contains("title = \"Aivora\""), "{text}");
+        // And the profile beside it is not the one being edited.
+        assert!(text.contains("model = \"gpt-5\""), "{text}");
+
+        // The session that was running the profile moved with it, and said so:
+        // the name on the composer's border is the model the next turn sends.
+        assert_eq!(backend.model().as_deref(), Some("deepseek-reasoner"));
+        assert_eq!(setup.model, "deepseek-reasoner");
+        assert_eq!(setup.context_window, Some(65_536));
+        let sent = events_sent(&rx);
+        assert!(
+            sent.contains(&"model deepseek-reasoner".to_string()),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .any(|event| event == "models 2 current deepseek"),
+            "the list goes back with the edit in it: {sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .any(|event| event.starts_with("applied deepseek đã sửa")),
+            "{sent:?}"
+        );
+    }
+
+    /// An edit of a profile this session is not running writes the file and moves
+    /// nothing: the model on the border is the one this run started with.
+    #[test]
+    fn an_edit_of_another_profile_leaves_the_running_model_alone() {
+        let dir = TempDir::new("panel-edit-other");
+        let path = dir.0.join("aivora.toml");
+        std::fs::write(&path, PANEL_EDITABLE).expect("a config");
+        let mut setup = page_setup(&dir.0);
+        setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+        setup.profile = "deepseek".to_string();
+        let backend = prompt_backend(&dir.0, "skills: none");
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        answer_models(
+            &tx,
+            &mut setup,
+            &backend,
+            aivora_tui::UiRequest::UpdateModel {
+                id: "other-2".to_string(),
+                original: "other".to_string(),
+                model: "gpt-5-mini".to_string(),
+                base_url: "https://api.example.com/v1".to_string(),
+                api_key_env: "OTHER_KEY".to_string(),
+                context: None,
+                thinking: model_panel::Thinking::Off,
+            },
+        );
+
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("model = \"gpt-5-mini\""), "{text}");
+        assert!(
+            text.contains("[providers.other-2]"),
+            "the table moved with the id: {text}"
+        );
+        assert!(!text.contains("[providers.other]"), "{text}");
+        let sent = events_sent(&rx);
+        assert!(
+            !sent.iter().any(|event| event.starts_with("model ")),
+            "nothing on the border changed: {sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .any(|event| event.starts_with("applied other-2 đã đổi tên other")),
+            "{sent:?}"
+        );
+    }
+
+    /// A delete is refused for the only profile a config holds, and writes for any
+    /// other — the one the session is running included, which keeps running it.
+    #[test]
+    fn a_delete_is_refused_for_the_only_profile_and_writes_for_any_other() {
+        // The rule, on its own: one profile in the config is one too few to lose.
+        let solo = AivoraConfig {
+            providers: [(
+                "solo".to_string(),
+                ProviderProfile {
+                    id: "solo".to_string(),
+                    base_url: "http://127.0.0.1:1/v1".to_string(),
+                    api_key_env: String::new(),
+                    api_key: String::new(),
+                    model: "m".to_string(),
+                    context_limit: None,
+                    referer: String::new(),
+                    title: String::new(),
+                    reasoning_effort: String::new(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..AivoraConfig::default()
+        };
+        let why = delete_refusal(&solo, "solo", "solo").expect("the last profile is refused");
+        assert!(why.contains("duy nhất") && why.contains("solo"), "{why}");
+
+        // Through the panel's own question: the file is not touched and the note
+        // says why.
+        let dir = TempDir::new("panel-delete");
+        let path = dir.0.join("aivora.toml");
+        std::fs::write(&path, PANEL_CONFIG).expect("a config");
+        let before = std::fs::read_to_string(&path).expect("read");
+        let mut setup = page_setup(&dir.0);
+        setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+        setup.profile = "deepseek".to_string();
+        let backend = prompt_backend(&dir.0, "skills: none");
+        let (tx, rx) = std::sync::mpsc::channel();
+        answer_models(
+            &tx,
+            &mut setup,
+            &backend,
+            aivora_tui::UiRequest::DeleteModel {
+                id: "deepseek".to_string(),
+            },
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            before,
+            "a refused delete wrote the file"
+        );
+        let sent = events_sent(&rx);
+        assert!(
+            sent.iter()
+                .any(|event| event.contains("không xoá được deepseek")),
+            "{sent:?}"
+        );
+
+        // A config with two profiles loses the one the reader named.
+        std::fs::write(&path, PANEL_EDITABLE).expect("a config");
+        setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+        let (tx, rx) = std::sync::mpsc::channel();
+        answer_models(
+            &tx,
+            &mut setup,
+            &backend,
+            aivora_tui::UiRequest::DeleteModel {
+                id: "other".to_string(),
+            },
+        );
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("[providers.other]"), "{text}");
+        assert!(text.contains("[providers.deepseek]"), "{text}");
+        let sent = events_sent(&rx);
+        assert!(
+            sent.iter()
+                .any(|event| event.starts_with("applied other đã xoá other")),
+            "{sent:?}"
+        );
+    }
+
+    /// A `/models` body in the OpenAI-compatible shape becomes ids, each with the
+    /// window it states under either of the two names vendors use for it.
+    #[test]
+    fn a_models_listing_is_read_into_ids_and_windows() {
+        let body = r#"{"data":[
+            {"id":"gpt-5","context_length":200000},
+            {"id":"local","max_context_length":"8192"},
+            {"id":"no-window"},
+            {"id":"  "},
+            {"id":"gpt-5","context_length":1}
+        ]}"#;
+        assert_eq!(
+            parse_models(body).expect("a listing"),
+            vec![
+                ("gpt-5".to_string(), Some(200_000)),
+                ("local".to_string(), Some(8192)),
+                ("no-window".to_string(), None),
+            ],
+            "a second row for one id is the same row"
+        );
+    }
+
+    /// Anything else is not a listing: a body that is not JSON, a JSON object with
+    /// no `data` array, and a `data` that is not an array.
+    #[test]
+    fn a_body_that_is_not_a_listing_is_refused() {
+        for body in [
+            "<html>proxy error</html>",
+            r#"{"oops": true}"#,
+            r#"{"data": "gpt-5"}"#,
+            r#"{"data": null}"#,
+        ] {
+            let refused = parse_models(body).expect_err(body);
+            assert!(!refused.is_empty(), "{body}");
+        }
+        // An empty list is a listing with nothing in it, which is an answer: the
+        // caller says so rather than pretending the endpoint failed.
+        assert_eq!(parse_models(r#"{"data":[]}"#), Ok(Vec::new()));
+    }
+
+    /// The URL is tried as the profile states it, and under `/v1` only when that
+    /// is somewhere else: a base URL that already ends in `/v1` is the file saying
+    /// which one it means.
+    #[test]
+    fn the_models_url_is_tried_as_stated_and_then_under_v1() {
+        assert_eq!(
+            models_urls("https://api.example.com/v1"),
+            vec!["https://api.example.com/v1/models".to_string()]
+        );
+        assert_eq!(
+            models_urls("  https://api.example.com/v1/  "),
+            vec!["https://api.example.com/v1/models".to_string()]
+        );
+        assert_eq!(
+            models_urls("https://api.example.com"),
+            vec![
+                "https://api.example.com/models".to_string(),
+                "https://api.example.com/v1/models".to_string(),
+            ]
+        );
+        // A profile pointed at the chat endpoint has its listing beside it.
+        assert_eq!(
+            models_urls("https://api.example.com/v1/chat/completions"),
+            vec!["https://api.example.com/v1/models".to_string()]
+        );
+        assert!(models_urls("   ").is_empty(), "no endpoint, nothing to try");
+    }
+
+    /// A server that answers one request with `status` and `body`, and the URL it
+    /// answered on.
+    fn serve_once(status: &str, body: &str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let at = listener.local_addr().expect("the port it took");
+        let status = status.to_string();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 2048];
+                let _ = std::io::Read::read(&mut stream, &mut buffer);
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: \
+                     {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                let _ = std::io::Write::write_all(&mut stream, body.as_bytes());
+            }
+        });
+        format!("http://{at}/v1/models")
+    }
+
+    /// The fetch itself, against a server on this machine: a 200 becomes the ids,
+    /// and a 404 is the one line that says which URL said what — never a listing
+    /// parsed out of an error body.
+    #[test]
+    fn the_fetch_reads_an_answer_and_refuses_an_error_page() {
+        let body = r#"{"data":[{"id":"gpt-5","context_length":200000}]}"#;
+        let ok = serve_once("200 OK", body);
+        let ids = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(fetch_model_ids(std::slice::from_ref(&ok), ""))
+            .expect("a listing");
+        assert_eq!(ids, vec![("gpt-5".to_string(), Some(200_000))]);
+
+        // A 404 that happens to carry a body shaped like a listing is still a
+        // 404: the status decides, not the text.
+        let missing = serve_once("404 Not Found", body);
+        let refused = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(fetch_model_ids(&[missing], ""))
+            .expect_err("a 404 is not a listing");
+        assert!(refused.contains("404"), "{refused}");
+    }
+
+    /// The key the form's variable names, or the profile's own: a variable nobody
+    /// set is the mistake worth reporting, and an endpoint that needs no key is
+    /// the one case where nothing is missing.
+    #[test]
+    fn the_fetch_uses_the_variable_the_form_names_or_the_profiles_key() {
+        let cfg = AivoraConfig {
+            providers: [
+                (
+                    "env".to_string(),
+                    ProviderProfile {
+                        id: "env".to_string(),
+                        base_url: String::new(),
+                        api_key_env: "AIVORA_TEST_UNSET_KEY".to_string(),
+                        api_key: String::new(),
+                        model: String::new(),
+                        context_limit: None,
+                        referer: String::new(),
+                        title: String::new(),
+                        reasoning_effort: String::new(),
+                    },
+                ),
+                (
+                    "inline".to_string(),
+                    ProviderProfile {
+                        id: "inline".to_string(),
+                        base_url: String::new(),
+                        api_key_env: "AIVORA_TEST_INLINE_KEY".to_string(),
+                        api_key: "sk-inline".to_string(),
+                        model: String::new(),
+                        context_limit: None,
+                        referer: String::new(),
+                        title: String::new(),
+                        reasoning_effort: String::new(),
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..AivoraConfig::default()
+        };
+
+        let refused = fetch_api_key(&cfg, "AIVORA_TEST_UNSET_KEY")
+            .expect_err("a variable nobody set is not a key");
+        assert!(refused.contains("AIVORA_TEST_UNSET_KEY"), "{refused}");
+        assert_eq!(
+            fetch_api_key(&cfg, "AIVORA_TEST_INLINE_KEY").expect("the profile carries one"),
+            "sk-inline"
+        );
+        assert_eq!(
+            fetch_api_key(&cfg, "").expect("a local endpoint needs no key"),
+            ""
+        );
     }
 }
 
