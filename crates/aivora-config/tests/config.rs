@@ -370,11 +370,30 @@ fn skills_discovery_frontmatter_and_prompt_listing() {
     assert!(ours.iter().any(|s| s.name == bare_name));
 
     let listing = format_skills_for_prompt(&skills);
-    assert!(listing.contains(&name), "{listing}");
+    assert!(
+        listing.contains(&format!("- {name}: Work with PDFs: extract and merge")),
+        "{listing}"
+    );
     assert!(
         !listing.contains(&hidden_name),
         "disabled skills stay out: {listing}"
     );
+    // Grouped by root: the layout is stated once, the root is a header printed
+    // once, and the skill line carries no absolute path of its own.
+    assert!(listing.contains("<root>/<slug>/SKILL.md"), "{listing}");
+    let aivora_root = dir.join(".aivora").join("skills");
+    let header = format!("[{}]", aivora_root.display());
+    assert_eq!(listing.matches(&header).count(), 1, "{listing}");
+    assert!(
+        !listing.contains(&pdf.path.display().to_string()),
+        "the file's path is not repeated on its line: {listing}"
+    );
+    for line in listing.lines().filter(|line| line.starts_with("- ")) {
+        assert!(
+            !line.contains(&aivora_root.display().to_string()),
+            "a skill line repeats its root: {line}"
+        );
+    }
     assert_eq!(format_skills_for_prompt(&[]), "");
     let _ = std::fs::remove_dir_all(&dir);
 }
