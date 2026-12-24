@@ -475,6 +475,11 @@ pub struct SkillRow {
     /// `"repo"` for a skill the project's own roots hold, `"global"` for one the
     /// user's do.
     pub source: String,
+    /// The skill's own one-paragraph description, as its frontmatter wrote it.
+    /// Carried so a surface that lists the rows can say what a row is before the
+    /// reader switches it; the catalog line and its cost are computed from the
+    /// same text, so the two cannot describe different files.
+    pub description: String,
     /// Estimated tokens of this skill's line in the catalog — what switching it
     /// off gives back. Counted whether or not it is on, so the panel can say
     /// what turning it on would cost.
@@ -500,6 +505,7 @@ pub fn skill_rows(cwd: &Path, skills: &[Skill], disabled: &[String]) -> Vec<Skil
             SkillRow {
                 name: skill.name.clone(),
                 source: skill_source(cwd, &skill.path).to_string(),
+                description: skill.description.clone(),
                 tokens: line_tokens(&catalog_line(&root, skill)),
                 enabled: in_catalog(skill, disabled),
             }

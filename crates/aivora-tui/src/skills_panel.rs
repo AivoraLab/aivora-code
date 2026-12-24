@@ -27,12 +27,36 @@
 //! ones the enabled skills cost, so turning a pack off is visible in the total
 //! before the caller has written anything.
 //!
-//! The `●`/`○` is a button of its own. It stands in the same column on every row
-//! ([`MARK_COLUMN`]), and the pointer reaches it without the two-step the rest of
-//! the row takes: a press there toggles at once, where a press on the row chooses
-//! it first and a second press on that same row toggles it. All three answers are
-//! the [`Action::Toggle`] the `Space` key returns, so the ways in cannot drift
-//! apart.
+//! The rows are a table: `[x]` or `[ ]`, the name, where the skill came from and
+//! what its line costs, each in a column of its own so a reader can scan down one
+//! of them instead of reading across every row. The name takes whatever the other
+//! two columns leave, up to [`NAME_MAX`] — past that the columns drift apart and
+//! the eye loses the row between them. A column that does not fit is not drawn at
+//! all rather than drawn half: a table whose rows disagree about where a column
+//! starts is worse than a table with fewer columns, and a row that spilled past
+//! the frame would be worse than both. The cost goes first when the dock narrows
+//! and the root after it, because a reader who is deciding what to switch off is
+//! reading the name.
+//!
+//! Under the list, [`PREVIEW_ROWS`] rows hold the chosen skill's description. The
+//! region keeps its height whether the text is two lines, one, or none, which is
+//! what stops the list above it from moving as the reader walks down it. The text
+//! is wrapped to the width the frame hands over — no word is cut in half where a
+//! whole one would do — and the second row ends in `…` when the description runs
+//! past it.
+//!
+//! The list is taller than its room often enough that [`scroll`] answers where the
+//! bar goes: the last column of the dock belongs to it, every row stops one cell
+//! short of the frame so the two never collide, and a list that fits draws no bar
+//! at all because a bar that has nothing to say is a lie about the size of the
+//! list.
+//!
+//! The `[x]`/`[ ]` is a button of its own. It stands in the same column on every
+//! row ([`MARK_COLUMN`], [`MARK_WIDTH`] cells wide), and the pointer reaches it
+//! without the two-step the rest of the row takes: a press there toggles at once,
+//! where a press on the row chooses it first and a second press on that same row
+//! toggles it. All three answers are the [`Action::Toggle`] the `Space` key
+//! returns, so the ways in cannot drift apart.
 //!
 //! One limitation is worth stating where it is enforced: the foot is six buttons
 //! on one row, and a row of [`hits`] carries no column — so a click that names
@@ -56,7 +80,7 @@ pub const TITLE: &str = "Skills";
 /// The one line the panel says when the list it would draw is empty.
 pub const NO_MATCH: &str = "không có skill nào khớp";
 
-/// The column the `●`/`○` stands on, counted from the dock's first column.
+/// The column the `[x]`/`[ ]` stands on, counted from the dock's first column.
 ///
 /// A press on that column toggles the row at once — the mark is a button, not a
 /// decoration — so the caller compares the pointer's column with this one before it
@@ -64,6 +88,52 @@ pub const NO_MATCH: &str = "không có skill nào khớp";
 /// chosen one too: the `›` moves into the gutter beside the mark rather than
 /// pushing it aside, so the mark never slides out from under the pointer.
 pub const MARK_COLUMN: u16 = 3;
+
+/// How many cells the mark takes: `[x]` and `[ ]` are the same three, so the name
+/// column starts on the same cell whether the skill is on or off.
+pub const MARK_WIDTH: u16 = 3;
+
+/// The column the name starts on, counted from the dock's first column: the mark,
+/// the cell after it, and the arrow and the space [`gutter`] and [`BODY_LEAD`] spend
+/// before them.
+pub const NAME_COLUMN: u16 = MARK_COLUMN + MARK_WIDTH + 1;
+
+/// The rows the dock keeps under the list for the chosen skill's description.
+///
+/// Two, and always two: the region is a fixed part of the dock rather than
+/// something that grows with the text, so walking the list does not move the rows
+/// the reader is walking.
+pub const PREVIEW_ROWS: usize = 2;
+
+/// The cells the body of a row spends before the name column: the arrow, the gap
+/// beside it, the mark and the gap after it. The dock's own gutter is not counted
+/// here — [`gutter`] adds that one.
+const BODY_LEAD: usize = 6;
+
+/// The narrowest name column worth drawing. A name cut to less than this is an
+/// ellipsis with a letter in front of it, and the row reads as broken; the columns
+/// beside the name give way before it goes below this.
+const NAME_MIN: usize = 8;
+
+/// The cells between two columns.
+const GAP: usize = 2;
+
+/// The most the source column takes. `project` fills it; a caller that sends a
+/// longer word gets it shortened rather than a table with no room for names.
+const SOURCE_MAX: usize = 8;
+
+/// The most the cost column takes — `~123.4k tok` and a cell to spare. A count
+/// longer than this is rounded into it, not allowed to push the name aside.
+const TOKENS_MAX: usize = 11;
+
+/// The most the name column takes, however wide the terminal is.
+///
+/// Past this the name is not the reading any more: a dock an arm wide with a name
+/// at its left and a cost at its right is two columns with a field of spaces
+/// between them, and the eye loses the row on the way across. The cells the name
+/// leaves are the band's own fill, so the four columns stay together and the row
+/// ends where its last word does.
+const NAME_MAX: usize = 32;
 
 /// One key of a foot: the glyphs to press, what it does, and what the dock does
 /// when the pointer presses the button instead — the same [`Act`] the keyboard
@@ -119,10 +189,14 @@ const KEYS: [Key; 6] = [
 pub struct Skill {
     /// The name the model sees, and the key every answer names it by.
     pub name: String,
-    /// Where it came from, already shortened by the caller to the one word a row
-    /// has room for: `global` for the roots outside this project, `repo` for the
-    /// ones inside it.
+    /// Where it came from, already shortened by the caller to the one word the
+    /// column has room for: `global` for the roots outside this project, `project`
+    /// for the ones inside it.
     pub source: String,
+    /// The one-paragraph description the skill file writes for itself: what the
+    /// preview under the list says about the chosen row. Empty is honest for a
+    /// skill whose frontmatter names none, and reads as a row with nothing to add.
+    pub description: String,
     /// What it costs the prompt when it is on. Zero is honest for a pack nobody
     /// has measured yet, and reads as free rather than as unknown.
     pub tokens: u64,
@@ -170,7 +244,7 @@ pub enum Act {
     /// Exactly the key the button names, so the press and the keystroke reach the
     /// same branch of the state machine.
     Key(KeyCode),
-    /// The `●`/`○` of a row ([`MARK_COLUMN`]): flip that skill now, without the
+    /// The `[x]`/`[ ]` of a row ([`MARK_COLUMN`]): flip that skill now, without the
     /// choosing click a press elsewhere on the row needs.
     Toggle { row: usize },
 }
@@ -494,13 +568,15 @@ impl Panel {
 /// [`draw`] fills from it and [`hits`] reads [`draw`], so the two cannot disagree
 /// about which frame row is which skill. `head` is the title and the filter line,
 /// `gap` the blank line that separates them from the list, `body` the rows of the
-/// list, `note` the line that says something back, `key_gap` the blank line above
-/// the foot, and `keys` whether the foot survived the height.
+/// list, `preview` the rows the chosen skill's description keeps under it, `note`
+/// the line that says something back, `key_gap` the blank line above the foot, and
+/// `keys` whether the foot survived the height.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Plan {
     head: usize,
     gap: bool,
     body: usize,
+    preview: usize,
     note: bool,
     key_gap: bool,
     keys: usize,
@@ -508,18 +584,26 @@ struct Plan {
 
 /// The split for a dock `height` rows tall.
 ///
-/// The title always survives, then the foot, then the note, then the list: the two
-/// blank lines are decoration and are the first thing a short dock gives up, because
-/// a blank row only earns its height when there are rows to separate. The list is
-/// what the reader opened, so a dock between three and six rows tall spends one row
-/// on the foot and the rest on the list rather than the other way round — and a dock
-/// with room for two rows is a title and nothing else, which is a dock still opening
-/// rather than one that lost its keys.
-fn plan(height: usize, has_note: bool) -> Plan {
+/// The title always survives, then the foot, then the three things the reader
+/// opened the dock for, in the order they are worth a row: one row of the list,
+/// the preview's two, then the note. The two blank lines are decoration and are
+/// the first thing a short dock gives up, because a blank row only earns its height
+/// when there are rows to separate. The list is what the reader opened, so a dock
+/// between three and six rows tall spends one row on the foot and the rest on the
+/// list rather than the other way round — and a dock with room for two rows is a
+/// title and nothing else, which is a dock still opening rather than one that lost
+/// its keys.
+///
+/// The preview is reserved whole or not at all. Half of it would move the list
+/// above it whenever the description got shorter, which is the one thing a fixed
+/// region exists to prevent — and a list with no rows has nothing to describe, so
+/// an empty list spends the rows on the note instead.
+fn plan(height: usize, has_note: bool, has_rows: bool) -> Plan {
     let mut plan = Plan {
         head: height.min(2),
         gap: false,
         body: 0,
+        preview: 0,
         note: false,
         key_gap: false,
         keys: 0,
@@ -530,10 +614,15 @@ fn plan(height: usize, has_note: bool) -> Plan {
     let rest = height - plan.head;
     plan.keys = usize::from(rest >= 3);
     let mut spare = rest - plan.keys;
+    let first_row = usize::from(has_rows);
+    if has_rows && spare >= first_row + PREVIEW_ROWS {
+        plan.preview = PREVIEW_ROWS;
+        spare -= PREVIEW_ROWS;
+    }
     // A note costs a row, and it is worth one only when the list keeps a row of its
     // own beside it: a refusal that hides the thing it is about is worse than no
     // refusal.
-    plan.note = has_note && spare >= 2;
+    plan.note = has_note && spare > first_row;
     spare -= usize::from(plan.note);
     if spare >= 4 {
         plan.gap = true;
@@ -699,13 +788,114 @@ fn filter_line(view: &View) -> Line<'static> {
     Line::from(spans)
 }
 
-/// One skill row: `› ● graphify  repo  ~400 tok`.
+/// What a row costs, as the last column says it.
+fn token_label(tokens: u64) -> String {
+    format!("~{} tok", tokens_text(tokens))
+}
+
+/// How the table divides, in cells, for one dock width.
 ///
-/// Every row says the same four things in the same order — whether it is on, its
-/// name, where it came from, what it costs — so the column a reader is looking for is
-/// in the same place on every line. A skill that is off keeps its name in the quiet
-/// grey rather than losing it: the row is how it is turned back on.
-fn row_line(skill: &Skill, selected: bool) -> Line<'static> {
+/// A zero is a column the dock was too narrow to draw: the row says nothing there
+/// rather than saying it somewhere else.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Columns {
+    name: usize,
+    source: usize,
+    tokens: usize,
+}
+
+/// What the columns are wide for a dock `width` columns wide.
+///
+/// The name takes whatever the other two leave, up to [`NAME_MAX`], and the two
+/// give way to it in the order they are worth: the cost of a row goes first, then
+/// the root it came from. The widths are read off the whole filtered list rather
+/// than off the rows on screen, so scrolling cannot make a column jump sideways
+/// under the reader.
+fn columns(view: &View, width: usize) -> Columns {
+    // The gutter the band starts in and the last column, which belongs to the bar.
+    let mut left = width.saturating_sub(BODY_LEAD + 2);
+    let widest = |text: &str| UnicodeWidthStr::width(text);
+    let tokens = view
+        .rows
+        .iter()
+        .map(|skill| widest(token_label(skill.tokens).as_str()))
+        .max()
+        .unwrap_or(0)
+        .min(TOKENS_MAX);
+    let source = view
+        .rows
+        .iter()
+        .map(|skill| widest(skill.source.as_str()))
+        .max()
+        .unwrap_or(0)
+        .min(SOURCE_MAX);
+    let mut cols = Columns::default();
+    if tokens > 0 && left >= NAME_MIN + GAP + tokens {
+        cols.tokens = tokens;
+        left -= tokens + GAP;
+    }
+    if source > 0 && left >= NAME_MIN + GAP + source {
+        cols.source = source;
+        left -= source + GAP;
+    }
+    cols.name = left.min(NAME_MAX);
+    cols
+}
+
+/// The longest prefix of `text` that fits in `width` cells, with no mark of the
+/// cut: [`fit`] adds one, and the preview builds its own.
+fn cut(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let wide = ch.width().unwrap_or_default();
+        if used + wide > width {
+            break;
+        }
+        used += wide;
+        out.push(ch);
+    }
+    out
+}
+
+/// `text` in exactly `width` cells: cut with `…` when it is longer, padded with
+/// spaces when it is shorter.
+///
+/// The columns line up because every cell of them is written, not because the
+/// terminal happens to pad — a name one cell short would otherwise pull the columns
+/// after it one cell left.
+fn fit(text: &str, width: usize) -> String {
+    let cells = UnicodeWidthStr::width(text);
+    if cells == width {
+        return text.to_string();
+    }
+    if cells < width {
+        return format!("{text}{}", " ".repeat(width - cells));
+    }
+    if width == 0 {
+        return String::new();
+    }
+    format!("{}…", cut(text, width - 1))
+}
+
+/// `text` at the right edge of a column `width` cells wide, so the costs line up on
+/// their last digit rather than on their first.
+fn right(text: &str, width: usize) -> String {
+    let cells = UnicodeWidthStr::width(text);
+    if cells >= width {
+        return fit(text, width);
+    }
+    format!("{}{text}", " ".repeat(width - cells))
+}
+
+/// One skill row: `› [x] graphify  project  ~400 tok`.
+///
+/// Every row says the same four things in the same order and in the same columns —
+/// whether it is on, its name, where it came from, what it costs — so the column a
+/// reader is looking for is in the same place on every line. A skill that is off
+/// keeps its name in the quiet grey rather than losing it: the row is how it is
+/// turned back on.
+fn row_line(skill: &Skill, selected: bool, cols: Columns) -> Line<'static> {
     let arrow = if selected {
         Span::styled(
             "›",
@@ -719,17 +909,19 @@ fn row_line(skill: &Skill, selected: bool) -> Line<'static> {
     // The mark is the row's button, so it keeps its own colour on the band too:
     // green for on, the quiet grey for off.
     let mark = if skill.enabled {
-        Span::styled("●", Style::default().fg(crate::OK.color()))
+        Span::styled("[x]", Style::default().fg(crate::OK.color()))
     } else {
-        Span::styled("○", Style::default().fg(crate::NOTE.color()))
+        Span::styled("[ ]", Style::default().fg(crate::NOTE.color()))
     };
     let mut spans = vec![
         arrow,
         Span::styled(" ", Style::default()),
         mark,
         Span::styled(" ", Style::default()),
-        Span::styled(
-            skill.name.clone(),
+    ];
+    if cols.name > 0 {
+        spans.push(Span::styled(
+            fit(&skill.name, cols.name),
             Style::default()
                 .fg(if skill.enabled {
                     crate::ASSIST_TEXT.color()
@@ -741,19 +933,89 @@ fn row_line(skill: &Skill, selected: bool) -> Line<'static> {
                 } else {
                     Modifier::empty()
                 }),
-        ),
-    ];
-    if !skill.source.is_empty() {
+        ));
+    }
+    if cols.source > 0 {
+        spans.push(Span::styled(" ".repeat(GAP), Style::default()));
         spans.push(Span::styled(
-            format!("  {}", skill.source),
+            fit(&skill.source, cols.source),
             Style::default().fg(crate::NOTE.color()),
         ));
     }
-    spans.push(Span::styled(
-        format!("  ~{} tok", tokens_text(skill.tokens)),
-        Style::default().fg(crate::CYAN.color()),
-    ));
+    if cols.tokens > 0 {
+        spans.push(Span::styled(" ".repeat(GAP), Style::default()));
+        spans.push(Span::styled(
+            right(&token_label(skill.tokens), cols.tokens),
+            Style::default().fg(crate::CYAN.color()),
+        ));
+    }
     Line::from(spans)
+}
+
+/// `text` broken into lines of at most `width` cells, on the spaces.
+///
+/// Words are kept whole wherever a whole one fits: a description cut mid-word reads
+/// as a rendering fault, and the dock has the width to avoid it almost always. A
+/// single word wider than the row is the one case with nowhere else to go, and it
+/// is cut where it stands rather than pushed onto a line that would spill.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let mut used = 0usize;
+    for word in text.split_whitespace() {
+        let cells = UnicodeWidthStr::width(word);
+        if cells > width {
+            if !line.is_empty() {
+                out.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            out.push(cut(word, width));
+            continue;
+        }
+        if !line.is_empty() {
+            if used + 1 + cells > width {
+                out.push(std::mem::take(&mut line));
+                used = 0;
+            } else {
+                line.push(' ');
+                used += 1;
+            }
+        }
+        line.push_str(word);
+        used += cells;
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
+/// The preview under the list: exactly [`PREVIEW_ROWS`] lines of at most `width`
+/// cells, wrapped from the chosen skill's description.
+///
+/// Exactly, and not "up to": a region that shrank to one line for a one-line
+/// description would pull everything under it up by a row, and the reader would see
+/// the dock twitch every time they pressed `j`. The last row says `…` when there is
+/// more text than there are rows, because a description that simply stopped would
+/// read as a description that ended.
+fn preview_lines(view: &View, width: usize) -> Vec<String> {
+    let room = width.saturating_sub(2).max(1);
+    let text = view
+        .rows
+        .get(view.selected)
+        .map(|skill| skill.description.as_str())
+        .unwrap_or_default();
+    let wrapped = wrap(text, room);
+    let mut out: Vec<String> = (0..PREVIEW_ROWS)
+        .map(|at| wrapped.get(at).cloned().unwrap_or_default())
+        .collect();
+    if wrapped.len() > PREVIEW_ROWS {
+        // The row that says it kept going spends its last cell on the mark: an
+        // ellipsis added after a full line would be the one cell that spilled.
+        let kept = cut(&wrapped[PREVIEW_ROWS - 1], room.saturating_sub(1));
+        out[PREVIEW_ROWS - 1] = format!("{}…", kept.trim_end());
+    }
+    out
 }
 
 /// The note row. The "nothing matched" line is information and takes the muted grey;
@@ -878,7 +1140,7 @@ fn draw(view: &View, width: u16, height: u16, hovered: Option<usize>) -> Drawn {
     }
     let width = width as usize;
     let height = height as usize;
-    let plan = plan(height, view.note.is_some());
+    let plan = plan(height, view.note.is_some(), !view.rows.is_empty());
     if plan.head >= 1 {
         drawn.lines.push(gutter(title_line(view), width, None));
     }
@@ -897,6 +1159,7 @@ fn draw(view: &View, width: u16, height: u16, hovered: Option<usize>) -> Drawn {
             noted = true;
         }
     }
+    let cols = columns(view, width);
     let first = first_visible(view, plan.body);
     for (at, skill) in view.rows.iter().enumerate().skip(first).take(plan.body) {
         let selected = at == view.selected;
@@ -904,7 +1167,18 @@ fn draw(view: &View, width: u16, height: u16, hovered: Option<usize>) -> Drawn {
         drawn.rows.push((drawn.lines.len() as u16, at));
         drawn
             .lines
-            .push(gutter(row_line(skill, selected), width, band));
+            .push(gutter(row_line(skill, selected, cols), width, band));
+    }
+    // The chosen skill's description, under the list and always the same two rows:
+    // the rows above it are the ones the reader is walking.
+    for text in preview_lines(view, width).into_iter().take(plan.preview) {
+        let line = Line::from(Span::styled(
+            text,
+            Style::default()
+                .fg(crate::NOTE.color())
+                .add_modifier(Modifier::ITALIC),
+        ));
+        drawn.lines.push(gutter(line, width, None));
     }
     if let Some(note) = view.note.as_ref().filter(|_| plan.note && !noted) {
         drawn.lines.push(gutter(note_line(note), width, None));
@@ -923,6 +1197,50 @@ fn draw(view: &View, width: u16, height: u16, hovered: Option<usize>) -> Drawn {
     drawn.rows.retain(|(row, _)| *row < kept);
     drawn.foot.retain(|press| press.row < kept);
     drawn
+}
+
+/// Where the bar goes when the list is taller than the room it was given, and where
+/// inside the list the rows on screen start.
+///
+/// Nothing here draws: the frame owns the widget, this module owns the arithmetic
+/// that says how tall the track is and where the thumb belongs, and they are one
+/// reading of the same [`draw`] that filled the rows above.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Scroll {
+    /// The column of the dock the bar stands in: the last one, which every row of
+    /// the table leaves free.
+    pub column: u16,
+    /// The first row of the list on screen, counted from the dock's first row.
+    pub row: u16,
+    /// How many rows the list was drawn in: the length of the track.
+    pub height: u16,
+    /// How many rows the list has, in all.
+    pub content: usize,
+    /// Which of them is the first on screen.
+    pub position: usize,
+    /// How many of them fit — the height, kept as a number the widget reads.
+    pub viewport: usize,
+}
+
+/// The bar for a dock `width` by `height`, or nothing when the list fits.
+///
+/// A list that fits gets no bar: a track with no travel on it is a claim that there
+/// is more to see, and the dock is small enough already without a column of
+/// punctuation that means nothing.
+pub fn scroll(view: &View, width: u16, height: u16) -> Option<Scroll> {
+    let drawn = draw(view, width, height, None);
+    let shown = drawn.rows.len();
+    if shown == 0 || view.rows.len() <= shown {
+        return None;
+    }
+    Some(Scroll {
+        column: width.saturating_sub(1),
+        row: drawn.rows.first().map(|(row, _)| *row)?,
+        height: shown as u16,
+        content: view.rows.len(),
+        position: first_visible(view, shown),
+        viewport: shown,
+    })
 }
 
 /// The dock's rows, clipped to `width` and cut to `height`.
@@ -1005,11 +1323,17 @@ pub fn hits(view: &View, width: u16, height: u16, top: u16) -> Vec<(u16, Hit)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::widgets::Paragraph;
 
     fn skill(name: &str, source: &str, tokens: u64, enabled: bool) -> Skill {
+        described(name, source, "", tokens, enabled)
+    }
+
+    fn described(name: &str, source: &str, description: &str, tokens: u64, enabled: bool) -> Skill {
         Skill {
             name: name.to_string(),
             source: source.to_string(),
+            description: description.to_string(),
             tokens,
             enabled,
         }
@@ -1018,9 +1342,21 @@ mod tests {
     /// Three packs, two of them on: `2/3 bật (~700 tok)`.
     fn sample() -> Panel {
         Panel::new(vec![
-            skill("slop-audit", "global", 300, true),
-            skill("graphify", "repo", 400, true),
-            skill("juice", "global", 300, false),
+            described(
+                "slop-audit",
+                "global",
+                "find the tells of a machine",
+                300,
+                true,
+            ),
+            described(
+                "graphify",
+                "project",
+                "turn a repository into a graph and answer questions about it",
+                400,
+                true,
+            ),
+            described("juice", "global", "a taste model", 300, false),
         ])
     }
 
@@ -1283,8 +1619,8 @@ mod tests {
             })
             .collect();
         assert_eq!(rows.len(), 3, "one row each");
-        assert_eq!(cells(rows[2], MARK_COLUMN, 1), "○", "off");
-        assert_eq!(cells(rows[1], MARK_COLUMN, 1), "●", "on");
+        assert_eq!(cells(rows[2], MARK_COLUMN, MARK_WIDTH), "[ ]", "off");
+        assert_eq!(cells(rows[1], MARK_COLUMN, MARK_WIDTH), "[x]", "on");
         // A row index past the end of the list is refused rather than indexed.
         assert_eq!(panel.press(Act::Toggle { row: 99 }), None);
         assert_eq!(panel.view().enabled, 2, "and nothing moved");
@@ -1456,11 +1792,11 @@ mod tests {
         );
         assert_eq!(cells(&drawn[row], 1, 1), "›", "the arrow marks the row");
         assert_eq!(
-            cells(&drawn[row], MARK_COLUMN, 1),
-            "●",
+            cells(&drawn[row], MARK_COLUMN, MARK_WIDTH),
+            "[x]",
             "the mark stays put"
         );
-        assert_eq!(cells(&drawn[row], 5, 8), "graphify");
+        assert_eq!(cells(&drawn[row], NAME_COLUMN, 8), "graphify");
         // Every other row draws the mark in the same column and no arrow. The rows
         // that are list rows are the ones the frame gave a target to, so the title and
         // the foot are not mistaken for one of them.
@@ -1477,7 +1813,7 @@ mod tests {
         for at in rows.iter().filter(|at| **at != row) {
             assert_ne!(cells(&drawn[*at], 1, 1), "›", "row {at} is not chosen");
             assert!(
-                ["●", "○"].contains(&cells(&drawn[*at], MARK_COLUMN, 1).as_str()),
+                ["[x]", "[ ]"].contains(&cells(&drawn[*at], MARK_COLUMN, MARK_WIDTH).as_str()),
                 "row {at} still shows its mark"
             );
         }
@@ -1716,11 +2052,295 @@ mod tests {
             .expect("the chosen row is a target")
             .0;
         assert_eq!(
-            cells(&drawn[chosen as usize], 5, 7),
+            cells(&drawn[chosen as usize], NAME_COLUMN, 7),
             "pack-30",
             "the target is on the row that says it"
         );
         // The count is the whole list, however few of it fit.
         assert!(shown(&drawn[0]).starts_with("Skills · 20/40 bật"));
+    }
+
+    /// The dock as a terminal holds it: the assertions below read the frame the
+    /// reader would see rather than the lines that built it, because "the columns
+    /// line up" is a question about cells.
+    fn painted(view: &View, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                .expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                frame.render_widget(Paragraph::new(lines(view, width, height)), area);
+            })
+            .expect("draw");
+        terminal.backend().buffer().clone()
+    }
+
+    /// One row of a painted frame, its trailing spaces taken back off.
+    fn painted_row(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
+        let row: String = (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
+        row.trim_end().to_string()
+    }
+
+    /// The cells of a painted frame from `column` for `width`.
+    fn painted_cells(buffer: &ratatui::buffer::Buffer, x: u16, y: u16, width: u16) -> String {
+        (x..x + width).map(|at| buffer[(at, y)].symbol()).collect()
+    }
+
+    /// The row of a painted frame a set of words is drawn on.
+    fn painted_line(buffer: &ratatui::buffer::Buffer, text: &str) -> u16 {
+        (0..buffer.area.height)
+            .find(|y| painted_row(buffer, *y).contains(text))
+            .unwrap_or_else(|| panic!("{text} is on screen"))
+    }
+
+    /// (14) The table's four columns stand in the same cells on every row: the mark
+    /// says on or off in its own column, the names all start on one cell, the roots
+    /// on another, and the costs end on a third — whatever the lengths of the names
+    /// above and below.
+    #[test]
+    fn the_table_lines_up_its_four_columns() {
+        let view = sample().view();
+        let frame = painted(&view, 60, 12);
+        let rows: Vec<u16> = ["slop-audit", "graphify", "juice"]
+            .iter()
+            .map(|name| painted_line(&frame, name))
+            .collect();
+
+        // The mark: three cells of its own, `[x]` on and `[ ]` off, in the same
+        // column on all three rows.
+        assert_eq!(
+            painted_cells(&frame, MARK_COLUMN, rows[0], MARK_WIDTH),
+            "[x]"
+        );
+        assert_eq!(
+            painted_cells(&frame, MARK_COLUMN, rows[1], MARK_WIDTH),
+            "[x]"
+        );
+        assert_eq!(
+            painted_cells(&frame, MARK_COLUMN, rows[2], MARK_WIDTH),
+            "[ ]"
+        );
+
+        // The name, the root and the cost: one column each, read off the cells
+        // rather than off the builder that meant to put them there.
+        let mut names = Vec::new();
+        let mut roots = Vec::new();
+        let mut costs = Vec::new();
+        // `find` answers in bytes and a column is a cell, so the arrow's three
+        // bytes are counted back to the one cell it is painted in.
+        let column = |text: &str, at: usize| text[..at].chars().count();
+        for (at, row) in rows.iter().enumerate() {
+            let text = painted_row(&frame, *row);
+            let name = view.rows[at].name.clone();
+            let starts: Vec<usize> = text
+                .match_indices(name.as_str())
+                .map(|(at, _)| at)
+                .collect();
+            assert_eq!(starts.len(), 1, "`{name}` is on one row, once: {text:?}");
+            names.push(column(&text, starts[0]));
+            roots.push(
+                text.find(&view.rows[at].source)
+                    .map(|at| column(&text, at))
+                    .unwrap_or_else(|| panic!("the root is on the row: {text:?}")),
+            );
+            costs.push(
+                text.find(" tok")
+                    .map(|at| column(&text, at + 4))
+                    .unwrap_or_else(|| panic!("the cost is on the row: {text:?}")),
+            );
+        }
+        assert!(
+            names.iter().all(|at| *at as u16 == NAME_COLUMN),
+            "the names all start on one cell: {names:?}"
+        );
+        assert!(
+            roots.iter().all(|at| *at == roots[0]),
+            "the roots all start on one cell: {roots:?}"
+        );
+        assert!(
+            costs.iter().all(|at| *at == costs[0]),
+            "the costs all end on one cell: {costs:?}"
+        );
+        // The name column is worth its width: the longest name is not cut, and the
+        // columns after it start past it.
+        assert!(
+            roots[0] > names[0] + "slop-audit".len(),
+            "a gap between the columns: {names:?} {roots:?}"
+        );
+
+        // A dock too narrow for everything drops the cost first and the root after
+        // it, and still writes every row no wider than it was handed.
+        for width in [40u16, 30, 24, 18] {
+            let narrow = painted(&view, width, 12);
+            for at in 0..narrow.area.height {
+                assert!(
+                    painted_row(&narrow, at).chars().count() <= width as usize,
+                    "row {at} spilled past {width}"
+                );
+            }
+            let text = painted_row(&narrow, rows[0]);
+            assert!(
+                text.contains("slop-audit"),
+                "{width} kept the name: {text:?}"
+            );
+        }
+        // At a sliver the mark and a cut name are still what a row is for.
+        let sliver = painted(&view, 14, 12);
+        assert_eq!(
+            painted_cells(&sliver, MARK_COLUMN, rows[0], MARK_WIDTH),
+            "[x]",
+            "the mark survives the narrowest dock"
+        );
+        assert!(
+            painted_row(&sliver, rows[0]).contains("slop"),
+            "{:?}",
+            painted_row(&sliver, rows[0])
+        );
+    }
+
+    /// (15) The preview keeps its two rows whatever the description is, wraps on
+    /// whole words at the width it was given, and marks the cut with `…` when there
+    /// is more text than there are rows.
+    #[test]
+    fn the_preview_keeps_two_rows_and_cuts_a_long_description() {
+        let mut panel = Panel::new(vec![
+            described("short", "project", "a taste model", 300, false),
+            described(
+                "long",
+                "project",
+                "one two three four five six seven eight nine ten eleven twelve thirteen",
+                300,
+                false,
+            ),
+        ]);
+        // The two rows under the last row of the list: the region is always there.
+        let under = |view: &View| {
+            let drawn = lines(view, 40, 12);
+            let last = hits(view, 40, 12, 0)
+                .iter()
+                .filter_map(|(row, hit)| matches!(hit, Hit::Row(_)).then_some(*row))
+                .max()
+                .expect("the list has rows");
+            let preview = (last + 1) as usize;
+            (
+                drawn.clone(),
+                shown(&drawn[preview]),
+                shown(&drawn[preview + 1]),
+                preview,
+            )
+        };
+
+        let view = panel.view();
+        let (short_drawn, first, second, preview) = under(&view);
+        assert_eq!(first, "a taste model", "the short one fits on one row");
+        assert_eq!(second, "", "and the region keeps its second row anyway");
+        assert!(
+            short_drawn.len() > preview + 2,
+            "the foot is still under the two rows"
+        );
+        assert!(
+            shown(short_drawn.last().expect("rows")).contains("Space"),
+            "and it is the last row: {:?}",
+            short_drawn.iter().map(shown).collect::<Vec<_>>()
+        );
+
+        panel.key(KeyCode::Char('j'));
+        let view = panel.view();
+        let (long_drawn, first, second, preview) = under(&view);
+        assert_eq!(
+            first, "one two three four five six seven",
+            "the wrap fills the first row with whole words"
+        );
+        assert_eq!(
+            second, "eight nine ten eleven twelve thirteen",
+            "and the second with the rest, no word cut in half"
+        );
+        assert!(
+            !second.contains('…'),
+            "nothing was left over, so nothing is marked"
+        );
+        assert_eq!(preview, under(&view).3, "the region did not move");
+        // The dock is the same height either way: the rows above do not move when the
+        // description under them gets longer.
+        assert_eq!(
+            short_drawn.len(),
+            long_drawn.len(),
+            "a fixed region, whatever it holds"
+        );
+
+        // A third row's worth of text spends the second row's last cell on the mark.
+        let panel = Panel::new(vec![described(
+            "worse",
+            "project",
+            "one two three four five six seven eight nine ten eleven twelve thirteen fourteen",
+            300,
+            false,
+        )]);
+        let (_, first, second, _) = under(&panel.view());
+        assert_eq!(first, "one two three four five six seven");
+        assert_eq!(second, "eight nine ten eleven twelve thirteen…");
+        assert!(
+            UnicodeWidthStr::width(second.as_str()) <= 38,
+            "the mark fits inside the row: {second:?}"
+        );
+    }
+
+    /// (16) A list taller than its room gets a bar on the last column, and a list
+    /// that fits gets none: a track with no travel on it claims there is more to see.
+    #[test]
+    fn a_long_list_gets_a_bar_and_a_short_one_does_not() {
+        // Two rows fit in twelve, so nothing is off screen.
+        assert_eq!(scroll(&sample().view(), 60, 12), None);
+        // An empty list has nothing to scroll either.
+        assert_eq!(scroll(&Panel::new(Vec::new()).view(), 60, 12), None);
+
+        let skills = (0..40)
+            .map(|at| skill(&format!("pack-{at:02}"), "project", 10, at % 2 == 0))
+            .collect();
+        let mut panel = Panel::new(skills);
+        for _ in 0..30 {
+            panel.key(KeyCode::Char('j'));
+        }
+        let view = panel.view();
+        let bar = scroll(&view, 40, 12).expect("the list is taller than the room");
+        assert_eq!(
+            bar.column, 39,
+            "the last column, which every row leaves free"
+        );
+        assert_eq!(bar.content, 40, "the list's own length");
+        assert_eq!(
+            bar.height as usize, bar.viewport,
+            "the track is the rows drawn"
+        );
+
+        // The bar covers exactly the rows the list was drawn in.
+        let list: Vec<u16> = hits(&view, 40, 12, 0)
+            .iter()
+            .filter_map(|(row, hit)| matches!(hit, Hit::Row(_)).then_some(*row))
+            .collect();
+        assert_eq!(bar.row, *list.iter().min().expect("rows"));
+        assert_eq!(bar.height as usize, list.len());
+        // The thumb starts where the rows on screen start: the chosen row is on
+        // screen, and the list scrolled no further than it had to.
+        assert!(bar.position > 0, "it scrolled: {bar:?}");
+        assert!(
+            bar.position <= view.selected && view.selected < bar.position + bar.viewport,
+            "the chosen row is on screen: {bar:?}"
+        );
+
+        // Every row of the list leaves the bar its column, so the two never collide.
+        let drawn = lines(&view, 40, 12);
+        for (row, hit) in hits(&view, 40, 12, 0) {
+            if matches!(hit, Hit::Row(_)) {
+                assert_eq!(
+                    cells(&drawn[row as usize], bar.column, 1),
+                    " ",
+                    "row {row} is free for the bar"
+                );
+            }
+        }
     }
 }

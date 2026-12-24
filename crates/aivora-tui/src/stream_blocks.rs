@@ -3518,11 +3518,28 @@ fn the_two_docks_wear_one_frame() {
 // ---------------------------------------------------------------------
 
 /// A skill as the binary sends it: the name the model sees, the root it came
-/// from, what it costs and whether it is on.
+/// from, the description its preview shows, what it costs and whether it is on.
 fn skill(name: &str, source: &str, tokens: u64, enabled: bool) -> skills_panel::Skill {
+    described(
+        name,
+        source,
+        "one paragraph, as the file writes it",
+        tokens,
+        enabled,
+    )
+}
+
+fn described(
+    name: &str,
+    source: &str,
+    description: &str,
+    tokens: u64,
+    enabled: bool,
+) -> skills_panel::Skill {
     skills_panel::Skill {
         name: name.to_string(),
         source: source.to_string(),
+        description: description.to_string(),
         tokens,
         enabled,
     }
@@ -3532,7 +3549,7 @@ fn skill(name: &str, source: &str, tokens: u64, enabled: bool) -> skills_panel::
 /// screen.
 fn two_skills() -> Vec<skills_panel::Skill> {
     vec![
-        skill("graphify", "repo", 400, true),
+        skill("graphify", "project", 400, true),
         skill("commit", "global", 120, false),
     ]
 }
@@ -3556,6 +3573,164 @@ fn skill_button(a: &App, act: skills_panel::Act) -> Rect {
         .find(|(_, here)| *here == act)
         .map(|(rect, _)| *rect)
         .unwrap_or_else(|| panic!("no target for {act:?}"))
+}
+
+/// The frame as the terminal holds it, before the trailing spaces are trimmed
+/// off: a bar lives in the last column of the dock, and trimming is exactly what
+/// would hide the column the assertion is about.
+fn frame_cells(a: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+        .expect("test terminal");
+    terminal
+        .draw(|frame| draw_app(frame, a, 1.0))
+        .expect("draw");
+    terminal.backend().buffer().clone()
+}
+
+/// Every cell of the frame from `top` down that is a thumb: the one glyph a bar
+/// has and the frame's own border does not.
+///
+/// `top` is the dock's first row, because the page above it draws the same glyph
+/// for its own reasons — the running turn's pulse — and neither is a scrollbar.
+fn thumbs(buffer: &ratatui::buffer::Buffer, top: u16) -> Vec<(u16, u16)> {
+    let mut out = Vec::new();
+    for y in top..buffer.area.height {
+        for x in 0..buffer.area.width {
+            if buffer[(x, y)].symbol() == "▐" {
+                out.push((x, y));
+            }
+        }
+    }
+    out
+}
+
+/// The row of a frame the dock's title is drawn on: the dock's own first row.
+fn dock_top(buffer: &ratatui::buffer::Buffer) -> u16 {
+    (0..buffer.area.height)
+        .find(|y| {
+            let row: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, *y)].symbol())
+                .collect();
+            row.contains(skills_panel::TITLE)
+        })
+        .expect("the dock is on screen")
+}
+
+/// The longest run of bar cells down one column: the track, with the thumb on it.
+///
+/// The track's own glyph is `│`, which the frame's border also draws, so a run is
+/// what tells them apart: the border is one cell at the top and one at the bottom,
+/// and a track is every row of the list.
+fn bar_run(buffer: &ratatui::buffer::Buffer, x: u16) -> (u16, u16) {
+    let mut best = (0u16, 0u16);
+    let mut from = 0u16;
+    let mut open = false;
+    for y in 0..buffer.area.height {
+        let cell = buffer[(x, y)].symbol();
+        let bar = cell == "│" || cell == "▐";
+        if bar && !open {
+            from = y;
+            open = true;
+        }
+        if !bar && open {
+            open = false;
+            if y - from > best.1 - best.0 {
+                best = (from, y);
+            }
+        }
+    }
+    if open && buffer.area.height - from > best.1 - best.0 {
+        best = (from, buffer.area.height);
+    }
+    best
+}
+
+/// The bar is drawn in the dock's last column when the list is taller than the
+/// dock, and not at all when it fits: a track that cannot travel is a claim that
+/// there is more to see.
+#[test]
+fn the_skills_dock_draws_a_bar_only_when_the_list_overflows() {
+    let mut a = app();
+    a.open_skills();
+    a.take_skills(two_skills());
+    let short = frame_cells(&mut a, 100, 30);
+    assert_eq!(
+        thumbs(&short, dock_top(&short)),
+        Vec::new(),
+        "two rows fit, so there is nothing to scroll"
+    );
+
+    let many: Vec<skills_panel::Skill> = (0..40)
+        .map(|at| {
+            described(
+                &format!("pack-{at:02}"),
+                "project",
+                "one paragraph each, long enough to fill the preview",
+                40,
+                at % 2 == 0,
+            )
+        })
+        .collect();
+    a.take_skills(many);
+    let long = frame_cells(&mut a, 100, 30);
+    let thumb = thumbs(&long, dock_top(&long));
+    assert!(
+        !thumb.is_empty(),
+        "the list is taller than the dock, so the bar is drawn"
+    );
+    // The thumb stands in one column, and that column is inside the frame.
+    let at = thumb[0].0;
+    assert!(thumb.iter().all(|(x, _)| *x == at), "one column: {thumb:?}");
+    assert!(at > 0 && at < long.area.width - 1, "inside the frame: {at}");
+    // It stands on a track longer than itself, and that track runs down the list
+    // rather than from the top of the dock: the title does not scroll.
+    let (from, to) = bar_run(&long, at);
+    assert!(
+        to - from > thumb.len() as u16,
+        "a track under the thumb: {:?} for {} thumb cells",
+        (from, to),
+        thumb.len()
+    );
+    assert!(
+        from > 0,
+        "the bar starts below the dock's first row: {from}"
+    );
+    assert!(
+        thumb.iter().all(|(_, y)| *y >= from && *y < to),
+        "the thumb is on its track: {thumb:?} in {:?}",
+        (from, to)
+    );
+}
+
+/// The wheel over the open dock walks the list: the reader who scrolled meant the
+/// next row, and the conversation behind the dock stays where it was.
+#[test]
+fn the_wheel_walks_the_skill_list() {
+    let mut a = app();
+    a.open_skills();
+    a.take_skills(two_skills());
+    drawn(&mut a, 100, 30);
+    let chosen = |a: &App| a.skills.as_ref().expect("open").view().selected;
+    assert_eq!(chosen(&a), 0);
+
+    a.skills_wheel(false);
+    assert_eq!(chosen(&a), 1, "a wheel down is the next row");
+    a.skills_wheel(false);
+    assert_eq!(chosen(&a), 1, "the last row is the last row");
+    a.skills_wheel(true);
+    assert_eq!(chosen(&a), 0, "and a wheel up is the one above it");
+    a.skills_wheel(true);
+    assert_eq!(chosen(&a), 0, "the first row is the first row");
+    assert_eq!(a.top, 0, "the conversation under the dock did not scroll");
+
+    // The frame follows the wheel: the arrow is on the row it stopped at.
+    a.skills_wheel(false);
+    let rows = drawn(&mut a, 100, 30);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains('›') && row.contains("commit")),
+        "the row the wheel chose carries the arrow: {rows:?}"
+    );
 }
 
 /// `/skills` with nothing after it is a panel, not a line for the binary: it
@@ -3621,14 +3796,19 @@ fn the_answer_fills_the_skill_list_and_the_title_counts_it() {
     assert!(joined.contains("Skills · 1/2 bật (~400 tok)"), "{joined}");
     assert!(joined.contains("graphify"), "{joined}");
     assert!(joined.contains("commit"), "{joined}");
-    // The mark is the switch: `●` on, `○` off, and the source beside it.
-    assert!(joined.contains("● graphify  repo  ~400 tok"), "{joined}");
-    assert!(joined.contains("○ commit  global  ~120 tok"), "{joined}");
+    // The table's columns: the mark is the switch, `[x]` on and `[ ]` off, and the
+    // name, the root it came from and the cost stand beside it in that order.
+    assert!(joined.contains("[x] graphify"), "{joined}");
+    assert!(joined.contains("project"), "{joined}");
+    assert!(joined.contains("~400 tok"), "{joined}");
+    assert!(joined.contains("[ ] commit"), "{joined}");
+    assert!(joined.contains("global"), "{joined}");
+    assert!(joined.contains("~120 tok"), "{joined}");
     // The foot names the keys the panel answers.
     assert!(joined.contains("Space bật/tắt"), "{joined}");
 
     // A second answer replaces the list under the reader, chosen row and all.
-    a.take_skills(vec![skill("graphify", "repo", 400, false)]);
+    a.take_skills(vec![skill("graphify", "project", 400, false)]);
     let rows = drawn(&mut a, 100, 30);
     let joined = rows.join(
         "
@@ -3734,6 +3914,18 @@ fn a_press_on_the_mark_flips_the_row_without_choosing_it_first() {
         next_switch(&rx),
         ("graphify".to_string(), false, false),
         "the same column is the first row's switch"
+    );
+
+    // The mark is three cells — `[x]` and `[ ]` — and every one of them is the
+    // button: the closing bracket toggles as surely as the opening one.
+    let row = a.skill_rows[1].0;
+    let bracket = mark + skills_panel::MARK_WIDTH - 1;
+    a.press(bracket, row);
+    a.release(bracket, row);
+    assert_eq!(
+        next_switch(&rx),
+        ("commit".to_string(), false, false),
+        "the last cell of the mark is the mark"
     );
 
     // A press on the name chooses the row and sends nothing: the pair the

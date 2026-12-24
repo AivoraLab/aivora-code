@@ -23,7 +23,11 @@ fn note_sent(event_rx: &std::sync::mpsc::Receiver<aivora_tui::UiEvent>) -> Optio
 }
 
 /// One discovered skill becomes one row: the name it is switched by, the root
-/// it came from in a word, what its line costs and the switch it was given.
+/// it came from in a word, the description the dock previews, what its line
+/// costs and the switch it was given.
+///
+/// The root is the palette's word — `project` — even though the row the config
+/// crate hands over says `repo`: one place, one name.
 #[test]
 fn a_discovered_skill_becomes_the_row_the_panel_draws() {
     let cwd = Path::new("/tmp/aivora-project");
@@ -35,15 +39,24 @@ fn a_discovered_skill_becomes_the_row_the_panel_draws() {
     ];
 
     let rows = skill_rows(cwd, &skills, &["commit".to_string()]);
+    assert_eq!(
+        rows[0].source, "repo",
+        "the config's own word is untouched: {rows:?}"
+    );
     let panel: Vec<skills_panel::Skill> = rows.into_iter().map(panel_skill).collect();
 
     assert_eq!(panel.len(), 2, "{panel:?}");
     assert_eq!(panel[0].name, "rust-review");
-    assert_eq!(panel[0].source, "repo", "a root inside the project");
+    assert_eq!(panel[0].source, "project", "a root inside the project");
+    assert_eq!(
+        panel[0].description, "review a diff",
+        "the dock previews the file's own words: {panel:?}"
+    );
     assert!(panel[0].enabled);
     assert!(panel[0].tokens > 0, "a line costs something: {panel:?}");
     assert_eq!(panel[1].name, "commit");
     assert_eq!(panel[1].source, "global", "a root outside it");
+    assert_eq!(panel[1].description, "write a commit");
     assert!(!panel[1].enabled, "the switch reached the row");
 }
 

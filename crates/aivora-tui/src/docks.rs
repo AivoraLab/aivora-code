@@ -268,6 +268,33 @@ pub(crate) fn draw_skills_dock(frame: &mut Frame, area: Rect, app: &mut App) {
             .style(Style::default().bg(Color::Reset)),
             body,
         );
+        // The bar goes over the paragraph rather than inside it, so the rows can be
+        // one rectangle wide and still leave the reader a column that says how much
+        // of the list is off screen. The panel says where it goes and how tall it
+        // is; the widget says what it looks like, which is the thin dim bar the
+        // transcript already uses for the same reading.
+        if let Some(scroll) = skills_panel::scroll(&view, body.width, body.height) {
+            let track = Rect::new(
+                body.x.saturating_add(scroll.column),
+                body.y.saturating_add(scroll.row),
+                1,
+                scroll.height,
+            );
+            let mut bar = ScrollbarState::new(scroll.content)
+                .viewport_content_length(scroll.viewport)
+                .position(scroll.position);
+            frame.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .thumb_symbol("▐")
+                    .track_symbol(Some("│"))
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .thumb_style(Style::default().fg(CYAN.color()))
+                    .track_style(Style::default().fg(RULE.color())),
+                track,
+                &mut bar,
+            );
+        }
     }
     app.skill_rows = rows;
     app.skills_hits = hits;

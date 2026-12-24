@@ -487,8 +487,23 @@ fn run_inner(
                 }
                 trace_mouse(&app, &mouse);
                 match mouse.kind {
-                    MouseEventKind::ScrollUp => app.scroll_by(WHEEL_STEP),
-                    MouseEventKind::ScrollDown => app.scroll_by(-WHEEL_STEP),
+                    // The "Skills" dock is modal, so the wheel over it is the dock's:
+                    // it walks the list rather than the conversation standing behind
+                    // the frame the reader is looking at.
+                    MouseEventKind::ScrollUp => {
+                        if app.skills.is_some() {
+                            app.skills_wheel(true);
+                        } else {
+                            app.scroll_by(WHEEL_STEP);
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if app.skills.is_some() {
+                            app.skills_wheel(false);
+                        } else {
+                            app.scroll_by(-WHEEL_STEP);
+                        }
+                    }
                     MouseEventKind::Down(MouseButton::Left) => app.press(mouse.column, mouse.row),
                     MouseEventKind::Drag(MouseButton::Left) => app.drag_to(mouse.column, mouse.row),
                     MouseEventKind::Up(MouseButton::Left) => app.release(mouse.column, mouse.row),

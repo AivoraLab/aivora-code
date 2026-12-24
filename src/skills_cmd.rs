@@ -142,18 +142,36 @@ fn send_skills(
 }
 
 /// One discovered skill as the panel draws it: the name it is switched by, the
-/// root it came from in one word, what its line costs and whether it is on.
+/// root it came from in one word, the description its preview shows, what its line
+/// costs and whether it is on.
+///
+/// The root's word is translated here rather than in the discovery: the config
+/// crate's row says `repo` for a root inside the project, and the panel says the
+/// palette's word for the same thing — `project` — because that is the word the
+/// reader met when the palette listed the skill, and two words for one place is one
+/// word too many.
 pub(crate) fn panel_skill(row: SkillRow) -> skills_panel::Skill {
     skills_panel::Skill {
         name: row.name,
-        source: row.source,
+        source: source_label(&row.source),
+        description: row.description,
         tokens: row.tokens,
         enabled: row.enabled,
     }
 }
 
+/// The panel's word for a root: `global` is already one, and `repo` is `project`.
+fn source_label(source: &str) -> String {
+    match source {
+        "repo" => "project".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// `/skills` on a surface that prints rather than draws: one row per discovered
-/// skill, the mark the panel would show and what the row costs the prompt.
+/// skill, the `●`/`○` this listing has always printed and what the row costs the
+/// prompt. The panel's table draws `[x]`/`[ ]` instead, but the words of a listing
+/// are read by scripts as much as by people, so they do not change here.
 pub(crate) fn skills_listing(cwd: &Path, skills: &[Skill], disabled: &[String]) -> String {
     let rows = skill_rows(cwd, skills, disabled);
     if rows.is_empty() {

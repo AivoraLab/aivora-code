@@ -285,6 +285,20 @@ impl App {
         self.skill_action(action);
     }
 
+    /// One turn of the wheel over the "Skills" dock: the next row down, or the one
+    /// above it.
+    ///
+    /// The wheel walks the list the way `j` and `k` do rather than scrolling the
+    /// dock's rows on their own. The list already keeps the chosen row on screen and
+    /// scrolls as little as it can to do it, so a wheel that moved the rows instead
+    /// of the choice would be a second scroll with its own idea of where the reader
+    /// is — and the one thing a reader wants from a wheel over a list of switches is
+    /// the next one.
+    pub(crate) fn skills_wheel(&mut self, up: bool) {
+        let code = if up { KeyCode::Up } else { KeyCode::Down };
+        self.skills_key(code);
+    }
+
     /// The one thing the dock asked for, carried out. A key and a press are two
     /// ways to say the same thing, so they leave by one door.
     fn skill_action(&mut self, action: skills_panel::Action) {
@@ -363,7 +377,9 @@ impl App {
         let rows = self.skill_rows.clone();
         let landed = rows.iter().find(|(row, _)| *row == y).map(|(_, hit)| *hit);
         if let (Some(mark), Some(skills_panel::Hit::Row(row))) = (self.skills_mark, landed) {
-            if x == mark {
+            // The mark is three cells — `[x]`, `[ ]` — and every one of them is the
+            // button: a press on the letters of a button is a press on the button.
+            if x >= mark && x < mark.saturating_add(skills_panel::MARK_WIDTH) {
                 let action = self
                     .skills
                     .as_mut()
