@@ -62,6 +62,10 @@ pub(crate) fn build_system_prompt(
         .or_else(|| prompt_files.replace.as_ref().map(|f| f.content.clone()))
         .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
     parts.push(base.trim().to_string());
+    // Right after the base prompt: the platform is a fact about the session, not
+    // a project instruction, and it has to be said before anything that tells the
+    // model how to look at the project.
+    parts.push(environment_section());
     // Right after the base prompt: it is part of the rules, not something
     // appended to the project's own instructions.
     if headless {
@@ -106,6 +110,50 @@ pub(crate) fn build_system_prompt(
     }
 
     (parts.join("\n\n"), context_paths)
+}
+
+/// The platform this run is on, the shell `shell` starts there, and what to use
+/// instead of a shell command when the job is looking at the project.
+///
+/// A model that assumes the other platform writes `cmd` syntax on a Unix machine
+/// or `sh` syntax on Windows, and a command in the wrong language is a call that
+/// fails for a reason it has to discover by making it. The two halves are chosen
+/// from the build, so each session is told the truth about itself rather than
+/// warned about both.
+///
+/// The tool advice belongs here for the same reason: scanning, counting and
+/// reading are what the dedicated tools do, and a shell one-liner that does them
+/// anyway is cut at the output budget, cannot say which files it skipped, and
+/// usually leaves a file behind.
+fn environment_section() -> String {
+    let platform = format!(
+        "Platform: {} ({}).",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let shell = if cfg!(windows) {
+        "The shell tool runs PowerShell — started with -NoProfile -NonInteractive and UTF-8 \
+         console output — so write PowerShell, not cmd.exe: `$env:NAME` is a variable and `%NAME%` \
+         is not, `Get-ChildItem` lists a directory where `dir /b` does not, `Select-String` is the \
+         search, and `;` separates two statements because this PowerShell has no `&&`."
+    } else {
+        "The shell tool runs `sh -c`, so write POSIX shell: `$NAME` is a variable, `$(command)` \
+         substitutes its output, and `;` or `&&` separates two statements."
+    };
+    format!(
+        "{platform} {shell}\n\n\
+         To look at a project, use the file tools before a shell command: find_files lists the \
+         paths matching a glob, list_dir shows one directory, search_text finds text and says how \
+         many matches each file holds, and read_lines reads exactly the range you want. A shell \
+         line that scans, counts or reads files is slower, is cut at the output budget without \
+         telling you what it cut, and cannot say which files it skipped or why; the tools can do \
+         all three.\n\
+         Do not leave a script in the project to scan or count files — a `_scan.ps1`, a `tmp.sh`, \
+         a `_stats.*` of any kind. It lands in the user's working tree, it outlives the turn, and \
+         whatever it computes is an answer the tools above already give. If a loop genuinely needs \
+         a script, write it under the system TEMP directory and delete it before you finish, so \
+         nothing of yours is left in the project."
+    )
 }
 
 /// Where the session stands: the directory it was started in, and the

@@ -181,3 +181,61 @@ fn the_headless_rules_say_how_to_report_a_skipped_check() {
     assert!(HEADLESS_SYSTEM_PROMPT.contains("not run"));
     assert!(HEADLESS_SYSTEM_PROMPT.contains("heredoc"));
 }
+
+// -----------------------------------------------------------------
+// The platform, the shell, and what to scan with
+// -----------------------------------------------------------------
+
+/// The prompt says which platform this run is on and which shell `shell` will
+/// start there — the build's own, not both with a warning.
+#[test]
+fn the_prompt_names_the_shell_this_build_runs() {
+    let dir = TempDir::new("shell");
+    let prompt = prompt_at(&dir.0);
+
+    assert!(
+        prompt.contains(&format!("Platform: {}", std::env::consts::OS)),
+        "the platform is named: {prompt}"
+    );
+    if cfg!(windows) {
+        assert!(prompt.contains("PowerShell"), "{prompt}");
+        assert!(
+            prompt.contains("$env:"),
+            "PowerShell's own variable syntax is the example: {prompt}"
+        );
+        assert!(
+            prompt.contains("no `&&`"),
+            "a model writing `cmd` chaining would lose the line: {prompt}"
+        );
+    } else {
+        assert!(prompt.contains("`sh -c`"), "{prompt}");
+        assert!(
+            !prompt.contains("PowerShell"),
+            "a Unix session must not be told to write PowerShell: {prompt}"
+        );
+    }
+}
+
+/// Scanning, counting and reading are the file tools' job, and a scratch script
+/// left in the working tree is not how to do it. Both are stated, with the
+/// system TEMP directory as the way out for the case that genuinely needs one.
+#[test]
+fn the_prompt_sends_scanning_to_the_tools_and_keeps_scripts_out_of_the_project() {
+    let dir = TempDir::new("scanning");
+    let prompt = prompt_at(&dir.0);
+
+    for tool in ["find_files", "list_dir", "search_text", "read_lines"] {
+        assert!(
+            prompt.contains(tool),
+            "{tool} is the tool named for scanning and reading: {prompt}"
+        );
+    }
+    assert!(
+        prompt.contains("Do not leave a script in the project"),
+        "the ban is stated: {prompt}"
+    );
+    assert!(
+        prompt.contains("TEMP") && prompt.contains("delete it"),
+        "and the way out is the system temp directory, cleaned up: {prompt}"
+    );
+}
