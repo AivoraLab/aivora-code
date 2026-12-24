@@ -179,6 +179,39 @@ reasoning_effort = "low"
 
 // ------------------------------------------------------------- set_model
 
+/// A write lands as a whole: the file that was there is replaced, and the file
+/// the write went through is gone. A config half-written would not parse, and
+/// the next start-up would then fail over a key the reader never touched.
+#[test]
+fn a_write_replaces_the_file_and_leaves_no_temporary_behind() {
+    let dir = temp_dir("atomic-write");
+    let path = write_config(&dir, FULL);
+    let before = read(&path);
+
+    set_model(&path, "deepseek", "deepseek-reasoner").unwrap();
+
+    let text = read(&path);
+    assert_ne!(text, before, "the old contents are gone");
+    assert!(
+        text.contains("model = \"deepseek-reasoner\""),
+        "and the new ones are in place:\n{text}"
+    );
+    // Nothing else in the directory: the temporary the write went through was
+    // renamed over the target, not left beside it.
+    let left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(left, vec!["aivora.toml".to_string()], "{left:?}");
+
+    // The file still parses as the config it was: an atomic write is not a
+    // different shape of file.
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.providers["deepseek"].model, "deepseek-reasoner");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn set_model_keeps_comments_order_and_unknown_keys() {
     let dir = temp_dir("set-model");
