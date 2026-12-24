@@ -690,24 +690,116 @@ pub(crate) fn read_document(config_path: &Path) -> Result<DocumentMut> {
 /// destination on both Windows and Linux, so a reader sees either the whole old
 /// file or the whole new one, and a crash leaves the old one standing. The
 /// temporary file is removed if the rename is what failed.
+///
+/// Two things about the destination are worth spelling out, because the obvious
+/// version of this function gets both of them wrong, and both of them are
+/// silent when it does.
+///
+/// The write lands on the file `config_path` names, not on `config_path`
+/// itself. A config that is a symlink is a config the reader keeps somewhere
+/// else — in a dotfiles repository, say — and the link is what keeps the two
+/// directories describing one file. A rename onto the link would replace the
+/// link with a regular file: the repository would then be holding a stale copy,
+/// and the file the link named would never see the edit at all. So the chain of
+/// links is resolved first, and the temporary file is made in the directory of
+/// the file at the end of it. The link itself is never opened for writing.
+///
+/// On Unix the replacement also arrives with the mode of the file it replaces.
+/// A fresh file from [`std::fs::write`] is `0o666 & ~umask`, which is `0o644` in
+/// practice, and a config holds an endpoint and the name of the variable its key
+/// lives in — a reader who narrowed that to `0o600` for that reason would find it
+/// world-readable again after one panel write. There is no mode to keep on the
+/// platforms that have none, so nothing is done there.
 pub(crate) fn write_document(config_path: &Path, doc: &DocumentMut) -> Result<()> {
-    if let Some(parent) = config_path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-    {
+    // Where the text belongs: `config_path` unless it is a link to somewhere
+    // else. Everything below — the directory created, the temporary file, the
+    // rename — is about that file, so the link keeps pointing at a file that
+    // still holds the truth.
+    let target = write_target(config_path);
+    if let Some(parent) = target.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create config directory {}", parent.display()))?;
     }
-    let temp = temp_path(config_path);
+    let temp = temp_path(&target);
     std::fs::write(&temp, doc.to_string())
         .with_context(|| format!("write config {}", temp.display()))?;
-    std::fs::rename(&temp, config_path)
+    // Before the rename, while the config is still standing and its mode can
+    // still be read. After it, the widened mode would have been the file's own
+    // for as long as the call took.
+    if let Err(err) = copy_mode(&target, &temp) {
+        // A temporary file nobody will rename is not the config, and for the
+        // reason the failed rename below gives: leaving it behind would hide
+        // the failure from the next attempt.
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    std::fs::rename(&temp, &target)
         .inspect_err(|_| {
             // A half-written temporary file is not the config, but leaving it
             // behind would hide the failure from the next attempt.
             let _ = std::fs::remove_file(&temp);
         })
         .with_context(|| format!("replace config {}", config_path.display()))?;
+    Ok(())
+}
+
+/// The file a write belongs to: `config_path` itself, or the file at the end of
+/// the chain of links `config_path` is.
+///
+/// Resolving the chain is what keeps a symlinked config alive: the rename at the
+/// end of [`write_document`] replaces whatever path it is given, and the path a
+/// link is, is the link. `canonicalize` follows the links rather than replacing
+/// them, and it follows a link to a link the same way, so it answers for the
+/// whole chain at once.
+///
+/// It also fails when the file is not there, which is the case of a config being
+/// written for the first time — `add_profile` creates one, and the panel's first
+/// write of a fresh install does too. There is no link to resolve in that case,
+/// and the name itself is the target: the write goes where the name points, which
+/// is what it has always done and what the reader expects of a name they can then
+/// open. The same fallback covers a link to a missing file, where the rename
+/// replaces the broken link with the file it was meant to name — the reader asked
+/// for a config at this path, and an edit that left no config there at all would
+/// be the worse answer.
+fn write_target(config_path: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf())
+}
+
+/// Put the mode of the config being replaced on the file that will replace it.
+///
+/// This is the Unix half of "the edit changes the text and nothing else": the
+/// permissions a reader set are part of the file they set them on, and a write
+/// that reset them to whatever the umask allows would be undoing a decision the
+/// panel was never asked about. A config that is not there yet gets `0o600`
+/// rather than the umask's `0o644`, since a file whose job is to record where the
+/// API key lives should not start out readable by every user on the machine.
+#[cfg(unix)]
+fn copy_mode(target: &Path, temp: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = match std::fs::metadata(target) {
+        // The twelve permission bits, and only those: the rest of a `st_mode`
+        // describes what kind of thing the file is, which `from_mode` has no
+        // business setting on a temporary file.
+        Ok(meta) => meta.permissions().mode() & 0o777,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0o600,
+        // A mode that cannot be read is not a mode this can keep. Guessing one
+        // would either widen the config or lock the reader out of it, and both
+        // are worth a failed write instead.
+        Err(err) => {
+            return Err(err).with_context(|| format!("read mode of config {}", target.display()))
+        }
+    };
+    std::fs::set_permissions(temp, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("set mode {mode:o} on {}", temp.display()))
+}
+
+/// Nothing to carry over on a platform whose files do not have a mode: the
+/// temporary file keeps what the filesystem gave it, and the rename is the whole
+/// of the write. Declared rather than `#[cfg]`-ed out at the call site so the
+/// body of [`write_document`] reads the same everywhere.
+#[cfg(not(unix))]
+fn copy_mode(_target: &Path, _temp: &Path) -> Result<()> {
     Ok(())
 }
 

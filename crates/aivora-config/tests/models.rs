@@ -794,3 +794,109 @@ fn editing_a_file_that_is_not_there_is_an_error_not_a_new_file() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --------------------------------------------------- what a write lands on
+
+/// A config reached through a symlink belongs to the file at the end of the
+/// link, not to the link: an edit has to leave the link alone and change what it
+/// names. The write ends in a rename, and a rename replaces whatever path it is
+/// handed, so the link is the one path it must never be handed — the link would
+/// become a regular file holding the new text, the file it named would keep the
+/// old text, and a reader who keeps this config in a dotfiles repository would be
+/// left with a copy that quietly stopped matching the repository.
+///
+/// Unix only: making a symlink on the other platform needs a privilege the test
+/// runner may not hold, so the test would be refused there rather than passing.
+#[cfg(unix)]
+#[test]
+fn an_edit_of_a_symlinked_config_keeps_the_link_and_writes_the_file() {
+    let dir = temp_dir("symlink");
+    let real = write_config(&dir, FULL);
+    let link = dir.join("linked.toml");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    set_model(&link, "deepseek", "deepseek-reasoner").unwrap();
+
+    // The link is still a link, and still the one the reader wrote.
+    let link_meta = std::fs::symlink_metadata(&link).unwrap();
+    assert!(
+        link_meta.file_type().is_symlink(),
+        "the write replaced the link with a regular file"
+    );
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        real,
+        "the link points somewhere else now"
+    );
+
+    // The edit is in the file the link names, which is where a reader of the
+    // config — the loader included — goes looking for it.
+    let text = read(&real);
+    assert!(
+        text.contains("model = \"deepseek-reasoner\""),
+        "the edit never reached the file the link names:\n{text}"
+    );
+    assert_untouched(&text, "an edit through a symlink");
+    assert_eq!(read(&link), text, "the link and its file disagree");
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.providers["deepseek"].model, "deepseek-reasoner");
+
+    // The temporary the write went through was made beside the file it named and
+    // renamed onto it, so the directory holds the config and the link, nothing
+    // else.
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        vec!["aivora.toml".to_string(), "linked.toml".to_string()],
+        "{left:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The mode a reader put on the config survives an edit of its contents. `0600`
+/// is the mode that makes the point: the file states an endpoint and the name of
+/// the variable the key lives in, which is why a reader narrows it in the first
+/// place, and a temporary file's `0644` — what the umask allows a new file —
+/// becoming the config's mode after the rename would hand both to every user on
+/// the machine. The file a write creates is held to the same rule, because the
+/// first write of a fresh install is exactly the write with no mode to copy.
+///
+/// Unix only: a file mode is a Unix idea, and the assertion is a permission mask.
+#[cfg(unix)]
+#[test]
+fn a_write_keeps_the_mode_the_config_had() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("mode");
+    let path = write_config(&dir, FULL);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    set_model(&path, "deepseek", "deepseek-reasoner").unwrap();
+
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "the write widened the config to {mode:o}, and the endpoint and the key \
+         variable's name with it"
+    );
+    // The text still arrived: keeping the mode is not keeping the old file.
+    let text = read(&path);
+    assert!(text.contains("model = \"deepseek-reasoner\""), "{text}");
+
+    // A config the write creates joins the world at 0600, not at the 0644 the
+    // umask would give it.
+    let fresh = dir.join("fresh.toml");
+    add_profile(&fresh, "local", &local_profile()).unwrap();
+    let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "a new config was created {mode:o} instead of 0600"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
