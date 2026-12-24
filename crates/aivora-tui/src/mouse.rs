@@ -42,6 +42,13 @@ pub(crate) enum Hover {
     ModelTitle,
     /// The pinned prompt over the top of the page.
     Pin,
+    /// The `Esc close` foot of the `/context` dock, which is the one button that
+    /// dock offers.
+    ContextClose,
+    /// One of the places a dock answers a press in, by index into the targets
+    /// that dock registered for this frame: a button of the "Select Model" foot,
+    /// or a row of its form.
+    PanelKey(u8),
     /// A folder row of the Sessions page.
     Folder(u16),
     /// A session row of it.
