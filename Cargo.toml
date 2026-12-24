@@ -72,6 +72,10 @@ tokio.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+# The binary asks an endpoint what models it lists, for the panel's form. The
+# providers share the same pinned client; this is the same dependency, one crate
+# closer to the surface that needs it.
+reqwest.workspace = true
 
 [[bin]]
 name = "aivora"
