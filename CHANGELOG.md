@@ -7,11 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-23
+## [0.3.0] - 2026-12-24
 
 A working session: the page names the question you are reading, the line at the
-bottom says how full the model's window is, and `/context` opens that window up
-into six parts.
+bottom says how full the model's window is, three docks read and change the run
+without leaving it, and a message typed mid-turn waits its turn instead of being
+folded into a turn whose end the reader cannot see. The prompt a session opens on
+is less than half what it was.
 
 ### Added
 
@@ -244,13 +246,65 @@ into six parts.
   background, and nothing at all when there is neither. Both are read — the list
   from the last `update_todos` the agent wrote, the jobs from the ones the run
   still holds — so an idle row is an empty row rather than a row of zeros.
+- The `/model` dock, opened by `/model` with no argument or by a click on the
+  model's name on the composer's border: a filtered list of the configured
+  profiles, each row carrying its provider, its id and its window, with the
+  running one marked and the selection band running the full width inside the
+  frame. `Enter` applies a row and writes the choice to the config file, `s`
+  applies it for this session only, `c` states the context window (`128k`, `1m`
+  or a plain count, empty to drop the override, and the footer's gauge and
+  `/context` follow at once), `t` walks the thinking level through
+  off/low/medium/high, `a` adds a profile, `e` reopens the row under the cursor
+  with every value already filled in, and `d` deletes after a second press and
+  refuses the last profile the config holds, since deleting it would leave the
+  file with nothing to run. Every write is one atomic rewrite of the config file
+  — a temporary file beside it, then a replace — so the comments, the key order
+  and every table the dock did not touch survive it, and renaming a profile
+  moves its table instead of leaving a copy behind.
+- `Ctrl+F` in the model form asks the endpoint for its own list: `GET
+  <base_url>/models` at a base URL with or without `/v1`, authorised with the key
+  the environment or the config holds, eight seconds at most, and the answer's ids
+  fill the model cell — with the window the endpoint states, when it states one —
+  behind a filter that narrows them as the reader types. The request runs off the
+  drawing thread, so the dock keeps answering while it waits, and a slow endpoint,
+  a missing key or a body that is not a listing comes back as one line saying
+  which.
+- The `/skills` dock (`/skills` in the TUI, a plain list in the REPL): every
+  discovered pack with its source (`global` or `repo`), what its catalog line
+  costs in tokens, a `●`/`○` mark for whether it rides in the prompt, and the
+  running total in the title (`Skills · 12/47 bật (~380 tok)`). `Space` or a click
+  on the mark turns one off, `Enter` writes the decision to the config file and
+  `s` keeps it for this session only; either way the index, the `/context` numbers
+  and the prompt of the session already running are rebuilt from the new switches,
+  so the next turn in this session is the one the reader just chose.
+- A planning posture reachable while the session runs. `Shift+Tab` turns the
+  gate's posture, `/plan` toggles between `plan` and `ask`, and the label on the
+  composer's border does both with a click. In `plan` the gate allows reads,
+  searches and listings and refuses every write, edit, delete and state-changing
+  command by name, and the system prompt carries a short instruction to
+  investigate and propose a plan rather than change anything. The label is
+  answered by the binary, not by the surface: a posture asked for while a turn
+  owns the gate waits for that turn to end instead of being dropped, and the label
+  only takes the new word once the gate really holds it.
+- A queue for what is typed while a turn runs. `Enter` no longer folds the line
+  into the running turn: it joins a FIFO drawn in a strip above the composer —
+  `» Queued — Enter chèn ngay · Ctrl+C huỷ tin cuối`, then one `> message` per
+  line — and the next line opens a turn of its own when the running one ends.
+  `Enter` on an empty composer steers the head into the turn that is running,
+  `Ctrl+C` spends the tail before it cancels anything, and a click on either
+  button or on a queued line does the same; a message wider than the terminal is
+  cut to one row at a character boundary and keeps one target over its ellipsis.
 
 ### Changed
 
 - The model name and the approval mode moved off the footer and onto the top
   edge of the composer, where they still fit on a narrow terminal by dropping
   the model first. A `/model` switch now updates that line: it used to keep
-  the model it started with.
+  the model it started with. All three things on that edge answer a press, and
+  each means its own thing: the name opens the panel, the bracket after it walks
+  the thinking level, and the label turns the gate. Their cells come from the
+  builder that drew them, so a cut name or a dropped bracket leaves no target
+  over the cell beside it.
 - A steering message is drawn as `↳` where a question is drawn as `>`, so the
   page shows where the conversation turned without calling a correction a new
   question.
@@ -338,10 +392,26 @@ has a queue for "after this turn" as well as "into this turn".
   a directory whose name carries `.bak` is skipped, so a backup left beside a
   skill cannot shadow the real one. On the machine that prompted this, 48 skills
   went from 14,510 bytes of index to 6,038.
+- Together those two changes took the prompt a session opens on from 10,265
+  tokens to 4,137, measured with `/context` on the same machine before and after:
+  the tool definitions fell from 5,917 to 1,907 and the skill index from 3,628 to
+  1,510, while the system prompt itself did not move.
 - The composer is two thin rules instead of a box: the sides closed it in on both
   flanks and read as a second panel beside a page that has none. The model and
   the approval mode stay on the top rule, and the typed text starts in the first
   column, which is the width the page above it uses too.
+- The three docks wear one frame: four thin rules with a column of margin, the
+  name in the accent colour inside the box rather than on its edge, an even gap
+  between the filter line, the list and the foot, and a selection band that runs
+  the full width inside the frame instead of stopping at the last glyph. They all
+  borrow the composer's row and give it back on `Esc`.
+- Every button a dock offers is a target, and so is every other place a pointer
+  can mean something: the footer's `← sessions` and its `ctx` gauge, the pinned
+  prompt over the top of the page, the folders, sessions and step rows of the
+  Sessions page, the foot of `/context`, the two buttons and the rows of the
+  queue, and the `Ctrl+C huỷ` on the running line. A pointer crossing the frame
+  repaints only when it enters or leaves a target, so moving the mouse inside one
+  of them costs nothing at all.
 - `/context` docks across the whole row above the footer, borrowing the composer's
   slot while it is up and giving it back on `Esc`, so the bar is read at the
   terminal's full width instead of in a box in the middle of it.
@@ -353,6 +423,10 @@ has a queue for "after this turn" as well as "into this turn".
 
 ### Fixed
 
+- The model form's `/models` fetch answered to the plain letter `f`, which meant
+  that letter could not be typed into a profile id or a model name — `flash`,
+  `fireworks`, an `accounts/...` path. It is `Ctrl+F` now, and the letter is a
+  letter again in every cell of the form.
 - Steering documentation claimed the feature was unimplemented in three places
   (`aivora-backend`, `aivora-protocol`, the `aivora-agent` module docs) while
   the runtime had been folding messages into running turns for a release.
