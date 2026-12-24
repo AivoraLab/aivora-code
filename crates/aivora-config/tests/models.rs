@@ -58,22 +58,47 @@ mode = "ask"
 note = "keep me"
 "#;
 
-/// The parts of `FULL` an edit must never touch.
-fn assert_untouched(text: &str, what: &str) {
+/// The parts of `FULL` that are not a profile body: the comments above the
+/// profile tables, the cap, the permissions tree and the table this crate knows
+/// nothing about.
+fn assert_file_kept(text: &str, what: &str) {
     for kept in [
         "# top comment: the file the user wrote",
         "max_rounds = 3     # a cap, not a default",
         "# legacy profile, kept for the router",
-        "# the one with an explicit window",
         "[permissions]",
         "\"bash(git status*)\" = \"allow\"",
         "# a table this crate knows nothing about",
         "[aivora_extras]",
         "note = \"keep me\"",
+    ] {
+        assert!(text.contains(kept), "{what} lost {kept:?}:\n{text}",);
+    }
+}
+
+/// The parts of `FULL` that belong to no profile table: the file around the
+/// profiles, and the legacy `[provider]` body an edit of a named profile leaves
+/// alone.
+fn assert_rest_kept(text: &str, what: &str) {
+    assert_file_kept(text, what);
+    for kept in [
+        "[provider]\n",
+        "base_url = \"https://router.example/v1\"",
+        "model = \"old-router\"",
         "api_key_env = \"AIVORA_API_KEY\"",
     ] {
         assert!(text.contains(kept), "{what} lost {kept:?}:\n{text}",);
     }
+}
+
+/// The parts of `FULL` an edit must never touch, the comment above the edited
+/// profile included.
+fn assert_untouched(text: &str, what: &str) {
+    assert_rest_kept(text, what);
+    assert!(
+        text.contains("# the one with an explicit window"),
+        "{what} lost the comment above the edited profile:\n{text}"
+    );
 }
 
 // ------------------------------------------------------------- parse
@@ -414,6 +439,344 @@ fn add_profile_creates_the_table_and_refuses_a_second_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// --------------------------------------------------------- update_profile
+
+/// The profile `[providers.deepseek]` becomes in the update tests: a different
+/// endpoint, a different model, attribution headers, and no window at all.
+fn edited_profile() -> ProviderProfile {
+    ProviderProfile {
+        id: "deepseek".to_string(),
+        base_url: "https://api.deepseek.com/beta".to_string(),
+        api_key_env: "DEEPSEEK_KEY".to_string(),
+        api_key: String::new(),
+        model: "deepseek-reasoner".to_string(),
+        context_limit: None,
+        referer: "https://example.invalid/aivora".to_string(),
+        title: "aivora".to_string(),
+        reasoning_effort: "high".to_string(),
+    }
+}
+
+#[test]
+fn update_profile_rewrites_the_fields_and_drops_the_cleared_one() {
+    let dir = temp_dir("update-profile");
+    let path = write_config(&dir, FULL);
+
+    update_profile(&path, "deepseek", &edited_profile()).unwrap();
+
+    let text = read(&path);
+    assert_untouched(&text, "update_profile");
+    let start = text.find("[providers.deepseek]").unwrap();
+    let end = text.find("[permissions]").unwrap();
+    let table = &text[start..end];
+    assert!(
+        table.contains("base_url = \"https://api.deepseek.com/beta\""),
+        "the endpoint was not replaced:\n{text}"
+    );
+    assert!(
+        table.contains("model = \"deepseek-reasoner\"      # model comment"),
+        "the replaced model lost its comment:\n{text}"
+    );
+    // A field the new profile leaves empty loses its key.
+    assert!(
+        !table.contains("context_limit"),
+        "the cleared window is still there:\n{text}"
+    );
+    for written in [
+        "api_key_env = \"DEEPSEEK_KEY\"",
+        "referer = \"https://example.invalid/aivora\"",
+        "title = \"aivora\"",
+        "reasoning_effort = \"high\"",
+    ] {
+        assert!(table.contains(written), "{written} missing:\n{text}");
+    }
+    // An empty `api_key` writes nothing: there is no key it could stand for.
+    assert!(!text.contains("api_key ="), "{text}");
+
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    let profile = &cfg.providers["deepseek"];
+    assert_eq!(profile.base_url, "https://api.deepseek.com/beta");
+    assert_eq!(profile.api_key_env, "DEEPSEEK_KEY");
+    assert_eq!(profile.api_key, "");
+    assert_eq!(profile.model, "deepseek-reasoner");
+    assert_eq!(profile.context_limit, None, "the window is gone");
+    assert_eq!(profile.referer, "https://example.invalid/aivora");
+    assert_eq!(profile.title, "aivora");
+    assert_eq!(profile.reasoning_effort, "high");
+    // The other profile of the file is untouched.
+    assert_eq!(cfg.provider.as_ref().unwrap().model, "old-router");
+    assert_eq!(
+        cfg.models()
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["deepseek"],
+    );
+
+    // The legacy table answers to "default": an edit of it goes into
+    // `[provider]`, not into a `[providers.default]` the user never wrote.
+    let mut legacy = edited_profile();
+    legacy.id = DEFAULT_PROFILE_ID.to_string();
+    legacy.base_url = "https://router.example/v1".to_string();
+    legacy.model = "new-router".to_string();
+    update_profile(&path, DEFAULT_PROFILE_ID, &legacy).unwrap();
+    let text = read(&path);
+    assert_file_kept(&text, "updating the legacy profile");
+    assert!(!text.contains("[providers.default]"), "{text}");
+    let legacy_start = text.find("[provider]").unwrap();
+    let legacy_end = text.find("[providers.deepseek]").unwrap();
+    assert!(
+        text[legacy_start..legacy_end].contains("model = \"new-router\""),
+        "the edit landed outside [provider]:\n{text}"
+    );
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.provider.as_ref().unwrap().model, "new-router");
+    assert_eq!(cfg.providers["deepseek"].model, "deepseek-reasoner");
+
+    // An id nobody configured is refused, and the message says what is there.
+    let before = read(&path);
+    let err = update_profile(&path, "nope", &edited_profile())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("\"nope\""), "{err}");
+    assert!(err.contains("deepseek"), "{err}");
+    assert_eq!(read(&path), before, "a refused id wrote the file");
+
+    // A window the loader would refuse is refused before the file is written.
+    let mut small = edited_profile();
+    small.context_limit = Some(100);
+    let err = update_profile(&path, "deepseek", &small)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&MIN_CONTEXT_LIMIT.to_string()), "{err}");
+    assert_eq!(read(&path), before, "a refused window wrote the file");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn update_profile_moves_the_table_when_the_id_changes() {
+    let dir = temp_dir("rename-profile");
+    let path = write_config(&dir, FULL);
+
+    let mut profile = edited_profile();
+    profile.id = "deepseek-v2".to_string();
+    profile.context_limit = Some(64_000);
+    update_profile(&path, "deepseek", &profile).unwrap();
+
+    let text = read(&path);
+    assert!(!text.contains("[providers.deepseek]"), "{text}");
+    assert_eq!(
+        text.matches("[providers.deepseek-v2]").count(),
+        1,
+        "the profile is in the file exactly once:\n{text}"
+    );
+    // It kept its place between the legacy profile and `[permissions]`, and the
+    // comment above its header came with it.
+    assert!(
+        text.contains("# the one with an explicit window\n[providers.deepseek-v2]"),
+        "the renamed table lost its comment:\n{text}"
+    );
+    let renamed = text.find("[providers.deepseek-v2]").unwrap();
+    assert!(
+        text.find("[provider]\n").unwrap() < renamed
+            && renamed < text.find("[permissions]").unwrap(),
+        "the renamed table moved out of its place:\n{text}"
+    );
+    assert_rest_kept(&text, "a rename");
+
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert!(
+        !cfg.providers.contains_key("deepseek"),
+        "the old id is gone"
+    );
+    let moved = &cfg.providers["deepseek-v2"];
+    assert_eq!(
+        moved.id, "deepseek-v2",
+        "the loader fills the id from the key"
+    );
+    assert_eq!(moved.base_url, "https://api.deepseek.com/beta");
+    assert_eq!(moved.model, "deepseek-reasoner");
+    assert_eq!(moved.context_limit, Some(64_000));
+    assert_eq!(cfg.providers.len(), 1);
+    assert_eq!(cfg.provider.as_ref().unwrap().model, "old-router");
+
+    // Renaming onto an id the file already uses is refused: two profiles under
+    // one name would lose one of them. "default" is the legacy table's id.
+    let mut clash = profile.clone();
+    clash.id = DEFAULT_PROFILE_ID.to_string();
+    let before = read(&path);
+    let err = update_profile(&path, "deepseek-v2", &clash)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("deepseek-v2"), "{err}");
+    assert!(err.contains(DEFAULT_PROFILE_ID), "{err}");
+    assert_eq!(read(&path), before, "a refused rename wrote the file");
+
+    // Saving under the id the profile already has is an edit, not a rename.
+    let mut same = profile.clone();
+    same.model = "deepseek-chat".to_string();
+    update_profile(&path, "deepseek-v2", &same).unwrap();
+    let text = read(&path);
+    assert_eq!(text.matches("[providers.deepseek-v2]").count(), 1, "{text}");
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.providers.len(), 1);
+    assert_eq!(cfg.providers["deepseek-v2"].model, "deepseek-chat");
+
+    // A named profile can be moved onto the legacy name, which is a table of its
+    // own: `[provider]` then holds what `[providers.deepseek-v2]` held, and the
+    // key it came from is gone.
+    remove_profile(&path, DEFAULT_PROFILE_ID).unwrap();
+    let mut legacy = same.clone();
+    legacy.id = DEFAULT_PROFILE_ID.to_string();
+    update_profile(&path, "deepseek-v2", &legacy).unwrap();
+    let text = read(&path);
+    assert!(!text.contains("deepseek-v2"), "{text}");
+    assert!(text.contains("[provider]\n"), "{text}");
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert!(cfg.providers.is_empty(), "{:?}", cfg.providers.keys());
+    assert_eq!(cfg.provider.as_ref().unwrap().model, "deepseek-chat");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The file may spell `providers` on one line instead of a section per profile.
+/// An edit writes it back the way it found it rather than turning the user's
+/// one-liner into a section.
+#[test]
+fn whole_profile_writes_keep_the_inline_spelling() {
+    let dir = temp_dir("inline-profiles");
+    let path = write_config(
+        &dir,
+        r#"providers = { local = { base_url = "http://localhost:1234/v1", model = "small" }, cloud = { base_url = "https://cloud.example/v1", model = "big" } }
+max_rounds = 2
+"#,
+    );
+
+    let mut profile = local_profile();
+    profile.base_url = "http://localhost:2345/v1".to_string();
+    profile.model = "smaller".to_string();
+    update_profile(&path, "local", &profile).unwrap();
+
+    let text = read(&path);
+    assert!(text.contains("http://localhost:2345/v1"), "{text}");
+    assert_eq!(text.matches("providers =").count(), 1, "{text}");
+    assert!(!text.contains("[providers.local]"), "{text}");
+    assert!(
+        text.contains("https://cloud.example/v1"),
+        "the other profile was lost:
+{text}"
+    );
+    assert!(text.contains("max_rounds = 2"), "{text}");
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.providers["local"].model, "smaller");
+    assert_eq!(cfg.providers["cloud"].model, "big");
+
+    // A rename inside the inline table moves the entry, not the line.
+    let mut renamed = profile.clone();
+    renamed.id = "box".to_string();
+    update_profile(&path, "local", &renamed).unwrap();
+    let text = read(&path);
+    assert!(!text.contains("local = "), "{text}");
+    assert_eq!(text.matches("providers =").count(), 1, "{text}");
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.providers.len(), 2, "{:?}", cfg.providers.keys());
+    assert_eq!(cfg.providers["box"].model, "smaller");
+
+    remove_profile(&path, "cloud").unwrap();
+    let text = read(&path);
+    assert!(!text.contains("cloud"), "{text}");
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.providers.len(), 1);
+    assert_eq!(cfg.providers["box"].model, "smaller");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --------------------------------------------------------- remove_profile
+
+#[test]
+fn remove_profile_deletes_one_table_and_leaves_the_rest() {
+    let dir = temp_dir("remove-profile");
+    let path = write_config(&dir, FULL);
+
+    remove_profile(&path, "deepseek").unwrap();
+
+    let text = read(&path);
+    assert_rest_kept(&text, "remove_profile");
+    assert!(!text.contains("deepseek"), "the profile is gone:\n{text}");
+    // The last named profile took the `providers` table with it: no header with
+    // nothing under it, no `[providers.…]` stub.
+    assert!(
+        !text.contains("providers"),
+        "an empty table was left:\n{text}"
+    );
+    // The file is still TOML, not just something this crate can read.
+    let parsed = text.parse::<toml::Value>().unwrap();
+    assert!(parsed.get("providers").is_none());
+
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert!(cfg.providers.is_empty());
+    assert_eq!(cfg.provider.as_ref().unwrap().model, "old-router");
+    assert_eq!(
+        cfg.provider.as_ref().unwrap().base_url,
+        "https://router.example/v1"
+    );
+    assert_eq!(cfg.max_rounds, Some(3));
+    assert_eq!(cfg.permissions.mode.as_deref(), Some("ask"));
+
+    // An id the file does not hold is refused, and nothing is written.
+    let before = read(&path);
+    let err = remove_profile(&path, "nope").unwrap_err().to_string();
+    assert!(err.contains("\"nope\""), "{err}");
+    assert!(
+        err.contains(DEFAULT_PROFILE_ID),
+        "the message lists what is there: {err}"
+    );
+    assert_eq!(read(&path), before, "a refused id wrote the file");
+
+    // The legacy table answers to the id models() gives it.
+    remove_profile(&path, DEFAULT_PROFILE_ID).unwrap();
+    let text = read(&path);
+    assert!(!text.contains("[provider]"), "{text}");
+    assert!(
+        text.contains("[permissions]") && text.contains("note = \"keep me\""),
+        "removing a profile took another table with it:\n{text}"
+    );
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert!(cfg.provider.is_none());
+    assert!(cfg.providers.is_empty());
+    assert!(cfg.models().is_empty(), "{:?}", cfg.models());
+
+    // Gone is gone: a second removal is an error, not a quiet success.
+    assert!(remove_profile(&path, DEFAULT_PROFILE_ID).is_err());
+
+    // One profile of several is removed without touching its neighbours.
+    let path = write_config(
+        &dir,
+        r#"[providers.alpha]
+base_url = "https://alpha.example/v1"
+model = "alpha-1"
+
+# keep this one
+[providers.zeta]
+base_url = "https://zeta.example/v1"
+model = "zeta-1"
+"#,
+    );
+    remove_profile(&path, "alpha").unwrap();
+    let text = read(&path);
+    assert!(!text.contains("alpha"), "{text}");
+    assert!(text.contains("[providers.zeta]"), "{text}");
+    assert!(text.contains("# keep this one"), "{text}");
+    assert_eq!(text.matches("providers").count(), 1, "{text}");
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.providers.len(), 1);
+    assert_eq!(cfg.providers["zeta"].model, "zeta-1");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn editing_a_file_that_is_not_there_is_an_error_not_a_new_file() {
     let dir = temp_dir("missing");
@@ -422,6 +785,12 @@ fn editing_a_file_that_is_not_there_is_an_error_not_a_new_file() {
     let err = set_model(&path, "default", "x").unwrap_err().to_string();
     assert!(err.contains("nothing.toml"), "{err}");
     assert!(!path.exists(), "a failed edit created a file");
+
+    // The same for the two whole-profile writes: a profile cannot be updated or
+    // removed in a file the config does not have.
+    assert!(update_profile(&path, "default", &edited_profile()).is_err());
+    assert!(remove_profile(&path, "default").is_err());
+    assert!(!path.exists(), "a failed profile write created a file");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
