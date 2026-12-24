@@ -34,8 +34,8 @@ pub use hooks::{
     HookEventKind, HookLoad, HookOutcome,
 };
 pub use models::{
-    add_profile, parse_context_window, set_context_window, set_model, set_reasoning_effort,
-    ModelEntry, DEFAULT_PROFILE_ID,
+    add_profile, parse_context_window, remove_profile, set_context_window, set_model,
+    set_reasoning_effort, update_profile, ModelEntry, DEFAULT_PROFILE_ID,
 };
 pub use skills::{
     discover_skills, enabled_skills, format_skills_for_prompt, format_skills_for_prompt_for,
