@@ -34,7 +34,10 @@
 //! `KeyCode::Enter` and nothing here can tell the two apart. `Enter` on the last
 //! field (`Thinking`) is therefore the way to submit the form, and `Enter` on an
 //! earlier field moves on to the next one, which is what a reader pressing it
-//! early wants anyway.
+//! early wants anyway. The same limitation is why the `/models` fetch is not a
+//! branch of [`Panel::key`] either: `Ctrl+F` arrives at this crate as a plain
+//! `f`, so the surface that can see the modifier calls [`Panel::fetch`] itself,
+//! and [`Act::Fetch`] lets the foot's button ask for the identical thing.
 //!
 //! The dock does three more things than it used to. `e` opens the same form over
 //! the chosen row's own values — the id included, so an edit can rename the
@@ -46,21 +49,21 @@
 //! that is the only one the config holds is refused outright: deleting it would
 //! leave a run with no model at all, and the note says so instead of doing it.
 //!
-//! `f` inside the form asks the binary for the ids the endpoint lists. This crate
-//! opens no connection of its own — it is the last in the chain and reads no
-//! file, so it cannot read an environment variable either — and the answer
+//! `Ctrl+F` inside the form asks the binary for the ids the endpoint lists. This
+//! crate opens no connection of its own — it is the last in the chain and reads
+//! no file, so it cannot read an environment variable either — and the answer
 //! arrives as [`Panel::set_fetched`]. The ids become a short list over the form's
 //! body that the same filter narrows, and choosing one fills the `model` cell,
 //! with the window the endpoint stated when it stated one. `Esc` closes that list
 //! and leaves the form standing: the reader was choosing one of its cells, not
 //! leaving the dock.
 //!
-//! `f` is therefore the one letter the form does not type. It is a command in
-//! every cell, which is what the key line promises, and a model id that carries
-//! the letter is written in the config file rather than typed here. Every other
-//! letter is still a letter — the list's keys are not the form's — so the cost is
-//! one character and the benefit is a key that works from whichever cell the
-//! caret happens to be in.
+//! The fetch sits on a modifier because every cell of the form is a text field,
+//! and a letter a command claims is a letter a model id cannot carry: `flash` and
+//! `fireworks` are typed into a cell like any other word, and a form that eats the
+//! `f` cannot be used to write either of them down. So `f` alone types an `f`,
+//! and the request is spelled `Ctrl+F` on the foot — the one button of the form
+//! whose key carries more than a letter.
 
 use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Color, Modifier, Style};
@@ -159,7 +162,10 @@ const KEYS_FIRST_LINE: usize = 4;
 ///
 /// `Enter` is [`Act::Save`] rather than the bare key: the button says "lưu", and
 /// a press on it must save whatever cell the caret happens to be in, while the
-/// key itself walks the ring when it is pressed early.
+/// key itself walks the ring when it is pressed early. `Ctrl+F` is
+/// [`Act::Fetch`] for the same kind of reason: the modifier is the surface's to
+/// see, so the button asks the panel for the request directly instead of naming
+/// a key this crate cannot be told apart from a typed letter.
 const FORM_KEYS: [Key; 4] = [
     Key {
         glyph: "Tab/↑↓",
@@ -172,9 +178,9 @@ const FORM_KEYS: [Key; 4] = [
         act: Act::Save,
     },
     Key {
-        glyph: "f",
+        glyph: "Ctrl+F",
         what: "tải /models",
-        act: Act::Key(KeyCode::Char('f')),
+        act: Act::Fetch,
     },
     Key {
         glyph: "Esc",
@@ -202,9 +208,9 @@ const FORM_KEYS_BASE_URL: [Key; 5] = [
         act: Act::Save,
     },
     Key {
-        glyph: "f",
+        glyph: "Ctrl+F",
         what: "tải /models",
-        act: Act::Key(KeyCode::Char('f')),
+        act: Act::Fetch,
     },
     Key {
         glyph: "Esc",
@@ -370,9 +376,11 @@ pub enum Action {
     },
     /// `d` pressed twice: the profile's table goes.
     Delete { id: String },
-    /// `f` in the form: ask the binary for the ids the endpoint lists. This
-    /// crate opens no connection of its own, so the fields travel rather than
-    /// the request.
+    /// `Ctrl+F` in the form: ask the binary for the ids the endpoint lists. The
+    /// chord carries a modifier a [`KeyCode`] cannot hold, so it reaches the panel
+    /// through [`Panel::fetch`] rather than through [`Panel::key`]. This crate
+    /// opens no connection of its own, so the fields travel rather than the
+    /// request.
     FetchModels {
         base_url: String,
         api_key_env: String,
@@ -424,6 +432,16 @@ pub enum Act {
     /// The form's `Enter lưu`: submit the profile whatever cell the caret is in,
     /// which is what the button promises. Nothing outside the form does this.
     Save,
+    /// The form's `Ctrl+F tải /models`: ask the endpoint for the ids it lists,
+    /// whatever cell the caret is in.
+    ///
+    /// The chord and the button are one request, and each half owns what the
+    /// other cannot see. The surface is the only place a modifier exists, since
+    /// [`KeyCode`] carries none, so it is the surface that knows `Ctrl+F` was
+    /// pressed rather than `f` typed; the panel is the only place that knows
+    /// which two cells name the endpoint. [`Panel::fetch`] is therefore the
+    /// request itself, and this variant is the button that asks for it.
+    Fetch,
     /// A row of the form: put the caret in that cell — and turn the ring, when
     /// the cell holds words rather than text.
     Focus(Field),
@@ -845,6 +863,10 @@ impl Panel {
                 self.submit_form()
             }
             Act::Save => None,
+            Act::Fetch if self.mode.is_form() => {
+                self.clicked = None;
+                self.fetch()
+            }
             Act::Focus(field) if self.mode.is_form() => {
                 self.clicked = None;
                 self.form.field = field;
@@ -865,7 +887,7 @@ impl Panel {
                 self.take_pick();
                 None
             }
-            Act::Focus(_) | Act::Pick(_) => None,
+            Act::Focus(_) | Act::Pick(_) | Act::Fetch => None,
         }
     }
 
@@ -1245,12 +1267,20 @@ impl Panel {
         None
     }
 
-    /// `f` in the form: the endpoint's own list, asked for by the caller.
+    /// `Ctrl+F` in the form: the endpoint's own list, asked for by the caller.
     ///
-    /// The two cells that say where to ask travel with the request — the panel
-    /// resolves neither an environment variable nor a URL — and the note goes,
-    /// because the last refusal described the form this key is about to change.
-    fn fetch_models(&mut self) -> Option<Action> {
+    /// This is a function rather than a branch of [`Panel::key`] because the
+    /// chord cannot be a key here: a [`KeyCode`] holds no modifiers, so `Ctrl+F`
+    /// and a typed `f` arrive identical, and the fetcher must not be reachable by
+    /// the letter — every cell of the form is a text field, and a model id like
+    /// `flash` needs its `f`. The surface sees the modifier that this crate
+    /// cannot and asks for the request here; what the panel knows, and the
+    /// surface does not, is which two cells name the endpoint and what has to be
+    /// cleared before the answer arrives. Those two trimmed cells travel with the
+    /// request — the panel resolves neither an environment variable nor a URL —
+    /// and the note goes, because the last refusal described the form this
+    /// request is about to change.
+    pub fn fetch(&mut self) -> Option<Action> {
         self.loading = true;
         self.picking = false;
         self.fetched.clear();
@@ -1346,10 +1376,6 @@ impl Panel {
                 self.note = None;
                 None
             }
-            // The one letter the form does not type: it asks for the endpoint's
-            // own list, which is the only way a model id gets here without being
-            // spelled out.
-            KeyCode::Char('f') => self.fetch_models(),
             KeyCode::Char(ch) if !ch.is_control() => {
                 self.form.push(ch);
                 self.note = None;
@@ -3100,7 +3126,7 @@ mod tests {
         let form = lines(&view, 80, 24);
         assert_eq!(
             accent(&form[form.len() - 1]),
-            vec!["Tab/↑↓", "Enter", "f", "Esc"]
+            vec!["Tab/↑↓", "Enter", "Ctrl+F", "Esc"]
         );
         let joined = form.iter().map(shown).collect::<Vec<_>>().join("\n");
         for gone in ["↑↓/jk", "context window", "chỉ phiên này"] {
@@ -3117,7 +3143,7 @@ mod tests {
         let form = lines(&picking.view(), 80, 24);
         assert_eq!(
             accent(&form[form.len() - 1]),
-            vec!["↑↓", "Tab", "Enter", "f", "Esc"]
+            vec!["↑↓", "Tab", "Enter", "Ctrl+F", "Esc"]
         );
         assert!(
             shown(&form[form.len() - 1]).contains("base url"),
@@ -3132,14 +3158,14 @@ mod tests {
         let form = lines(&bare.view(), 80, 24);
         assert_eq!(
             accent(&form[form.len() - 1]),
-            vec!["Tab/↑↓", "Enter", "f", "Esc"]
+            vec!["Tab/↑↓", "Enter", "Ctrl+F", "Esc"]
         );
 
         // While the endpoint's ids are open the foot is theirs: walk them, take
         // one, and the one `Esc` that goes back to the form rather than out.
         let mut listed = sample();
         listed.key(KeyCode::Char('a'));
-        listed.key(KeyCode::Char('f'));
+        listed.fetch();
         listed.set_fetched(vec![("deepseek-chat".to_string(), None)], None);
         let form = lines(&listed.view(), 80, 24);
         assert_eq!(accent(&form[form.len() - 1]), vec!["↑↓", "Enter", "Esc"]);
@@ -4034,14 +4060,15 @@ mod tests {
         assert_eq!(solo.view().rows.len(), 1, "the row is still there");
     }
 
-    /// `f` is the one key that leaves the dock for the network, so it says it is
-    /// waiting and hands the two cells that name the endpoint to the caller.
+    /// `Ctrl+F` is the one request that leaves the dock for the network, so it
+    /// says it is waiting and hands the two cells that name the endpoint to the
+    /// caller.
     #[test]
-    fn f_asks_the_caller_for_the_endpoints_models() {
+    fn the_fetch_asks_the_caller_for_the_endpoints_models() {
         let mut panel = sample();
         panel.key(KeyCode::Char('e'));
         assert_eq!(
-            panel.key(KeyCode::Char('f')),
+            panel.fetch(),
             Some(Action::FetchModels {
                 base_url: "https://api.openai.com/v1".to_string(),
                 api_key_env: "OPENAI_API_KEY".to_string(),
@@ -4057,7 +4084,7 @@ mod tests {
         // the reader was typing into is untouched.
         let mut panel = sample();
         panel.key(KeyCode::Char('a'));
-        panel.key(KeyCode::Char('f'));
+        panel.fetch();
         panel.set_fetched(
             Vec::new(),
             Some("thiếu key: biến OPENAI_API_KEY chưa được đặt".to_string()),
@@ -4073,6 +4100,93 @@ mod tests {
             "{:?}",
             view.note
         );
+    }
+
+    /// Every cell of the form is a text field, so the letter that used to ask for
+    /// the endpoint's list is typed into the cell the caret is in: `flash` and
+    /// `fireworks` are model ids a reader spells here, and a form that ate the
+    /// `f` could not be used to write either of them down.
+    #[test]
+    fn f_is_a_letter_the_form_types_like_any_other() {
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        typed(&mut panel, "fla");
+        assert_eq!(
+            panel.view().form.id,
+            "fla",
+            "the letters went into the cell"
+        );
+
+        // The letter is a letter and asks for nothing: no request left the dock,
+        // no list is over the body, and the caret kept the cell it was in.
+        assert_eq!(panel.key(KeyCode::Char('f')), None, "`f` is not a command");
+        let view = panel.view();
+        assert_eq!(
+            view.form.id, "flaf",
+            "the `f` landed at the end of the cell"
+        );
+        assert_eq!(view.form.field, Field::Id, "and the caret stayed put");
+        assert!(!view.loading, "nothing was asked of the endpoint");
+        assert!(!view.picking, "and no list opened over the form");
+
+        // The cell a model id is written into is the one the letter matters most
+        // in, and it types it like every other letter.
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        panel.key(KeyCode::Tab);
+        assert_eq!(panel.view().form.field, Field::Model);
+        typed(&mut panel, "fireworks");
+        let view = panel.view();
+        assert_eq!(
+            view.form.model, "fireworks",
+            "a model id keeps every letter it has"
+        );
+        assert!(!view.loading, "and the id was not taken for a request");
+    }
+
+    /// A fetch is the surface's to ask for and the panel's to describe: the two
+    /// cells that name the endpoint travel as values, trimmed, and the dock says
+    /// it is waiting from the moment the request leaves.
+    #[test]
+    fn a_fetch_reads_the_two_cells_that_name_the_endpoint() {
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        typed(&mut panel, "glm");
+        panel.key(KeyCode::Tab);
+        typed(&mut panel, "glm-5");
+        panel.key(KeyCode::Tab);
+        typed(&mut panel, "  https://api.example.test/v1 ");
+        panel.key(KeyCode::Tab);
+        typed(&mut panel, " EXAMPLE_KEY ");
+        assert_eq!(
+            panel.fetch(),
+            Some(Action::FetchModels {
+                base_url: "https://api.example.test/v1".to_string(),
+                api_key_env: "EXAMPLE_KEY".to_string(),
+            }),
+            "the cells travel as values, without the spaces around them"
+        );
+        let view = panel.view();
+        assert!(view.loading, "the dock says it is waiting");
+        assert!(!view.picking, "there is nothing to pick until the answer");
+
+        // The answer that was on screen goes with the new request: the list and
+        // the note both described the endpoint this one is asking again.
+        panel.set_fetched(
+            vec![("glm-5".to_string(), None)],
+            Some("thiếu key: biến EXAMPLE_KEY chưa được đặt".to_string()),
+        );
+        assert!(panel.view().picking, "the last answer is over the form");
+        panel.fetch();
+        let view = panel.view();
+        assert!(!view.picking, "a new request closes the list it replaces");
+        assert_eq!(view.fetched.len(), 0, "and the ids go with it");
+        assert!(
+            view.note.is_none(),
+            "the last refusal went too: {:?}",
+            view.note
+        );
+        assert!(view.loading, "and the dock is waiting on this one");
     }
 
     /// The ids the endpoint listed stand over the form's body, narrowed by the
@@ -4210,22 +4324,23 @@ mod tests {
             "`d xoá` asks before it deletes"
         );
 
-        // And the form's `f` is one of its own, over the body rather than the
-        // list's foot.
+        // And the form's fetch is one of its own, over the body rather than the
+        // list's foot: the button spells the chord, because the chord is the only
+        // thing that asks for the list without taking a letter from the cells.
         let mut panel = sample();
         panel.key(KeyCode::Char('a'));
         let view = panel.view();
         let fetch = hits(&view, 80, 24)
             .into_iter()
-            .find(|press| press.act == Act::Key(KeyCode::Char('f')))
-            .expect("`f tải /models` is a button");
+            .find(|press| press.act == Act::Fetch)
+            .expect("`Ctrl+F tải /models` is a button");
         assert_eq!(
             cells(
                 &lines(&view, 80, 24)[fetch.row as usize],
                 fetch.column,
                 fetch.width
             ),
-            "f tải /models"
+            "Ctrl+F tải /models"
         );
         assert_eq!(
             panel.press(fetch.act),
@@ -4235,5 +4350,11 @@ mod tests {
             }),
             "a new profile has no endpoint yet, and the caller says so"
         );
+
+        // The button names the form's own request, so outside the form it asks
+        // for nothing: there are no two cells to read and no list to open.
+        let mut listed = sample();
+        assert_eq!(listed.press(Act::Fetch), None);
+        assert!(!listed.view().loading, "no request left the list");
     }
 }
