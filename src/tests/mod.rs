@@ -13,6 +13,7 @@ mod setup;
 mod skills_cmd;
 mod startup_slash;
 mod turn_notes;
+mod uninstall;
 mod window_and_tool_set;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);

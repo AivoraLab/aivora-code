@@ -53,6 +53,7 @@ mod skills_cmd;
 mod slash;
 mod subcommand;
 mod turn;
+mod uninstall;
 mod wiring;
 
 use cli::*;
@@ -70,6 +71,7 @@ use skills_cmd::*;
 use slash::*;
 use subcommand::*;
 use turn::*;
+use uninstall::*;
 use wiring::*;
 
 #[cfg(test)]

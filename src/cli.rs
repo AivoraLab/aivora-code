@@ -167,6 +167,17 @@ pub(crate) enum Command {
     },
     /// Write a provider profile with a guided first-run wizard.
     Setup,
+    /// Remove this installation and leave the machine as it was found.
+    Uninstall {
+        /// Remove the state directory (`~/.aivora`) too: config, sessions,
+        /// skills and hooks. Kept by default.
+        #[arg(long)]
+        purge: bool,
+        /// Answer the confirmation without asking. Required where stdin is not
+        /// a terminal.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

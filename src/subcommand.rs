@@ -106,5 +106,11 @@ pub(crate) async fn run_subcommand(args: &Args, command: &Command) -> Result<u8>
             run_wizard(&cfg, &Endpoints).await?;
             Ok(0)
         }
+        // The way out: the only command that takes something away. What it may
+        // touch is named before it is touched, `--yes` answers its one question,
+        // and `--purge` is the only thing that reaches the config and the
+        // sessions — an uninstall that quietly took a user's history with it
+        // would be the one mistake this command cannot make good.
+        Command::Uninstall { purge, yes } => run_uninstall(args, *purge, *yes),
     }
 }

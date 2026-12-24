@@ -488,7 +488,11 @@ pub(crate) fn cleanup_old(exe: &Path) -> bool {
 /// because both files have to stay recognisable as what they are: `aivora.old` is
 /// a different name in the same directory, and nothing about it says which
 /// executable it used to be.
-fn sibling(exe: &Path, suffix: &str) -> PathBuf {
+///
+/// Shared with `uninstall`, which has to delete the very file this leaves aside:
+/// one rule for the name, so the file an uninstall removes is the file an update
+/// left.
+pub(crate) fn sibling(exe: &Path, suffix: &str) -> PathBuf {
     let mut name = match exe.file_name() {
         Some(name) => name.to_os_string(),
         // A path with no file name is a volume root or an empty path, neither of
