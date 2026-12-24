@@ -457,6 +457,34 @@ impl InProcessBackend {
         true
     }
 
+    /// Replace the system prompt at the head of the stored history, so a
+    /// surface turning a capability on or off takes effect on the next turn.
+    ///
+    /// The prompt already there is rewritten in place, never joined by a second
+    /// one: the head is the only copy a request reads, and a second `system`
+    /// message would arrive later in the conversation carrying instructions
+    /// that half the requests would ignore.
+    ///
+    /// Returns false, changing nothing, in the two cases where there is no
+    /// prompt to rewrite: a turn is running and the history belongs to it — the
+    /// same reason the setters above refuse — or the head is not a `system`
+    /// message, which is a conversation this call did not build and must not
+    /// reshape by prepending one.
+    pub fn set_system_prompt(&self, prompt: &str) -> bool {
+        let mut guard = self.shared.state.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        let Some(head) = state.history.first_mut() else {
+            return false;
+        };
+        if head.role != "system" {
+            return false;
+        }
+        head.content = Some(prompt.to_string());
+        true
+    }
+
     /// Where the window stands right now: the four parts, the window and the
     /// reserve a turn would compact at.
     ///
@@ -725,6 +753,8 @@ impl AgentBackend for InProcessBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aivora_provider::OpenAiCompatibleProvider;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// A prompt of 400 bytes, a user turn of 40 and nothing else: the counts are
     /// the estimators' own, so a reader comparing the panel with a compaction
@@ -765,6 +795,112 @@ mod tests {
             unknown.reserve,
             u64::from(aivora_agent::compaction::DEFAULT_RESERVE_TOKENS)
         );
+    }
+
+    /// A backend over a throwaway store, holding `history` with no turn in
+    /// flight: the state a surface edits between turns.
+    fn backend_with(history: Vec<Message>) -> InProcessBackend {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "aivora-runtime-prompt-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(Mutex::new(
+            SessionStore::open(&dir.join("sessions.db")).unwrap(),
+        ));
+        let provider = OpenAiCompatibleProvider::new("http://127.0.0.1:1/v1", "sk-test", "m");
+        let agent = Agent::new(provider, None);
+        let recorder = Recorder::new("s-prompt".to_string(), 0, store.clone(), None);
+        InProcessBackend::new(
+            "s-prompt".to_string(),
+            dir,
+            store,
+            agent,
+            history,
+            recorder,
+            Vec::new(),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+    }
+
+    /// The history the backend is holding, read the way a surface would find it
+    /// after a call: through the state, with no turn running.
+    fn history_of(backend: &InProcessBackend) -> Vec<Message> {
+        backend
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("no turn is running")
+            .history
+            .clone()
+    }
+
+    /// The prompt already at the head is rewritten, and nothing is added: a
+    /// second `system` message would be instructions the next request carries
+    /// after the conversation has already started.
+    #[test]
+    fn a_new_prompt_replaces_the_one_at_the_head() {
+        let backend = backend_with(vec![
+            Message::system("skills: none"),
+            Message::user("hello"),
+        ]);
+        assert!(backend.set_system_prompt("skills: review"));
+        let history = history_of(&backend);
+        assert_eq!(history.len(), 2, "no message is added");
+        assert_eq!(history[0].role, "system");
+        assert_eq!(history[0].content.as_deref(), Some("skills: review"));
+        // The rest of the conversation is untouched.
+        assert_eq!(history[1].content.as_deref(), Some("hello"));
+    }
+
+    /// A head that is not a system message, or no history at all, is a shape
+    /// this call did not build: it refuses rather than prepending a prompt that
+    /// would change the conversation.
+    #[test]
+    fn a_history_without_a_system_head_is_left_alone() {
+        let headless = backend_with(vec![Message::user("hi there")]);
+        assert!(!headless.set_system_prompt("skills: review"));
+        let history = history_of(&headless);
+        assert_eq!(history.len(), 1, "nothing is prepended");
+        assert_eq!(history[0].role, "user");
+        assert_eq!(history[0].content.as_deref(), Some("hi there"));
+
+        let empty = backend_with(Vec::new());
+        assert!(!empty.set_system_prompt("skills: review"));
+        assert!(history_of(&empty).is_empty(), "nothing is added");
+    }
+
+    /// Two calls in a row leave exactly one system message: the prompt is an
+    /// edit of the head, not an append.
+    #[test]
+    fn setting_the_prompt_twice_keeps_one_system_message() {
+        let backend = backend_with(vec![Message::system("one"), Message::user("hello")]);
+        assert!(backend.set_system_prompt("two"));
+        assert!(backend.set_system_prompt("three"));
+        let history = history_of(&backend);
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history.iter().filter(|m| m.role == "system").count(),
+            1,
+            "the first prompt is replaced, not joined"
+        );
+        assert_eq!(history[0].content.as_deref(), Some("three"));
+    }
+
+    /// A turn owns the history, so there is no prompt under the lock to edit;
+    /// the call says so instead of reaching into a turn's state.
+    #[test]
+    fn a_running_turn_has_no_prompt_to_edit() {
+        let backend = backend_with(vec![Message::system("one")]);
+        let running = backend.shared.state.lock().unwrap().take();
+        assert!(running.is_some(), "the state is the turn's now");
+        assert!(!backend.set_system_prompt("two"));
+        *backend.shared.state.lock().unwrap() = running;
+        assert_eq!(history_of(&backend)[0].content.as_deref(), Some("one"));
     }
 
     /// The tool definitions ride in every request, and they are counted: a
