@@ -2002,6 +2002,55 @@ async fn run_repl(
 // TUI surface: same agent, same gate, events over channels.
 // ---------------------------------------------------------------------
 
+/// What the run is holding, after this event: the todo list the agent last
+/// wrote, and the commands still running in the background.
+///
+/// `update_todos` replaces the whole list, so the last call to it *is* the list
+/// — there is nothing to merge, and a count read from anything else would be an
+/// invention. Jobs are process-wide, so the number is taken at the moment the
+/// row would draw it: a command that has finished stops counting without
+/// anybody having to report it.
+fn forward_activity(
+    tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    event: &Event,
+    todos: &mut Option<(usize, usize)>,
+) {
+    if let Event::ToolCall {
+        name, arguments, ..
+    } = event
+    {
+        if let Some(progress) = todo_progress(name, arguments) {
+            *todos = Some(progress);
+        }
+    }
+    // Only an event that can move a count says anything: a stream of deltas is
+    // a hundred messages a second and the row does not change under them.
+    if !matches!(
+        event,
+        Event::ToolCall { .. } | Event::ToolResult { .. } | Event::TurnEnded { .. }
+    ) {
+        return;
+    }
+    let _ = tx.send(aivora_tui::UiEvent::Activity(aivora_tui::Activity {
+        todos: *todos,
+        jobs: aivora_tools::running_jobs(),
+    }));
+}
+
+/// `(finished, total)` when this call writes the todo list, `None` for every
+/// other call — including a `update_todos` whose arguments never arrived whole.
+fn todo_progress(name: &str, arguments: &serde_json::Value) -> Option<(usize, usize)> {
+    if name != "update_todos" {
+        return None;
+    }
+    let todos = arguments.get("todos")?.as_array()?;
+    let done = todos
+        .iter()
+        .filter(|todo| todo.get("status").and_then(|s| s.as_str()) == Some("completed"))
+        .count();
+    Some((done, todos.len()))
+}
+
 fn forward_ui_event(tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>, event: &Event) {
     use aivora_tui::UiEvent;
     let ev = match event {
@@ -2658,6 +2707,9 @@ async fn run_tui(
     let (input_tx, input_rx) = std::sync::mpsc::channel::<String>();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<aivora_tui::UiEvent>();
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+    // The todo list the agent last wrote, for the status row. It outlives the
+    // turn that set it: a session's plan is the session's, not the turn's.
+    let todos: Arc<Mutex<Option<(usize, usize)>>> = Arc::new(Mutex::new(None));
     // The page reads no store, so its questions — the list, a preview, an open
     // — come out on their own channel and are answered here.
     let (request_tx, request_rx) = std::sync::mpsc::channel::<aivora_tui::UiRequest>();
@@ -2924,6 +2976,7 @@ async fn run_tui(
         let text_emit = text.clone();
         let text_done = text.clone();
         let stats_emit = stats.clone();
+        let todos_emit = todos.clone();
         let ui_tx = event_tx.clone();
         let backend_turn = backend.clone();
         let ask_turn = ask.clone();
@@ -2958,6 +3011,7 @@ async fn run_tui(
                         _ => {}
                     }
                     forward_ui_event(&ui_tx, &envelope.event);
+                    forward_activity(&ui_tx, &envelope.event, &mut todos_emit.lock().unwrap());
                 },
             )
             .await;
@@ -4100,6 +4154,57 @@ mod tests {
                 Err(e) => panic!("a capped turn must leave a note: {e}"),
             }
         }
+    }
+
+    /// The status row is fed by the two things the run really holds: the todo
+    /// list the agent last wrote, and the jobs still running.
+    #[test]
+    fn the_status_row_reads_the_todo_list_the_agent_wrote() {
+        let write = serde_json::json!({"todos": [
+            {"content": "a", "status": "completed"},
+            {"content": "b", "status": "in_progress"},
+            {"content": "c", "status": "pending"},
+        ]});
+        assert_eq!(todo_progress("update_todos", &write), Some((1, 3)));
+        // Only that one call carries the list, and only a whole list counts.
+        assert_eq!(todo_progress("read_file", &write), None);
+        assert_eq!(todo_progress("update_todos", &serde_json::json!({})), None);
+        assert_eq!(
+            todo_progress("update_todos", &serde_json::json!({"todos": []})),
+            Some((0, 0))
+        );
+
+        // A tool call moves the count; the turn ending says what is left. A
+        // delta says nothing at all, because the row does not change under one.
+        let (tx, rx) = mpsc::channel();
+        let mut todos = None;
+        forward_activity(
+            &tx,
+            &Event::ToolCall {
+                id: "call-1".into(),
+                name: "update_todos".into(),
+                arguments: write,
+            },
+            &mut todos,
+        );
+        match rx.try_recv() {
+            Ok(aivora_tui::UiEvent::Activity(activity)) => {
+                assert_eq!(activity.todos, Some((1, 3)));
+            }
+            Ok(_) => panic!("the row was told something else"),
+            Err(e) => panic!("the row was not told: {e}"),
+        }
+        assert_eq!(todos, Some((1, 3)), "the list is remembered for later");
+
+        forward_activity(
+            &tx,
+            &Event::ThoughtChunk {
+                message_id: "msg-1".into(),
+                text: "hm".into(),
+            },
+            &mut todos,
+        );
+        assert!(rx.try_recv().is_err(), "a delta does not redraw the row");
     }
 
     /// Every other stop is a normal finish: no note, nothing said.
