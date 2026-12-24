@@ -53,20 +53,61 @@ pub const NO_MATCH: &str = "không có model nào khớp";
 /// a way to add to it.
 pub const ADD_ROW: &str = "+ Thêm model / provider mới";
 
-/// One key of a foot: what to press, and what it does.
-struct Key(&'static str, &'static str);
+/// One key of a foot: the glyphs to press, what it does, and what the dock does
+/// when the pointer presses the button instead — the same [`Act`] the keyboard
+/// reaches, so the two ways in cannot drift apart.
+struct Key {
+    glyph: &'static str,
+    what: &'static str,
+    act: Act,
+}
 
 /// The list's foot, in the order it is drawn and the order the height keeps it:
 /// the four keys of the first line, then the four of the second.
+///
+/// `↑↓/jk` is one button and two directions, so a press on it is `↓`, the way a
+/// reader who reached for the mouse means "the next row".
 const KEYS: [Key; 8] = [
-    Key("↑↓/jk", "di chuyển"),
-    Key("Enter", "áp dụng và lưu"),
-    Key("s", "chỉ phiên này"),
-    Key("/", "tìm kiếm"),
-    Key("Esc", "đóng"),
-    Key("a", "thêm model"),
-    Key("c", "context window"),
-    Key("t", "thinking"),
+    Key {
+        glyph: "↑↓/jk",
+        what: "di chuyển",
+        act: Act::Key(KeyCode::Down),
+    },
+    Key {
+        glyph: "Enter",
+        what: "áp dụng và lưu",
+        act: Act::Key(KeyCode::Enter),
+    },
+    Key {
+        glyph: "s",
+        what: "chỉ phiên này",
+        act: Act::Key(KeyCode::Char('s')),
+    },
+    Key {
+        glyph: "/",
+        what: "tìm kiếm",
+        act: Act::Key(KeyCode::Char('/')),
+    },
+    Key {
+        glyph: "Esc",
+        what: "đóng",
+        act: Act::Key(KeyCode::Esc),
+    },
+    Key {
+        glyph: "a",
+        what: "thêm model",
+        act: Act::Key(KeyCode::Char('a')),
+    },
+    Key {
+        glyph: "c",
+        what: "context window",
+        act: Act::Key(KeyCode::Char('c')),
+    },
+    Key {
+        glyph: "t",
+        what: "thinking",
+        act: Act::Key(KeyCode::Char('t')),
+    },
 ];
 
 /// The first key line of the list draws the leading half of [`KEYS`]; the second
@@ -75,19 +116,51 @@ const KEYS_FIRST_LINE: usize = 4;
 
 /// The form's own foot. The list's keys are not the form's — `j` is a letter
 /// here, not a row — so the dock says what the six fields answer to instead.
+///
+/// `Enter` is [`Act::Save`] rather than the bare key: the button says "lưu", and
+/// a press on it must save whatever cell the caret happens to be in, while the
+/// key itself walks the ring when it is pressed early.
 const FORM_KEYS: [Key; 3] = [
-    Key("Tab/↑↓", "chuyển ô"),
-    Key("Enter", "lưu"),
-    Key("Esc", "quay lại"),
+    Key {
+        glyph: "Tab/↑↓",
+        what: "chuyển ô",
+        act: Act::Key(KeyCode::Tab),
+    },
+    Key {
+        glyph: "Enter",
+        what: "lưu",
+        act: Act::Save,
+    },
+    Key {
+        glyph: "Esc",
+        what: "quay lại",
+        act: Act::Key(KeyCode::Esc),
+    },
 ];
 
 /// The form's foot while the caret is on the base URL cell and the config holds
 /// a URL to offer: `↑`/`↓` walk those instead of walking the fields.
 const FORM_KEYS_BASE_URL: [Key; 4] = [
-    Key("↑↓", "chọn base url có sẵn"),
-    Key("Tab", "ô sau"),
-    Key("Enter", "lưu"),
-    Key("Esc", "quay lại"),
+    Key {
+        glyph: "↑↓",
+        what: "chọn base url có sẵn",
+        act: Act::Key(KeyCode::Down),
+    },
+    Key {
+        glyph: "Tab",
+        what: "ô sau",
+        act: Act::Key(KeyCode::Tab),
+    },
+    Key {
+        glyph: "Enter",
+        what: "lưu",
+        act: Act::Save,
+    },
+    Key {
+        glyph: "Esc",
+        what: "quay lại",
+        act: Act::Key(KeyCode::Esc),
+    },
 ];
 
 /// How much a model thinks before it answers.
@@ -234,6 +307,40 @@ pub enum Click {
     Apply { id: String, thinking: Thinking },
     /// [`ADD_ROW`]: the caller opens the form with [`Panel::open_form`].
     Add,
+}
+
+/// What a press on the dock's foot, or on a row of its form, asks for.
+///
+/// The two are the same set of answers the keys give, because a press is a
+/// shortcut for a key and nothing more: a foot button carries the key it names,
+/// the form's `Enter` carries the one thing that key cannot say from every cell
+/// (`Save`), and a row of the form carries the caret moving into it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Act {
+    /// Exactly the key the button names: [`Panel::press`] hands it to
+    /// [`Panel::key`], so the press and the keystroke reach the same branch.
+    Key(KeyCode),
+    /// The form's `Enter lưu`: submit the profile whatever cell the caret is in,
+    /// which is what the button promises. Nothing outside the form does this.
+    Save,
+    /// A row of the form: put the caret in that cell — and turn the ring, when
+    /// the cell holds words rather than text.
+    Focus(Field),
+}
+
+/// One place in the dock that answers a press: a button of the foot, or a row of
+/// the form.
+///
+/// `row` counts from the dock's first row and `column` from its first column, so
+/// the caller adds the origin of the box it painted and the pointer can be
+/// resolved against it. [`hits`] builds them and [`lines_hovered`] reads the same
+/// list, which is what keeps a target on the cells the frame drew.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Press {
+    pub row: u16,
+    pub column: u16,
+    pub width: u16,
+    pub act: Act,
 }
 
 /// The six cells of the add form, in tab order.
@@ -525,6 +632,36 @@ impl Panel {
             Mode::Add => self.key_form(code),
             Mode::List if self.searching => self.key_search(code),
             Mode::List => self.key_list(code),
+        }
+    }
+
+    /// A press on one of the places [`hits`] names, carried out as the key it
+    /// stands for.
+    ///
+    /// A press breaks the pair a click was waiting for, for the same reason a key
+    /// does: two gestures in a row are two gestures, and the answer the first one
+    /// asked for may not have landed yet.
+    pub fn press(&mut self, act: Act) -> Option<Action> {
+        match act {
+            Act::Key(code) => self.key(code),
+            Act::Save if self.mode == Mode::Add => {
+                self.clicked = None;
+                self.submit_form()
+            }
+            Act::Save => None,
+            Act::Focus(field) if self.mode == Mode::Add => {
+                self.clicked = None;
+                self.form.field = field;
+                self.note = None;
+                // The thinking cell holds a ring of words rather than a string,
+                // so reaching for it is already a turn of that ring: one press
+                // per step, off → low → medium → high.
+                if field == Field::Thinking {
+                    self.form.thinking = self.form.thinking.next();
+                }
+                None
+            }
+            Act::Focus(_) => None,
         }
     }
 
@@ -1382,39 +1519,93 @@ fn note_line(text: &str) -> Line<'static> {
     Line::from(Span::styled(text.to_string(), Style::default().fg(color)))
 }
 
-/// A foot: the keys in the accent, what they do in the quiet grey, separated by a
-/// dot that belongs to neither.
-fn key_line(keys: &[Key]) -> Line<'static> {
-    let mut spans: Vec<Span<'static>> = Vec::with_capacity(keys.len() * 2);
-    for (at, Key(key, what)) in keys.iter().enumerate() {
+/// A foot line: the buttons it draws, where each of them sits, and the row they
+/// were drawn on.
+///
+/// A button is its key and the words beside it — the space between the two
+/// belongs to the button — while the ` · ` separators between buttons belong to
+/// neither. That is what a hover covers: the buttons, and nothing else. `first`
+/// is the index of the line's leading button in the dock's own target list, so a
+/// hover index names the same button here and in [`hits`].
+fn foot_line(
+    keys: &[Key],
+    first: usize,
+    row: u16,
+    hovered: Option<usize>,
+) -> (Line<'static>, Vec<Press>) {
+    let quiet = Style::default().fg(crate::NOTE.color());
+    let keyed = Style::default()
+        .fg(crate::CYAN.color())
+        .add_modifier(Modifier::BOLD);
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(keys.len() * 3);
+    let mut presses: Vec<Press> = Vec::with_capacity(keys.len());
+    let mut used = 0usize;
+    for (at, key) in keys.iter().enumerate() {
         if at > 0 {
-            spans.push(Span::styled(
-                " · ",
-                Style::default().fg(crate::NOTE.color()),
-            ));
+            spans.push(Span::styled(" · ", quiet));
+            used += 3;
         }
-        spans.push(Span::styled(
-            (*key).to_string(),
-            Style::default()
-                .fg(crate::CYAN.color())
-                .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(
-            format!(" {what}"),
-            Style::default().fg(crate::NOTE.color()),
-        ));
+        let (key_style, what_style) = if hovered == Some(first + at) {
+            (crate::mouse::hover_accent(), crate::mouse::hover_style())
+        } else {
+            (keyed, quiet)
+        };
+        let what = format!(" {}", key.what);
+        let wide = UnicodeWidthStr::width(key.glyph) + UnicodeWidthStr::width(what.as_str());
+        spans.push(Span::styled(key.glyph.to_string(), key_style));
+        spans.push(Span::styled(what, what_style));
+        presses.push(Press {
+            row,
+            column: used as u16,
+            width: wide as u16,
+            act: key.act,
+        });
+        used += wide;
     }
-    Line::from(spans)
+    (Line::from(spans), presses)
+}
+
+/// The foot's row as the frame draws it: the panel's one column of gutter, the
+/// buttons, and the fill that carries the row out to the right edge.
+///
+/// The presses come back in the frame's own columns — the gutter's column is
+/// counted in — and a button the frame cut off is shortened to what it drew, or
+/// dropped when nothing of it is left. A target is never pointed at a column the
+/// row does not have.
+fn foot_row(
+    keys: &[Key],
+    first: usize,
+    row: u16,
+    hovered: Option<usize>,
+    width: usize,
+) -> (Line<'static>, Vec<Press>) {
+    let (line, presses) = foot_line(keys, first, row, hovered);
+    // The gutter takes the first column, and the body is cut to what is left of
+    // the row: the same arithmetic `gutter` runs, read once more for the targets.
+    let room = width.saturating_sub(1);
+    let presses = presses
+        .into_iter()
+        .filter_map(|press| {
+            let start = press.column as usize;
+            let wide = (press.width as usize).min(room.saturating_sub(start));
+            (wide > 0).then(|| Press {
+                column: (start + 1) as u16,
+                width: wide as u16,
+                ..press
+            })
+        })
+        .collect();
+    (gutter(line, width, None), presses)
 }
 
 /// The foot of the form, which changes with the one cell that has answers to
 /// offer: on the base URL the arrows pick a URL the config already holds instead
 /// of walking the fields, and the foot says so at the moment it is true.
-fn form_key_line(view: &View) -> Line<'static> {
+fn form_keys(view: &View) -> &'static [Key] {
     if view.form.field == Field::BaseUrl && !view.base_urls.is_empty() {
-        key_line(&FORM_KEYS_BASE_URL)
+        &FORM_KEYS_BASE_URL
     } else {
-        key_line(&FORM_KEYS)
+        &FORM_KEYS
     }
 }
 
@@ -1426,14 +1617,52 @@ fn form_key_line(view: &View) -> Line<'static> {
 /// gutter are the caller's and this module's business respectively, and neither
 /// is drawn twice.
 pub fn lines(view: &View, width: u16, height: u16) -> Vec<Line<'static>> {
+    draw(view, width, height, None).0
+}
+
+/// The same rows with the pointer on one of the places [`hits`] names, by index
+/// into that list, or on nothing.
+///
+/// Only the target under the pointer changes: a hovered button takes the tint
+/// every click target takes and keeps the accent on the key it names, and a
+/// hovered row of the form takes the band the chosen row takes. Everything else
+/// in the dock is a reading and looks the same either way.
+pub fn lines_hovered(
+    view: &View,
+    width: u16,
+    height: u16,
+    hovered: Option<usize>,
+) -> Vec<Line<'static>> {
+    draw(view, width, height, hovered).0
+}
+
+/// The places in the dock that answer a press, in the order they are drawn: every
+/// row of the form, then every button of the foot.
+///
+/// The list's model rows are not here — [`rows_at`] owns those, because a click
+/// on a row has two meanings and a click on a button has one. A press is only
+/// ever where the frame drew something, so a target cannot name a row the height
+/// cut off.
+pub fn hits(view: &View, width: u16, height: u16) -> Vec<Press> {
+    draw(view, width, height, None).1
+}
+
+/// The rows and the press targets, built once so the two cannot disagree.
+fn draw(
+    view: &View,
+    width: u16,
+    height: u16,
+    hovered: Option<usize>,
+) -> (Vec<Line<'static>>, Vec<Press>) {
     if width == 0 || height == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let width = width as usize;
     let height = height as usize;
     let form = view.mode == Mode::Add;
     let plan = plan(height, view.note.is_some(), form);
     let mut out: Vec<Line<'static>> = Vec::with_capacity(height);
+    let mut presses: Vec<Press> = Vec::new();
     if plan.head >= 1 {
         out.push(gutter(title_line(), width, None));
     }
@@ -1468,8 +1697,23 @@ pub fn lines(view: &View, width: u16, height: u16) -> Vec<Line<'static>> {
         }
         Mode::Add => {
             let first = first_field(view.form.field, plan.body);
-            for field in Field::ALL.iter().skip(first).take(plan.body) {
-                out.push(gutter(field_line(&view.form, *field), width, None));
+            let top = body_top(view, plan);
+            for (at, field) in Field::ALL.iter().skip(first).take(plan.body).enumerate() {
+                // A cell of the form answers a press by taking the caret, so the
+                // band that shows where the pointer is is the band the chosen row
+                // takes — the whole row, from the gutter to the fill.
+                let band = if hovered == Some(presses.len()) {
+                    crate::mouse::hover_style().bg
+                } else {
+                    None
+                };
+                out.push(gutter(field_line(&view.form, *field), width, band));
+                presses.push(Press {
+                    row: top.saturating_add(at) as u16,
+                    column: 0,
+                    width: width as u16,
+                    act: Act::Focus(*field),
+                });
             }
         }
     }
@@ -1483,7 +1727,15 @@ pub fn lines(view: &View, width: u16, height: u16) -> Vec<Line<'static>> {
     // two list lines come back untouched.
     if form {
         if plan.keys > 0 {
-            out.push(gutter(form_key_line(view), width, None));
+            let (line, here) = foot_row(
+                form_keys(view),
+                presses.len(),
+                out.len() as u16,
+                hovered,
+                width,
+            );
+            presses.extend(here);
+            out.push(line);
         }
     } else {
         for at in 0..plan.keys {
@@ -1495,11 +1747,18 @@ pub fn lines(view: &View, width: u16, height: u16) -> Vec<Line<'static>> {
             } else {
                 &KEYS[..KEYS_FIRST_LINE]
             };
-            out.push(gutter(key_line(keys), width, None));
+            // The second line's buttons are the second half of [`KEYS`], so the
+            // index of its leading button is simply where the list stands.
+            let (line, here) = foot_row(keys, presses.len(), out.len() as u16, hovered, width);
+            presses.extend(here);
+            out.push(line);
         }
     }
     out.truncate(height);
-    out
+    // A target on a row the height cut off would be a click into nothing.
+    let drawn = out.len() as u16;
+    presses.retain(|press| press.row < drawn);
+    (out, presses)
 }
 
 /// Which frame row is which row of the list, for the caller's click and hover
@@ -2302,6 +2561,343 @@ mod tests {
             accent(&form[form.len() - 1]),
             vec!["Tab/↑↓", "Enter", "Esc"]
         );
+    }
+
+    /// The button of a foot that answers `code`, as the pointer sees it.
+    fn keyed(presses: &[Press], code: KeyCode) -> Press {
+        *presses
+            .iter()
+            .find(|press| press.act == Act::Key(code))
+            .unwrap_or_else(|| panic!("no button answers {code:?}"))
+    }
+
+    /// The cells a target names on the row it names: what a click would cover.
+    fn cells(line: &Line<'_>, column: u16, width: u16) -> String {
+        let mut out = String::new();
+        let mut at = 0u16;
+        for span in &line.spans {
+            for ch in span.content.chars() {
+                if at >= column && at < column.saturating_add(width) {
+                    out.push(ch);
+                }
+                at += 1;
+            }
+        }
+        out
+    }
+
+    /// Where a row's one background run starts and how wide it is.
+    fn tinted(line: &Line<'_>, color: Color) -> (u16, u16) {
+        let mut at = 0u16;
+        let mut start = None;
+        let mut count = 0u16;
+        for span in &line.spans {
+            let wide = UnicodeWidthStr::width(span.content.as_ref()) as u16;
+            if span.style.bg == Some(color) {
+                start.get_or_insert(at);
+                count += wide;
+            }
+            at += wide;
+        }
+        (start.unwrap_or(at), count)
+    }
+
+    /// Every button of the list's foot runs the key it names: the press is the
+    /// keystroke, and the panel answers the same way either way. The target is
+    /// the words on the row, so a click one column off is not the button.
+    #[test]
+    fn a_press_on_a_foot_button_is_the_key_it_names() {
+        let view = sample().view();
+        let presses = hits(&view, 80, 24);
+        let drawn = lines(&view, 80, 24);
+        let enter = keyed(&presses, KeyCode::Enter);
+        assert_eq!(
+            cells(&drawn[enter.row as usize], enter.column, enter.width),
+            "Enter áp dụng và lưu",
+            "the target covers the button and stops at the dot"
+        );
+
+        // `Enter` applies and saves, `s` applies for this session only.
+        let mut panel = sample();
+        assert_eq!(
+            panel.press(enter.act),
+            Some(Action::Apply {
+                id: "gpt".to_string(),
+                thinking: Thinking::Off,
+                save: true,
+            })
+        );
+        assert_eq!(
+            panel.press(keyed(&presses, KeyCode::Char('s')).act),
+            Some(Action::Apply {
+                id: "gpt".to_string(),
+                thinking: Thinking::Off,
+                save: false,
+            })
+        );
+
+        // `↑↓/jk` is one button and two arrows: a press is the row below it.
+        let mut panel = sample();
+        let step = keyed(&presses, KeyCode::Down).act;
+        panel.press(step);
+        assert_eq!(panel.view().selected, 2, "one row on");
+        panel.press(step);
+        assert_eq!(panel.view().selected, 2, "the last row is the last row");
+
+        // `t` turns the ring, `c` opens the window prompt, `/` the search line,
+        // `a` the form, `Esc` the way out.
+        let mut panel = sample();
+        assert_eq!(
+            panel.press(keyed(&presses, KeyCode::Char('t')).act),
+            Some(Action::SetThinking {
+                id: "gpt".to_string(),
+                thinking: Thinking::Low,
+            })
+        );
+        assert_eq!(panel.press(keyed(&presses, KeyCode::Char('c')).act), None);
+        assert!(panel.view().inserting_context, "`c` asks for a window");
+        let mut panel = sample();
+        panel.press(keyed(&presses, KeyCode::Char('/')).act);
+        assert!(panel.view().searching, "`/` asks for a filter");
+        let mut panel = sample();
+        panel.press(keyed(&presses, KeyCode::Char('a')).act);
+        assert_eq!(panel.view().mode, Mode::Add, "`a` opens the form");
+        let mut panel = sample();
+        assert_eq!(
+            panel.press(keyed(&presses, KeyCode::Esc).act),
+            Some(Action::Close),
+            "`Esc` closes the dock"
+        );
+        assert_eq!(panel.click(0, &[]), None, "and a press left no pair behind");
+    }
+
+    /// The form's foot saves what the form holds and goes back where it came
+    /// from — whatever cell the caret is standing in when the pointer lands.
+    #[test]
+    fn a_press_on_the_forms_foot_saves_or_goes_back() {
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        typed(&mut panel, "glm");
+        panel.key(KeyCode::Tab);
+        typed(&mut panel, "glm-5");
+        let view = panel.view();
+        assert_eq!(
+            view.form.field,
+            Field::Model,
+            "the caret is not on the last cell"
+        );
+        let save = hits(&view, 80, 24)
+            .into_iter()
+            .find(|press| press.act == Act::Save)
+            .expect("`Enter lưu` is a button");
+        assert_eq!(
+            cells(
+                &lines(&view, 80, 24)[save.row as usize],
+                save.column,
+                save.width
+            ),
+            "Enter lưu"
+        );
+
+        // The button is the promise: it submits from wherever the caret is,
+        // where the bare key would only have walked on to the next cell.
+        let action = panel.press(save.act);
+        assert!(matches!(action, Some(Action::Add { .. })), "{action:?}");
+        assert_eq!(
+            panel.view().mode,
+            Mode::List,
+            "the form closed on the way out"
+        );
+        assert!(
+            panel.view().rows.iter().any(|row| row.id == "glm"),
+            "the new profile is in the list"
+        );
+
+        // `Esc quay lại` drops the draft and puts the list back.
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        typed(&mut panel, "draft");
+        let view = panel.view();
+        let back = hits(&view, 80, 24)
+            .into_iter()
+            .find(|press| press.act == Act::Key(KeyCode::Esc))
+            .expect("`Esc quay lại` is a button");
+        assert_eq!(
+            cells(
+                &lines(&view, 80, 24)[back.row as usize],
+                back.column,
+                back.width
+            ),
+            "Esc quay lại"
+        );
+        assert_eq!(panel.press(back.act), None);
+        assert_eq!(panel.view().mode, Mode::List, "back to the list");
+        assert!(panel.view().form.id.is_empty(), "the draft went with it");
+    }
+
+    /// A press on a cell of the form puts the caret in it, and a press on the
+    /// thinking cell turns the ring: that cell holds words, not text.
+    #[test]
+    fn a_press_on_a_cell_of_the_form_focuses_it_and_the_ring_turns() {
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        let view = panel.view();
+        let presses = hits(&view, 80, 24);
+        let fields: Vec<Field> = presses
+            .iter()
+            .filter_map(|press| match press.act {
+                Act::Focus(field) => Some(field),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            Field::ALL.to_vec(),
+            "every cell is a target, in order"
+        );
+        for press in presses
+            .iter()
+            .filter(|press| matches!(press.act, Act::Focus(_)))
+        {
+            assert_eq!(press.column, 0, "the row is the target, not a word on it");
+            assert_eq!(press.width, 80, "the whole row answers");
+        }
+
+        // A press on `base url` takes the caret there without walking through
+        // the cells in between.
+        let base = presses
+            .iter()
+            .find(|press| press.act == Act::Focus(Field::BaseUrl))
+            .expect("the base url cell is a target")
+            .act;
+        panel.press(base);
+        assert_eq!(panel.view().form.field, Field::BaseUrl);
+
+        // The thinking cell is a ring of four words: one press per step, and the
+        // caret stays in the cell it turned.
+        let thinking = presses
+            .iter()
+            .find(|press| press.act == Act::Focus(Field::Thinking))
+            .expect("the thinking cell is a target")
+            .act;
+        panel.press(thinking);
+        assert_eq!(
+            panel.view().form.field,
+            Field::Thinking,
+            "the caret lands in it"
+        );
+        assert_eq!(panel.view().form.thinking, Thinking::Low, "off → low");
+        for wanted in [Thinking::Medium, Thinking::High, Thinking::Off] {
+            panel.press(thinking);
+            assert_eq!(panel.view().form.thinking, wanted);
+        }
+
+        // Outside the form a cell is not a press: the list has rows, not cells.
+        let mut listing = sample();
+        assert_eq!(listing.press(Act::Focus(Field::Id)), None);
+        assert_eq!(listing.view().form.field, Field::Id, "and nothing moved");
+    }
+
+    /// A pointer on a button tints that button and nothing else: the ` · `
+    /// between two buttons keeps its own colours, and a pointer over nothing
+    /// leaves every row exactly as it was.
+    #[test]
+    fn a_hovered_button_is_tinted_without_its_separators() {
+        let view = sample().view();
+        let presses = hits(&view, 80, 24);
+        let enter = presses
+            .iter()
+            .position(|press| press.act == Act::Key(KeyCode::Enter))
+            .expect("`Enter` is a button");
+        let hint = presses[enter];
+        let tint = crate::mouse::hover_style()
+            .bg
+            .expect("the tint is a background");
+        let plain = lines(&view, 80, 24);
+        assert_eq!(
+            lines_hovered(&view, 80, 24, None),
+            plain,
+            "no pointer, no tint"
+        );
+
+        let lit = lines_hovered(&view, 80, 24, Some(enter));
+        for (at, (before, after)) in plain.iter().zip(&lit).enumerate() {
+            if at as u16 != hint.row {
+                assert_eq!(before, after, "row {at} moved under the pointer");
+            }
+        }
+        let foot = &lit[hint.row as usize];
+        assert_eq!(
+            tinted(foot, tint),
+            (hint.column, hint.width),
+            "the button is one run, and the dots are not in it"
+        );
+        assert_eq!(
+            cells(foot, hint.column, hint.width),
+            "Enter áp dụng và lưu",
+            "the tinted cells are the words"
+        );
+        // The keys beside it are untouched: the tint is on one button, and the
+        // dots that separate it from its neighbours keep their own colours.
+        assert_eq!(cells(foot, hint.column - 2, 1), "·", "the dot is outside");
+        assert_eq!(
+            cells(foot, hint.column - 1, 1),
+            " ",
+            "and so is the space after it"
+        );
+        assert_eq!(
+            cells(foot, hint.column + hint.width, 1),
+            " ",
+            "and the space of the next separator"
+        );
+        assert_eq!(
+            tinted(&lines(&view, 80, 24)[hint.row as usize], tint),
+            (80, 0),
+            "the row's fill is not part of the button either"
+        );
+    }
+
+    /// At a sliver, a narrow dock and a wide one: every row is exactly the width
+    /// it was handed, and every target lies on a row inside the frame.
+    #[test]
+    fn every_row_fills_the_width_and_every_target_stays_inside() {
+        for width in [20u16, 40, 80] {
+            for form in [false, true] {
+                for height in [6u16, 12] {
+                    let mut panel = sample();
+                    if form {
+                        panel.key(KeyCode::Char('a'));
+                    }
+                    let view = panel.view();
+                    let drawn = lines(&view, width, height);
+                    assert!(!drawn.is_empty(), "width {width}, height {height}");
+                    assert!(drawn.len() <= height as usize, "width {width}");
+                    for row in &drawn {
+                        assert_eq!(
+                            width_of_line(row),
+                            width as usize,
+                            "width {width}, form {form}: {:?}",
+                            shown(row)
+                        );
+                    }
+                    for press in hits(&view, width, height) {
+                        assert!(
+                            press.row < drawn.len() as u16,
+                            "width {width}, form {form}: {press:?} is below the dock"
+                        );
+                        assert!(
+                            u32::from(press.column) + u32::from(press.width) <= u32::from(width),
+                            "width {width}, form {form}: {press:?} runs past the dock"
+                        );
+                        let words = cells(&drawn[press.row as usize], press.column, press.width);
+                        assert!(
+                            !words.trim().is_empty(),
+                            "width {width}, form {form}: {press:?} names nothing"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The chosen row is a band across the inside of the frame: the background
