@@ -26,6 +26,42 @@ pub enum Target {
     Completion,
 }
 
+/// What the pointer is over, when it is over something that answers a click.
+///
+/// Only the regions a reader can act on: a pointer over the transcript or the
+/// composer is over nothing, and saying so is what keeps a move inside one
+/// region from repainting the frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Hover {
+    /// The `← sessions` hint at the left of the footer.
+    SessionsLink,
+    /// The `ctx` gauge at the right of it.
+    Gauge,
+    /// The pinned prompt over the top of the page.
+    Pin,
+    /// A folder row of the Sessions page.
+    Folder(u16),
+    /// A session row of it.
+    Session(u16),
+    /// A row of its preview, where a run of steps folds.
+    Preview(u16),
+}
+
+/// The tint a click target takes under the pointer: a soft slate behind it, so
+/// the text reads brighter than its neighbours without the row moving.
+pub(crate) fn hover_style() -> ratatui::style::Style {
+    use ratatui::style::{Color, Style};
+    Style::default()
+        .bg(Color::Rgb(38, 47, 58))
+        .fg(Color::Rgb(240, 249, 255))
+}
+
+/// The same tint with the accent colour on the glyph that names the target —
+/// the arrow, the gauge, the pin — so the eye lands on what was pointed at.
+pub(crate) fn hover_accent() -> ratatui::style::Style {
+    hover_style().fg(ratatui::style::Color::Rgb(56, 214, 238))
+}
+
 /// The areas of the last frame, in paint order.
 ///
 /// Later registrations win: a panel drawn over the composer takes the click,
