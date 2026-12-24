@@ -995,8 +995,9 @@ struct App {
     /// The "Select Model" dock, while it is open over the composer.
     models: Option<model_panel::Panel>,
     /// The dock's model rows on the last frame, so a click selects the one the
-    /// reader pointed at.
-    model_rows: Vec<(u16, usize)>,
+    /// reader pointed at — or opens the form, when the row it landed on is the
+    /// line that adds one.
+    model_rows: Vec<(u16, model_panel::Hit)>,
     /// Where the model's window went, while the panel is open. The numbers are
     /// the binary's: the surface draws them and asks nothing else.
     context: Option<ContextBreakdown>,
@@ -1566,12 +1567,32 @@ impl App {
         }
     }
 
-    /// A click inside the dock: the row under the pointer becomes the chosen
-    /// one, which is what `Enter` then acts on.
+    /// A click inside the dock.
+    ///
+    /// The same two answers the keys give, in one gesture each: a row that was
+    /// not the chosen one is chosen, a second click on the chosen row applies it
+    /// and saves, and the line at the foot of the list opens the add form. The
+    /// panel decides which of the three this click was; the surface only carries
+    /// it out, as a question for the binary that owns the config.
     fn model_click(&mut self, y: u16) {
         let rows = self.model_rows.clone();
-        if let Some(panel) = self.models.as_mut() {
-            panel.click(y, &rows);
+        let clicked = self.models.as_mut().and_then(|panel| panel.click(y, &rows));
+        match clicked {
+            Some(model_panel::Click::Apply { id, thinking }) => {
+                self.ask(UiRequest::ApplyModel {
+                    id,
+                    thinking,
+                    save: true,
+                });
+            }
+            Some(model_panel::Click::Add) => {
+                if let Some(panel) = self.models.as_mut() {
+                    panel.open_form();
+                }
+            }
+            // A click that only moved the marker has said everything it has to
+            // say; the frame on the next pass is the answer.
+            Some(model_panel::Click::Select(_)) | None => {}
         }
     }
 
@@ -3379,22 +3400,30 @@ fn draw_context_dock(frame: &mut Frame, breakdown: &ContextBreakdown, area: Rect
 /// would like, the second draws into the room that answer earned. The room is
 /// the same one the `/context` dock takes, so neither can push the footer off
 /// the screen.
+///
+/// The frame spends a column at each side and a row at the top and the bottom, so
+/// what the panel is handed is the inside of it: the panel draws its own one
+/// column of gutter, and nothing is drawn twice.
 fn model_dock(panel: &model_panel::Panel, width: u16, height: u16) -> (u16, Vec<Line<'static>>) {
     let room = height.saturating_sub(layout::FOOTER_ROWS + 1).max(3);
     let view = panel.view();
-    let wanted = model_panel::lines(&view, width, room).len() as u16;
+    // A frame on all four sides: two columns of the width, one row at each end.
+    let inside = width.saturating_sub(2);
+    let content = room.saturating_sub(layout::COMPOSER_BORDER);
+    let wanted = model_panel::lines(&view, inside, content).len() as u16;
     let rows = (wanted + layout::COMPOSER_BORDER).min(room);
     let inner = rows.saturating_sub(layout::COMPOSER_BORDER);
-    (rows, model_panel::lines(&view, width, inner))
+    (rows, model_panel::lines(&view, inside, inner))
 }
 
 /// The model dock: the row above the footer, the full width of the terminal,
 /// where the composer would otherwise be.
 ///
 /// The panel owns what is inside — the title, the list or the form, the note and
-/// the keys — and this gives it a frame and a border. The click targets come
-/// from the same function that cut the rows to size, so a click can only name a
-/// row the frame drew.
+/// the keys — and this gives it a thin frame and nothing else: the panel says its
+/// own name once, at the top, so the border does not say it again. The click
+/// targets come from the same function that cut the rows to size, so a click can
+/// only name a row the frame drew.
 fn draw_model_dock(frame: &mut Frame, lines: &[Line<'static>], area: Rect, app: &mut App) {
     if area.height < 3 || area.width < 8 {
         app.model_rows.clear();
@@ -3402,13 +3431,9 @@ fn draw_model_dock(frame: &mut Frame, lines: &[Line<'static>], area: Rect, app: 
     }
     frame.render_widget(Clear, area);
     let block = Block::default()
-        .borders(Borders::TOP | Borders::BOTTOM)
+        .borders(Borders::ALL)
         .border_type(BorderType::Plain)
-        .border_style(Style::default().fg(CYAN.color()))
-        .title(Span::styled(
-            format!(" /model · {} ", model_panel::TITLE),
-            Style::default().fg(NOTE.color()),
-        ));
+        .border_style(Style::default().fg(CYAN.color()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -6167,6 +6192,7 @@ hai",
         model_panel::Model {
             id: id.to_string(),
             model: name.to_string(),
+            base_url: "https://api.example.com/v1".to_string(),
             context,
             thinking,
         }
