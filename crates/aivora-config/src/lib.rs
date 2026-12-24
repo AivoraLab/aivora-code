@@ -23,6 +23,7 @@
 
 mod context;
 mod hooks;
+mod models;
 mod skills;
 
 pub use context::{
@@ -31,6 +32,10 @@ pub use context::{
 pub use hooks::{
     glob_match, load_hooks, run_hooks, run_hooks_cancellable, Hook, HookAction, HookDecision,
     HookEventKind, HookLoad, HookOutcome,
+};
+pub use models::{
+    add_profile, parse_context_window, set_context_window, set_model, set_reasoning_effort,
+    ModelEntry, DEFAULT_PROFILE_ID,
 };
 pub use skills::{discover_skills, format_skills_for_prompt, Skill};
 
