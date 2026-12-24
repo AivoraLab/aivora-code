@@ -252,15 +252,17 @@ inspect, so `read-only` and `plan` refuse them by name; `ask` and
 ## Tool set
 
 ```toml
-toolset = "full"   # or "core"; full is the default
+toolset = "core"   # or "full"; core is the default
 ```
 
-Which tools a run advertises. `full` is every tool this build has, and it
-is the default. `core` is the reading, editing and searching subset:
-`read_file`, `read_lines`, `write_file`, `edit_file`, `shell`,
-`search_text`, `find_files`, `list_dir`, and the two job readers
-`job_output` and `job_list`. The flag is `--toolset core`; it wins over
-the config key.
+Which tools a run advertises. `core` is the reading, editing and searching
+subset, and it is the default in every mode — a terminal session as much as
+a `--print` run: `read_file`, `read_lines`, `write_file`, `edit_file`,
+`shell`, `search_text`, `find_files`, `list_dir`, and the two job readers
+`job_output` and `job_list`, ten tools in all. `full` is every tool this
+build has, 38 of them, and it is opt-in: `--toolset full`, or
+`toolset = "full"` in the config. The flag also takes `--toolset core`, and
+it wins over the config key.
 
 The set decides two things that must agree, so both are read from one
 place:
@@ -273,9 +275,12 @@ place:
   answered as a failed result so the call/result pairing stays valid.
 
 An unknown word is a usage error, not a fallback: a run that asked for
-`core` and silently got `full` would produce numbers that look like a
-comparison and are not one. `full` stays the default until there are
-measurements from `core` on real tasks.
+`full` and silently got `core` would produce numbers that look like a
+comparison and are not one. `core` is the default because the measurement
+says so: the 38 schemas cost 5,917 tokens — 58% of the ten thousand a
+session carries when it opens, 4.6% of a 128k window (see `/context`) —
+while the ten `core` schemas cost 1,907. `--toolset full` is the way back
+to the whole surface for work that needs it.
 
 ## Run budget
 
@@ -338,7 +343,11 @@ allowed by any rule.
 - Skills: `SKILL.md` instruction packs discovered in
   `%USERPROFILE%\.aivora\skills`, `~/.agents/skills`,
   `<cwd>/.aivora/skills`, and `<cwd>/.agents/skills`, indexed in the
-  system prompt.
+  system prompt. A directory whose name carries `.bak` is skipped, so a
+  backup kept beside a skill cannot shadow it. The index names each root
+  once and lists the skills of that root under it — the file is always
+  `<root>/<slug>/SKILL.md` — with the description cut to 160 characters,
+  and the file itself is read only when a task matches it.
 - Hooks: JSON files in `%USERPROFILE%\.aivora\hooks\*.json` and
   `<cwd>/.aivora/hooks/*.json` can check, block, or annotate tool
   calls and results.
