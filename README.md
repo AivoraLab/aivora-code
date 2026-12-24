@@ -12,6 +12,20 @@ every tool call, and durable sessions you can resume.
   when it is redirected. For scripts, `--print` runs one turn and
   returns plain text, a single JSON result object, or a stream of JSON
   events (`stream-json`).
+- **Read and change the run without leaving it** — three docks open over the
+  composer. `/context` says where the model's window went, in six coloured parts
+  and with the mark compaction starts at; `/model` switches profile, states a
+  context window, walks the thinking level, and adds, edits or deletes a profile
+  in place; `/skills` turns discovered packs on and off with the tokens each one
+  costs. All three take the mouse, all three rewrite the config file atomically,
+  and the posture the gate is in (`ask`, `plan`, `accept-edits`, `full-access`,
+  `read-only`) turns from the composer's border, with `Shift+Tab`, or with
+  `/plan`.
+- **A message typed mid-turn waits its turn** — it joins a queue drawn above the
+  composer instead of being folded into a turn you can no longer see the end of.
+  `Enter` on an empty composer steers the head into the running turn, `Ctrl+C`
+  takes the last one back, and the next line opens its own turn when the running
+  one finishes.
 - **Streaming replies** — text and reasoning/thinking deltas stream as
   they arrive; reasoning is kept separate from the visible reply.
   Replies cut off by the output limit are continued automatically.
@@ -30,6 +44,11 @@ every tool call, and durable sessions you can resume.
   background job, which `job_output`, `job_list` and `job_stop` read, list
   and end. Tool results are bounded to 50 KB / 2,000 lines with truncation
   announced in-band; search respects hidden-file and `.gitignore` rules.
+  A session advertises ten of these — `read_file`, `read_lines`, `write_file`,
+  `edit_file`, `shell`, `search_text`, `find_files`, `list_dir`, `job_output` and
+  `job_list` — and `--toolset full`, or `toolset = "full"` in the config, adds
+  the rest, because the schemas of thirty-eight cost about three times the prompt
+  of ten.
 - **Permission gate** — every tool call passes one gate with five modes
   (`read-only`, `ask`, `accept-edits`, `full-access`, `plan`),
   pattern rules such as `bash(git status*)`, session grants
@@ -98,8 +117,9 @@ aivora --model "<model-id>"
 ```
 
 This starts the terminal UI in the current directory. Type a task, or
-use a slash command: `/help`, `/model [id]`, `/sessions`, `/skills`,
-`/quit`. When the gate asks about a tool call, answer `1` to allow
+use a slash command: `/help`, `/model [id]`, `/sessions`, `/context`,
+`/skills`, `/plan`, `/compact`, `/quit`. When the gate asks about a tool
+call, answer `1` to allow
 once, `2` to always allow that tool group for this session, or `3` /
 `Esc` to refuse; arrows move the selection and `Enter` confirms.
 Redirected output (a pipe, a file) falls back to the line-based REPL,
@@ -139,6 +159,11 @@ aivora --permission-mode full-access   # everything runs (throwaway dirs only)
 aivora --permission-mode plan          # read-only investigation, ends with a plan
 aivora --yes                           # approve every ask without prompting
 ```
+
+Inside a session the same postures turn with `Shift+Tab`, with `/plan` to
+plan and back, or by clicking the label at the right of the composer; the
+label only changes once the gate really holds the new posture, so a change
+asked for while a turn is running lands when that turn ends.
 
 `accept-edits` still asks for edits outside the workspace root (the
 git root containing the working directory) and for `.git/` or `.env*`
