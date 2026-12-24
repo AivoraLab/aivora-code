@@ -35,6 +35,32 @@
 //! field (`Thinking`) is therefore the way to submit the form, and `Enter` on an
 //! earlier field moves on to the next one, which is what a reader pressing it
 //! early wants anyway.
+//!
+//! The dock does three more things than it used to. `e` opens the same form over
+//! the chosen row's own values — the id included, so an edit can rename the
+//! profile's table — and the `Enter` there asks for [`Action::Update`] instead of
+//! [`Action::Add`]. `d` asks twice before anything goes: the first press only
+//! says what the second one would do, because a row that disappears on one
+//! keystroke is a row nobody meant to lose, and the line the panel prints names
+//! the row it is about so the two presses cannot be about two rows. A profile
+//! that is the only one the config holds is refused outright: deleting it would
+//! leave a run with no model at all, and the note says so instead of doing it.
+//!
+//! `f` inside the form asks the binary for the ids the endpoint lists. This crate
+//! opens no connection of its own — it is the last in the chain and reads no
+//! file, so it cannot read an environment variable either — and the answer
+//! arrives as [`Panel::set_fetched`]. The ids become a short list over the form's
+//! body that the same filter narrows, and choosing one fills the `model` cell,
+//! with the window the endpoint stated when it stated one. `Esc` closes that list
+//! and leaves the form standing: the reader was choosing one of its cells, not
+//! leaving the dock.
+//!
+//! `f` is therefore the one letter the form does not type. It is a command in
+//! every cell, which is what the key line promises, and a model id that carries
+//! the letter is written in the config file rather than typed here. Every other
+//! letter is still a letter — the list's keys are not the form's — so the cost is
+//! one character and the benefit is a key that works from whichever cell the
+//! caret happens to be in.
 
 use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Color, Modifier, Style};
@@ -53,6 +79,10 @@ pub const NO_MATCH: &str = "không có model nào khớp";
 /// a way to add to it.
 pub const ADD_ROW: &str = "+ Thêm model / provider mới";
 
+/// What the form says while the binary is asking the endpoint for its ids. The
+/// dock itself opens no connection, so this is a wait it can only report.
+pub const LOADING: &str = "đang tải /models...";
+
 /// One key of a foot: the glyphs to press, what it does, and what the dock does
 /// when the pointer presses the button instead — the same [`Act`] the keyboard
 /// reaches, so the two ways in cannot drift apart.
@@ -63,11 +93,11 @@ struct Key {
 }
 
 /// The list's foot, in the order it is drawn and the order the height keeps it:
-/// the four keys of the first line, then the four of the second.
+/// the four keys of the first line, then the six of the second.
 ///
 /// `↑↓/jk` is one button and two directions, so a press on it is `↓`, the way a
 /// reader who reached for the mouse means "the next row".
-const KEYS: [Key; 8] = [
+const KEYS: [Key; 10] = [
     Key {
         glyph: "↑↓/jk",
         what: "di chuyển",
@@ -99,6 +129,16 @@ const KEYS: [Key; 8] = [
         act: Act::Key(KeyCode::Char('a')),
     },
     Key {
+        glyph: "e",
+        what: "sửa",
+        act: Act::Key(KeyCode::Char('e')),
+    },
+    Key {
+        glyph: "d",
+        what: "xoá",
+        act: Act::Key(KeyCode::Char('d')),
+    },
+    Key {
         glyph: "c",
         what: "context window",
         act: Act::Key(KeyCode::Char('c')),
@@ -120,7 +160,7 @@ const KEYS_FIRST_LINE: usize = 4;
 /// `Enter` is [`Act::Save`] rather than the bare key: the button says "lưu", and
 /// a press on it must save whatever cell the caret happens to be in, while the
 /// key itself walks the ring when it is pressed early.
-const FORM_KEYS: [Key; 3] = [
+const FORM_KEYS: [Key; 4] = [
     Key {
         glyph: "Tab/↑↓",
         what: "chuyển ô",
@@ -132,6 +172,11 @@ const FORM_KEYS: [Key; 3] = [
         act: Act::Save,
     },
     Key {
+        glyph: "f",
+        what: "tải /models",
+        act: Act::Key(KeyCode::Char('f')),
+    },
+    Key {
         glyph: "Esc",
         what: "quay lại",
         act: Act::Key(KeyCode::Esc),
@@ -140,7 +185,7 @@ const FORM_KEYS: [Key; 3] = [
 
 /// The form's foot while the caret is on the base URL cell and the config holds
 /// a URL to offer: `↑`/`↓` walk those instead of walking the fields.
-const FORM_KEYS_BASE_URL: [Key; 4] = [
+const FORM_KEYS_BASE_URL: [Key; 5] = [
     Key {
         glyph: "↑↓",
         what: "chọn base url có sẵn",
@@ -157,8 +202,34 @@ const FORM_KEYS_BASE_URL: [Key; 4] = [
         act: Act::Save,
     },
     Key {
+        glyph: "f",
+        what: "tải /models",
+        act: Act::Key(KeyCode::Char('f')),
+    },
+    Key {
         glyph: "Esc",
         what: "quay lại",
+        act: Act::Key(KeyCode::Esc),
+    },
+];
+
+/// The foot while the ids the endpoint listed are on screen. The keys are the
+/// list's own two — walk it, take the one the marker stands on — and `Esc` is
+/// the one that goes back to the form rather than out of the dock.
+const PICK_KEYS: [Key; 3] = [
+    Key {
+        glyph: "↑↓",
+        what: "chọn model",
+        act: Act::Key(KeyCode::Down),
+    },
+    Key {
+        glyph: "Enter",
+        what: "điền model",
+        act: Act::Key(KeyCode::Enter),
+    },
+    Key {
+        glyph: "Esc",
+        what: "đóng danh sách",
         act: Act::Key(KeyCode::Esc),
     },
 ];
@@ -231,6 +302,11 @@ pub struct Model {
     /// these as quick picks for a profile that has not named one yet, so the
     /// reader types a URL once rather than once per profile.
     pub base_url: String,
+    /// The name of the environment variable the profile reads its key from, as
+    /// the file states it. The form needs it to be editable — a profile pointed
+    /// at another endpoint usually needs another variable — and it is what a
+    /// `/models` fetch is authorised with, so it travels with the row.
+    pub api_key_env: String,
     /// A context window the profile states, or `None` to size from the
     /// endpoint. `None` is the honest default and the common case.
     pub context: Option<u64>,
@@ -275,6 +351,31 @@ pub enum Action {
         api_key_env: String,
         context: Option<u64>,
         thinking: Thinking,
+    },
+    /// `e` and a form filled from a row: the profile written over the one the
+    /// file already holds.
+    ///
+    /// `original` is the table the edit replaces and `id` is what it is called
+    /// afterwards: the form's id cell is a value like the others, so an edit can
+    /// rename the profile, and the caller needs both names to do it — the old one
+    /// to find the table, the new one to write it under.
+    Update {
+        id: String,
+        original: String,
+        model: String,
+        base_url: String,
+        api_key_env: String,
+        context: Option<u64>,
+        thinking: Thinking,
+    },
+    /// `d` pressed twice: the profile's table goes.
+    Delete { id: String },
+    /// `f` in the form: ask the binary for the ids the endpoint lists. This
+    /// crate opens no connection of its own, so the fields travel rather than
+    /// the request.
+    FetchModels {
+        base_url: String,
+        api_key_env: String,
     },
     /// `Esc` or `q`, outside the form.
     Close,
@@ -326,6 +427,10 @@ pub enum Act {
     /// A row of the form: put the caret in that cell — and turn the ring, when
     /// the cell holds words rather than text.
     Focus(Field),
+    /// A row of the fetched list, by index into the ids on screen: fill the form
+    /// from it. A press is the whole gesture here — the reader is picking a
+    /// value, not choosing a row to act on after — so one click is `Enter`.
+    Pick(usize),
 }
 
 /// One place in the dock that answers a press: a button of the foot, or a row of
@@ -391,7 +496,7 @@ impl Field {
     }
 }
 
-/// The add form: six values, the field the keys are going into, and the reason
+/// The form: six values, the field the keys are going into, and the reason
 /// the last `Enter` was refused.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Form {
@@ -405,6 +510,11 @@ pub struct Form {
     pub thinking: Thinking,
     pub field: Field,
     pub note: Option<String>,
+    /// The id of the profile this form was filled from, or `None` for a form that
+    /// adds one. It is both the flag that the save is a write over an existing
+    /// table and the name that table is found by when the id cell has been
+    /// edited into a rename.
+    pub original: Option<String>,
 }
 
 impl Form {
@@ -421,6 +531,26 @@ impl Form {
             thinking: Thinking::Off,
             field: Field::Id,
             note: None,
+            original: None,
+        }
+    }
+
+    /// The form over `model`: every cell holding what the row holds, so an edit
+    /// starts from the profile rather than from a blank the reader would have to
+    /// retype. The window is written the way [`parse_window`] reads it back
+    /// (`128k`), and a profile that states none leaves the cell empty, which is
+    /// how the cell says "size this from the endpoint".
+    fn filled(model: &Model) -> Form {
+        Form {
+            id: model.id.clone(),
+            model: model.model.clone(),
+            base_url: model.base_url.clone(),
+            api_key_env: model.api_key_env.clone(),
+            context: model.context.map(window_label).unwrap_or_default(),
+            thinking: model.thinking,
+            field: Field::Id,
+            note: None,
+            original: Some(model.id.clone()),
         }
     }
 
@@ -480,7 +610,21 @@ impl Form {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Mode {
     List,
+    /// The form, over a profile that does not exist yet.
     Add,
+    /// The form, over a profile the config already holds: the same six cells,
+    /// filled in and submitted as a write over one table rather than a new one.
+    Edit,
+}
+
+impl Mode {
+    /// Whether the frame is the form rather than the list. The two form modes
+    /// differ in what submitting writes and in the words of the second line, and
+    /// in nothing else — every key, the height and the click targets are shared,
+    /// which is what keeps an edit from behaving like a second panel.
+    fn is_form(&self) -> bool {
+        matches!(self, Mode::Add | Mode::Edit)
+    }
 }
 
 /// The panel as the frame sees it: everything [`lines`] and [`rows_at`] need,
@@ -499,6 +643,16 @@ pub struct View {
     /// The base URLs the config already sends to, in config order and without
     /// repeats: what the form's base URL cell offers above what it accepts.
     pub base_urls: Vec<String>,
+    /// The ids the endpoint listed, already narrowed by `filter`, and only while
+    /// the picker is open: the list that stands over the form's body.
+    pub fetched: Vec<(String, Option<u32>)>,
+    /// Whether that list is open.
+    pub picking: bool,
+    /// Which of [`View::fetched`] the marker stands on.
+    pub picked: usize,
+    /// Whether a `/models` fetch is in flight, so the form can say it is waiting
+    /// rather than look like a key that did nothing.
+    pub loading: bool,
 }
 
 /// The dock's state machine.
@@ -516,6 +670,18 @@ pub struct Panel {
     note: Option<String>,
     inserting_context: bool,
     context_text: String,
+    /// The row a `d` was pressed on, while the second press is still the same
+    /// gesture. Anything else — another key, another row, a fresh answer from the
+    /// binary — spends it, because the confirmation is only ever about the row the
+    /// note names.
+    pending_delete: Option<String>,
+    /// What the last `/models` fetch returned, and the three answers the form
+    /// makes of it: whether the list is open, which row the marker is on, and
+    /// whether another fetch is in flight.
+    fetched: Vec<(String, Option<u32>)>,
+    picking: bool,
+    picked: usize,
+    loading: bool,
     /// The row the last click landed on, while it is still the same click.
     ///
     /// A click on a row selects it and a second click on the *same* row applies
@@ -544,6 +710,11 @@ impl Panel {
             note: None,
             inserting_context: false,
             context_text: String::new(),
+            pending_delete: None,
+            fetched: Vec::new(),
+            picking: false,
+            picked: 0,
+            loading: false,
             clicked: None,
         };
         panel.selected = panel.rows().iter().position(|row| row.current).unwrap_or(0);
@@ -569,6 +740,7 @@ impl Panel {
         self.note = None;
         self.inserting_context = false;
         self.context_text.clear();
+        self.pending_delete = None;
         self.clicked = None;
     }
 
@@ -589,14 +761,26 @@ impl Panel {
         } else {
             self.selected.min(rows.len() - 1)
         };
+        // The ids the endpoint listed, narrowed by the same filter the list uses:
+        // the picker is narrowable without a second box to learn.
+        let fetched = if self.picking {
+            self.pick_ids()
+        } else {
+            Vec::new()
+        };
+        let picked = if fetched.is_empty() {
+            0
+        } else {
+            self.picked.min(fetched.len() - 1)
+        };
         // An empty list says why it is empty. The form is not the list and does
         // not borrow its words: a half-filled form over an empty config still
-        // shows the form, not "no model matched".
-        let empty = if self.mode == Mode::List && rows.is_empty() {
-            Some(NO_MATCH.to_string())
-        } else {
-            None
-        };
+        // shows the form, not "no model matched". The picker does borrow them —
+        // it is a list, and one the reader narrowed into nothing is exactly the
+        // case the line is for.
+        let empty = (self.mode == Mode::List && rows.is_empty()
+            || self.picking && fetched.is_empty())
+        .then(|| NO_MATCH.to_string());
         let note = self.note.clone().or(empty);
         let mut form = self.form.clone();
         form.note = note.clone();
@@ -611,6 +795,10 @@ impl Panel {
             inserting_context: self.inserting_context,
             context_text: self.context_text.clone(),
             base_urls: self.base_urls(),
+            fetched,
+            picking: self.picking,
+            picked,
+            loading: self.loading,
         }
     }
 
@@ -623,13 +811,20 @@ impl Panel {
         // A key breaks the pair a click was waiting for: two clicks are two
         // clicks, and a move in between is the reader changing their mind.
         self.clicked = None;
+        // So does a key that is not the second `d`: the confirmation is about one
+        // row and one gesture, and anything else the reader does means the row is
+        // not what they meant. The line that asked goes with it — a note naming a
+        // row the keys have left is a note about nothing.
+        if code != KeyCode::Char('d') && self.pending_delete.take().is_some() {
+            self.note = None;
+        }
         // A half-typed window takes every key it is given: it sits on top of
         // whichever mode opened it, and `c` is reachable from both.
         if self.inserting_context {
             return self.key_context(code);
         }
         match self.mode {
-            Mode::Add => self.key_form(code),
+            Mode::Add | Mode::Edit => self.key_form(code),
             Mode::List if self.searching => self.key_search(code),
             Mode::List => self.key_list(code),
         }
@@ -642,14 +837,15 @@ impl Panel {
     /// does: two gestures in a row are two gestures, and the answer the first one
     /// asked for may not have landed yet.
     pub fn press(&mut self, act: Act) -> Option<Action> {
+        self.pending_delete = None;
         match act {
             Act::Key(code) => self.key(code),
-            Act::Save if self.mode == Mode::Add => {
+            Act::Save if self.mode.is_form() => {
                 self.clicked = None;
                 self.submit_form()
             }
             Act::Save => None,
-            Act::Focus(field) if self.mode == Mode::Add => {
+            Act::Focus(field) if self.mode.is_form() => {
                 self.clicked = None;
                 self.form.field = field;
                 self.note = None;
@@ -661,7 +857,15 @@ impl Panel {
                 }
                 None
             }
-            Act::Focus(_) => None,
+            // A press on one of the fetched ids is the whole gesture: the reader
+            // pointed at the model they want, which is what `Enter` says too.
+            Act::Pick(at) if self.picking => {
+                self.clicked = None;
+                self.picked = at;
+                self.take_pick();
+                None
+            }
+            Act::Focus(_) | Act::Pick(_) => None,
         }
     }
 
@@ -683,10 +887,14 @@ impl Panel {
                 // The add line is not a model, so it ends any pair the pointer
                 // had going: coming back from the form is a fresh start.
                 self.clicked = None;
+                self.pending_delete = None;
                 return Some(Click::Add);
             }
             Hit::Row(index) => index,
         };
+        // A pointer on a row spends a `d` the keyboard was waiting to confirm:
+        // the confirmation names one row, and the pointer is naming another.
+        self.pending_delete = None;
         if index >= self.rows().len() {
             self.clicked = None;
             return None;
@@ -761,6 +969,108 @@ impl Panel {
                 current: model.id == self.current,
             })
             .collect()
+    }
+
+    /// The ids the endpoint listed, narrowed by the filter. The picker shares the
+    /// list's box rather than growing a second one: a reader who narrowed the
+    /// profiles to `sonnet` is narrowing the same word.
+    fn pick_ids(&self) -> Vec<(String, Option<u32>)> {
+        let needle = self.filter.trim().to_lowercase();
+        self.fetched
+            .iter()
+            .filter(|(id, _)| needle.is_empty() || id.to_lowercase().contains(&needle))
+            .cloned()
+            .collect()
+    }
+
+    /// The fetched row the marker stands on, cloned so the form can be written
+    /// from it.
+    fn picked_id(&self) -> Option<(String, Option<u32>)> {
+        self.pick_ids().get(self.picked).cloned()
+    }
+
+    /// Keep the marker inside the ids the filter left behind.
+    fn clamp_pick(&mut self) {
+        let len = self.pick_ids().len();
+        self.picked = if len == 0 {
+            0
+        } else {
+            self.picked.min(len - 1)
+        };
+    }
+
+    /// ↑/↓ and a press on the picker's rows: one id, stopping at both ends.
+    fn step_pick(&mut self, down: bool) {
+        let len = self.pick_ids().len();
+        if len == 0 {
+            self.picked = 0;
+            return;
+        }
+        self.picked = if down {
+            (self.picked + 1).min(len - 1)
+        } else {
+            self.picked.saturating_sub(1)
+        };
+    }
+
+    /// Close the fetched list and leave the form standing: the reader was picking
+    /// a value for a cell, not leaving the dock.
+    fn close_pick(&mut self) {
+        self.picking = false;
+        self.fetched.clear();
+        self.picked = 0;
+        self.filter.clear();
+    }
+
+    /// `Enter` on a fetched id: the model cell holds it, and the window cell holds
+    /// the window the endpoint stated — as the text [`parse_window`] reads back,
+    /// so the save that follows is the same save as one typed by hand.
+    fn take_pick(&mut self) {
+        let Some((id, window)) = self.picked_id() else {
+            return;
+        };
+        self.form.model = id;
+        if let Some(window) = window {
+            self.form.context = window_label(u64::from(window));
+        }
+        self.close_pick();
+        self.note = None;
+    }
+
+    /// The picker's own keys: the same filter box, the same two arrows, and the
+    /// one `Esc` that goes back to the form instead of out of it.
+    fn key_pick(&mut self, code: KeyCode) -> Option<Action> {
+        match code {
+            KeyCode::Esc => {
+                self.close_pick();
+                None
+            }
+            KeyCode::Enter => {
+                self.take_pick();
+                None
+            }
+            KeyCode::Up => {
+                self.step_pick(false);
+                None
+            }
+            KeyCode::Down => {
+                self.step_pick(true);
+                None
+            }
+            KeyCode::Backspace => {
+                self.filter.pop();
+                self.clamp_pick();
+                None
+            }
+            // Every letter is a letter here: the ids are words, and `j` is one in
+            // "jetbrains" rather than a row down.
+            KeyCode::Char(ch) if !ch.is_control() => {
+                self.filter.push(ch);
+                self.clamp_pick();
+                None
+            }
+            _ => None,
+        }
     }
 
     /// The chosen row, cloned so the caller can change the list under it.
@@ -881,15 +1191,108 @@ impl Panel {
         self.mode = Mode::Add;
         self.form = Form::empty();
         self.note = None;
+        self.close_pick();
+        self.loading = false;
+    }
+
+    /// Open the form over the chosen row: `e`, and the `e sửa` button, are the
+    /// same door.
+    ///
+    /// Every cell is filled from the profile the row stands for — the row is a
+    /// reading with four of the six values on it, so the row is the index and the
+    /// list is the answer. A list with no rows has nothing to edit and leaves the
+    /// dock where it was.
+    pub fn open_edit(&mut self) {
+        let Some(row) = self.chosen() else {
+            return;
+        };
+        let Some(model) = self.models.iter().find(|model| model.id == row.id).cloned() else {
+            return;
+        };
+        self.mode = Mode::Edit;
+        self.form = Form::filled(&model);
+        self.note = None;
+        self.close_pick();
+        self.loading = false;
+    }
+
+    /// `d`: the first press asks, the second one deletes.
+    ///
+    /// The note names the row, so the two presses cannot be about two rows: any
+    /// other key, a move, a click or a fresh answer from the binary spends the
+    /// confirmation. A profile that is the only one the config holds is refused
+    /// outright — a run with no model left has nothing to fall back on, and a note
+    /// that says so is worth more than a delete that takes it away.
+    fn begin_delete(&mut self) -> Option<Action> {
+        let row = self.chosen()?;
+        if self.models.len() <= 1 {
+            let why = if row.current {
+                "đây là model duy nhất đang chạy"
+            } else {
+                "đây là model duy nhất trong config"
+            };
+            self.note = Some(format!("không xoá được {}: {why}", row.id));
+            self.pending_delete = None;
+            return None;
+        }
+        if self.pending_delete.as_deref() == Some(row.id.as_str()) {
+            self.pending_delete = None;
+            self.note = None;
+            return Some(Action::Delete { id: row.id });
+        }
+        self.pending_delete = Some(row.id.clone());
+        self.note = Some(format!("bấm d lần nữa để xoá {}", row.id));
+        None
+    }
+
+    /// `f` in the form: the endpoint's own list, asked for by the caller.
+    ///
+    /// The two cells that say where to ask travel with the request — the panel
+    /// resolves neither an environment variable nor a URL — and the note goes,
+    /// because the last refusal described the form this key is about to change.
+    fn fetch_models(&mut self) -> Option<Action> {
+        self.loading = true;
+        self.picking = false;
+        self.fetched.clear();
+        self.picked = 0;
+        self.note = None;
+        Some(Action::FetchModels {
+            base_url: self.form.base_url.trim().to_string(),
+            api_key_env: self.form.api_key_env.trim().to_string(),
+        })
+    }
+
+    /// The ids the endpoint listed, as the dock shows them: the list opens on the
+    /// first id, or on a note when there is nothing to show. A fetch that failed
+    /// leaves the form exactly as it was — the reader's typing is not the thing
+    /// that went wrong.
+    pub fn set_fetched(&mut self, ids: Vec<(String, Option<u32>)>, note: Option<String>) {
+        self.loading = false;
+        if !self.mode.is_form() {
+            return;
+        }
+        self.filter.clear();
+        self.picked = 0;
+        self.picking = !ids.is_empty();
+        self.fetched = ids;
+        self.note = note;
     }
 
     /// The form's own keys.
     fn key_form(&mut self, code: KeyCode) -> Option<Action> {
+        // The ids the endpoint listed stand over the form while they are open, so
+        // they take the keys first: the same filter box, the same two arrows, and
+        // the one `Esc` that closes the list rather than the form.
+        if self.picking {
+            return self.key_pick(code);
+        }
         match code {
             KeyCode::Esc => {
                 self.mode = Mode::List;
                 self.form = Form::empty();
                 self.note = None;
+                self.close_pick();
+                self.loading = false;
                 None
             }
             // crossterm reports Shift+Tab as its own code, so the ring walks both
@@ -943,6 +1346,10 @@ impl Panel {
                 self.note = None;
                 None
             }
+            // The one letter the form does not type: it asks for the endpoint's
+            // own list, which is the only way a model id gets here without being
+            // spelled out.
+            KeyCode::Char('f') => self.fetch_models(),
             KeyCode::Char(ch) if !ch.is_control() => {
                 self.form.push(ch);
                 self.note = None;
@@ -952,15 +1359,18 @@ impl Panel {
         }
     }
 
-    /// `Enter` on the last field: the new profile, or the reason it is not one.
+    /// `Enter` on the last field: the profile, or the reason it is not one.
     ///
     /// The checks are the ones the config file would enforce anyway — a key has
     /// to be spellable as `[providers.<id>]` and the id has to be free — and they
     /// are done here so the form keeps what was typed instead of losing it to a
-    /// write that was never going to land.
+    /// write that was never going to land. An edit is the same six checks with the
+    /// row's own name taken out of them: keeping the id is not a collision, and a
+    /// new id has to be free exactly as a new profile's would.
     fn submit_form(&mut self) -> Option<Action> {
         let id = self.form.id.trim().to_string();
         let model = self.form.model.trim().to_string();
+        let original = self.form.original.clone();
         if id.is_empty() {
             self.note = Some("id không được để trống".to_string());
             return None;
@@ -976,7 +1386,11 @@ impl Panel {
             self.note = Some(format!("id {id:?} chỉ dùng a-z, 0-9, - và _"));
             return None;
         }
-        if self.models.iter().any(|existing| existing.id == id) {
+        if self
+            .models
+            .iter()
+            .any(|existing| existing.id == id && original.as_deref() != Some(existing.id.as_str()))
+        {
             self.note = Some(format!("id {id:?} đã có trong cấu hình"));
             return None;
         }
@@ -987,13 +1401,56 @@ impl Panel {
                 return None;
             }
         };
+        let base_url = self.form.base_url.trim().to_string();
+        let api_key_env = self.form.api_key_env.trim().to_string();
+        let thinking = self.form.thinking;
+        self.mode = Mode::List;
+        self.form = Form::empty();
+        self.close_pick();
+        self.loading = false;
+        self.note = None;
+        if let Some(original) = original {
+            // A write over the row the form was filled from: the row it lands on
+            // is the same row, moved when the id was edited into a rename. The
+            // answer replaces the list anyway, which is what undoes this if the
+            // write failed.
+            if let Some(existing) = self
+                .models
+                .iter_mut()
+                .find(|existing| existing.id == original)
+            {
+                existing.id = id.clone();
+                existing.model = model.clone();
+                existing.base_url = base_url.clone();
+                existing.api_key_env = api_key_env.clone();
+                existing.context = window;
+                existing.thinking = thinking;
+            }
+            if self.current == original {
+                self.current = id.clone();
+            }
+            self.selected = self
+                .rows()
+                .iter()
+                .position(|row| row.id == id)
+                .unwrap_or(self.selected);
+            return Some(Action::Update {
+                id,
+                original,
+                model,
+                base_url,
+                api_key_env,
+                context: window,
+                thinking,
+            });
+        }
         let action = Action::Add {
             id: id.clone(),
             model: model.clone(),
-            base_url: self.form.base_url.trim().to_string(),
-            api_key_env: self.form.api_key_env.trim().to_string(),
+            base_url: base_url.clone(),
+            api_key_env: api_key_env.clone(),
             context: window,
-            thinking: self.form.thinking,
+            thinking,
         };
         // Optimistic: the row appears before the caller answers, so the reader
         // sees what they added. The answer replaces the list anyway, which is
@@ -1002,14 +1459,12 @@ impl Panel {
         self.models.push(Model {
             id,
             model,
-            base_url: self.form.base_url.trim().to_string(),
+            base_url,
+            api_key_env,
             context: window,
-            thinking: self.form.thinking,
+            thinking,
         });
         let selected = self.rows().len().saturating_sub(1);
-        self.mode = Mode::List;
-        self.form = Form::empty();
-        self.note = None;
         self.selected = selected;
         Some(action)
     }
@@ -1037,6 +1492,11 @@ impl Panel {
                 self.open_form();
                 None
             }
+            KeyCode::Char('e') => {
+                self.open_edit();
+                None
+            }
+            KeyCode::Char('d') => self.begin_delete(),
             KeyCode::Char('/') => {
                 self.searching = true;
                 None
@@ -1256,6 +1716,20 @@ fn first_field(field: Field, room: usize) -> usize {
         .min(Field::ALL.len().saturating_sub(room))
 }
 
+/// The first row of the fetched list on screen, by the same rule as the model
+/// list: the picked id stays visible and the list scrolls as little as it can.
+fn first_pick(view: &View, room: usize) -> usize {
+    if room == 0 {
+        return 0;
+    }
+    let len = view.fetched.len();
+    if len <= room {
+        return 0;
+    }
+    let picked = view.picked.min(len - 1);
+    picked.saturating_sub(room - 1).min(len - room)
+}
+
 /// The cells a line occupies: display width, so a wide glyph is charged the two
 /// columns it is painted in.
 fn width_of(spans: &[Span<'static>]) -> usize {
@@ -1371,21 +1845,47 @@ fn second_line(view: &View) -> Line<'static> {
             Span::styled("▏", Style::default().fg(crate::PROMPT.color())),
         ]);
     }
-    if view.mode == Mode::Add {
-        return Line::from(Span::styled(
-            "Add model",
+    // The picker is a list over the form's body, so it wears the list's own line:
+    // the filter box, in the place the reader found it last time.
+    if view.picking {
+        return filter_line(view);
+    }
+    if view.mode.is_form() {
+        let mut spans = vec![Span::styled(
+            match view.mode {
+                Mode::Edit => "Edit model",
+                _ => "Add model",
+            },
             Style::default()
                 .fg(crate::PROMPT.color())
                 .add_modifier(Modifier::BOLD),
-        ));
+        )];
+        // The fetch is the binary's, and this is the only place the dock can say
+        // it is waiting on it: a key that changes nothing on screen reads as a
+        // key that did nothing.
+        if view.loading {
+            spans.push(Span::styled(
+                format!("  {LOADING}"),
+                Style::default()
+                    .fg(crate::NOTE.color())
+                    .add_modifier(Modifier::DIM),
+            ));
+        }
+        return Line::from(spans);
     }
+    filter_line(view)
+}
+
+/// The search line: the `/` glyph, the filter the reader typed, and the caret
+/// while the keys are going into it.
+fn filter_line(view: &View) -> Line<'static> {
     let mut spans = vec![Span::styled("/", Style::default().fg(crate::CYAN.color()))];
-    if view.searching || !view.filter.is_empty() {
+    if view.searching || !view.filter.is_empty() || view.picking {
         spans.push(Span::styled(
             format!(" {}", view.filter),
             Style::default().fg(crate::ASSIST_TEXT.color()),
         ));
-        if view.searching {
+        if view.searching || view.picking {
             spans.push(Span::styled("▏", Style::default().fg(crate::CYAN.color())));
         }
     } else {
@@ -1450,6 +1950,42 @@ fn row_line(row: &Row, selected: bool) -> Line<'static> {
         spans.push(Span::styled(
             format!("  [{}]", row.thinking.label()),
             Style::default().fg(crate::PROMPT.color()),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// One row of the fetched list: the id the endpoint named, and the window it
+/// stated for it when it stated one.
+///
+/// It is the model row's four answers reduced to the two the endpoint can give —
+/// the id and the window — drawn the same way, so a reader who has just been
+/// looking at profiles reads the list of ids without learning a second shape.
+fn fetch_line(id: &str, window: Option<u32>, chosen: bool) -> Line<'static> {
+    let mark_style = if chosen {
+        Style::default()
+            .fg(crate::CYAN.color())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(crate::NOTE.color())
+    };
+    let mut spans = vec![
+        Span::styled(if chosen { "› " } else { "  " }, mark_style),
+        Span::styled(
+            id.to_string(),
+            Style::default()
+                .fg(crate::ASSIST_TEXT.color())
+                .add_modifier(if chosen {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+    ];
+    if let Some(window) = window {
+        spans.push(Span::styled(
+            format!("  ctx {}", window_label(u64::from(window))),
+            Style::default().fg(crate::CYAN.color()),
         ));
     }
     Line::from(spans)
@@ -1598,11 +2134,13 @@ fn foot_row(
     (gutter(line, width, None), presses)
 }
 
-/// The foot of the form, which changes with the one cell that has answers to
-/// offer: on the base URL the arrows pick a URL the config already holds instead
-/// of walking the fields, and the foot says so at the moment it is true.
+/// The foot of the form, which changes with what is on its body: on the base URL
+/// the arrows pick a URL the config already holds instead of walking the fields,
+/// and while the endpoint's ids are open they walk those instead of both.
 fn form_keys(view: &View) -> &'static [Key] {
-    if view.form.field == Field::BaseUrl && !view.base_urls.is_empty() {
+    if view.picking {
+        &PICK_KEYS
+    } else if view.form.field == Field::BaseUrl && !view.base_urls.is_empty() {
         &FORM_KEYS_BASE_URL
     } else {
         &FORM_KEYS
@@ -1659,7 +2197,7 @@ fn draw(
     }
     let width = width as usize;
     let height = height as usize;
-    let form = view.mode == Mode::Add;
+    let form = view.mode.is_form();
     let plan = plan(height, view.note.is_some(), form);
     let mut out: Vec<Line<'static>> = Vec::with_capacity(height);
     let mut presses: Vec<Press> = Vec::new();
@@ -1695,25 +2233,56 @@ fn draw(
                 out.push(gutter(add_line(), width, None));
             }
         }
-        Mode::Add => {
-            let first = first_field(view.form.field, plan.body);
+        Mode::Add | Mode::Edit => {
             let top = body_top(view, plan);
-            for (at, field) in Field::ALL.iter().skip(first).take(plan.body).enumerate() {
-                // A cell of the form answers a press by taking the caret, so the
-                // band that shows where the pointer is is the band the chosen row
-                // takes — the whole row, from the gutter to the fill.
-                let band = if hovered == Some(presses.len()) {
-                    crate::mouse::hover_style().bg
-                } else {
-                    None
-                };
-                out.push(gutter(field_line(&view.form, *field), width, band));
-                presses.push(Press {
-                    row: top.saturating_add(at) as u16,
-                    column: 0,
-                    width: width as u16,
-                    act: Act::Focus(*field),
-                });
+            if view.picking {
+                // The endpoint's ids take the body while they are open: the form
+                // is still there under them, unchanged, and `Esc` gives it back.
+                let first = first_pick(view, plan.body);
+                // The first target this body owns, so a hover can name one of its
+                // rows by the index the caller's hit list will give it.
+                let first_press = presses.len();
+                for (at, (id, window)) in
+                    view.fetched.iter().enumerate().skip(first).take(plan.body)
+                {
+                    let chosen = at == view.picked;
+                    // A row under the pointer takes the tint every target takes,
+                    // and the picked row keeps the band it has when it is not.
+                    let band = if hovered == Some(first_press + (at - first)) {
+                        crate::mouse::hover_style().bg
+                    } else {
+                        chosen.then(|| crate::SELECT_BG.color())
+                    };
+                    out.push(gutter(fetch_line(id, *window, chosen), width, band));
+                    // A row of the fetched list is one gesture — the id is the
+                    // value, not a row to act on after — so the whole row is its
+                    // own target.
+                    presses.push(Press {
+                        row: top.saturating_add(at - first) as u16,
+                        column: 0,
+                        width: width as u16,
+                        act: Act::Pick(at),
+                    });
+                }
+            } else {
+                let first = first_field(view.form.field, plan.body);
+                for (at, field) in Field::ALL.iter().skip(first).take(plan.body).enumerate() {
+                    // A cell of the form answers a press by taking the caret, so the
+                    // band that shows where the pointer is is the band the chosen row
+                    // takes — the whole row, from the gutter to the fill.
+                    let band = if hovered == Some(presses.len()) {
+                        crate::mouse::hover_style().bg
+                    } else {
+                        None
+                    };
+                    out.push(gutter(field_line(&view.form, *field), width, band));
+                    presses.push(Press {
+                        row: top.saturating_add(at) as u16,
+                        column: 0,
+                        width: width as u16,
+                        act: Act::Focus(*field),
+                    });
+                }
             }
         }
     }
@@ -1770,7 +2339,7 @@ fn draw(
 /// answers with no targets at all: a click there would otherwise select a profile
 /// the reader cannot see.
 pub fn rows_at(view: &View, width: u16, height: u16, top: u16) -> Vec<(u16, Hit)> {
-    if width == 0 || height == 0 || view.mode == Mode::Add {
+    if width == 0 || height == 0 || view.mode.is_form() {
         return Vec::new();
     }
     let plan = plan(height as usize, view.note.is_some(), false);
@@ -1803,6 +2372,7 @@ mod tests {
                     id: "opus".to_string(),
                     model: "claude-opus-4".to_string(),
                     base_url: "https://api.anthropic.com/v1".to_string(),
+                    api_key_env: "ANTHROPIC_API_KEY".to_string(),
                     context: Some(200_000),
                     thinking: Thinking::High,
                 },
@@ -1810,6 +2380,7 @@ mod tests {
                     id: "gpt".to_string(),
                     model: "gpt-5".to_string(),
                     base_url: "https://api.openai.com/v1".to_string(),
+                    api_key_env: "OPENAI_API_KEY".to_string(),
                     context: None,
                     thinking: Thinking::Off,
                 },
@@ -1819,6 +2390,7 @@ mod tests {
                     // The same endpoint as `opus`, so the base URL picker has one
                     // URL to offer twice and must offer it once.
                     base_url: "https://api.anthropic.com/v1".to_string(),
+                    api_key_env: "ANTHROPIC_API_KEY".to_string(),
                     context: Some(1_000_000),
                     thinking: Thinking::Low,
                 },
@@ -1833,6 +2405,7 @@ mod tests {
                 id: format!("m{at}"),
                 model: format!("model-{at}"),
                 base_url: String::new(),
+                api_key_env: String::new(),
                 context: None,
                 thinking: Thinking::Off,
             })
@@ -2494,11 +3067,11 @@ mod tests {
         let first = accent(&drawn[drawn.len() - 2]);
         let second = accent(&drawn[drawn.len() - 1]);
         assert_eq!(first, vec!["↑↓/jk", "Enter", "s", "/"]);
-        assert_eq!(second, vec!["Esc", "a", "c", "t"]);
+        assert_eq!(second, vec!["Esc", "a", "e", "d", "c", "t"]);
         // Every key of the panel is offered, and each one is offered once.
         let mut keys: Vec<String> = first.into_iter().chain(second).collect();
         keys.sort();
-        let mut wanted: Vec<String> = ["↑↓/jk", "Enter", "s", "a", "c", "t", "/", "Esc"]
+        let mut wanted: Vec<String> = ["↑↓/jk", "Enter", "s", "a", "e", "d", "c", "t", "/", "Esc"]
             .iter()
             .map(|key| (*key).to_string())
             .collect();
@@ -2527,7 +3100,7 @@ mod tests {
         let form = lines(&view, 80, 24);
         assert_eq!(
             accent(&form[form.len() - 1]),
-            vec!["Tab/↑↓", "Enter", "Esc"]
+            vec!["Tab/↑↓", "Enter", "f", "Esc"]
         );
         let joined = form.iter().map(shown).collect::<Vec<_>>().join("\n");
         for gone in ["↑↓/jk", "context window", "chỉ phiên này"] {
@@ -2544,7 +3117,7 @@ mod tests {
         let form = lines(&picking.view(), 80, 24);
         assert_eq!(
             accent(&form[form.len() - 1]),
-            vec!["↑↓", "Tab", "Enter", "Esc"]
+            vec!["↑↓", "Tab", "Enter", "f", "Esc"]
         );
         assert!(
             shown(&form[form.len() - 1]).contains("base url"),
@@ -2559,8 +3132,19 @@ mod tests {
         let form = lines(&bare.view(), 80, 24);
         assert_eq!(
             accent(&form[form.len() - 1]),
-            vec!["Tab/↑↓", "Enter", "Esc"]
+            vec!["Tab/↑↓", "Enter", "f", "Esc"]
         );
+
+        // While the endpoint's ids are open the foot is theirs: walk them, take
+        // one, and the one `Esc` that goes back to the form rather than out.
+        let mut listed = sample();
+        listed.key(KeyCode::Char('a'));
+        listed.key(KeyCode::Char('f'));
+        listed.set_fetched(vec![("deepseek-chat".to_string(), None)], None);
+        let form = lines(&listed.view(), 80, 24);
+        assert_eq!(accent(&form[form.len() - 1]), vec!["↑↓", "Enter", "Esc"]);
+        let joined = form.iter().map(shown).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("đóng danh sách"), "{joined}");
     }
 
     /// The button of a foot that answers `code`, as the pointer sees it.
@@ -3172,6 +3756,7 @@ mod tests {
                     id: "opus".to_string(),
                     model: "claude-opus-4".to_string(),
                     base_url: String::new(),
+                    api_key_env: String::new(),
                     context: None,
                     thinking: Thinking::Off,
                 },
@@ -3179,6 +3764,7 @@ mod tests {
                     id: "sonnet".to_string(),
                     model: "claude-sonnet-4".to_string(),
                     base_url: String::new(),
+                    api_key_env: String::new(),
                     context: Some(128_000),
                     thinking: Thinking::Off,
                 },
@@ -3198,6 +3784,7 @@ mod tests {
                 id: "opus".to_string(),
                 model: "claude-opus-4".to_string(),
                 base_url: String::new(),
+                api_key_env: String::new(),
                 context: None,
                 thinking: Thinking::Off,
             }],
@@ -3269,6 +3856,384 @@ mod tests {
         assert!(
             opus.contains("ctx 200k") && opus.contains("[high]"),
             "{opus}"
+        );
+    }
+
+    /// `e` fills the form from the chosen row, every cell of it: the reader edits
+    /// a profile rather than retyping one.
+    #[test]
+    fn e_opens_the_form_over_the_chosen_rows_own_values() {
+        let mut panel = sample();
+        assert_eq!(panel.key(KeyCode::Char('e')), None);
+        let view = panel.view();
+        assert_eq!(view.mode, Mode::Edit);
+        assert_eq!(view.form.id, "gpt");
+        assert_eq!(view.form.model, "gpt-5");
+        assert_eq!(view.form.base_url, "https://api.openai.com/v1");
+        assert_eq!(view.form.api_key_env, "OPENAI_API_KEY");
+        assert_eq!(
+            view.form.context, "",
+            "a profile that states no window leaves the cell empty"
+        );
+        assert_eq!(view.form.thinking, Thinking::Off);
+        assert_eq!(
+            view.form.original.as_deref(),
+            Some("gpt"),
+            "the row the write goes over"
+        );
+        let drawn = lines(&view, 80, 12).iter().map(shown).collect::<Vec<_>>();
+        assert!(
+            drawn.iter().any(|line| line.contains("Edit model")),
+            "the form says which one it is: {drawn:?}"
+        );
+
+        // A row that states a window writes it the way the cell reads it back,
+        // and the effort it states comes along.
+        let mut panel = sample();
+        panel.key(KeyCode::Char('k'));
+        assert_eq!(panel.view().rows[panel.view().selected].id, "opus");
+        panel.key(KeyCode::Char('e'));
+        let view = panel.view();
+        assert_eq!(view.form.context, "200k");
+        assert_eq!(view.form.thinking, Thinking::High);
+        assert_eq!(view.form.api_key_env, "ANTHROPIC_API_KEY");
+
+        // Submitting is the same `Enter`, and the action says which table it
+        // writes over and what the row looks like afterwards.
+        let mut panel = sample();
+        panel.key(KeyCode::Char('e'));
+        panel.key(KeyCode::Tab);
+        for _ in 0.."gpt-5".len() {
+            panel.key(KeyCode::Backspace);
+        }
+        typed(&mut panel, "gpt-5-mini");
+        while panel.view().form.field != Field::Thinking {
+            panel.key(KeyCode::Tab);
+        }
+        assert_eq!(
+            panel.key(KeyCode::Enter),
+            Some(Action::Update {
+                id: "gpt".to_string(),
+                original: "gpt".to_string(),
+                model: "gpt-5-mini".to_string(),
+                base_url: "https://api.openai.com/v1".to_string(),
+                api_key_env: "OPENAI_API_KEY".to_string(),
+                context: None,
+                thinking: Thinking::Off,
+            })
+        );
+        let view = panel.view();
+        assert_eq!(view.mode, Mode::List, "the form closes on the way out");
+        assert!(
+            view.rows.iter().any(|row| row.model == "gpt-5-mini"),
+            "the row shows what was saved before the caller answers: {:?}",
+            view.rows
+        );
+
+        // The id cell is a value like the others, so an edit can rename the table
+        // — and an id another profile already holds is refused in place.
+        let mut panel = sample();
+        panel.key(KeyCode::Char('e'));
+        for _ in 0.."gpt".len() {
+            panel.key(KeyCode::Backspace);
+        }
+        typed(&mut panel, "opus");
+        while panel.view().form.field != Field::Thinking {
+            panel.key(KeyCode::Tab);
+        }
+        assert_eq!(panel.key(KeyCode::Enter), None, "the id is taken");
+        let view = panel.view();
+        assert_eq!(view.mode, Mode::Edit, "a refusal keeps the form");
+        assert!(
+            view.note
+                .as_ref()
+                .is_some_and(|note| note.contains("đã có trong cấu hình")),
+            "{:?}",
+            view.note
+        );
+        // One `Tab` from the last cell wraps round to the id, which is where a
+        // rename starts.
+        panel.key(KeyCode::Tab);
+        assert_eq!(panel.view().form.field, Field::Id);
+        for _ in 0.."opus".len() {
+            panel.key(KeyCode::Backspace);
+        }
+        typed(&mut panel, "gpt-next");
+        while panel.view().form.field != Field::Thinking {
+            panel.key(KeyCode::Tab);
+        }
+        assert!(
+            matches!(
+                panel.key(KeyCode::Enter),
+                Some(Action::Update {
+                    ref id,
+                    ref original,
+                    ..
+                }) if id == "gpt-next" && original == "gpt"
+            ),
+            "a free id renames the table"
+        );
+        let view = panel.view();
+        assert!(
+            view.rows.iter().any(|row| row.id == "gpt-next"),
+            "the row moves with the name: {:?}",
+            view.rows
+        );
+    }
+
+    /// `d` asks twice, and the row the note names is the row the second press
+    /// deletes.
+    #[test]
+    fn d_asks_once_before_it_deletes() {
+        let mut panel = sample();
+        assert_eq!(panel.key(KeyCode::Char('d')), None);
+        let view = panel.view();
+        assert_eq!(view.note.as_deref(), Some("bấm d lần nữa để xoá gpt"));
+        assert_eq!(view.rows.len(), 3, "the first press deletes nothing");
+        let drawn = lines(&view, 80, 12).iter().map(shown).collect::<Vec<_>>();
+        assert!(
+            drawn.iter().any(|line| line == "bấm d lần nữa để xoá gpt"),
+            "{drawn:?}"
+        );
+        assert_eq!(
+            panel.key(KeyCode::Char('d')),
+            Some(Action::Delete {
+                id: "gpt".to_string()
+            })
+        );
+
+        // Any other key spends the confirmation: the pair is one gesture, and a
+        // move in between is the reader changing their mind.
+        let mut panel = sample();
+        panel.key(KeyCode::Char('d'));
+        panel.key(KeyCode::Char('j'));
+        assert_eq!(panel.view().note, None);
+        assert_eq!(panel.key(KeyCode::Char('d')), None);
+        assert_eq!(
+            panel.view().note.as_deref(),
+            Some("bấm d lần nữa để xoá sonnet"),
+            "the note follows the row the keys are on"
+        );
+        assert_eq!(
+            panel.key(KeyCode::Char('d')),
+            Some(Action::Delete {
+                id: "sonnet".to_string()
+            })
+        );
+
+        // A profile that is the only one the config holds is refused, twice over:
+        // pressing again is not a second confirmation of something impossible.
+        let mut solo = many(1);
+        assert_eq!(solo.key(KeyCode::Char('d')), None);
+        let note = solo.view().note.clone().unwrap_or_default();
+        assert!(
+            note.contains("duy nhất") && note.contains("m0"),
+            "the note says why: {note:?}"
+        );
+        assert_eq!(solo.key(KeyCode::Char('d')), None);
+        assert_eq!(solo.view().rows.len(), 1, "the row is still there");
+    }
+
+    /// `f` is the one key that leaves the dock for the network, so it says it is
+    /// waiting and hands the two cells that name the endpoint to the caller.
+    #[test]
+    fn f_asks_the_caller_for_the_endpoints_models() {
+        let mut panel = sample();
+        panel.key(KeyCode::Char('e'));
+        assert_eq!(
+            panel.key(KeyCode::Char('f')),
+            Some(Action::FetchModels {
+                base_url: "https://api.openai.com/v1".to_string(),
+                api_key_env: "OPENAI_API_KEY".to_string(),
+            })
+        );
+        let view = panel.view();
+        assert!(view.loading, "the form says it is waiting");
+        assert!(!view.picking, "there is nothing to pick from yet");
+        let drawn = lines(&view, 80, 12).iter().map(shown).collect::<Vec<_>>();
+        assert!(drawn.iter().any(|line| line.contains(LOADING)), "{drawn:?}");
+
+        // An answer with nothing in it is the one line about why, and the form
+        // the reader was typing into is untouched.
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        panel.key(KeyCode::Char('f'));
+        panel.set_fetched(
+            Vec::new(),
+            Some("thiếu key: biến OPENAI_API_KEY chưa được đặt".to_string()),
+        );
+        let view = panel.view();
+        assert!(!view.loading);
+        assert!(!view.picking);
+        assert_eq!(view.mode, Mode::Add, "a failed fetch keeps the form");
+        assert!(
+            view.note
+                .as_ref()
+                .is_some_and(|note| note.contains("chưa được đặt")),
+            "{:?}",
+            view.note
+        );
+    }
+
+    /// The ids the endpoint listed stand over the form's body, narrowed by the
+    /// same filter, and choosing one fills the two cells it can answer for.
+    #[test]
+    fn a_fetched_id_fills_the_model_cell_and_its_window() {
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        panel.set_fetched(
+            vec![
+                ("deepseek-chat".to_string(), Some(128_000)),
+                ("deepseek-reasoner".to_string(), None),
+            ],
+            None,
+        );
+        let view = panel.view();
+        assert!(view.picking, "a list with ids in it is open");
+        assert_eq!(view.mode, Mode::Add, "over the form, not instead of it");
+        assert_eq!(view.fetched.len(), 2);
+        let drawn = lines(&view, 80, 24).iter().map(shown).collect::<Vec<_>>();
+        assert!(
+            drawn
+                .iter()
+                .any(|line| line.contains("deepseek-chat") && line.contains("ctx 128k")),
+            "{drawn:?}"
+        );
+
+        // Every letter is a letter, and the filter is the list's own.
+        typed(&mut panel, "reason");
+        assert_eq!(panel.view().fetched.len(), 1);
+        assert_eq!(panel.key(KeyCode::Enter), None);
+        let view = panel.view();
+        assert!(!view.picking, "choosing closes the list");
+        assert_eq!(view.mode, Mode::Add, "and keeps the form");
+        assert_eq!(view.form.model, "deepseek-reasoner");
+        assert_eq!(
+            view.form.context, "",
+            "an id the endpoint gave no window for leaves the cell as it was"
+        );
+
+        // A row is a target of its own: one press is the choice, and the window
+        // it came with is the window the cell now holds.
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        panel.set_fetched(vec![("deepseek-chat".to_string(), Some(128_000))], None);
+        let view = panel.view();
+        let row = hits(&view, 80, 24)
+            .into_iter()
+            .find(|press| matches!(press.act, Act::Pick(_)))
+            .expect("a fetched id is a target");
+        assert_eq!(panel.press(row.act), None);
+        let view = panel.view();
+        assert_eq!(view.form.model, "deepseek-chat");
+        assert_eq!(view.form.context, "128k");
+
+        // The row is a band under the pointer, the way a row of the list is.
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        panel.set_fetched(
+            vec![
+                ("deepseek-chat".to_string(), Some(128_000)),
+                ("deepseek-reasoner".to_string(), None),
+            ],
+            None,
+        );
+        let view = panel.view();
+        let presses = hits(&view, 80, 24);
+        let at = presses
+            .iter()
+            .position(|press| press.act == Act::Pick(1))
+            .expect("the second id is a target");
+        let lit = lines_hovered(&view, 80, 24, Some(at));
+        let tint = crate::mouse::hover_style()
+            .bg
+            .expect("the tint is a background");
+        assert_eq!(
+            tinted(&lit[presses[at].row as usize], tint),
+            (0, 80),
+            "the hover is the whole row, gutter and fill included"
+        );
+
+        // `Esc` closes the list and not the form: the reader was choosing a
+        // value for a cell, not leaving the dock.
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        panel.set_fetched(vec![("deepseek-chat".to_string(), None)], None);
+        assert_eq!(panel.key(KeyCode::Esc), None);
+        let view = panel.view();
+        assert!(!view.picking);
+        assert_eq!(view.mode, Mode::Add);
+        assert_eq!(view.form.model, "", "nothing was chosen");
+    }
+
+    /// The two buttons the list grew and the one the form grew are targets like
+    /// the rest: the words on the row, one run of tint under the pointer, and a
+    /// press that is the key they name.
+    #[test]
+    fn the_new_foot_buttons_answer_a_click_and_a_hover() {
+        let view = sample().view();
+        let presses = hits(&view, 80, 24);
+        let drawn = lines(&view, 80, 24);
+        let tint = crate::mouse::hover_style()
+            .bg
+            .expect("the tint is a background");
+        for (code, words) in [(KeyCode::Char('e'), "e sửa"), (KeyCode::Char('d'), "d xoá")] {
+            let at = presses
+                .iter()
+                .position(|press| press.act == Act::Key(code))
+                .unwrap_or_else(|| panic!("no button answers {code:?}"));
+            let press = presses[at];
+            assert_eq!(
+                cells(&drawn[press.row as usize], press.column, press.width),
+                words
+            );
+            let lit = lines_hovered(&view, 80, 24, Some(at));
+            assert_eq!(
+                tinted(&lit[press.row as usize], tint),
+                (press.column, press.width),
+                "the hover covers the button and nothing beside it"
+            );
+        }
+
+        // A press is the key, both of them.
+        let mut panel = sample();
+        panel.press(keyed(&presses, KeyCode::Char('e')).act);
+        assert_eq!(panel.view().mode, Mode::Edit, "`e sửa` opens the edit form");
+        let mut panel = sample();
+        panel.press(keyed(&presses, KeyCode::Char('d')).act);
+        assert!(
+            panel
+                .view()
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("lần nữa")),
+            "`d xoá` asks before it deletes"
+        );
+
+        // And the form's `f` is one of its own, over the body rather than the
+        // list's foot.
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        let view = panel.view();
+        let fetch = hits(&view, 80, 24)
+            .into_iter()
+            .find(|press| press.act == Act::Key(KeyCode::Char('f')))
+            .expect("`f tải /models` is a button");
+        assert_eq!(
+            cells(
+                &lines(&view, 80, 24)[fetch.row as usize],
+                fetch.column,
+                fetch.width
+            ),
+            "f tải /models"
+        );
+        assert_eq!(
+            panel.press(fetch.act),
+            Some(Action::FetchModels {
+                base_url: String::new(),
+                api_key_env: String::new(),
+            }),
+            "a new profile has no endpoint yet, and the caller says so"
         );
     }
 }
