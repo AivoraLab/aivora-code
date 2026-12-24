@@ -49,6 +49,11 @@ pub(crate) enum Hover {
     /// that dock registered for this frame: a button of the "Select Model" foot,
     /// or a row of its form.
     PanelKey(u8),
+    /// One button of the `/skills` dock's foot, by index into that panel's
+    /// `footer_acts`. Only the buttons are targets here: a skill row is a
+    /// reading with a `●`/`○` button on it, and the mark answers a press by its
+    /// own column rather than taking a tint the way a button does.
+    SkillsKey(u8),
     /// A folder row of the Sessions page.
     Folder(u16),
     /// A session row of it.
