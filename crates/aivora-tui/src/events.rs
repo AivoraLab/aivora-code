@@ -1,0 +1,199 @@
+use super::*;
+
+// ---------------------------------------------------------------------
+// Live interface: real agent events over channels, no demo script.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ApprovalChoice {
+    Once,
+    Always,
+    Deny,
+}
+
+/// What the surface asks the binary for while the Sessions page is open.
+///
+/// The TUI is the last crate in the chain and reads no store, so everything the
+/// page shows travels one way and every question travels the other.
+pub enum UiRequest {
+    /// Send the stored sessions: the page was opened, or refreshed.
+    List,
+    /// Send the stored conversation of `id` for the page's right column.
+    Preview(String),
+    /// Open `id` here, or start a fresh session when the id is empty.
+    Open(String),
+    /// Put `id` in the drawer, or take it out: the store keeps the timestamp.
+    Archive { id: String, archived: bool },
+    /// Give `id` the reader's own name, which the store must remember so a
+    /// title taken from its first message cannot win over it later.
+    Rename { id: String, name: String },
+    /// Mark `id` read or unread, for the `●` the list shows.
+    Read { id: String, read: bool },
+    /// Send the breakdown of the window for the `/context` panel: what the four
+    /// fixed parts hold, what is spent on the conversation, and the reserve the
+    /// agent compacts at.
+    Context,
+    /// Send the configured models, with the profile the session is running, for
+    /// the `/model` panel.
+    Models,
+    /// Run the profile `id` in this session; `save` writes the choice to the
+    /// config file, and `false` keeps it for this session only.
+    ApplyModel {
+        id: String,
+        thinking: model_panel::Thinking,
+        save: bool,
+    },
+    /// State `id`'s context window, or drop the override with `None`.
+    SetContext { id: String, window: Option<u64> },
+    /// Set `id`'s thinking level.
+    SetThinking {
+        id: String,
+        thinking: model_panel::Thinking,
+    },
+    /// Add a profile from the panel's form.
+    AddModel {
+        id: String,
+        model: String,
+        base_url: String,
+        api_key_env: String,
+        context: Option<u64>,
+        thinking: model_panel::Thinking,
+    },
+    /// Write the panel's form over the profile the file already holds: `original`
+    /// is the table the edit was filled from and `id` is what it is called
+    /// afterwards, because an edit can rename it.
+    UpdateModel {
+        id: String,
+        original: String,
+        model: String,
+        base_url: String,
+        api_key_env: String,
+        context: Option<u64>,
+        thinking: model_panel::Thinking,
+    },
+    /// Remove profile `id` from the config file.
+    DeleteModel { id: String },
+    /// Ask the endpoint at `base_url` what models it lists, authorised with the
+    /// key `api_key_env` names. The surface resolves neither a URL nor an
+    /// environment variable: both are the binary's, and the answer comes back as
+    /// [`UiEvent::ModelsFetched`].
+    FetchModels {
+        base_url: String,
+        api_key_env: String,
+    },
+    /// Send the discovered skills, with the one switch that decides whether each
+    /// rides in the system prompt, for the `/skills` panel.
+    Skills,
+    /// Switch `name` on or off. `save` writes the decision to the config file,
+    /// and `false` keeps it for this session only — the prompt still changes
+    /// either way, which is what makes the row's tokens worth reading.
+    SetSkill { name: String, on: bool, save: bool },
+    /// Set the gate's posture to `mode`, spelled the way the config file spells
+    /// it: `ask`, `plan`, `accept-edits`, `full-access`, `read-only`.
+    ///
+    /// The surface cannot set it itself: the gate belongs to the agent, and the
+    /// agent belongs to the binary. It says which word it wants and the binary
+    /// answers with the one now in force as [`UiEvent::Mode`] — a title that
+    /// named a posture the gate never took would be worse than no title.
+    SetMode { mode: String },
+}
+
+pub enum UiEvent {
+    /// A user message, as the agent received it: the prompt that opened the
+    /// turn, or one steered in while it ran.
+    User(String),
+    Line(String),
+    Thought(String),
+    Assistant(String),
+    /// A tool call (`ok: None`, `detail` is the raw arguments object) or its
+    /// result (`ok: Some`, `detail` is the full output, summarized at draw).
+    Tool {
+        name: String,
+        detail: String,
+        ok: Option<bool>,
+    },
+    Usage {
+        input: u64,
+        output: u64,
+    },
+    Status(String),
+    Approval {
+        tool: String,
+        arguments: String,
+        reply: Sender<ApprovalChoice>,
+    },
+    /// The model answering changed, so the title over the composer can say
+    /// which one it is now: `/model` used to leave the old name on screen.
+    Model(String),
+    /// The stored sessions, newest first, for the page's folder and list
+    /// columns.
+    Sessions(Vec<sessions::Row>),
+    /// The stored conversation of one session, for the page's right column.
+    SessionPreview(sessions::Preview),
+    /// Where the model's window went, for the `/context` panel.
+    Context(ContextBreakdown),
+    /// The configured models, and the profile this session is running: the
+    /// panel marks that row, and the title over the composer reads it.
+    Models {
+        models: Vec<model_panel::Model>,
+        current: String,
+    },
+    /// What the binary did with one of the panel's asks. `note` is the one line
+    /// the panel prints back — what was written, or why it was refused — and
+    /// the [`UiEvent::Models`] that follows carries whatever the write changed.
+    ModelsApplied {
+        id: String,
+        note: Option<String>,
+    },
+    /// What the endpoint listed when the form asked: the model ids, each with the
+    /// context window the endpoint stated for it, and the one line to print when
+    /// there is something to say instead of a list — a missing key, an endpoint
+    /// that does not offer the listing, a timeout, a body that is not a listing.
+    ModelsFetched {
+        ids: Vec<(String, Option<u32>)>,
+        note: Option<String>,
+    },
+    /// The window the gauge and `/context` measure against, when the panel
+    /// changed it: the footer cannot keep measuring a window nobody uses.
+    ContextWindow(u64),
+    /// The discovered skills, each with the switch that decides whether it
+    /// rides in the system prompt, for the `/skills` panel.
+    Skills {
+        skills: Vec<skills_panel::Skill>,
+    },
+    /// What the binary did with the `/skills` panel's last ask. `note` is the
+    /// one line the panel prints back — what was written, or why it was refused
+    /// — and the [`UiEvent::Skills`] before it carries the new switches.
+    SkillsApplied {
+        note: Option<String>,
+    },
+    /// What the run is doing that deserves a number: the todo list and the
+    /// background jobs, both as the binary reads them.
+    Activity(Activity),
+    /// A line the page says back, such as why an open was refused.
+    PageNotice(String),
+    /// One session's name, read after the list was sent: the page opens
+    /// naming only the rows it could afford to read, and fills in the rest as
+    /// they land.
+    SessionName {
+        id: String,
+        name: String,
+    },
+    /// The agent moved to another session: the surface starts its page over
+    /// with this header, because the conversation it was showing is not this
+    /// session's any more.
+    Session(HeaderInfo),
+    /// The stored conversation of the session that just opened, so the reader
+    /// sees where they are instead of an empty page. Sent right after
+    /// [`UiEvent::Session`], in the same kinds the preview uses.
+    SessionReplay(Vec<sessions::PreviewLine>),
+    /// The thinking level the run is really at, after [`UiRequest::SetThinking`]
+    /// named no profile: there is no table for a list to read it back from, so
+    /// the binary says what the session's next request will send.
+    Thinking(String),
+    /// The posture the gate is really in, after [`UiRequest::SetMode`] — which
+    /// is not always the one asked for: a turn that owns the gate keeps the
+    /// posture it started with, and the title has to say so.
+    Mode(String),
+    TurnDone,
+}

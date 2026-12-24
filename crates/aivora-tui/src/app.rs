@@ -1,0 +1,265 @@
+use super::*;
+
+impl App {
+    /// Every line of the transcript at `width`, with a blank line before a
+    /// new user turn and before a reply so the blocks stay legible.
+    pub(crate) fn transcript(&self, width: usize, pulse: char) -> transcript::Rendered {
+        let durations = self.durations();
+        transcript::transcript_lines(
+            &self.entries,
+            width,
+            &self.folded,
+            &self.folded_items,
+            self.live(pulse),
+            &durations,
+        )
+    }
+
+    /// Recorded durations, plus the one still running, which grows until the
+    /// turn ends and then stays put.
+    pub(crate) fn durations(&self) -> std::collections::BTreeMap<usize, std::time::Duration> {
+        let mut durations = self.durations.clone();
+        if let (Some(since), Some(start)) = (self.busy_since, self.turn_start()) {
+            durations.insert(start, since.elapsed());
+        }
+        durations
+    }
+
+    /// The entry that opens the turn in progress: the first one after the last
+    /// prompt, which is also the key its group summary folds on.
+    pub(crate) fn turn_start(&self) -> Option<usize> {
+        self.entries
+            .iter()
+            .rposition(|entry| matches!(entry, Entry::User { .. }))
+            .map(|index| index + 1)
+    }
+
+    /// The turn still being written: which entries belong to it, which one is
+    /// arriving, and the pulse glyph due this frame. Nothing while idle.
+    fn live(&self, pulse: char) -> Option<transcript::Live> {
+        if !self.busy {
+            return None;
+        }
+        let turn_from = self
+            .entries
+            .iter()
+            .rposition(|entry| matches!(entry, Entry::User { .. }))
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let entry = match self.entries.last() {
+            Some(Entry::Thought(_)) => self.entries.len().checked_sub(1),
+            Some(Entry::Tool { result: None, .. }) => self.entries.len().checked_sub(1),
+            _ => None,
+        };
+        Some(transcript::Live {
+            turn_from,
+            entry,
+            glyph: pulse,
+        })
+    }
+
+    pub(crate) fn max_top(&self) -> usize {
+        self.total.saturating_sub(self.viewport)
+    }
+
+    /// Scroll by `delta` lines; positive is older. Leaves follow mode, and
+    /// returns to it when the tail comes back into view.
+    pub(crate) fn scroll_by(&mut self, delta: i32) {
+        if self.follow {
+            self.top = self.max_top();
+            self.follow = false;
+        }
+        let max = self.max_top() as i32;
+        self.top = (self.top as i32 - delta).clamp(0, max) as usize;
+        if self.top >= self.max_top() {
+            self.follow = true;
+        }
+    }
+
+    pub(crate) fn scroll_to_top(&mut self) {
+        self.follow = false;
+        self.top = 0;
+    }
+
+    pub(crate) fn scroll_to_end(&mut self) {
+        self.follow = true;
+        self.top = self.max_top();
+    }
+
+    /// How long the running turn has been going, for the loading line.
+    pub(crate) fn busy_elapsed(&self) -> Option<Duration> {
+        self.busy_since.map(|started| started.elapsed())
+    }
+
+    /// Put a stored conversation back on the page.
+    ///
+    /// A session that is switched to is one the reader asked to be in, and an
+    /// empty page would be a lie about a conversation that exists: the prompt,
+    /// the answer and the steps are drawn the way they were drawn when they
+    /// were live. A step and the answer to it arrive as two lines and become
+    /// one tool block, because that is what they were.
+    pub(crate) fn replay(&mut self, lines: Vec<sessions::PreviewLine>) {
+        use sessions::Kind;
+        self.entries.clear();
+        self.durations.clear();
+        self.folded.clear();
+        self.folded_items.clear();
+        self.open_block = None;
+        let mut at = 0;
+        while at < lines.len() {
+            let line = &lines[at];
+            at += 1;
+            match line.kind {
+                Kind::User => self.entries.push(Entry::user(line.text.clone())),
+                // A message that landed inside a running turn comes back as a
+                // steer, so a reopened session shows the same `↳` the live
+                // page did.
+                Kind::Steer => self.entries.push(Entry::steer(line.text.clone())),
+                Kind::Agent => self.entries.push(Entry::Assistant(line.text.clone())),
+                Kind::Note => self.entries.push(Entry::Note(line.text.clone())),
+                Kind::Tool => {
+                    // The line after a step is its answer, when it has one.
+                    let answer = lines
+                        .get(at)
+                        .filter(|next| next.kind == Kind::ToolResult)
+                        .map(|next| {
+                            at += 1;
+                            next.text.clone()
+                        });
+                    self.entries.push(Entry::Tool {
+                        name: line.text.clone(),
+                        detail: String::new(),
+                        result: Some(transcript::ToolResult {
+                            // The store keeps what a tool answered, not whether
+                            // it failed: a replay shows the output plainly
+                            // rather than inventing a verdict.
+                            ok: true,
+                            text: answer.unwrap_or_default(),
+                        }),
+                    });
+                }
+                Kind::ToolResult => self.entries.push(Entry::Tool {
+                    name: String::new(),
+                    detail: String::new(),
+                    result: Some(transcript::ToolResult {
+                        ok: true,
+                        text: line.text.clone(),
+                    }),
+                }),
+            }
+        }
+        self.top = 0;
+        self.scroll_to_end();
+    }
+
+    /// Start the clock of a turn the queue is opening.
+    ///
+    /// The three fields `submit` sets for a typed prompt, kept apart so a message
+    /// that leaves the queue opens its turn the same way a typed one does — the
+    /// line has to say how long this turn has been going, not the one before it.
+    pub(crate) fn begin_turn(&mut self) {
+        self.busy = true;
+        self.busy_since = Some(Instant::now());
+        self.status = "working".into();
+    }
+
+    /// Fold every group: the page becomes one line per thing the agent did.
+    ///
+    /// A block is keyed by the entry that opens it, and a turn has two of them
+    /// (its reasoning and its tool list), so every action entry is a key.
+    pub(crate) fn fold_all_groups(&mut self) {
+        for (index, entry) in self.entries.iter().enumerate() {
+            if matches!(entry, Entry::Thought(_) | Entry::Tool { .. }) {
+                self.folded.insert(index);
+                self.folded_items.insert(index);
+            }
+        }
+    }
+
+    /// Fold every group and every item, or open all of it when anything is
+    /// closed.
+    pub(crate) fn toggle_all_groups(&mut self) {
+        if self.folded.is_empty() && self.folded_items.is_empty() {
+            self.fold_all_groups();
+            self.folded_items = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| matches!(entry, Entry::Thought(_) | Entry::Tool { .. }))
+                .map(|(index, _)| index)
+                .collect();
+        } else {
+            self.folded.clear();
+            self.folded_items.clear();
+        }
+    }
+
+    pub(crate) fn push_entry(&mut self, entry: Entry) {
+        self.open_block = None;
+        let index = self.entries.len();
+        let folds = matches!(entry, Entry::Thought(_) | Entry::Tool { .. });
+        self.entries.push(entry);
+        // A turn arrives folded, and so does the group holding it: what it did
+        // is one line until the reader asks for more. The first index of a run
+        // is the key its summary writes, so both sets carry it.
+        if folds {
+            self.folded.insert(index);
+            self.folded_items.insert(index);
+        }
+    }
+
+    /// Append streamed text to the entry of that kind when it is still open,
+    /// opening one only at the start of a run. A delta is a fragment of a
+    /// message, not a new message.
+    pub(crate) fn push_streamed(&mut self, kind: OpenBlock, text: &str) {
+        if self.open_block == Some(kind)
+            && self
+                .entries
+                .last_mut()
+                .is_some_and(|entry| entry.append(text))
+        {
+            return;
+        }
+        let entry = match kind {
+            OpenBlock::Assistant => Entry::Assistant(text.to_string()),
+            OpenBlock::Thought => Entry::Thought(text.to_string()),
+        };
+        let index = self.entries.len();
+        self.open_block = Some(kind);
+        self.entries.push(entry);
+        if kind == OpenBlock::Thought {
+            self.folded.insert(index);
+            self.folded_items.insert(index);
+        }
+    }
+
+    /// Attach a result to the tool call it answers, if one is still open.
+    pub(crate) fn finish_tool(&mut self, name: &str, text: String, ok: bool) {
+        self.open_block = None;
+        for entry in self.entries.iter_mut().rev() {
+            if let Entry::Tool {
+                name: call, result, ..
+            } = entry
+            {
+                if result.is_none() && call == name {
+                    *result = Some(ToolResult { ok, text });
+                    return;
+                }
+            }
+        }
+        // No matching call: keep the output rather than drop it on the floor.
+        self.entries.push(Entry::Note(text));
+    }
+
+    pub(crate) fn shark(&self) -> SharkState {
+        if self.shark_error_until.is_some_and(|t| Instant::now() < t) {
+            SharkState::Error
+        } else if self.approval.is_some() {
+            SharkState::Thinking
+        } else if self.busy {
+            SharkState::Working
+        } else {
+            SharkState::Idle
+        }
+    }
+}
