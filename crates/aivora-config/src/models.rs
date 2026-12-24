@@ -12,7 +12,7 @@
 use crate::{AivoraConfig, ProviderProfile, MIN_CONTEXT_LIMIT};
 use anyhow::{anyhow, Context, Result};
 use std::path::Path;
-use toml_edit::{Decor, DocumentMut, InlineTable, Item, Table, Value};
+use toml_edit::{Decor, DocumentMut, InlineTable, Item, Key, Table, Value};
 
 /// The id [`AivoraConfig::models`] gives the legacy `[provider]` table: it is
 /// the one table whose id is not a key, and `--provider` has to call it
@@ -184,23 +184,12 @@ pub fn set_reasoning_effort(config_path: &Path, id: &str, effort: &str) -> Resul
 /// with the same name would lose whatever was in it. The file is created when
 /// it does not exist yet, and nothing else in it is touched.
 pub fn add_profile(config_path: &Path, id: &str, profile: &ProviderProfile) -> Result<()> {
-    let id = id.trim();
-    if id.is_empty() {
-        anyhow::bail!("a profile needs an id: it is the name `--provider <id>` selects");
-    }
-    if let Some(window) = profile.context_limit {
-        if window < MIN_CONTEXT_LIMIT {
-            anyhow::bail!(
-                "profile {id:?} declares a context window of {window}, which is too small: use \
-                 at least {MIN_CONTEXT_LIMIT} tokens, or leave the window unset to let the run \
-                 size itself from the endpoint"
-            );
-        }
-    }
+    let id = checked_profile_id(id)?;
+    check_profile_window(id, profile)?;
 
     let mut doc = read_document(config_path)?;
     let known = known_profile_ids(&doc);
-    if profile_table(&mut doc, id).is_some() {
+    if profile_shape(&doc, id).is_some() {
         anyhow::bail!(
             "profile {id:?} already exists in {} (known: {known}); edit it instead of adding a \
              second profile with the same id",
@@ -208,33 +197,81 @@ pub fn add_profile(config_path: &Path, id: &str, profile: &ProviderProfile) -> R
         );
     }
 
-    let table = profile_table_of(profile);
-    let providers = doc.as_table_mut().entry("providers").or_insert_with(|| {
-        // Implicit, so the new profile does not leave an empty `[providers]`
-        // header behind that the user never wrote.
-        let mut providers = Table::new();
-        providers.set_implicit(true);
-        Item::Table(providers)
-    });
-    match providers {
-        Item::Table(providers) => {
-            providers.insert(id, Item::Table(table));
+    let item = Item::Table(profile_table_of(profile));
+    insert_profile(config_path, &mut doc, id, &Key::new(id), item)?;
+    write_document(config_path, &doc)
+}
+
+/// Rewrite profile `id` as `profile`: every field this crate understands, in the
+/// table that already holds the profile.
+///
+/// The table is edited where it stands rather than rebuilt from the struct, so
+/// its place in the file, the comments on the lines that survive, the keys this
+/// crate has never heard of and every other table stay as the user wrote them.
+/// A field the profile leaves empty loses its key, except `base_url` and
+/// `api_key_env`: those two are always written, because an omitted `base_url`
+/// makes the file unreadable and an omitted `api_key_env` is not the same
+/// statement as an empty one ([`profile_table_of`] carries the reasoning).
+///
+/// `profile.id` names the profile afterwards. When it is an id other than `id`
+/// the table is renamed to `[providers.<new>]` — the fields, their comments and
+/// the table's place in the file go with it — and the old name is gone rather
+/// than left behind as a stale duplicate. An id the file already uses is
+/// refused: a rename that merged two profiles would silently lose one. Naming
+/// [`DEFAULT_PROFILE_ID`] writes into the legacy `[provider]` table, which is
+/// what that id means everywhere else in this module.
+pub fn update_profile(config_path: &Path, id: &str, profile: &ProviderProfile) -> Result<()> {
+    let id = checked_profile_id(id)?;
+    check_profile_window(id, profile)?;
+
+    let mut doc = read_document(config_path)?;
+    let known = known_profile_ids(&doc);
+    if profile_shape(&doc, id).is_none() {
+        return Err(unknown_profile(config_path, id, &known));
+    }
+    let renamed_to = renamed_id(id, profile);
+    if let Some(new_id) = renamed_to {
+        if profile_shape(&doc, new_id).is_some() {
+            anyhow::bail!(
+                "cannot rename profile {id:?} to {new_id:?} in {}: that id is already a profile \
+                 (known: {known}). Pick an id the file does not use, or remove the other profile \
+                 first",
+                config_path.display()
+            );
         }
-        Item::Value(Value::InlineTable(providers)) => {
-            // The file spells `providers` inline; keep it that way rather than
-            // turning a one-line table into a whole section.
-            let mut inline = InlineTable::new();
-            for (key, item) in table.iter() {
-                if let Some(value) = item.as_value() {
-                    inline.insert(key, value.clone());
-                }
-            }
-            providers.insert(id, Value::InlineTable(inline));
+    }
+
+    match renamed_to {
+        Some(new_id) => rename_profile(config_path, &mut doc, id, new_id, profile)?,
+        None => {
+            // The profile was found above; asking again is what hands out the
+            // borrow, since the check itself only borrowed the document for a
+            // look.
+            let mut table = profile_table(&mut doc, id).expect("the profile exists");
+            overwrite_profile(&mut table, profile);
         }
-        _ => anyhow::bail!(
-            "`providers` in {} is not a table, so a profile cannot be added to it",
-            config_path.display()
-        ),
+    }
+    write_document(config_path, &doc)
+}
+
+/// Delete profile `id`, and nothing else.
+///
+/// A named profile's `[providers.<id>]` table goes, or the legacy `[provider]`
+/// when `id` is [`DEFAULT_PROFILE_ID`]. The last named profile takes the
+/// `providers` table with it, so deleting it does not leave a header with
+/// nothing under it. An id the file does not hold is an error, not a quiet
+/// success: a panel that reported "removed" would otherwise be describing a
+/// profile that was never there.
+pub fn remove_profile(config_path: &Path, id: &str) -> Result<()> {
+    let id = checked_profile_id(id)?;
+
+    let mut doc = read_document(config_path)?;
+    let known = known_profile_ids(&doc);
+    let removed = take_profile(&mut doc, id).map(|(shape, _item, _key)| shape);
+    match removed {
+        None => return Err(unknown_profile(config_path, id, &known)),
+        Some(ProfileShape::Named) => drop_empty_providers(&mut doc),
+        Some(ProfileShape::Legacy) => {}
     }
     write_document(config_path, &doc)
 }
@@ -284,6 +321,214 @@ fn profile_table_of(profile: &ProviderProfile) -> Table {
         );
     }
     table
+}
+
+/// The id `profile` asks to be saved under, when that is not `id` already.
+fn renamed_id<'a>(id: &str, profile: &'a ProviderProfile) -> Option<&'a str> {
+    let wanted = profile.id.trim();
+    (!wanted.is_empty() && wanted != id).then_some(wanted)
+}
+
+/// The keys `[providers.<id>]` may hold. Anything else in a profile's table is a
+/// key this crate has never heard of, and stays where the user put it.
+const PROFILE_KEYS: [&str; 8] = [
+    "base_url",
+    "api_key_env",
+    "api_key",
+    "model",
+    "context_limit",
+    "referer",
+    "title",
+    "reasoning_effort",
+];
+
+/// Write `profile`'s fields into `table`: the keys that carry a value are set,
+/// the keys the profile leaves empty are removed, and the comment on a line that
+/// survives stays on it.
+///
+/// The wanted table is the same one [`add_profile`] writes, so a profile added
+/// and then edited reads back identically — one shape of profile in this crate,
+/// not two.
+fn overwrite_profile(table: &mut ProfileTable<'_>, profile: &ProviderProfile) {
+    let wanted = profile_table_of(profile);
+    for key in PROFILE_KEYS {
+        match wanted.get(key) {
+            Some(Item::Value(value)) => table.set(key, value.clone()),
+            _ => table.remove(key),
+        }
+    }
+}
+
+/// Insert `item` as profile `key` under the file's `providers` table, in
+/// whichever of the two shapes the file already uses.
+fn insert_profile(
+    config_path: &Path,
+    doc: &mut DocumentMut,
+    id: &str,
+    key: &Key,
+    item: Item,
+) -> Result<()> {
+    let providers = doc.as_table_mut().entry("providers").or_insert_with(|| {
+        // Implicit, so the new profile does not leave an empty `[providers]`
+        // header behind that the user never wrote.
+        let mut providers = Table::new();
+        providers.set_implicit(true);
+        Item::Table(providers)
+    });
+    match providers {
+        Item::Table(providers) => {
+            providers.insert_formatted(key, item);
+            Ok(())
+        }
+        Item::Value(Value::InlineTable(providers)) => {
+            // The file spells `providers` inline; keep it that way rather than
+            // turning a one-line table into a whole section.
+            let inline = match item {
+                Item::Table(table) => inline_table_of(table),
+                Item::Value(Value::InlineTable(inline)) => inline,
+                _ => anyhow::bail!(
+                    "`providers.{id}` in {} is not a table, so a profile cannot be written there",
+                    config_path.display()
+                ),
+            };
+            providers.insert_formatted(key, Value::InlineTable(inline));
+            Ok(())
+        }
+        _ => anyhow::bail!(
+            "`providers` in {} is not a table, so a profile cannot be written to it",
+            config_path.display()
+        ),
+    }
+}
+
+fn inline_table_of(table: Table) -> InlineTable {
+    let mut inline = InlineTable::new();
+    for (key, item) in table.iter() {
+        if let Some(value) = item.as_value() {
+            inline.insert(key, value.clone());
+        }
+    }
+    inline
+}
+
+/// Which of the file's two shapes a profile is stored in: a keyed
+/// `[providers.<id>]` table, or the unkeyed legacy `[provider]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileShape {
+    Named,
+    Legacy,
+}
+
+/// The shape profile `id` is stored in, if the document holds it at all.
+///
+/// Read-only, so a caller can ask twice — once to decide, once to mutate —
+/// without holding a borrow across the decision.
+fn profile_shape(doc: &DocumentMut, id: &str) -> Option<ProfileShape> {
+    let named = doc
+        .as_table()
+        .get("providers")
+        .and_then(|providers| providers.as_table_like())
+        .and_then(|providers| providers.get(id))
+        .is_some_and(|item| item.as_table_like().is_some());
+    if named {
+        return Some(ProfileShape::Named);
+    }
+    (id == DEFAULT_PROFILE_ID && doc.as_table().get("provider").is_some())
+        .then_some(ProfileShape::Legacy)
+}
+
+/// Remove profile `id`'s table from `doc` and hand it back whole, with the key it
+/// was stored under — a key's decor is where a comment written above the header
+/// lives, and it belongs to the profile rather than to the name it had.
+fn take_profile(doc: &mut DocumentMut, id: &str) -> Option<(ProfileShape, Item, Key)> {
+    match profile_shape(doc, id)? {
+        ProfileShape::Named => {
+            let providers = doc.as_table_mut().get_mut("providers")?;
+            match providers {
+                Item::Table(providers) => {
+                    let (key, item) = providers.remove_entry(id)?;
+                    Some((ProfileShape::Named, item, key))
+                }
+                Item::Value(Value::InlineTable(providers)) => {
+                    let value = providers.remove(id)?;
+                    // An inline profile shares one line with its siblings, so
+                    // there is no decor of its own to carry.
+                    Some((ProfileShape::Named, Item::Value(value), Key::new(id)))
+                }
+                _ => None,
+            }
+        }
+        ProfileShape::Legacy => Some((
+            ProfileShape::Legacy,
+            doc.as_table_mut().remove("provider")?,
+            Key::new("provider"),
+        )),
+    }
+}
+
+/// Move profile `id`'s table to `new_id`, with `profile`'s fields in it.
+fn rename_profile(
+    config_path: &Path,
+    doc: &mut DocumentMut,
+    id: &str,
+    new_id: &str,
+    profile: &ProviderProfile,
+) -> Result<()> {
+    let (_shape, mut item, key) = take_profile(doc, id).expect("the profile exists");
+    if let Some(mut table) = as_profile_table(&mut item) {
+        overwrite_profile(&mut table, profile);
+    }
+    let mut renamed = Key::new(new_id);
+    *renamed.leaf_decor_mut() = key.leaf_decor().clone();
+    if new_id == DEFAULT_PROFILE_ID {
+        // That id is the legacy table's name, so a profile moved onto it becomes
+        // `[provider]` rather than a `[providers.default]` that would read as
+        // the same id twice — and shadow the legacy table for good.
+        let mut legacy = Key::new("provider");
+        *legacy.leaf_decor_mut() = key.leaf_decor().clone();
+        doc.as_table_mut().insert_formatted(&legacy, item);
+        drop_empty_providers(doc);
+        return Ok(());
+    }
+    insert_profile(config_path, doc, new_id, &renamed, item)
+}
+
+/// Remove a `providers` table that no longer holds a profile, so deleting the
+/// last one does not leave a header with nothing under it.
+fn drop_empty_providers(doc: &mut DocumentMut) {
+    let empty = doc
+        .as_table()
+        .get("providers")
+        .is_some_and(|providers| match providers {
+            Item::Table(table) => table.is_empty(),
+            Item::Value(Value::InlineTable(table)) => table.is_empty(),
+            _ => false,
+        });
+    if empty {
+        doc.as_table_mut().remove("providers");
+    }
+}
+
+/// A profile's id, trimmed. It is the name `--provider <id>` selects, so an
+/// empty one would name nothing.
+fn checked_profile_id(id: &str) -> Result<&str> {
+    let id = id.trim();
+    if id.is_empty() {
+        anyhow::bail!("a profile needs an id: it is the name `--provider <id>` selects");
+    }
+    Ok(id)
+}
+
+/// Refuse a window the loader would refuse anyway, before the file is written.
+fn check_profile_window(id: &str, profile: &ProviderProfile) -> Result<()> {
+    match profile.context_limit {
+        Some(window) if window < MIN_CONTEXT_LIMIT => anyhow::bail!(
+            "profile {id:?} declares a context window of {window}, which is too small: use at \
+             least {MIN_CONTEXT_LIMIT} tokens, or leave the window unset to let the run size \
+             itself from the endpoint"
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// One profile's table, in whichever of the two shapes the user wrote it: a
@@ -354,19 +599,13 @@ fn profile_table<'a>(doc: &'a mut DocumentMut, id: &str) -> Option<ProfileTable<
     // Which branch to take is decided from a read-only look first: asking
     // `[providers]` and then `[provider]` through `&mut` in one function makes
     // the two borrows overlap.
-    let named = doc
-        .as_table()
-        .get("providers")
-        .and_then(|providers| providers.as_table_like())
-        .is_some_and(|providers| providers.contains_key(id));
-    if named {
-        let providers = doc.as_table_mut().get_mut("providers")?;
-        return child_table(providers, id);
+    match profile_shape(doc, id)? {
+        ProfileShape::Named => {
+            let providers = doc.as_table_mut().get_mut("providers")?;
+            child_table(providers, id)
+        }
+        ProfileShape::Legacy => as_profile_table(doc.as_table_mut().get_mut("provider")?),
     }
-    if id == DEFAULT_PROFILE_ID {
-        return as_profile_table(doc.as_table_mut().get_mut("provider")?);
-    }
-    None
 }
 
 fn as_profile_table(item: &mut Item) -> Option<ProfileTable<'_>> {
