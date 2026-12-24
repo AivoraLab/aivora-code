@@ -1,0 +1,449 @@
+//! The data layer behind the "Select Model" panel: which models a config
+//! offers, how a typed context window becomes a number, and how one edit is
+//! written back into the file the panel read.
+//!
+//! The writes deliberately do not go through `toml::to_string` on
+//! [`AivoraConfig`]. That file belongs to the user and holds comments, an order
+//! and keys this crate has never heard of; a serialize-from-struct round trip
+//! would drop all three. Every function here opens the document with
+//! `toml_edit`, changes the one item it was asked to change, and writes the
+//! rest back as it found it.
+
+use crate::{AivoraConfig, ProviderProfile, MIN_CONTEXT_LIMIT};
+use anyhow::{anyhow, Context, Result};
+use std::path::Path;
+use toml_edit::{Decor, DocumentMut, InlineTable, Item, Table, Value};
+
+/// The id [`AivoraConfig::models`] gives the legacy `[provider]` table: it is
+/// the one table whose id is not a key, and `--provider` has to call it
+/// something.
+pub const DEFAULT_PROFILE_ID: &str = "default";
+
+/// One row of the "Select Model" panel: a profile, reduced to what the panel
+/// shows and edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelEntry {
+    /// The id `--provider` takes: a `[providers.<id>]` key, or
+    /// [`DEFAULT_PROFILE_ID`] for the legacy `[provider]` table.
+    pub id: String,
+    /// The model id the profile sends. Empty means the profile names none and
+    /// the endpoint decides.
+    pub model: String,
+    /// `context_limit`, when the profile states one. `None` means the run sizes
+    /// itself from the endpoint, which is what most profiles should do.
+    pub context: Option<u32>,
+    /// `reasoning_effort`; `""` is off, and sends no field at all.
+    pub thinking: String,
+}
+
+impl ModelEntry {
+    fn of(id: impl Into<String>, profile: &ProviderProfile) -> Self {
+        Self {
+            id: id.into(),
+            model: profile.model.clone(),
+            context: profile.context_limit,
+            thinking: profile.reasoning_effort.clone(),
+        }
+    }
+}
+
+impl AivoraConfig {
+    /// Every configured model, in the order the panel lists them.
+    ///
+    /// A named profile is listed under its `[providers.<id>]` key. The legacy
+    /// `[provider]` table has no key of its own, so while it is the only profile
+    /// configured it is listed as [`DEFAULT_PROFILE_ID`]; once `[providers.*]`
+    /// tables exist they are what `--provider` selects from, and those are the
+    /// rows. The order is the id order of the map, so two runs of the panel over
+    /// one file always list the same rows in the same places.
+    pub fn models(&self) -> Vec<ModelEntry> {
+        if self.providers.is_empty() {
+            return self
+                .provider
+                .as_ref()
+                .map(|profile| vec![ModelEntry::of(DEFAULT_PROFILE_ID, profile)])
+                .unwrap_or_default();
+        }
+        self.providers
+            .iter()
+            .map(|(id, profile)| ModelEntry::of(id.as_str(), profile))
+            .collect()
+    }
+}
+
+/// Turn what the user typed into a context window override.
+///
+/// - `""` (or only spaces) is `Ok(None)`: the field was emptied, and that means
+///   "remove the override", not "a window of zero".
+/// - A bare number is taken as tokens: `"200000"` is 200000.
+/// - A trailing `k` or `m` multiplies by a thousand or by a million:
+///   `"128k"` and `"128K"` are 128_000, `"1m"` is 1_000_000. Decimal
+///   multipliers, not binary ones: this is the number the user typed and will
+///   read back, and 128_000 is what `128k` means everywhere else. A profile's
+///   `context_limit` is the user's own statement of their endpoint's window, so
+///   it is written back as the round number they typed rather than rounded to
+///   131_072.
+///
+/// Surrounding spaces are ignored. Anything else — a word, a zero, a count
+/// below [`MIN_CONTEXT_LIMIT`] (which the loader would refuse anyway), a number
+/// too large for a `u32` — is an error whose message restates what is accepted.
+pub fn parse_context_window(text: &str) -> Result<Option<u32>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    // The last byte is ASCII in both branches, so slicing it off is on a char
+    // boundary whatever the digits before it are.
+    let (digits, multiplier) = match text.as_bytes().last() {
+        Some(b'k' | b'K') => (&text[..text.len() - 1], 1_000u64),
+        Some(b'm' | b'M') => (&text[..text.len() - 1], 1_000_000u64),
+        _ => (text, 1u64),
+    };
+    let Ok(count) = digits.trim_end().parse::<u64>() else {
+        return Err(window_shape_error(text, "it is not a number"));
+    };
+    let Some(window) = count
+        .checked_mul(multiplier)
+        .and_then(|window| u32::try_from(window).ok())
+    else {
+        return Err(window_shape_error(
+            text,
+            "it is more tokens than a window can be",
+        ));
+    };
+    if window == 0 {
+        return Err(window_shape_error(text, "0 tokens is not a window"));
+    }
+    if window < MIN_CONTEXT_LIMIT {
+        return Err(window_shape_error(
+            text,
+            &format!("the smallest window a profile may declare is {MIN_CONTEXT_LIMIT} tokens"),
+        ));
+    }
+    Ok(Some(window))
+}
+
+/// The one refusal for a typed context window. It says what shape was wanted
+/// and what was found, so the panel can print it as it is.
+fn window_shape_error(text: &str, why: &str) -> anyhow::Error {
+    anyhow!(
+        "{text:?} is not a context window: {why}. Write a token count — 200000 — or a count \
+         followed by k or m, meaning a thousand and a million (128k = 128000, 1m = 1000000); \
+         empty the field to drop the override and let the run size itself from the endpoint."
+    )
+}
+
+/// Set profile `id`'s model (`""` clears it).
+pub fn set_model(config_path: &Path, id: &str, model: &str) -> Result<()> {
+    let model = model.trim();
+    edit_profile(config_path, id, |profile| {
+        profile.set("model", Value::from(model));
+    })
+}
+
+/// Set profile `id`'s `context_limit`, or remove the key with `None` so the run
+/// sizes itself from the endpoint again.
+pub fn set_context_window(config_path: &Path, id: &str, window: Option<u32>) -> Result<()> {
+    if let Some(window) = window {
+        if window < MIN_CONTEXT_LIMIT {
+            anyhow::bail!(
+                "{window} is too small a context window for profile {id:?}: use at least \
+                 {MIN_CONTEXT_LIMIT} tokens, or None to remove the override and let the run \
+                 size itself from the endpoint"
+            );
+        }
+    }
+    edit_profile(config_path, id, |profile| match window {
+        Some(window) => profile.set("context_limit", Value::from(i64::from(window))),
+        None => profile.remove("context_limit"),
+    })
+}
+
+/// Set profile `id`'s `reasoning_effort`; `""` removes the key, which is how a
+/// profile says "send no thinking field" — an endpoint that reasons on request
+/// then returns no reasoning at all.
+///
+/// The value is stored as given (trimmed): the words an endpoint accepts are
+/// the endpoint's business, and refusing `minimal` here because this crate only
+/// knows `low`/`medium`/`high` would close a door the provider layer keeps open.
+pub fn set_reasoning_effort(config_path: &Path, id: &str, effort: &str) -> Result<()> {
+    let effort = effort.trim();
+    edit_profile(config_path, id, |profile| {
+        if effort.is_empty() {
+            profile.remove("reasoning_effort");
+        } else {
+            profile.set("reasoning_effort", Value::from(effort));
+        }
+    })
+}
+
+/// Add profile `id` as a `[providers.<id>]` table holding `profile`.
+///
+/// An id already in the file is an error rather than an overwrite: the panel's
+/// "new profile" field is filled in by hand, and silently replacing a profile
+/// with the same name would lose whatever was in it. The file is created when
+/// it does not exist yet, and nothing else in it is touched.
+pub fn add_profile(config_path: &Path, id: &str, profile: &ProviderProfile) -> Result<()> {
+    let id = id.trim();
+    if id.is_empty() {
+        anyhow::bail!("a profile needs an id: it is the name `--provider <id>` selects");
+    }
+    if let Some(window) = profile.context_limit {
+        if window < MIN_CONTEXT_LIMIT {
+            anyhow::bail!(
+                "profile {id:?} declares a context window of {window}, which is too small: use \
+                 at least {MIN_CONTEXT_LIMIT} tokens, or leave the window unset to let the run \
+                 size itself from the endpoint"
+            );
+        }
+    }
+
+    let mut doc = read_document(config_path)?;
+    let known = known_profile_ids(&doc);
+    if profile_table(&mut doc, id).is_some() {
+        anyhow::bail!(
+            "profile {id:?} already exists in {} (known: {known}); edit it instead of adding a \
+             second profile with the same id",
+            config_path.display()
+        );
+    }
+
+    let table = profile_table_of(profile);
+    let providers = doc.as_table_mut().entry("providers").or_insert_with(|| {
+        // Implicit, so the new profile does not leave an empty `[providers]`
+        // header behind that the user never wrote.
+        let mut providers = Table::new();
+        providers.set_implicit(true);
+        Item::Table(providers)
+    });
+    match providers {
+        Item::Table(providers) => {
+            providers.insert(id, Item::Table(table));
+        }
+        Item::Value(Value::InlineTable(providers)) => {
+            // The file spells `providers` inline; keep it that way rather than
+            // turning a one-line table into a whole section.
+            let mut inline = InlineTable::new();
+            for (key, item) in table.iter() {
+                if let Some(value) = item.as_value() {
+                    inline.insert(key, value.clone());
+                }
+            }
+            providers.insert(id, Value::InlineTable(inline));
+        }
+        _ => anyhow::bail!(
+            "`providers` in {} is not a table, so a profile cannot be added to it",
+            config_path.display()
+        ),
+    }
+    write_document(config_path, &doc)
+}
+
+/// The table [`add_profile`] writes for one profile: every key that carries
+/// meaning, and no key that only restates a default.
+///
+/// `base_url` and `api_key_env` are always written — an empty `api_key_env` is
+/// a statement ("this endpoint needs no key") that an omitted key would turn
+/// into the opposite ("read `AIVORA_API_KEY`"). Everything else appears only
+/// when the profile has something to say.
+fn profile_table_of(profile: &ProviderProfile) -> Table {
+    let mut table = Table::new();
+    table.insert(
+        "base_url",
+        Item::Value(Value::from(profile.base_url.as_str())),
+    );
+    table.insert(
+        "api_key_env",
+        Item::Value(Value::from(profile.api_key_env.as_str())),
+    );
+    if !profile.api_key.is_empty() {
+        table.insert(
+            "api_key",
+            Item::Value(Value::from(profile.api_key.as_str())),
+        );
+    }
+    if !profile.model.is_empty() {
+        table.insert("model", Item::Value(Value::from(profile.model.as_str())));
+    }
+    if let Some(window) = profile.context_limit {
+        table.insert("context_limit", Item::Value(Value::from(i64::from(window))));
+    }
+    if !profile.referer.is_empty() {
+        table.insert(
+            "referer",
+            Item::Value(Value::from(profile.referer.as_str())),
+        );
+    }
+    if !profile.title.is_empty() {
+        table.insert("title", Item::Value(Value::from(profile.title.as_str())));
+    }
+    if !profile.reasoning_effort.is_empty() {
+        table.insert(
+            "reasoning_effort",
+            Item::Value(Value::from(profile.reasoning_effort.as_str())),
+        );
+    }
+    table
+}
+
+/// One profile's table, in whichever of the two shapes the user wrote it: a
+/// `[header]` section, or an inline `{ ... }` table. Both are legal TOML and
+/// `toml` reads both, so a panel that can read a file must be able to write it
+/// back, not turn part of it into a dead end.
+enum ProfileTable<'a> {
+    Header(&'a mut Table),
+    Inline(&'a mut InlineTable),
+}
+
+impl ProfileTable<'_> {
+    /// The decor already on `key`'s value: the spacing and the trailing comment
+    /// of the line a rewrite replaces, which a fresh `Value` would drop.
+    fn decor(&self, key: &str) -> Option<Decor> {
+        match self {
+            ProfileTable::Header(table) => table.get(key)?.as_value().map(|v| v.decor().clone()),
+            ProfileTable::Inline(table) => table.get(key).map(|v| v.decor().clone()),
+        }
+    }
+
+    fn set(&mut self, key: &str, mut value: Value) {
+        if let Some(decor) = self.decor(key) {
+            *value.decor_mut() = decor;
+        }
+        match self {
+            ProfileTable::Header(table) => {
+                table.insert(key, Item::Value(value));
+            }
+            ProfileTable::Inline(table) => {
+                table.insert(key, value);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        match self {
+            ProfileTable::Header(table) => {
+                let _ = table.remove(key);
+            }
+            ProfileTable::Inline(table) => {
+                let _ = table.remove(key);
+            }
+        }
+    }
+}
+
+/// Read `config_path`, hand profile `id`'s table to `edit`, write it back.
+///
+/// This is the whole write path: one read, one edit of one item, one write. No
+/// function rewrites the document from a struct.
+fn edit_profile<F>(config_path: &Path, id: &str, edit: F) -> Result<()>
+where
+    F: FnOnce(&mut ProfileTable<'_>),
+{
+    let mut doc = read_document(config_path)?;
+    let known = known_profile_ids(&doc);
+    if let Some(mut profile) = profile_table(&mut doc, id) {
+        edit(&mut profile);
+        return write_document(config_path, &doc);
+    }
+    Err(unknown_profile(config_path, id, &known))
+}
+
+/// Profile `id`'s table, if the document has one: a `[providers.<id>]` first,
+/// then, for [`DEFAULT_PROFILE_ID`], the legacy `[provider]`.
+fn profile_table<'a>(doc: &'a mut DocumentMut, id: &str) -> Option<ProfileTable<'a>> {
+    // Which branch to take is decided from a read-only look first: asking
+    // `[providers]` and then `[provider]` through `&mut` in one function makes
+    // the two borrows overlap.
+    let named = doc
+        .as_table()
+        .get("providers")
+        .and_then(|providers| providers.as_table_like())
+        .is_some_and(|providers| providers.contains_key(id));
+    if named {
+        let providers = doc.as_table_mut().get_mut("providers")?;
+        return child_table(providers, id);
+    }
+    if id == DEFAULT_PROFILE_ID {
+        return as_profile_table(doc.as_table_mut().get_mut("provider")?);
+    }
+    None
+}
+
+fn as_profile_table(item: &mut Item) -> Option<ProfileTable<'_>> {
+    match item {
+        Item::Table(table) => Some(ProfileTable::Header(table)),
+        Item::Value(Value::InlineTable(table)) => Some(ProfileTable::Inline(table)),
+        _ => None,
+    }
+}
+
+fn child_table<'a>(parent: &'a mut Item, key: &str) -> Option<ProfileTable<'a>> {
+    match parent {
+        Item::Table(table) => as_profile_table(table.get_mut(key)?),
+        Item::Value(Value::InlineTable(table)) => match table.get_mut(key)? {
+            Value::InlineTable(child) => Some(ProfileTable::Inline(child)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The ids a "no such profile" message can name, so the user sees what the file
+/// does hold instead of just what it does not.
+fn known_profile_ids(doc: &DocumentMut) -> String {
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(providers) = doc
+        .as_table()
+        .get("providers")
+        .and_then(|item| item.as_table_like())
+    {
+        ids.extend(
+            providers
+                .iter()
+                .filter(|(_, item)| item.as_table_like().is_some())
+                .map(|(id, _)| id.to_string()),
+        );
+    }
+    if doc.as_table().get("provider").is_some() {
+        ids.push(DEFAULT_PROFILE_ID.to_string());
+    }
+    if ids.is_empty() {
+        "none configured".to_string()
+    } else {
+        ids.join(", ")
+    }
+}
+
+fn unknown_profile(config_path: &Path, id: &str, known: &str) -> anyhow::Error {
+    anyhow!(
+        "no provider profile {id:?} in {} (known: {known}); a profile is added with \
+         `aivora`'s new-profile entry, which writes a [providers.<id>] table",
+        config_path.display()
+    )
+}
+
+/// The document at `config_path`, or an empty one when the file does not exist.
+///
+/// Only [`add_profile`] can reach the missing case; the editing functions report
+/// an unknown profile, which is the honest answer for a file that is not there.
+fn read_document(config_path: &Path) -> Result<DocumentMut> {
+    match std::fs::read_to_string(config_path) {
+        Ok(text) => text
+            .parse::<DocumentMut>()
+            .with_context(|| format!("parse config {} for editing", config_path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
+        Err(err) => Err(err).with_context(|| format!("read config {}", config_path.display())),
+    }
+}
+
+fn write_document(config_path: &Path, doc: &DocumentMut) -> Result<()> {
+    if let Some(parent) = config_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create config directory {}", parent.display()))?;
+    }
+    std::fs::write(config_path, doc.to_string())
+        .with_context(|| format!("write config {}", config_path.display()))
+}
