@@ -137,7 +137,7 @@ is less than half what it was.
 - Every session row shows a status glyph first, and no row is ever left without
   a name: past the forty rows the list reads for a name, the row falls back to
   `Untitled session` rather than its id.
-- The Sessions page now finishes what Vibe's has: `a` archives a session into
+- The Sessions page adds full session management: `a` archives a session into
   the drawer and takes it back out, `r` renames it, `u` marks it read or
   unread, `Space` folds the group of sessions a session started (the folded row
   says `+N`), and `?` lists the keys and the marks. The store gained the columns
