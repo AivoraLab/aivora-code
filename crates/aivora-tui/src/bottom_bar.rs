@@ -11,6 +11,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::mouse;
 use crate::{ASSIST_TEXT, CYAN, NOTE, PROMPT, RULE};
 
 /// Frames of the busy spinner. Four cells read as motion without the line
@@ -80,6 +81,10 @@ pub(crate) struct FooterInput<'a> {
     pub window: Window,
     /// Whether the `← sessions` hint still fits on the left.
     pub sessions: bool,
+    /// Whether the pointer is over the hint, which tints the words of it.
+    pub hover_sessions: bool,
+    /// Whether it is over the gauge, which tints the gauge.
+    pub hover_gauge: bool,
 }
 
 /// The footer's two halves. The caller right-aligns `right` and gives `left`
@@ -190,7 +195,15 @@ pub(crate) fn footer(input: &FooterInput, width: u16) -> Footer {
     let hint_painted = with_hint && input.sessions && !path.is_empty();
     let mut left = Vec::new();
     if hint_painted {
-        left.push(Span::styled(HINT, Style::default().fg(NOTE.color())));
+        if input.hover_sessions {
+            // The words are the link; the separator behind them belongs to the
+            // path it separates, so a pointer over the link must not tint it.
+            left.push(Span::styled("← ", mouse::hover_accent()));
+            left.push(Span::styled("sessions", mouse::hover_style()));
+            left.push(Span::styled(" · ", Style::default().fg(NOTE.color())));
+        } else {
+            left.push(Span::styled(HINT, Style::default().fg(NOTE.color())));
+        }
     }
     if !path.is_empty() {
         left.push(Span::styled(path, Style::default().fg(PROMPT.color())));
@@ -203,7 +216,18 @@ pub(crate) fn footer(input: &FooterInput, width: u16) -> Footer {
             }
         }
     }
-    let right = Line::from(gauges.into_iter().nth(gauge).unwrap_or_default());
+    let mut right = Line::from(gauges.into_iter().nth(gauge).unwrap_or_default());
+    if input.hover_gauge {
+        // `ctx` names the gauge and keeps the accent; the bar and the counts
+        // take the tint, so the whole link reads as one thing under the pointer.
+        for (index, span) in right.spans.iter_mut().enumerate() {
+            span.style = if index == 0 {
+                mouse::hover_accent()
+            } else {
+                mouse::hover_style()
+            };
+        }
+    }
     let ctx_width = width_of(&right.spans).min(width) as u16;
     Footer {
         left: Line::from(left),
@@ -461,6 +485,8 @@ mod tests {
             branch,
             window,
             sessions,
+            hover_sessions: false,
+            hover_gauge: false,
         }
     }
 
@@ -964,5 +990,74 @@ mod tests {
                 "{width}"
             );
         }
+    }
+
+    /// The hint is a link over its words only: the separator behind them takes
+    /// no tint, because it belongs to the path rather than to the link.
+    #[test]
+    fn a_hovered_hint_tints_its_words_and_not_its_separator() {
+        let plain = footer(&input(CWD, "main", measured(), true), 80);
+        assert_eq!(plain.left.spans[0].content.as_ref(), HINT);
+        assert_eq!(plain.left.spans[0].style.bg, None, "no pointer, no tint");
+
+        let mut hovered = input(CWD, "main", measured(), true);
+        hovered.hover_sessions = true;
+        let tinted = footer(&hovered, 80);
+        let words: String = tinted.left.spans[..2]
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(words, "← sessions");
+        assert_eq!(
+            tinted.left.spans[0].style.fg,
+            Some(ratatui::style::Color::Rgb(56, 214, 238)),
+            "the arrow keeps the accent"
+        );
+        assert_eq!(
+            tinted.left.spans[1].style.bg,
+            Some(ratatui::style::Color::Rgb(38, 47, 58)),
+            "the words are tinted"
+        );
+        assert_eq!(
+            tinted.left.spans[2].content.as_ref(),
+            " · ",
+            "the separator is its own span, so it can be left alone"
+        );
+        assert_eq!(tinted.left.spans[2].style.bg, None, "and it is left alone");
+        // The link is the same size either way: a tint is not a reflow.
+        assert_eq!(tinted.sessions_width, plain.sessions_width);
+    }
+
+    /// The gauge takes the tint under the pointer, and `ctx` keeps the accent.
+    /// Every other form of the gauge follows the same rule.
+    #[test]
+    fn a_hovered_gauge_is_tinted_and_keeps_its_width() {
+        for window in [measured(), Window::Unmeasured(131_072)] {
+            let mut hovered = input(CWD, "main", window, true);
+            hovered.hover_gauge = true;
+            let tinted = footer(&hovered, 80);
+            let plain = footer(&input(CWD, "main", window, true), 80);
+
+            assert_eq!(flat(&tinted.right), flat(&plain.right), "same glyphs");
+            assert_eq!(tinted.ctx_width, plain.ctx_width, "same width");
+            assert_eq!(
+                tinted.right.spans[0].style.fg,
+                Some(ratatui::style::Color::Rgb(56, 214, 238)),
+                "the name keeps the accent"
+            );
+            assert!(
+                tinted.right.spans[1..]
+                    .iter()
+                    .all(|span| span.style.bg == Some(ratatui::style::Color::Rgb(38, 47, 58))),
+                "the bar and the counts are tinted"
+            );
+        }
+
+        // No gauge at all is nothing to tint.
+        let mut unknown = input(CWD, "main", Window::Unknown, true);
+        unknown.hover_gauge = true;
+        let none = footer(&unknown, 80);
+        assert!(none.right.spans.is_empty());
+        assert_eq!(none.ctx_width, 0);
     }
 }
