@@ -178,7 +178,12 @@ fn tui_handles_slash_command_and_resize() {
     // layout, so what proves the app survived is a command answered after it,
     // never the size alone.
     app.terminal.resize(80, 24).expect("resize the pty");
-    app.terminal.send_str("/model").expect("type /model");
+    // An argument, because `/model` on its own is a panel the surface draws
+    // rather than a line the binary answers: this test wants an answer after the
+    // resize, and naming the model is the command that gives one.
+    app.terminal
+        .send_str("/model smoke-model")
+        .expect("type /model");
     app.terminal.send(Key::Enter).expect("submit it");
     let screen = app.wait_for("model: smoke-model", DEADLINE);
 
