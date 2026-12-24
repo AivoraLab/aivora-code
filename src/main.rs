@@ -431,6 +431,13 @@ fn exit_error(code: u8, message: impl Into<String>) -> anyhow::Error {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // The console reads what the app writes in the page it was left in, and a
+    // Windows console is born in a legacy one: every box-drawing glyph and every
+    // Vietnamese letter would arrive as mojibake. Claimed before the first byte
+    // goes out and held until the process ends — print mode and the line REPL
+    // write the same characters the full screen does, so this is not the TUI's
+    // business alone.
+    let _utf8 = aivora_tui::Utf8Console::claim();
     // Started before the flags are parsed, because `--debug` is one of them.
     let mut trace = StartupTrace::new();
     let args = Args::parse();
@@ -1353,11 +1360,17 @@ fn resolve_tool_set(flag: Option<&str>, config: Option<&str>) -> Result<aivora_t
 
 /// The context window this run is sized against, and where it came from.
 ///
-/// The tiers, in order: `--context-window` / `AIVORA_CONTEXT_WINDOW`, then the
-/// config's `context_window`, then a window the selected profile actually
-/// declares, then the endpoint's `/models` listing, then the built-in table, then
-/// the assumed window. The first three are the user speaking and all of them win;
-/// only when none of them says anything is the endpoint asked, which costs a
+/// The tiers, in order: `--context-window` / `AIVORA_CONTEXT_WINDOW`, then a
+/// window the selected profile declares, then the config's global
+/// `context_window`, then the endpoint's `/models` listing, then the built-in
+/// table, then the assumed window.
+///
+/// The profile sits above the global key because it is the more specific of the
+/// two: a global `context_window` describes the run, and a profile that states
+/// its own is a sentence about that one endpoint — usually a proxy that truncates
+/// below what the model advertises. The global key is the default a profile with
+/// nothing to say inherits. The first three are the user speaking and all of them
+/// win; only when none of them says anything is the endpoint asked, which costs a
 /// request and a wait, so it is skipped when the answer is already known.
 async fn resolve_context_window(
     args: &Args,
@@ -1369,8 +1382,8 @@ async fn resolve_context_window(
 ) -> (u32, aivora_provider::WindowSource) {
     let user = args
         .context_window
-        .or(cfg.context_window)
         .or(profile.and_then(|p| p.context_limit))
+        .or(cfg.context_window)
         .filter(|window| *window > 0);
     let reported = match user {
         // The user's value wins over the listing, so the listing is not asked
@@ -2416,6 +2429,7 @@ fn answer_models(
     event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
     setup: &mut SessionSetup,
     backend: &InProcessBackend,
+    args: &Args,
     request: aivora_tui::UiRequest,
 ) {
     let path = panel_config_path(&setup.cfg);
@@ -2444,7 +2458,7 @@ fn answer_models(
                     // model they asked to run.
                     let applied = backend.set_model(&entry.model);
                     backend.set_reasoning_effort(thinking.as_config());
-                    let sized = profile_window(&entry);
+                    let sized = session_window(args, &setup.cfg, entry.context, &entry.model);
                     backend.set_context_window(Some(sized));
                     window = Some(sized);
                     setup.profile = chosen.clone();
@@ -2509,7 +2523,7 @@ fn answer_models(
                         // window now; the others describe a run that has not
                         // started.
                         if chosen == setup.profile {
-                            let live = size.unwrap_or_else(|| fallback_window(&setup.model));
+                            let live = session_window(args, &setup.cfg, size, &setup.model);
                             backend.set_context_window(Some(live));
                             setup.context_window = Some(live);
                             window = Some(live);
@@ -2603,7 +2617,7 @@ fn answer_models(
                             if original == setup.profile {
                                 let applied = backend.set_model(&model);
                                 backend.set_reasoning_effort(thinking.as_config());
-                                let sized = profile_window_of(&model, context_limit);
+                                let sized = session_window(args, &setup.cfg, context_limit, &model);
                                 backend.set_context_window(Some(sized));
                                 window = Some(sized);
                                 setup.profile = wanted.clone();
@@ -2920,17 +2934,18 @@ fn panel_models(cfg: &AivoraConfig) -> Vec<model_panel::Model> {
 /// has to write the whole table back, so it starts from the profile rather than
 /// from the row, or the fields the form does not show would be dropped.
 fn profile_of(cfg: &AivoraConfig, id: &str) -> Option<ProviderProfile> {
-    cfg.providers
-        .get(id)
-        .or(cfg.provider.as_ref())
-        .cloned()
-        .or_else(|| {
-            // A legacy profile is listed under its stand-in id, so that id has to
-            // find it when the file has no `[providers]` table at all.
-            (id == DEFAULT_PROFILE_ID)
-                .then(|| cfg.provider.clone())
-                .flatten()
-        })
+    if let Some(profile) = cfg.providers.get(id) {
+        return Some(profile.clone());
+    }
+    // The legacy table is one profile under one id. Handing it back for every
+    // name the file does not hold made a miss look like a hit: an edit of a
+    // profile that never existed started from the legacy values and wrote them
+    // under a new name, and a delete of one refused on a config that had nothing
+    // to refuse. A miss is a miss.
+    if id == DEFAULT_PROFILE_ID {
+        return cfg.provider.clone();
+    }
+    None
 }
 
 /// The endpoint a profile sends to, as the file states it.
@@ -3000,11 +3015,26 @@ fn edited_profile(
     }
 }
 
-/// The window an edited profile runs against: the one the form typed, else the
-/// one this build knows for the model — the same fallback chain a start-up uses,
-/// minus the endpoint's listing, which a panel has no time to wait for.
-fn profile_window_of(model: &str, context_limit: Option<u32>) -> u32 {
-    context_limit.unwrap_or_else(|| fallback_window(model))
+/// The window a session runs against once the panel has spoken: the flag the
+/// reader typed, then the override the profile states, then the config's global
+/// `context_window`, and only then what this build knows about the model.
+///
+/// The panel states one thing — the profile's own override — and must not quietly
+/// overwrite the number typed on the command line or the default written in the
+/// config. This is the same order a start-up walks, minus the endpoint's listing,
+/// which a panel has no time to wait for; clearing an override therefore falls
+/// back to the two tiers below it instead of jumping straight to a guess.
+fn session_window(
+    args: &Args,
+    cfg: &AivoraConfig,
+    override_window: Option<u32>,
+    model: &str,
+) -> u32 {
+    args.context_window
+        .or(override_window)
+        .or(cfg.context_window)
+        .filter(|window| *window > 0)
+        .unwrap_or_else(|| fallback_window(model))
 }
 
 /// Why the panel may not delete `id`, or `None` when it may.
@@ -3024,18 +3054,6 @@ fn delete_refusal(cfg: &AivoraConfig, current: &str, id: &str) -> Option<String>
     } else {
         format!("không xoá được {id}: đây là model duy nhất trong config")
     })
-}
-
-/// The window a profile runs against: the one it states, else the one this build
-/// knows for the model, else the documented assumption.
-///
-/// The same answer a start-up with no stated window would reach, minus the
-/// endpoint's own listing: a panel cannot stop to ask the network what a model's
-/// window is, and a gauge over a guess would read as a measurement.
-fn profile_window(entry: &ModelEntry) -> u32 {
-    entry
-        .context
-        .unwrap_or_else(|| fallback_window(&entry.model))
 }
 
 /// The window this build would size `model` at with nothing else to go on.
@@ -3947,7 +3965,7 @@ async fn run_tui(
                     | aivora_tui::UiRequest::UpdateModel { .. }
                     | aivora_tui::UiRequest::DeleteModel { .. }
                     | aivora_tui::UiRequest::FetchModels { .. } => {
-                        answer_models(&event_tx, setup, &backend, request);
+                        answer_models(&event_tx, setup, &backend, args, request);
                         continue;
                     }
                     // The skills panel's questions are answered here for the same
@@ -4589,6 +4607,11 @@ fn send_replay(
 /// steps into one row and open it again on a click.
 fn preview_lines(stored: &[String]) -> (usize, Vec<aivora_tui::sessions::PreviewLine>) {
     let mut lines: Vec<aivora_tui::sessions::PreviewLine> = Vec::new();
+    // Whether the turn the last prompt opened has already done something. A
+    // prompt that arrives after that is not a new question: it was spoken into a
+    // turn that was running, which is the one thing the stored roles cannot say
+    // on their own — both arrive as `user`.
+    let mut turn_ran = false;
     for json in stored {
         let Ok(message) = serde_json::from_str::<Message>(json) else {
             continue;
@@ -4597,12 +4620,17 @@ fn preview_lines(stored: &[String]) -> (usize, Vec<aivora_tui::sessions::Preview
             // The system prompt opens every session and says nothing about the
             // conversation the reader is choosing between.
             "system" => {}
-            "user" => push_preview_line(
-                &mut lines,
-                aivora_tui::sessions::Kind::User,
-                message.content.as_deref().unwrap_or(""),
-            ),
+            "user" => {
+                let kind = if turn_ran {
+                    aivora_tui::sessions::Kind::Steer
+                } else {
+                    aivora_tui::sessions::Kind::User
+                };
+                push_preview_line(&mut lines, kind, message.content.as_deref().unwrap_or(""));
+                turn_ran = false;
+            }
             "assistant" => {
+                turn_ran = true;
                 let text = message.content.as_deref().unwrap_or("").trim();
                 if !text.is_empty() {
                     push_preview_line(&mut lines, aivora_tui::sessions::Kind::Agent, text);
@@ -5686,6 +5714,48 @@ mod tests {
 
     /// The conversation the preview tests draw: a prompt, a tool call, its
     /// result, and the answer.
+    /// A prompt that arrived after the turn had already done something is a
+    /// steer, not a second question: the store keeps both as `user`, so the only
+    /// thing that tells them apart is what came before.
+    #[test]
+    fn a_user_message_inside_a_running_turn_reads_as_a_steer() {
+        let stored: Vec<String> = [
+            Message::user("quét dự án"),
+            Message {
+                role: "assistant".into(),
+                content: None,
+                tool_calls: Some(serde_json::json!([
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "bash", "arguments": "{}"}}
+                ])),
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            Message::user("thôi bỏ qua"),
+            Message::user("giờ làm cái khác"),
+        ]
+        .iter()
+        .map(|message| serde_json::to_string(message).expect("a message serialises"))
+        .collect();
+        let (_, lines) = preview_lines(&stored);
+        let drawn: Vec<(aivora_tui::sessions::Kind, &str)> = lines
+            .iter()
+            .map(|line| (line.kind, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            drawn,
+            vec![
+                (aivora_tui::sessions::Kind::User, "quét dự án"),
+                (aivora_tui::sessions::Kind::Tool, "bash"),
+                // The turn had run, so this one turned it.
+                (aivora_tui::sessions::Kind::Steer, "thôi bỏ qua"),
+                // And it opened a turn of its own, because the tool message
+                // before it was not the start of the one it belongs to.
+                (aivora_tui::sessions::Kind::User, "giờ làm cái khác"),
+            ]
+        );
+    }
+
     fn stored_conversation() -> Vec<String> {
         [
             Message::user("quét dự án"),
@@ -7582,10 +7652,14 @@ model = "gpt-5"
         );
         let (tx, rx) = std::sync::mpsc::channel();
 
+        // The flags a plain run carries: the panel's window chain reads the
+        // command line first, and a test with no flags is the ordinary case.
+        let args = Args::parse_from(["aivora"]);
         answer_models(
             &tx,
             &mut setup,
             &backend,
+            &args,
             aivora_tui::UiRequest::UpdateModel {
                 id: "deepseek".to_string(),
                 original: "deepseek".to_string(),
@@ -7647,10 +7721,14 @@ model = "gpt-5"
         let backend = prompt_backend(&dir.0, "skills: none");
         let (tx, rx) = std::sync::mpsc::channel();
 
+        // The flags a plain run carries: the panel's window chain reads the
+        // command line first, and a test with no flags is the ordinary case.
+        let args = Args::parse_from(["aivora"]);
         answer_models(
             &tx,
             &mut setup,
             &backend,
+            &args,
             aivora_tui::UiRequest::UpdateModel {
                 id: "other-2".to_string(),
                 original: "other".to_string(),
@@ -7719,10 +7797,14 @@ model = "gpt-5"
         setup.profile = "deepseek".to_string();
         let backend = prompt_backend(&dir.0, "skills: none");
         let (tx, rx) = std::sync::mpsc::channel();
+        // The flags a plain run carries: the panel's window chain reads the
+        // command line first, and a test with no flags is the ordinary case.
+        let args = Args::parse_from(["aivora"]);
         answer_models(
             &tx,
             &mut setup,
             &backend,
+            &args,
             aivora_tui::UiRequest::DeleteModel {
                 id: "deepseek".to_string(),
             },
@@ -7743,10 +7825,14 @@ model = "gpt-5"
         std::fs::write(&path, PANEL_EDITABLE).expect("a config");
         setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
         let (tx, rx) = std::sync::mpsc::channel();
+        // The flags a plain run carries: the panel's window chain reads the
+        // command line first, and a test with no flags is the ordinary case.
+        let args = Args::parse_from(["aivora"]);
         answer_models(
             &tx,
             &mut setup,
             &backend,
+            &args,
             aivora_tui::UiRequest::DeleteModel {
                 id: "other".to_string(),
             },
@@ -8015,10 +8101,12 @@ mod window_and_tool_set {
         );
     }
 
-    /// The config key and a window the profile declares are the same value
-    /// written down, so both beat the endpoint's own listing.
+    /// A window written down beats the endpoint's own listing, and the more
+    /// specific of the two written-down windows wins: a profile that states its
+    /// own is a sentence about that one endpoint, while the config's key is the
+    /// default a profile with nothing to say inherits.
     #[test]
-    fn the_config_key_and_a_declared_profile_window_are_the_users_value() {
+    fn the_profile_window_outranks_the_global_key_and_both_outrank_the_listing() {
         let args = args_with(None, None);
         let cfg = AivoraConfig {
             context_window: Some(64_000),
@@ -8038,8 +8126,8 @@ mod window_and_tool_set {
             (32_000, aivora_provider::WindowSource::User)
         );
 
-        // A profile that declares one is the user speaking too; the config key
-        // still outranks it.
+        // A profile that declares one is the user speaking too, and it is the
+        // narrower statement: it outranks the global key.
         let args = args_with(None, None);
         let empty = AivoraConfig::default();
         let profile = profile_with(Some(16_384));
@@ -8048,8 +8136,18 @@ mod window_and_tool_set {
             (window, source),
             (16_384, aivora_provider::WindowSource::User)
         );
+        let (window, source) = window_for(&args, &cfg, Some(&profile), &dead_end(), "acme-1");
+        assert_eq!(
+            (window, source),
+            (16_384, aivora_provider::WindowSource::User),
+            "the profile's own window outranks the config's global key"
+        );
+
+        // The flag still outranks both of them, which is the whole point of
+        // typing it on this run.
+        let args = args_with(Some(32_000), None);
         let (window, _) = window_for(&args, &cfg, Some(&profile), &dead_end(), "acme-1");
-        assert_eq!(window, 64_000);
+        assert_eq!(window, 32_000);
     }
 
     /// With nobody saying anything, a model this build knows is sized from the
@@ -8146,5 +8244,56 @@ mod window_and_tool_set {
                 args.print
             );
         }
+    }
+
+    /// A profile with everything a test needs to tell two of them apart.
+    fn profile(id: &str, model: &str) -> ProviderProfile {
+        ProviderProfile {
+            id: id.to_string(),
+            base_url: "http://127.0.0.1:1/v1".to_string(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            model: model.to_string(),
+            context_limit: None,
+            referer: String::new(),
+            title: String::new(),
+            reasoning_effort: String::new(),
+        }
+    }
+
+    /// A name the file does not hold is a miss, even when the file keeps the
+    /// legacy table. The fallback used to answer every unknown id with the
+    /// legacy values, so an edit of a profile that never existed started from
+    /// them and wrote them under a new name, and a delete refused on a config
+    /// that had nothing to refuse.
+    #[test]
+    fn an_unknown_profile_id_is_a_miss_even_with_the_legacy_table() {
+        let cfg = AivoraConfig {
+            provider: Some(profile(DEFAULT_PROFILE_ID, "legacy-model")),
+            ..AivoraConfig::default()
+        };
+        assert!(
+            profile_of(&cfg, "nonexistent").is_none(),
+            "a miss is a miss, legacy table or not"
+        );
+        assert!(profile_of(&cfg, "").is_none(), "not even the empty id");
+        // The one id the legacy table stands in for still finds it, which is what
+        // the panel lists it under.
+        let found = profile_of(&cfg, DEFAULT_PROFILE_ID).expect("the stand-in id names it");
+        assert_eq!(found.model, "legacy-model");
+
+        // A named table is found by its own name and never by the legacy one.
+        let cfg = AivoraConfig {
+            providers: [("named".to_string(), profile("named", "named-model"))]
+                .into_iter()
+                .collect(),
+            provider: Some(profile(DEFAULT_PROFILE_ID, "legacy-model")),
+            ..AivoraConfig::default()
+        };
+        assert_eq!(
+            profile_of(&cfg, "named").expect("the named table").model,
+            "named-model"
+        );
+        assert!(profile_of(&cfg, "other").is_none());
     }
 }

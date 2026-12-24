@@ -63,6 +63,8 @@ const HELP_GUTTER: u16 = 2;
 /// composer uses for its prompt: the same mark in the same tone is what makes a
 /// stored prompt read as a prompt here.
 const USER_MARK: &str = "> ";
+/// The mark a message that was steered into a running turn wears.
+const STEER_MARK: &str = "↳ ";
 /// How far a step or a note is indented. A step is detail of the turn above it
 /// rather than words of its own, so it sits under them and not beside them.
 const STEP_INDENT: &str = "  ";
@@ -1021,6 +1023,17 @@ fn draw_preview_row(
                 // answer without reading a word of either.
                 let spans = [
                     (USER_MARK, band.tint(ink(PROMPT))),
+                    (text.as_str(), band.tint(ink(USER_TEXT))),
+                ];
+                put_spans(buf, y, x, width, &spans);
+            }
+            Kind::Steer => {
+                // The same treatment as a prompt with the mark the transcript
+                // gives it: a line that turned the turn it arrived in is not a
+                // new question, and the arrow says where it landed without a
+                // word of explanation.
+                let spans = [
+                    (STEER_MARK, band.tint(ink(PROMPT))),
                     (text.as_str(), band.tint(ink(USER_TEXT))),
                 ];
                 put_spans(buf, y, x, width, &spans);

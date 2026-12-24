@@ -47,8 +47,10 @@ const DEADLINE: Duration = Duration::from_secs(2);
 const SPLASH: &str = "enter: skip";
 
 /// What the page draws once the splash is gone, so a test waits for the UI
-/// rather than for a duration.
-const WELCOME: &str = "Kaiyo Shark";
+/// rather than for a duration. The wordmark is the one line of the banner that
+/// is on it in every configuration: the greeting names the model when a session
+/// opened on one, and says nothing about it when none did.
+const WELCOME: &str = "AIVORA CODE";
 
 /// The colour the banner paints the wordmark with (`CYAN` in `aivora-tui`).
 const WORDMARK: termlens::Color = termlens::Color::Rgb(56, 214, 238);

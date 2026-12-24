@@ -241,12 +241,16 @@ pub(crate) fn footer(input: &FooterInput, width: u16) -> Footer {
         }
     }
     if !path.is_empty() {
-        left.push(Span::styled(path, Style::default().fg(PROMPT.color())));
+        // One muted tone for the whole hint: where you are is a reading, not an
+        // alert, and a path in orange beside a branch in cyan made the quietest
+        // row on the frame its most colourful. The pointer still brightens the
+        // words it is over, which is the only highlight this row needs.
+        left.push(Span::styled(path, Style::default().fg(NOTE.color())));
         if with_branch {
             if let Some(label) = branch {
                 left.push(Span::styled(
                     format!("{SEP}{label}"),
-                    Style::default().fg(CYAN.color()),
+                    Style::default().fg(NOTE.color()),
                 ));
             }
         }
@@ -278,14 +282,12 @@ fn gauge_forms(window: Window) -> Vec<Gauge> {
     let label = || muted("ctx ");
     match window {
         Window::Unknown => Vec::new(),
-        Window::Unmeasured(limit) => {
-            let dash = muted(format!("–/{}", compact(limit)));
-            vec![
-                vec![label(), dash],
-                vec![muted("ctx –")],
-                vec![muted("ctx –")],
-            ]
-        }
+        // A session that has not answered yet is a session with nothing spent:
+        // the same bar at zero, which says how big the window is and where the
+        // first token will land. The dash it used to draw told the reader less
+        // than an empty bar does, and it made the footer change shape after the
+        // first turn for no reason.
+        Window::Unmeasured(limit) => gauge_forms(Window::Measured { used: 0, limit }),
         Window::Measured { used, limit } => {
             let percent = percent_of(used, limit);
             vec![
@@ -769,14 +771,24 @@ mod tests {
         );
     }
 
-    /// A window with no reading yet shows its limit and a dash, then the dash
-    /// alone: the number of forms the ladder has to spend.
+    /// A window with no reading yet is a window with nothing spent: the same bar
+    /// an answered turn draws, at zero. The gauge says how big the window is and
+    /// where the first token will land from the first frame, and the footer does
+    /// not change shape once a turn has answered.
     #[test]
-    fn an_unmeasured_window_shows_its_limit_then_only_a_dash() {
+    fn an_unmeasured_window_draws_the_bar_at_zero() {
         let forms = gauge_forms(Window::Unmeasured(131_072));
-        assert_eq!(joined(&forms[0]), "ctx –/131k");
-        assert_eq!(joined(&forms[1]), "ctx –");
-        assert_eq!(joined(&forms[2]), "ctx –");
+        let zero = gauge_forms(Window::Measured {
+            used: 0,
+            limit: 131_072,
+        });
+        assert_eq!(
+            forms.iter().map(|form| joined(form)).collect::<Vec<_>>(),
+            zero.iter().map(|form| joined(form)).collect::<Vec<_>>(),
+            "an unread window and a window at zero are the same reading"
+        );
+        assert_eq!(joined(&forms[0]), "ctx        0/131k", "an empty bar");
+        assert!(!joined(&forms[0]).contains('–'), "no dash any more");
         assert!(width_of(&forms[0]) > width_of(&forms[1]));
     }
 
@@ -1004,10 +1016,24 @@ mod tests {
             assert_eq!(footer.ctx_width, 0, "{width}");
             assert_eq!(flat(&footer.right), "", "{width}");
         }
-        // A window nobody has read yet is still a window, so its dash is still
-        // a gauge and still reports the columns it took.
-        let dash = footer(&input(CWD, "main", Window::Unmeasured(131_072), true), 200);
-        assert_eq!(dash.ctx_width as usize, "ctx –/131k".width());
+        // A window nobody has read yet is still a window, so its bar is still a
+        // gauge and still reports the columns it took — the same cells an answered
+        // turn at zero would take.
+        let unread = footer(&input(CWD, "main", Window::Unmeasured(131_072), true), 200);
+        let zero = footer(
+            &input(
+                CWD,
+                "main",
+                Window::Measured {
+                    used: 0,
+                    limit: 131_072,
+                },
+                true,
+            ),
+            200,
+        );
+        assert_eq!(unread.ctx_width, zero.ctx_width);
+        assert_eq!(unread.ctx_width as usize, "ctx        0/131k".width());
     }
 
     /// A row narrower than the gauge reports columns that stay inside the row:

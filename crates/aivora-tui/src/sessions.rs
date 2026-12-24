@@ -188,6 +188,11 @@ pub struct PreviewLine {
 pub enum Kind {
     /// A prompt the reader sent: drawn with `>`.
     User,
+    /// A prompt spoken into a turn that was already running: drawn with `↳`, the
+    /// same mark the transcript gives it. The store keeps it as an ordinary user
+    /// message, so this is a reading of where it landed — a message that arrived
+    /// after the turn had already done something is a steer, not a new question.
+    Steer,
     /// The agent's answer.
     Agent,
     /// One step the agent took. Steps in a row fold into one row.
@@ -1288,6 +1293,15 @@ impl Page {
         while at < preview.lines.len() {
             let line = &preview.lines[at];
             if !matches!(line.kind, Kind::Tool | Kind::ToolResult) {
+                // A message spoken into a running turn stands on its own: one
+                // blank row in front of it, so it reads as something the reader
+                // said rather than as one more step of the block above it.
+                if matches!(line.kind, Kind::Steer) && !rows.is_empty() {
+                    rows.push(PreviewRow::Line {
+                        kind: Kind::Note,
+                        text: String::new(),
+                    });
+                }
                 rows.push(PreviewRow::Line {
                     kind: line.kind,
                     text: line.text.clone(),
@@ -1912,6 +1926,60 @@ mod tests {
         assert!(
             !page.click_preview(9),
             "and neither does a row that is not there"
+        );
+    }
+
+    /// A message steered into a running turn keeps a row of its own, with a blank
+    /// row in front of it, and never becomes part of the run of steps above: the
+    /// count is what the turn did before the reader spoke, and the two are read
+    /// as two things said rather than one block.
+    #[test]
+    fn a_steered_message_is_drawn_apart_from_the_steps_it_interrupted() {
+        let mut page = Page::new(registry(), "s1");
+        page.set_preview(preview_with(&[
+            (Kind::User, "quét dự án"),
+            (Kind::Tool, "shell cargo test"),
+            (Kind::Tool, "shell cargo clippy"),
+            (Kind::Steer, "thôi bỏ qua"),
+            (Kind::Tool, "shell ls"),
+        ]));
+        let rows = page.preview_rows();
+        // The prompt, the folded run, the gap, the steered line, then the one step
+        // that came after it — a lone step is already a row of its own.
+        assert_eq!(rows.len(), 6, "{rows:?}");
+        assert!(matches!(
+            rows[1],
+            PreviewRow::Steps {
+                count: 2,
+                open: false,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&rows[2], PreviewRow::Line { kind, text }
+                if *kind == Kind::Note && text.is_empty()),
+            "the blank row that sets the message apart: {:?}",
+            rows[2]
+        );
+        assert!(
+            matches!(&rows[3], PreviewRow::Line { kind, text }
+                if *kind == Kind::Steer && text == "thôi bỏ qua"),
+            "{:?}",
+            rows[3]
+        );
+        // Opening the run does not swallow the message: the steps stay the steps,
+        // and the message keeps the row it was given, one blank row clear of them.
+        assert!(page.click_preview(1));
+        let rows = page.preview_rows();
+        let steer = rows
+            .iter()
+            .position(|row| matches!(row, PreviewRow::Line { kind, .. } if *kind == Kind::Steer))
+            .expect("the steered line is still there");
+        assert!(
+            matches!(&rows[steer - 1], PreviewRow::Line { kind, text }
+                if *kind == Kind::Note && text.is_empty()),
+            "still set apart: {:?}",
+            rows[steer - 1]
         );
     }
 

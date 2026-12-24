@@ -2,12 +2,12 @@
 source: crates/aivora-tui/src/lib.rs
 expression: "closed.join(\"\\n\")"
 ---
-       ▄▀▀          AIVORA CODE v
-   ▄▄▀▀▀▀▀▄▄   ▄▀   Chào cậu. Kaiyo Shark đang trông chừng phiên này.
- ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  /help · /model · /sessions · /context · /skills · /plan
-  ▀▀▀▀▀▀▀▀▀▀▀▀   ▀
-    ▀▀▀▀▀▀▀
-/compact · /quit
+
+         ▄▀▀          AIVORA CODE
+     ▄▄▀▀▀▀▀▄▄   ▄▀   Chào cậu · Kaiyo Shark trông chừng
+   ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  Gõ /help để xem danh sách lệnh
+    ▀▀▀▀▀▀▀▀▀▀▀▀   ▀
+      ▀▀▀▀▀▀▀
 > dọn build đi
 ────────────────────────────────────────────────────────────────────────────────
 
@@ -23,5 +23,5 @@ expression: "closed.join(\"\\n\")"
 
 
 ────────────────────────────────────────────────────────────────────────────────
-  ❯
+❯
 ────────────────────────────────────────────────────────────────────────────────

@@ -40,6 +40,10 @@ pub(crate) enum Part {
     Mode,
 }
 
+/// The cell the title closes with: the composer's own rule, so the border runs on
+/// past the last label instead of stopping on a gap.
+const RULE_CELL: &str = "─";
+
 /// A drawn title and where each of its clickable parts landed: `(part, start,
 /// width)`, counted in cells from the line's first cell.
 ///
@@ -151,8 +155,14 @@ fn assemble(model: &str, thinking: &str, mode: &str, room: usize) -> Titled {
             Span::styled(mode.to_string(), mode_style(mode)),
         ));
     }
-    // Padding on both sides, so the name does not touch the border's corners.
-    spans.push((None, Span::raw(" ")));
+    // The row closes with a cell of the rule it sits on rather than a space, so
+    // the border runs to the right edge exactly as it does on the left: a title
+    // that stopped on a blank left the box looking cut. It is the same one cell
+    // of padding, worn in the row's own colour.
+    spans.push((
+        None,
+        Span::styled(RULE_CELL, Style::default().fg(NOTE.color())),
+    ));
     // A rung that does not fit is not the caller's to trim: it is skipped, and
     // the next one down is measured instead.
     let used: usize = spans.iter().map(|(_, span)| span.content.width()).sum();
@@ -270,7 +280,7 @@ mod tests {
     #[test]
     fn a_wide_box_shows_the_whole_model_and_mode() {
         let line = title(MODEL, "", "accept-edits", 40).expect("a title");
-        assert_eq!(text(&line), " mistral-medium-3.5 · accept-edits ");
+        assert_eq!(text(&line), " mistral-medium-3.5 · accept-edits─");
         assert_eq!(line.width(), 35);
         // The model is the bright thing and the separator is muted, so the
         // name is what the eye lands on — and it is bold, so a reader picks it
@@ -293,7 +303,7 @@ mod tests {
     #[test]
     fn a_narrow_box_keeps_the_mode_and_drops_the_model() {
         let line = title(MODEL, "", "read-only", 20).expect("a title");
-        assert_eq!(text(&line), " read-only ");
+        assert_eq!(text(&line), " read-only─");
         assert!(!text(&line).contains(MODEL), "the name is gone");
         // The mode keeps the tone it wears on a wide box.
         assert_eq!(line.spans[1].style.fg, Some(OK.color()));
@@ -305,7 +315,7 @@ mod tests {
     fn a_box_in_between_cuts_the_model_and_keeps_the_mode() {
         // Room for 31 cells at 33, while the whole title wants 32.
         let line = title(MODEL, "", "read-only", 33).expect("a title");
-        assert_eq!(text(&line), " mistral-med… · read-only ");
+        assert_eq!(text(&line), " mistral-med… · read-only─");
         // The cut is announced, and it stops at the floor of 12 cells.
         let shown = &line.spans[1].content;
         assert!(shown.ends_with('…'), "{shown:?}");
@@ -380,7 +390,7 @@ mod tests {
         // tone than the name, and the name keeps the cells a click target needs:
         // one cell of padding, then the model.
         let line = title(MODEL, "medium", "accept-edits", 46).expect("a title");
-        assert_eq!(text(&line), " mistral-medium-3.5 [medium] · accept-edits ");
+        assert_eq!(text(&line), " mistral-medium-3.5 [medium] · accept-edits─");
         assert_eq!(line.spans[1].content.as_ref(), MODEL);
         assert_eq!(line.spans[1].style.fg, Some(USER_TEXT.color()));
         assert_eq!(line.spans[2].content.as_ref(), " ");
@@ -394,12 +404,12 @@ mod tests {
         // A profile that thinks not at all has no bracket: the title is the two
         // things it did have, exactly as before.
         let quiet = title(MODEL, "", "accept-edits", 46).expect("a title");
-        assert_eq!(text(&quiet), " mistral-medium-3.5 · accept-edits ");
+        assert_eq!(text(&quiet), " mistral-medium-3.5 · accept-edits─");
 
         // The effort is given up before the mode is: the gate is state the
         // reader cannot read anywhere else on the frame, the effort is not.
         let tight = title(MODEL, "medium", "read-only", 20).expect("the mode survives");
-        assert_eq!(text(&tight), " read-only ");
+        assert_eq!(text(&tight), " read-only─");
     }
 
     /// The run of `line` that covers the columns `start..start + width`, found
@@ -443,7 +453,7 @@ mod tests {
     #[test]
     fn a_wide_title_reports_where_each_part_lands() {
         let (line, parts) = title_parts(MODEL, "medium", "accept-edits", 46).expect("a title");
-        assert_eq!(text(&line), " mistral-medium-3.5 [medium] · accept-edits ");
+        assert_eq!(text(&line), " mistral-medium-3.5 [medium] · accept-edits─");
         let order: Vec<Part> = parts.iter().map(|(part, _, _)| *part).collect();
         assert_eq!(
             order,
@@ -495,7 +505,7 @@ mod tests {
     #[test]
     fn a_narrow_title_reports_the_mode_alone() {
         let (line, parts) = title_parts(MODEL, "", "read-only", 20).expect("the mode survives");
-        assert_eq!(text(&line), " read-only ");
+        assert_eq!(text(&line), " read-only─");
         assert_eq!(
             parts,
             vec![(Part::Mode, 1, 9)],
@@ -512,7 +522,7 @@ mod tests {
     #[test]
     fn a_cut_name_reports_the_columns_it_really_takes() {
         let (line, parts) = title_parts(MODEL, "", "read-only", 33).expect("a title");
-        assert_eq!(text(&line), " mistral-med… · read-only ");
+        assert_eq!(text(&line), " mistral-med… · read-only─");
         let (start, width) = part(&parts, Part::Model).expect("the name is drawn");
         assert_eq!(start, 1, "a cut name still follows the padding");
         assert_eq!(width, MODEL_FLOOR as u16, "the cut name stops at the floor");
@@ -545,7 +555,7 @@ mod tests {
         );
 
         let (quiet, parts) = title_parts(MODEL, "", "accept-edits", 46).expect("a title");
-        assert_eq!(text(&quiet), " mistral-medium-3.5 · accept-edits ");
+        assert_eq!(text(&quiet), " mistral-medium-3.5 · accept-edits─");
         assert_eq!(
             part(&parts, Part::Thinking),
             None,
@@ -559,7 +569,7 @@ mod tests {
         // The effort is the one the ladder gives up first, so the narrow box
         // reports the gate alone even with a level to show.
         let (tight, parts) = title_parts(MODEL, "medium", "read-only", 20).expect("a title");
-        assert_eq!(text(&tight), " read-only ");
+        assert_eq!(text(&tight), " read-only─");
         assert_eq!(parts, vec![(Part::Mode, 1, 9)]);
     }
 
@@ -570,7 +580,7 @@ mod tests {
     fn two_cell_characters_do_not_shift_the_parts_after_them() {
         let wide = "漢字漢字漢字漢字漢字漢字";
         let (line, parts) = title_parts(wide, "", "read-only", 40).expect("a title");
-        assert_eq!(text(&line), format!(" {wide} · read-only "));
+        assert_eq!(text(&line), format!(" {wide} · read-only─"));
         let (start, width) = part(&parts, Part::Model).expect("the name is drawn");
         assert_eq!(start, 1, "the padding is one cell whatever the name holds");
         assert_eq!(

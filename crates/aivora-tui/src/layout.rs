@@ -10,8 +10,8 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 /// The composer's two rules, above and below its text. There are no side
 /// borders any more, so these are rows and not columns.
 pub(crate) const COMPOSER_BORDER: u16 = 2;
-/// The `  ❯ ` marker the composer draws before the first line of text.
-pub(crate) const COMPOSER_MARKER: u16 = 4;
+/// The `❯ ` marker the composer draws in its first column, before the text.
+pub(crate) const COMPOSER_MARKER: u16 = 2;
 /// The composer stops growing at this share of the frame, so a long prompt
 /// never eats the transcript it is meant to be answering.
 const COMPOSER_MAX_PERCENT: u16 = 40;

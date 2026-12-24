@@ -41,6 +41,7 @@ mod bottom_bar;
 pub mod commands;
 mod composer_title;
 mod console;
+pub use console::Utf8Console;
 pub mod context_panel;
 mod layout;
 // The "Select Model" dock: the panel the composer opens with `/model`, and the
@@ -1504,6 +1505,10 @@ impl App {
             at += 1;
             match line.kind {
                 Kind::User => self.entries.push(Entry::user(line.text.clone())),
+                // A message that landed inside a running turn comes back as a
+                // steer, so a reopened session shows the same `↳` the live
+                // page did.
+                Kind::Steer => self.entries.push(Entry::steer(line.text.clone())),
                 Kind::Agent => self.entries.push(Entry::Assistant(line.text.clone())),
                 Kind::Note => self.entries.push(Entry::Note(line.text.clone())),
                 Kind::Tool => {
@@ -2493,8 +2498,12 @@ impl App {
             .map(|row| match row {
                 sessions::PreviewRow::Line { kind, text } => match kind {
                     sessions::Kind::User => format!("> {text}"),
+                    sessions::Kind::Steer => format!("↳ {text}"),
                     // The frame indents the two tones that are not somebody
                     // speaking; a copy must carry the same text it shows.
+                    // The blank row that sets a steered message apart is page
+                    // furniture, not something anybody said: a copy leaves it out.
+                    sessions::Kind::Note if text.trim().is_empty() => String::new(),
                     sessions::Kind::Tool | sessions::Kind::Note => format!("  {text}"),
                     _ => text,
                 },
@@ -2855,6 +2864,15 @@ pub fn run(
     // still in VT input mode decodes mouse reports itself, so a click never
     // reaches the app and nothing on screen opens.
     let vt_input = console::disable_vt_input();
+    // The tab this app is in says which app it is, and says it only while it is
+    // running: the title is pushed before it is set, so a terminal that keeps a
+    // title stack hands the shell's own back on the way out instead of leaving
+    // our name over a prompt.
+    let _ = ratatui::crossterm::execute!(
+        io::stdout(),
+        ratatui::crossterm::style::Print("\u{1b}[22;0t"),
+        ratatui::crossterm::style::Print(format!("\u{1b}]0;{WINDOW_TITLE}\u{7}")),
+    );
     let _ = ratatui::crossterm::execute!(io::stdout(), EnableMouseCapture);
     // On Windows crossterm's capture is a console-mode call only: it writes no
     // terminal sequences at all, so Windows Terminal never hears that the app
@@ -2886,6 +2904,13 @@ pub fn run(
             ratatui::crossterm::style::Print("[?1006l")
         );
     }
+    // Pop the title before the screen goes back: the sequence restores the one
+    // the emulator held, and a terminal with no title stack ignores it, so the
+    // worst case is the name staying rather than something being left broken.
+    let _ = ratatui::crossterm::execute!(
+        io::stdout(),
+        ratatui::crossterm::style::Print("\u{1b}[23;0t")
+    );
     ratatui::restore();
     result
 }
@@ -3468,66 +3493,101 @@ fn run_inner(
     }
 }
 
-/// The banner the transcript opens with: the shark, the version and the
-/// commands worth knowing (the list lives in [`commands`], one row per line so
-/// it wraps instead of losing its tail).
+/// What the tab and the window are called while this app is in them.
+///
+/// Set on the terminal's own title channel as the surface opens and popped as it
+/// closes, so a reader with a dozen tabs can tell which one is running an agent —
+/// and so the name is not left behind over a plain shell prompt.
+const WINDOW_TITLE: &str = "Aivora Code";
+
+/// The columns the shark takes, and the margin before it.
+///
+/// The margin is two cells of the art's own: the logo used to start in the first
+/// column of the page and read as if it had been clipped by the frame.
+const SHARK_ART: usize = 18;
+const SHARK_MARGIN: usize = 2;
+/// Between the art and the words beside it.
+const SHARK_GAP: usize = 2;
+
+/// The banner the transcript opens with: the shark, which build this is, which
+/// model answers, and the one key that explains the rest.
+///
+/// One blank row in front of the art, so the shark does not start against the
+/// frame's own top edge, and exactly three rows beside it. It used to carry a row
+/// per command and spill whatever did not fit under the shark, which pushed the
+/// art down a narrow page and read as a wall of text; `/help` is one keystroke
+/// away and says more than a banner can.
 ///
 /// It is the page's first item rather than a fixed block, so it scrolls off the
 /// top like any other line and the frame stops paying seven rows for a hello.
 fn banner_lines(app: &App, width: usize, t: f32) -> Vec<Line<'static>> {
-    let mut words = vec![
+    // One row of air before the art.
+    let mut out: Vec<Line<'static>> = vec![Line::default()];
+    let words = banner_words(app);
+    let beside = SHARK_MARGIN + SHARK_ART + SHARK_GAP;
+    // Under the art plus room to say something, the words carry the banner alone,
+    // which beats half a mascot; every row is cut to the width it is given so a
+    // long greeting wraps into nothing.
+    if width < beside + 24 {
+        out.extend(
+            words
+                .into_iter()
+                .map(|line| bottom_bar::clip_line(&line, width)),
+        );
+        return out;
+    }
+    let mut cv = Canvas::new(SHARK_ART as u16, 5);
+    cv.px.iter_mut().for_each(|pixel| *pixel = None);
+    draw_shark(&mut cv, 0, 0, app.shark(), t);
+    let room = width - beside;
+    for (row, art) in cv.spans().into_iter().enumerate() {
+        let mut line: Vec<Span<'static>> = vec![Span::raw(" ".repeat(SHARK_MARGIN))];
+        line.extend(art);
+        line.push(Span::raw(" ".repeat(SHARK_GAP)));
+        if let Some(extra) = words.get(row) {
+            // Cut here rather than at draw time: a row that wraps would land
+            // under the shark and push it up a line.
+            line.extend(bottom_bar::clip_line(extra, room).spans.iter().cloned());
+        }
+        out.push(Line::from(line));
+    }
+    out
+}
+
+/// The three rows that ride beside the shark: the build, who is answering, and
+/// where to read the rest.
+fn banner_words(app: &App) -> Vec<Line<'static>> {
+    let title = if app.header.version.is_empty() {
+        "AIVORA CODE".to_string()
+    } else {
+        format!("AIVORA CODE v{}", app.header.version)
+    };
+    // The model answering, when the run names one: a session that opened on a
+    // profile should say which, and the greeting alone said nothing about it.
+    // Both forms are short on purpose — this is a banner beside a mascot, not a
+    // sentence, and a line long enough to be cut reads worse than a short one.
+    let greeting = if app.header.model.is_empty() {
+        "Chào cậu · Kaiyo Shark trông chừng".to_string()
+    } else {
+        format!("Chào cậu · {}", app.header.model)
+    };
+    vec![
         Line::from(Span::styled(
-            format!("AIVORA CODE v{}", app.header.version),
+            title,
             Style::default()
                 .fg(CYAN.color())
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            "Chào cậu. Kaiyo Shark đang trông chừng phiên này.",
+            greeting,
             Style::default().fg(ASSIST_TEXT.color()),
         )),
-    ];
-    // One command row rides beside the shark, where the greeting is short; any
-    // further row goes under the art, which has the full width to itself and so
-    // normally comes back as a single row.
-    let mut below: Vec<Line<'static>> = Vec::new();
-    for (index, row) in commands::banner_lines(width.saturating_sub(20).max(16))
-        .into_iter()
-        .enumerate()
-    {
-        let line = Line::from(Span::styled(row, Style::default().fg(NOTE.color())));
-        if index == 0 || width < 56 {
-            words.push(line);
-        } else {
-            below.push(line);
-        }
-    }
-    // The shark needs eighteen columns beside the words; under that the words
-    // carry the banner alone, which beats half a mascot.
-    if width < 56 {
-        words.push(Line::default());
-        return words;
-    }
-    let mut cv = Canvas::new(18, 5);
-    cv.px.iter_mut().for_each(|pixel| *pixel = None);
-    draw_shark(&mut cv, 0, 0, app.shark(), t);
-    let mut out = Vec::with_capacity(6);
-    for (row, art) in cv.spans().into_iter().enumerate() {
-        let mut line = art;
-        line.push(Span::raw("  "));
-        if let Some(extra) = words.get(row) {
-            line.extend(extra.spans.iter().cloned());
-        }
-        out.push(Line::from(line));
-    }
-    // A wrapped command row takes the row the trailing gap would have used, so
-    // the banner keeps its six rows whatever the width.
-    if below.is_empty() {
-        out.push(Line::default());
-    } else {
-        out.extend(below);
-    }
-    out
+        Line::from(vec![
+            Span::styled("Gõ ", Style::default().fg(NOTE.color())),
+            Span::styled("/help", Style::default().fg(PROMPT.color())),
+            Span::styled(" để xem danh sách lệnh", Style::default().fg(NOTE.color())),
+        ]),
+    ]
 }
 
 /// The composer: a clean border around the input.
@@ -3694,14 +3754,18 @@ fn composer_lines(text: &str, width: u16, command: bool) -> Vec<Line<'static>> {
             // The marker says which mode the composer is in: a prompt, or the
             // slash that opened one. The caller has already dropped the input's
             // own slash, so exactly one reaches the line.
+            //
+            // It sits in the first column, on the same edge the rule above and
+            // the footer's `← sessions` start from: two cells of indent left the
+            // box visibly inset from the rest of the frame.
             let head = if index == 0 && piece_index == 0 {
                 if command {
-                    "  / "
+                    "/ "
                 } else {
-                    "  ❯ "
+                    "❯ "
                 }
             } else {
-                "    "
+                "  "
             };
             out.push(Line::from(vec![
                 Span::styled(head, marker),
@@ -4673,9 +4737,9 @@ mod stream_blocks {
             // A text row is the marker, the hanging indent, or nothing at all:
             // the caret row of an empty prompt trims to nothing.
             let text = above.is_empty()
-                || above.starts_with("    ")
-                || above.starts_with("  ❯")
-                || above.starts_with("  / ");
+                || above.starts_with("  ")
+                || above.starts_with("❯")
+                || above.starts_with('/');
             if !text {
                 break;
             }
@@ -4691,8 +4755,11 @@ mod stream_blocks {
         let mut a = app();
         a.header.version = "0.2.2".into();
         let rows = drawn(&mut a, 80, 24);
+        // One row of air in front of the art, so the shark does not start on the
+        // frame's own top edge.
+        assert_eq!(rows[0], "", "the banner opens with a blank row");
         assert!(
-            rows[0].contains("AIVORA CODE v0.2.2"),
+            rows[1].contains("AIVORA CODE v0.2.2"),
             "the page opens with the banner: {rows:?}"
         );
 
@@ -4707,10 +4774,17 @@ mod stream_blocks {
         );
         assert!(rows.iter().any(|row| row.contains("dòng 39")), "{rows:?}");
 
-        // Home brings it back, because it is page content, not chrome.
+        // Home brings it back, because it is page content, not chrome: the row of
+        // air first, then the title.
         a.scroll_to_top();
         let rows = drawn(&mut a, 80, 24);
-        assert!(rows[0].contains("AIVORA CODE"), "{rows:?}");
+        assert_eq!(
+            rows[0].trim_matches([' ', '▐']),
+            "",
+            "the banner opens with a blank row: {:?}",
+            rows[0]
+        );
+        assert!(rows[1].contains("AIVORA CODE"), "{rows:?}");
     }
 
     /// The loading row: what runs, for how long, and how to stop it — then
@@ -4724,8 +4798,12 @@ mod stream_blocks {
         a.busy_since = Some(Instant::now());
         let rows = drawn(&mut a, 80, 24);
         let (composer_top, _) = composer_rules(&rows);
+        // The status sits directly above the box, and the row of air is above the
+        // status: the gap separates the page from the line, not the line from the
+        // box it belongs to.
         let loading = &rows[composer_top - 1];
         assert!(loading.contains("working"), "{loading:?}");
+        assert_eq!(rows[composer_top - 2], "", "the row of air above it");
         assert!(loading.contains("Ctrl+C huỷ"), "{loading:?}");
         assert!(loading.contains('s'), "the clock is running: {loading:?}");
 
@@ -7581,9 +7659,9 @@ hai",
             joined.contains("Context  43% (57k of 131k tokens)"),
             "{joined}"
         );
-        // The page under it is still there: the banner's first row is above the
-        // dock, not covered by it.
-        assert!(rows[0].contains("AIVORA CODE"), "{:?}", rows[0]);
+        // The page under it is still there: the banner's title is above the dock,
+        // not covered by it.
+        assert!(rows.iter().take(3).any(|row| row.contains("AIVORA CODE")));
     }
 
     /// The composer is two thin rules and no sides, with the model and the mode
@@ -7600,8 +7678,9 @@ hai",
             .position(|row| row.contains("❯"))
             .expect("the composer is on the frame");
         assert!(
-            rows[at].starts_with("  ❯ hi"),
-            "the text starts in the first column: {:?}",
+            rows[at].starts_with("❯ hi"),
+            "the marker sits in the first column, on the same edge as the rule \
+             and the footer's hint: {:?}",
             rows[at]
         );
         for rule in [at - 1, at + 1] {
@@ -8701,6 +8780,48 @@ hai",
             rows[hint - 2].trim(),
             "",
             "and the air is above both of them"
+        );
+    }
+
+    /// A message steered into a running turn is its own item: the orange `↳`,
+    /// the words in the tone speech is read in, and a blank row between it and
+    /// the block of steps it interrupted — never a row hidden inside that
+    /// block's summary.
+    #[test]
+    fn a_steered_message_stands_apart_from_the_steps_around_it() {
+        let mut a = app();
+        a.push_entry(Entry::user("quét dự án"));
+        a.push_entry(Entry::Thought("nghĩ một chút".into()));
+        a.push_entry(Entry::Tool {
+            name: "bash".into(),
+            detail: "ls".into(),
+            result: Some(transcript::ToolResult {
+                ok: true,
+                text: "/x".into(),
+            }),
+        });
+        a.push_entry(Entry::steer("thôi bỏ qua"));
+        let rows = drawn(&mut a, 60, 24);
+        let (_, turn) = find(&rows, "thôi bỏ qua");
+        assert_eq!(
+            rows[turn as usize].chars().next(),
+            Some('↳'),
+            "the marker says the turn was spoken into: {:?}",
+            rows[turn as usize]
+        );
+        assert!(
+            rows[turn as usize - 1].trim().is_empty(),
+            "a row of air sets it apart from the block above: {:?}",
+            rows[turn as usize - 1]
+        );
+        // The summary of the interrupted block is above that gap, and counts only
+        // what the turn did before the message arrived.
+        let (_, summary) = find(&rows, "Đã chạy");
+        assert!(summary < turn, "the block ends before the message");
+        assert!(
+            !rows[turn as usize].contains("Đã chạy"),
+            "the message is not part of the summary: {:?}",
+            rows[turn as usize]
         );
     }
 
