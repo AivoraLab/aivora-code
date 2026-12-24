@@ -69,10 +69,9 @@ const SPLASH_MS: u128 = 8000;
 /// The most rows the palette lists before it scrolls: enough to see the
 /// commands this build answers, short enough to leave the page readable.
 const PALETTE_ROWS: usize = 8;
-/// The `/context` panel: wide enough for a legend row and its counts, tall
-/// enough for the six legend rows, the mark, the bar and the keys.
-const CONTEXT_WIDTH: u16 = 62;
-const CONTEXT_HEIGHT: u16 = 12;
+/// The `/context` dock's content: the title, the mark, the bar, six legend rows
+/// and the keys — eleven rows between its two rules.
+const CONTEXT_CONTENT: u16 = 11;
 const WAVE_START_MS: u128 = 2400;
 const WAVE_END_MS: u128 = 4600;
 
@@ -773,6 +772,9 @@ pub enum UiEvent {
     SessionPreview(sessions::Preview),
     /// Where the model's window went, for the `/context` panel.
     Context(ContextBreakdown),
+    /// What the run is doing that deserves a number: the todo list and the
+    /// background jobs, both as the binary reads them.
+    Activity(Activity),
     /// A line the page says back, such as why an open was refused.
     PageNotice(String),
     /// One session's name, read after the list was sent: the page opens
@@ -791,6 +793,38 @@ pub enum UiEvent {
     /// [`UiEvent::Session`], in the same kinds the preview uses.
     SessionReplay(Vec<sessions::PreviewLine>),
     TurnDone,
+}
+
+/// What the run is doing that is worth a number on the status row.
+///
+/// Only what the binary really holds: a session whose agent never wrote a todo
+/// list has `None`, and a run with no command in the background says nothing at
+/// all rather than `0 jobs`. The surface draws these and invents nothing, so an
+/// empty row means an empty run — not a build that forgot to ask.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Activity {
+    /// `(finished, total)` from the last todo list the agent wrote.
+    pub todos: Option<(usize, usize)>,
+    /// Commands still running that outlived the `shell` timeout that started
+    /// them.
+    pub jobs: usize,
+}
+
+impl Activity {
+    /// The summary the status row carries, or empty when there is nothing to
+    /// say: `todos 3/7 · 2 jobs`.
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some((done, total)) = self.todos {
+            parts.push(format!("todos {done}/{total}"));
+        }
+        match self.jobs {
+            0 => {}
+            1 => parts.push("1 job".to_string()),
+            jobs => parts.push(format!("{jobs} jobs")),
+        }
+        parts.join(" · ")
+    }
 }
 
 #[derive(Clone, Default)]
@@ -907,6 +941,8 @@ struct App {
     /// Where the model's window went, while the panel is open. The numbers are
     /// the binary's: the surface draws them and asks nothing else.
     context: Option<ContextBreakdown>,
+    /// The todo list and the background jobs the status row sums up.
+    activity: Activity,
     /// A command the surface itself asked for — a click on a link — waiting for
     /// the event loop to hand it over as if it had been typed.
     pending_line: Option<String>,
@@ -2005,6 +2041,7 @@ fn run_inner(
         sessions_link: None,
         ctx_link: None,
         context: None,
+        activity: Activity::default(),
         pending_line: None,
         page: None,
         page_rows: Vec::new(),
@@ -2098,6 +2135,7 @@ fn run_inner(
                     }
                 }
                 UiEvent::Context(breakdown) => app.context = Some(breakdown),
+                UiEvent::Activity(activity) => app.activity = activity,
                 UiEvent::PageNotice(text) => {
                     if let Some(page) = app.page.as_mut() {
                         page.set_notice(Some(text));
@@ -2468,9 +2506,12 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) {
     // scrolling the box back to the line the reader has moved on from.
     let visible = area.height.saturating_sub(layout::COMPOSER_BORDER) as usize;
     let scroll = lines.len().saturating_sub(visible) as u16;
+    // Two thin rules, no sides: the box used to close the composer in on both
+    // flanks, which read as a second panel beside a page that has none. The
+    // rules are what the eye needs — where typing starts and where it stops.
     let mut block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_type(BorderType::Plain)
         .border_style(Style::default().fg(Rgb(14, 116, 144).color()));
     // Which model answers and how the gate is set, on the box's own edge, so
     // the footer below it can be spent on where you are and how full the
@@ -2494,9 +2535,7 @@ fn composer_body(input: &str) -> &str {
 /// indent after it, and the same wrapping [`layout::input_rows`] counted, so
 /// the box is exactly as tall as the text it holds.
 fn composer_lines(text: &str, width: u16, command: bool) -> Vec<Line<'static>> {
-    let body = width
-        .saturating_sub(layout::COMPOSER_BORDER + layout::COMPOSER_MARKER)
-        .max(1) as usize;
+    let body = width.saturating_sub(layout::COMPOSER_MARKER).max(1) as usize;
     let marker = Style::default().fg(PROMPT.color());
     let mut out = Vec::new();
     for (index, raw) in text.split('\n').enumerate() {
@@ -2645,6 +2684,8 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         .map(|(tool, arguments, _, selected)| (tool.clone(), arguments.clone(), *selected));
     let input_rows = if approval.is_some() {
         layout::APPROVAL_ROWS
+    } else if app.context.is_some() {
+        layout::context_rows(area.height, CONTEXT_CONTENT)
     } else {
         layout::composer_height(composer_body(&app.input), area.width, area.height)
     };
@@ -2826,7 +2867,9 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         }
     }
 
-    // The loading tier: nothing at all while idle, so the line stays quiet.
+    // The loading tier: nothing at all while idle, so the line stays quiet —
+    // and at its right end, the counts the run is actually holding.
+    let loading = with_summary(loading, &app.activity.summary(), tiers.loading.width);
     if !loading.is_empty() {
         frame.render_widget(Paragraph::new(loading), tiers.loading);
     }
@@ -2846,6 +2889,13 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
                 .title(" ? Agent hỏi cậu "),
         );
         frame.render_widget(panel, tiers.input);
+    } else if let Some(breakdown) = app.context.as_ref() {
+        // The panel borrows the composer's slot for the same reason the gate's
+        // question does: one row of the frame, one thing asking for it. It is
+        // the full width there, which is the point of docking it — a breakdown
+        // read across the terminal says more at a glance than a box in the
+        // middle of it.
+        draw_context_dock(frame, breakdown, tiers.input);
     } else {
         draw_composer(frame, app, tiers.input, t);
     }
@@ -2933,39 +2983,29 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             selection.paint(frame.buffer_mut(), tiers.chat);
         }
     }
-    // Last, so the numbers are never cut by the page under them.
-    if let Some(breakdown) = app.context.as_ref() {
-        draw_context_panel(frame, breakdown, frame.area());
-    }
 }
 
-/// The `/context` panel: a box in the middle of the screen, the size its own
-/// contents ask for and never wider than the terminal.
-fn draw_context_panel(frame: &mut Frame, breakdown: &ContextBreakdown, area: Rect) {
-    // The panel needs the border's two columns and two rows, and it shrinks
-    // rather than pushing past a narrow terminal.
-    let width = CONTEXT_WIDTH.min(area.width);
-    let height = CONTEXT_HEIGHT.min(area.height);
-    if width < 8 || height < 5 {
+/// The `/context` dock: the row above the footer, the full width of the
+/// terminal, where the composer would otherwise be.
+///
+/// It is a dock rather than a floating box because the bar is the thing worth
+/// reading: six stretches of colour across 120 columns tell a reader where the
+/// window went faster than the same bar squeezed into the middle.
+fn draw_context_dock(frame: &mut Frame, breakdown: &ContextBreakdown, area: Rect) {
+    if area.height < 3 || area.width < 8 {
         return;
     }
-    let rect = Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
-        width,
-        height,
-    };
-    frame.render_widget(Clear, rect);
+    frame.render_widget(Clear, area);
     let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_type(BorderType::Plain)
         .border_style(Style::default().fg(Rgb(56, 214, 238).color()))
         .title(Span::styled(
             " /context ",
             Style::default().fg(Rgb(148, 163, 184).color()),
         ));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -2974,6 +3014,39 @@ fn draw_context_panel(frame: &mut Frame, breakdown: &ContextBreakdown, area: Rec
             .style(Style::default().bg(Color::Reset)),
         inner,
     );
+}
+
+/// Put the activity summary at the right end of the status row.
+///
+/// The row already says on the left what is running; this is the other half of
+/// the same sentence. It is dropped whole when it does not fit beside that text,
+/// because a number cut in half reads as a different number — and the row is
+/// the one place a wrong count would be believed.
+fn with_summary(mut lines: Vec<Line<'static>>, summary: &str, width: u16) -> Vec<Line<'static>> {
+    let width = width as usize;
+    if summary.is_empty() || width == 0 {
+        return lines;
+    }
+    let need = summary.chars().count();
+    let used = lines.first().map_or(0, Line::width);
+    if used + need + 1 > width {
+        return lines;
+    }
+    let mut first = if lines.is_empty() {
+        Line::from(Vec::new())
+    } else {
+        lines.remove(0)
+    };
+    first.spans.push(Span::styled(
+        " ".repeat(width - used - need),
+        Style::default(),
+    ));
+    first.spans.push(Span::styled(
+        summary.to_string(),
+        Style::default().fg(NOTE.color()),
+    ));
+    lines.insert(0, first);
+    lines
 }
 
 /// A rendered line as plain text: what the copy path adds up.
@@ -3035,6 +3108,7 @@ mod stream_blocks {
             sessions_link: None,
             ctx_link: None,
             context: None,
+            activity: Activity::default(),
             pending_line: None,
             page: None,
             page_rows: Vec::new(),
@@ -3058,6 +3132,34 @@ mod stream_blocks {
             .draw(|frame| draw_app(frame, a, 1.0))
             .expect("draw");
         screen(&terminal)
+    }
+
+    /// The composer's two rules.
+    ///
+    /// It used to announce itself with rounded corners; it is two thin rules
+    /// now. The bottom one closes the slot, and the text rows climb from it by
+    /// their marker or their hanging indent — which also finds a composer
+    /// scrolled so far that its marker row is off screen.
+    fn composer_rules(rows: &[String]) -> (usize, usize) {
+        let bottom = rows
+            .iter()
+            .rposition(|row| !row.is_empty() && row.chars().all(|cell| cell == '─'))
+            .expect("the composer's bottom rule is on screen");
+        let mut top = bottom;
+        while top > 0 {
+            let above = &rows[top - 1];
+            // A text row is the marker, the hanging indent, or nothing at all:
+            // the caret row of an empty prompt trims to nothing.
+            let text = above.is_empty()
+                || above.starts_with("    ")
+                || above.starts_with("  ❯")
+                || above.starts_with("  / ");
+            if !text {
+                break;
+            }
+            top -= 1;
+        }
+        (top - 1, bottom)
     }
 
     /// The banner is the transcript's first item, so it scrolls away with it
@@ -3099,10 +3201,7 @@ mod stream_blocks {
         a.busy = true;
         a.busy_since = Some(Instant::now());
         let rows = drawn(&mut a, 80, 24);
-        let composer_top = rows
-            .iter()
-            .position(|row| row.contains('╭'))
-            .expect("the composer border is on screen");
+        let (composer_top, _) = composer_rules(&rows);
         let loading = &rows[composer_top - 1];
         assert!(loading.contains("working"), "{loading:?}");
         assert!(loading.contains("Ctrl+C huỷ"), "{loading:?}");
@@ -3113,10 +3212,7 @@ mod stream_blocks {
         a.busy_since = None;
         a.status = "ready".into();
         let rows = drawn(&mut a, 80, 24);
-        let composer_top = rows
-            .iter()
-            .position(|row| row.contains('╭'))
-            .expect("the composer border is on screen");
+        let (composer_top, _) = composer_rules(&rows);
         assert_eq!(
             rows[composer_top - 1].trim(),
             "",
@@ -3133,10 +3229,7 @@ mod stream_blocks {
         a.header.worktree = "wt-1".into();
         a.header.branch = "main".into();
         let rows = drawn(&mut a, 80, 24);
-        let top = rows
-            .iter()
-            .position(|row| row.contains('╭'))
-            .expect("the composer border is on screen");
+        let (top, _) = composer_rules(&rows);
         for noise in ["aivora-code", "nhánh", "worktree", "chưa có PR"] {
             assert!(
                 !rows[top].contains(noise),
@@ -3157,27 +3250,13 @@ mod stream_blocks {
         let mut a = app();
         a.input = "một\nhai\nba".into();
         let rows = drawn(&mut a, 80, 24);
-        let top = rows
-            .iter()
-            .position(|row| row.contains('╭'))
-            .expect("the composer border is on screen");
-        let bottom = rows
-            .iter()
-            .rposition(|row| row.contains('╰'))
-            .expect("the composer closes");
-        assert_eq!(bottom - top + 1, 5, "three lines of text plus the border");
+        let (top, bottom) = composer_rules(&rows);
+        assert_eq!(bottom - top + 1, 5, "three lines of text and two rules");
 
         a.input = "dòng\n".repeat(40);
         let rows = drawn(&mut a, 80, 24);
-        let top = rows
-            .iter()
-            .position(|row| row.contains('╭'))
-            .expect("the composer border is on screen");
-        let bottom = rows
-            .iter()
-            .rposition(|row| row.contains('╰'))
-            .expect("the composer closes");
-        // 40% of 24 rows is 9 text rows, plus the two border rows.
+        let (top, bottom) = composer_rules(&rows);
+        // 40% of 24 rows is 9 text rows, plus the two rule rows.
         assert_eq!(bottom - top + 1, 9 + 2, "clamped to its share");
         assert!(top >= 1, "the transcript still has the rows above it");
     }
@@ -3217,10 +3296,7 @@ mod stream_blocks {
         }
 
         // The model and the mode are on the border of the composer.
-        let top = rows
-            .iter()
-            .position(|row| row.contains('╭'))
-            .expect("the composer border is on screen");
+        let (top, _) = composer_rules(&rows);
         assert!(rows[top].contains("agnes-3.0-flash"), "{:?}", rows[top]);
         assert!(rows[top].contains("ask"), "{:?}", rows[top]);
     }
@@ -4909,10 +4985,7 @@ hai",
         let rows = drawn(&mut a, 60, 12);
         // The composer's first text row, below its top border: the banner also
         // mentions "/skills", so the row cannot be found by its text.
-        let top = rows
-            .iter()
-            .position(|row| row.contains('╭'))
-            .expect("the composer is on screen");
+        let (top, _) = composer_rules(&rows);
         let line = &rows[top + 1];
         assert!(line.contains("/ sk"), "one slash, then the query: {line:?}");
         assert!(
@@ -5194,15 +5267,14 @@ hai",
         a.header.model = "agnes-3.0-flash".into();
         a.header.mode = "ask".into();
         let rows = drawn(&mut a, 80, 24);
-        let top = rows
-            .iter()
-            .position(|row| row.contains('╭'))
-            .expect("the composer border is on screen");
+        let (top, _) = composer_rules(&rows);
         assert!(rows[top].contains("agnes-3.0-flash"), "{:?}", rows[top]);
         assert!(rows[top].contains("ask"), "{:?}", rows[top]);
+        // Nothing to eat any more: the rule runs to its end and no corner is
+        // drawn, so the title cannot take one.
         assert!(
-            rows[top].contains('╮'),
-            "the title does not eat the corner: {:?}",
+            rows[top].trim_end().ends_with("ask") || rows[top].contains('─'),
+            "the title sits on a rule: {:?}",
             rows[top]
         );
     }
@@ -5730,5 +5802,115 @@ hai",
         assert!(a.panel_key(KeyCode::Esc));
         assert!(a.context.is_none(), "Esc closes it");
         assert!(!a.panel_key(KeyCode::Esc));
+    }
+
+    /// The panel owns the row above the footer, across the whole width, and the
+    /// composer gives that row up while it is there.
+    #[test]
+    fn the_panel_docks_across_the_row_above_the_footer() {
+        let mut a = app();
+        a.context = Some(breakdown());
+        a.input = "half a question".into();
+        let rows = drawn(&mut a, 100, 30);
+        let bar = rows
+            .iter()
+            .find(|row| row.contains('█'))
+            .expect("the bar is on the frame");
+        assert_eq!(
+            bar.chars().count(),
+            100,
+            "the bar is the full width: {bar:?}"
+        );
+        assert!(
+            bar.chars().all(|cell| "█░▒".contains(cell)),
+            "the bar's row holds the bar and nothing else: {bar:?}"
+        );
+        // The composer stood down: its marker and its rules are gone.
+        let joined = rows.join(
+            "
+",
+        );
+        assert!(
+            !joined.contains("❯"),
+            "the composer gave the row up:
+{joined}"
+        );
+        assert!(
+            joined.contains("Context  43% (57k of 131k tokens)"),
+            "{joined}"
+        );
+        // The page under it is still there: the banner's first row is above the
+        // dock, not covered by it.
+        assert!(rows[0].contains("AIVORA CODE"), "{:?}", rows[0]);
+    }
+
+    /// The composer is two thin rules and no sides, with the model and the mode
+    /// still on the top one — and the text starts in the first column.
+    #[test]
+    fn the_composer_draws_two_rules_and_no_sides() {
+        let mut a = app();
+        a.input = "hi".into();
+        a.header.model = "gpt-4o".into();
+        a.header.mode = "ask".into();
+        let rows = drawn(&mut a, 100, 30);
+        let at = rows
+            .iter()
+            .position(|row| row.contains("❯"))
+            .expect("the composer is on the frame");
+        assert!(
+            rows[at].starts_with("  ❯ hi"),
+            "the text starts in the first column: {:?}",
+            rows[at]
+        );
+        for rule in [at - 1, at + 1] {
+            let row = &rows[rule];
+            assert!(!row.contains('│'), "no side border on {rule}: {row:?}");
+            assert!(!row.contains('╭') && !row.contains('╰'), "{row:?}");
+            assert!(row.contains('─'), "a thin rule on {rule}: {row:?}");
+        }
+        assert!(
+            rows[at - 1].contains("gpt-4o") && rows[at - 1].contains("ask"),
+            "the model and the mode sit on the top rule: {:?}",
+            rows[at - 1]
+        );
+    }
+
+    /// The status row carries the run's own counts on the right, and says
+    /// nothing when there is nothing to count: no invented `0 jobs`.
+    #[test]
+    fn the_status_row_sums_up_what_the_run_is_holding() {
+        let mut a = app();
+        a.activity = Activity {
+            todos: Some((3, 7)),
+            jobs: 2,
+        };
+        let rows = drawn(&mut a, 100, 30);
+        let row = rows
+            .iter()
+            .find(|row| row.contains("todos 3/7"))
+            .expect("the summary is on the frame");
+        assert!(row.contains("2 jobs"), "{row:?}");
+        assert!(
+            row.ends_with("todos 3/7 · 2 jobs"),
+            "the summary is right-aligned: {row:?}"
+        );
+
+        // Nothing to say is nothing drawn: an idle run with no todo list and no
+        // job in the background leaves the row empty.
+        let mut idle = app();
+        assert_eq!(idle.activity.summary(), "");
+        let rows = drawn(&mut idle, 100, 30).join(
+            "
+",
+        );
+        assert!(!rows.contains("todos"), "{rows}");
+        assert!(!rows.contains("job"), "{rows}");
+
+        // One job is one job, not `1 jobs`.
+        let one = Activity {
+            todos: None,
+            jobs: 1,
+        };
+        assert_eq!(one.summary(), "1 job");
     }
 }
