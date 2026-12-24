@@ -35,6 +35,7 @@ use std::{
 };
 use tachyonfx::{fx, EffectManager};
 use tui_big_text::{BigText, PixelSize};
+use unicode_width::UnicodeWidthStr;
 
 mod bottom_bar;
 pub mod commands;
@@ -42,6 +43,9 @@ mod composer_title;
 mod console;
 pub mod context_panel;
 mod layout;
+// The "Select Model" dock: the panel the composer opens with `/model`, and the
+// click target the model's name on the composer's border is.
+pub mod model_panel;
 // The mouse geography and the drag selection are written in parallel with this
 // file. The frame fills the regions and paints the selection; the event loop
 // that consumes the rest (`hit`, `WHEEL_STEP`, `Selection::text`, `copy`) is
@@ -736,6 +740,32 @@ pub enum UiRequest {
     /// fixed parts hold, what is spent on the conversation, and the reserve the
     /// agent compacts at.
     Context,
+    /// Send the configured models, with the profile the session is running, for
+    /// the `/model` panel.
+    Models,
+    /// Run the profile `id` in this session; `save` writes the choice to the
+    /// config file, and `false` keeps it for this session only.
+    ApplyModel {
+        id: String,
+        thinking: model_panel::Thinking,
+        save: bool,
+    },
+    /// State `id`'s context window, or drop the override with `None`.
+    SetContext { id: String, window: Option<u64> },
+    /// Set `id`'s thinking level.
+    SetThinking {
+        id: String,
+        thinking: model_panel::Thinking,
+    },
+    /// Add a profile from the panel's form.
+    AddModel {
+        id: String,
+        model: String,
+        base_url: String,
+        api_key_env: String,
+        context: Option<u64>,
+        thinking: model_panel::Thinking,
+    },
 }
 
 pub enum UiEvent {
@@ -772,6 +802,22 @@ pub enum UiEvent {
     SessionPreview(sessions::Preview),
     /// Where the model's window went, for the `/context` panel.
     Context(ContextBreakdown),
+    /// The configured models, and the profile this session is running: the
+    /// panel marks that row, and the title over the composer reads it.
+    Models {
+        models: Vec<model_panel::Model>,
+        current: String,
+    },
+    /// What the binary did with one of the panel's asks. `note` is the one line
+    /// the panel prints back — what was written, or why it was refused — and
+    /// the [`UiEvent::Models`] that follows carries whatever the write changed.
+    ModelsApplied {
+        id: String,
+        note: Option<String>,
+    },
+    /// The window the gauge and `/context` measure against, when the panel
+    /// changed it: the footer cannot keep measuring a window nobody uses.
+    ContextWindow(u64),
     /// What the run is doing that deserves a number: the todo list and the
     /// background jobs, both as the binary reads them.
     Activity(Activity),
@@ -831,6 +877,10 @@ impl Activity {
 pub struct HeaderInfo {
     pub version: String,
     pub model: String,
+    /// How much the running profile thinks: `low`, `medium`, `high`, or empty
+    /// for a profile that sends no effort at all. It rides beside the model's
+    /// name on the composer's border.
+    pub thinking: String,
     pub mode: String,
     pub cwd: String,
     pub worktree: String,
@@ -938,6 +988,15 @@ struct App {
     /// The `ctx` gauge on the last frame, when it painted one: a click there
     /// asks for the `/context` panel the way typing the command does.
     ctx_link: Option<Rect>,
+    /// The model's name on the composer's top border, when the last frame drew
+    /// one: the other way into the `/model` panel, and the only thing a reader
+    /// can click to change which model answers.
+    model_link: Option<Rect>,
+    /// The "Select Model" dock, while it is open over the composer.
+    models: Option<model_panel::Panel>,
+    /// The dock's model rows on the last frame, so a click selects the one the
+    /// reader pointed at.
+    model_rows: Vec<(u16, usize)>,
     /// Where the model's window went, while the panel is open. The numbers are
     /// the binary's: the surface draws them and asks nothing else.
     context: Option<ContextBreakdown>,
@@ -1107,6 +1166,13 @@ impl App {
             self.selection = None;
             return;
         }
+        // The model dock is a list: a press on it is a click waiting for its
+        // release, and the release picks the row it landed on.
+        if self.models.is_some() {
+            self.pressed = Some((x, y));
+            self.selection = None;
+            return;
+        }
         if self.palette.is_some() {
             self.pressed = None;
             self.selection = None;
@@ -1146,6 +1212,16 @@ impl App {
         let pressed = self.pressed.take();
         let moved = pressed.is_some_and(|(px, py)| px.abs_diff(x) > 2 || py != y);
         let selection = self.selection.take();
+        if self.models.is_some() {
+            // The dock covers the composer: the only thing a click can do there
+            // is choose a model, and a drag over it selects nothing.
+            if !moved {
+                if let Some((_, py)) = pressed {
+                    self.model_click(py);
+                }
+            }
+            return;
+        }
         if self.page.is_some() {
             if !moved {
                 if let Some((px, py)) = pressed {
@@ -1306,6 +1382,60 @@ impl App {
         self.ask(UiRequest::Context);
     }
 
+    /// Open the "Select Model" dock over the composer.
+    ///
+    /// The panel starts empty and asks for the list: the models live in the
+    /// config file, and this surface reads no file. An empty panel that fills
+    /// in when the answer lands is better than a panel of guesses — the same
+    /// bargain `/context` makes.
+    fn open_models(&mut self) {
+        self.models = Some(model_panel::Panel::new(Vec::new(), ""));
+        self.model_rows.clear();
+        self.hovered = None;
+        self.ask(UiRequest::Models);
+    }
+
+    /// Close the dock. The composer behind it never moved, so there is nothing
+    /// to restore.
+    fn close_models(&mut self) {
+        self.models = None;
+        self.model_rows.clear();
+        self.hovered = None;
+    }
+
+    /// Take the list the binary answered with.
+    ///
+    /// The panel draws it, and the effort the title over the composer shows is
+    /// read from the row the session is running: the row that says `•` and the
+    /// bracket on the border are the same profile, or the surface would be
+    /// showing two answers. The model's own name is not taken from here — a run
+    /// may name a model its profile does not, and the binary says so through
+    /// [`UiEvent::Model`] when it changes.
+    fn take_models(&mut self, models: Vec<model_panel::Model>, current: &str) {
+        if let Some(panel) = self.models.as_mut() {
+            panel.set_models(models.clone(), current);
+        }
+        if let Some(model) = models.iter().find(|model| model.id == current) {
+            self.header.thinking = model.thinking.label().to_string();
+        }
+    }
+
+    /// The composer's own commands: the ones that open a view instead of
+    /// sending a line to the binary. Returns whether `text` was one of them.
+    ///
+    /// `/model` with an id is not one of these: naming the model is a change
+    /// the binary makes, so it leaves the surface the way a prompt does.
+    fn composer_command(&mut self, text: &str) -> bool {
+        match text {
+            "/sessions" => self.open_page(),
+            "/context" => self.open_context(),
+            "/model" => self.open_models(),
+            _ => return false,
+        }
+        self.input.clear();
+        true
+    }
+
     /// Point the hover at a cell, and report whether that changed anything.
     ///
     /// `false` is the answer that matters: the caller can then read the next
@@ -1361,6 +1491,12 @@ impl App {
         {
             return Some(Hover::Gauge);
         }
+        if self
+            .model_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            return Some(Hover::ModelTitle);
+        }
         None
     }
 
@@ -1376,6 +1512,10 @@ impl App {
     /// answers are the ones it says it does: `Esc`, and `q` for the reader who
     /// learned the splash's habit.
     fn panel_key(&mut self, code: KeyCode) -> bool {
+        if self.models.is_some() {
+            self.models_key(code);
+            return true;
+        }
         if self.context.is_none() {
             return false;
         }
@@ -1383,6 +1523,56 @@ impl App {
             self.close_context();
         }
         true
+    }
+
+    /// One key for the "Select Model" dock.
+    ///
+    /// The panel turns a key into the one thing it wants done and the surface
+    /// carries it out as a question for the binary, which owns the config file
+    /// and the running provider. Nothing here writes anything: the answer comes
+    /// back as a list and a note.
+    fn models_key(&mut self, code: KeyCode) {
+        let Some(action) = self.models.as_mut().and_then(|panel| panel.key(code)) else {
+            return;
+        };
+        match action {
+            model_panel::Action::Apply { id, thinking, save } => {
+                self.ask(UiRequest::ApplyModel { id, thinking, save });
+            }
+            model_panel::Action::SetContext { id, window } => {
+                self.ask(UiRequest::SetContext { id, window });
+            }
+            model_panel::Action::SetThinking { id, thinking } => {
+                self.ask(UiRequest::SetThinking { id, thinking });
+            }
+            model_panel::Action::Add {
+                id,
+                model,
+                base_url,
+                api_key_env,
+                context,
+                thinking,
+            } => {
+                self.ask(UiRequest::AddModel {
+                    id,
+                    model,
+                    base_url,
+                    api_key_env,
+                    context,
+                    thinking,
+                });
+            }
+            model_panel::Action::Close => self.close_models(),
+        }
+    }
+
+    /// A click inside the dock: the row under the pointer becomes the chosen
+    /// one, which is what `Enter` then acts on.
+    fn model_click(&mut self, y: u16) {
+        let rows = self.model_rows.clone();
+        if let Some(panel) = self.models.as_mut() {
+            panel.click(y, &rows);
+        }
     }
 
     /// Close the page and put the reader back at the tail of the conversation.
@@ -1759,6 +1949,15 @@ impl App {
             self.pending_line = Some("/context".to_string());
             return true;
         }
+        if self
+            .model_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            // The name on the border opens the panel directly: it is a view the
+            // surface owns, not a command the binary has to run.
+            self.open_models();
+            return true;
+        }
         false
     }
 
@@ -2105,6 +2304,9 @@ fn run_inner(
         prompt_rows: Vec::new(),
         sessions_link: None,
         ctx_link: None,
+        model_link: None,
+        models: None,
+        model_rows: Vec::new(),
         context: None,
         activity: Activity::default(),
         hovered: None,
@@ -2205,6 +2407,24 @@ fn run_inner(
                     }
                 }
                 UiEvent::Context(breakdown) => app.context = Some(breakdown),
+                UiEvent::Models { models, current } => app.take_models(models, &current),
+                UiEvent::ModelsApplied { id, note } => {
+                    // The note is the panel's own line: it belongs where the
+                    // reader asked for something, not in the conversation. An
+                    // answer about a profile the dock no longer shows still
+                    // reaches the transcript, which is the only place left.
+                    match app.models.as_mut() {
+                        Some(panel) => panel.set_note(note),
+                        None => {
+                            if let Some(note) = note {
+                                app.push_entry(Entry::Note(note));
+                            } else if !id.is_empty() {
+                                app.status = format!("model: {id}");
+                            }
+                        }
+                    }
+                }
+                UiEvent::ContextWindow(window) => app.options.context_limit = window,
                 UiEvent::Activity(activity) => app.activity = activity,
                 UiEvent::PageNotice(text) => {
                     if let Some(page) = app.page.as_mut() {
@@ -2463,19 +2683,12 @@ fn run_inner(
                         if text == "/quit" || text == "/exit" {
                             return Ok(());
                         }
-                        // `/sessions` is a page now, not a printed list: the
-                        // command and the footer's link open the same thing.
-                        if text == "/sessions" {
-                            app.input.clear();
-                            app.open_page();
-                            continue;
-                        }
-                        // `/context` is a panel too, and it is asked for here so
-                        // it opens while a turn is streaming: the numbers are a
-                        // reading of the window, not a change to the turn.
-                        if text == "/context" {
-                            app.input.clear();
-                            app.open_context();
+                        // The commands that open a view instead of sending a
+                        // line: a page, the window's breakdown, the list of
+                        // models. They are asked for here so they open while a
+                        // turn is streaming — a reading of the run is not a
+                        // change to it.
+                        if app.composer_command(&text) {
                             continue;
                         }
                         if let Some(text) = app.submit() {
@@ -2567,7 +2780,11 @@ fn banner_lines(app: &App, width: usize, t: f32) -> Vec<Line<'static>> {
 /// The working directory and the branch used to sit on that border as a title;
 /// they now live in the footer, so nothing crowds the box the reader types
 /// into and the border is just a border.
-fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) {
+///
+/// Returns the cells the model's name occupies on the top border, when it was
+/// drawn: that name is the way into the "Select Model" panel, and a link has to
+/// name the columns it owns or a click on the mode beside it would open it too.
+fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) -> Option<Rect> {
     // The caret blinks on the frame clock, like the rest of the animation.
     let caret = if (t * 1.6) as i32 % 2 == 0 {
         "▌"
@@ -2594,13 +2811,40 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, t: f32) {
         .borders(Borders::TOP | Borders::BOTTOM)
         .border_type(BorderType::Plain)
         .border_style(Style::default().fg(Rgb(14, 116, 144).color()));
-    // Which model answers and how the gate is set, on the box's own edge, so
-    // the footer below it can be spent on where you are and how full the
-    // window is.
-    if let Some(title) = composer_title::title(&app.header.model, &app.header.mode, area.width) {
+    // Which model answers, how much it thinks and how the gate is set, on the
+    // box's own edge, so the footer below it can be spent on where you are and
+    // how full the window is.
+    let mut link = None;
+    if let Some(mut title) = composer_title::title(
+        &app.header.model,
+        &app.header.thinking,
+        &app.header.mode,
+        area.width,
+    ) {
+        // The name is the link, so it takes the tint every other link takes
+        // when the pointer is over it. The mode beside it is state, not a
+        // target, and keeps its own colour.
+        if app.hovered == Some(Hover::ModelTitle) {
+            if let Some(name) = title.spans.get_mut(1) {
+                name.style = mouse::hover_accent();
+            }
+        }
+        // Which columns the name really takes: the title is right-aligned on the
+        // border and the name follows its one cell of padding.
+        if let Some(name) = title.spans.get(1).filter(|_| !app.header.model.is_empty()) {
+            let width = UnicodeWidthStr::width(name.content.as_ref()) as u16;
+            let start = area.right().saturating_sub(title.width() as u16);
+            link = Some(Rect {
+                x: start.saturating_add(1).min(area.right()),
+                y: area.y,
+                width: width.min(area.width),
+                height: 1,
+            });
+        }
         block = block.title(title).title_alignment(Alignment::Right);
     }
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(block), area);
+    link
 }
 
 /// The composer's text as it is drawn.
@@ -2742,6 +2986,7 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         }
         app.sessions_link = None;
         app.ctx_link = None;
+        app.model_link = None;
         app.sticky = None;
         return;
     }
@@ -2763,10 +3008,18 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         .approval
         .as_ref()
         .map(|(tool, arguments, _, selected)| (tool.clone(), arguments.clone(), *selected));
+    // The model dock, when it is open: its own height, decided once here so the
+    // slot and the frame it draws into are the same plan.
+    let dock = app
+        .models
+        .as_ref()
+        .map(|panel| model_dock(panel, area.width, area.height));
     let input_rows = if approval.is_some() {
         layout::APPROVAL_ROWS
     } else if app.context.is_some() {
         layout::context_rows(area.height, CONTEXT_CONTENT)
+    } else if let Some((rows, _)) = &dock {
+        *rows
     } else {
         layout::composer_height(composer_body(&app.input), area.width, area.height)
     };
@@ -2968,6 +3221,7 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         frame.render_widget(Paragraph::new(loading), tiers.loading);
     }
 
+    app.model_link = None;
     if let Some((tool, arguments, selected)) = &approval {
         let panel = Paragraph::new(approval_lines(
             tool,
@@ -2990,8 +3244,13 @@ fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         // read across the terminal says more at a glance than a box in the
         // middle of it.
         draw_context_dock(frame, breakdown, tiers.input);
+    } else if let Some((_, lines)) = dock {
+        // The model panel docks where the composer would be, for the same
+        // reason `/context` does: one slot, one thing asking for it, the full
+        // width of the terminal.
+        draw_model_dock(frame, &lines, tiers.input, app);
     } else {
-        draw_composer(frame, app, tiers.input, t);
+        app.model_link = draw_composer(frame, app, tiers.input, t);
     }
 
     // Footer: the right half first, because it is the part that must not be
@@ -3112,6 +3371,61 @@ fn draw_context_dock(frame: &mut Frame, breakdown: &ContextBreakdown, area: Rect
     );
 }
 
+/// The `/model` dock's height and content for a frame `width` wide and `height`
+/// tall tall.
+///
+/// Two passes, because the dock is only as tall as what it holds and what it
+/// holds depends on how tall it is: the first asks the panel how many rows it
+/// would like, the second draws into the room that answer earned. The room is
+/// the same one the `/context` dock takes, so neither can push the footer off
+/// the screen.
+fn model_dock(panel: &model_panel::Panel, width: u16, height: u16) -> (u16, Vec<Line<'static>>) {
+    let room = height.saturating_sub(layout::FOOTER_ROWS + 1).max(3);
+    let view = panel.view();
+    let wanted = model_panel::lines(&view, width, room).len() as u16;
+    let rows = (wanted + layout::COMPOSER_BORDER).min(room);
+    let inner = rows.saturating_sub(layout::COMPOSER_BORDER);
+    (rows, model_panel::lines(&view, width, inner))
+}
+
+/// The model dock: the row above the footer, the full width of the terminal,
+/// where the composer would otherwise be.
+///
+/// The panel owns what is inside — the title, the list or the form, the note and
+/// the keys — and this gives it a frame and a border. The click targets come
+/// from the same function that cut the rows to size, so a click can only name a
+/// row the frame drew.
+fn draw_model_dock(frame: &mut Frame, lines: &[Line<'static>], area: Rect, app: &mut App) {
+    if area.height < 3 || area.width < 8 {
+        app.model_rows.clear();
+        return;
+    }
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_type(BorderType::Plain)
+        .border_style(Style::default().fg(CYAN.color()))
+        .title(Span::styled(
+            format!(" /model · {} ", model_panel::TITLE),
+            Style::default().fg(NOTE.color()),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        app.model_rows.clear();
+        return;
+    }
+    app.model_rows = app
+        .models
+        .as_ref()
+        .map(|panel| model_panel::rows_at(&panel.view(), inner.width, inner.height, inner.y))
+        .unwrap_or_default();
+    frame.render_widget(
+        Paragraph::new(lines.to_vec()).style(Style::default().bg(Color::Reset)),
+        inner,
+    );
+}
+
 /// Put the activity summary at the right end of the status row.
 ///
 /// The row already says on the left what is running; this is the other half of
@@ -3203,6 +3517,9 @@ mod stream_blocks {
             prompt_rows: Vec::new(),
             sessions_link: None,
             ctx_link: None,
+            model_link: None,
+            models: None,
+            model_rows: Vec::new(),
             context: None,
             activity: Activity::default(),
             hovered: None,
@@ -5833,6 +6150,201 @@ hai",
         a.last_usage = Some((40_000, 17_000));
         drawn(&mut a, 100, 30);
         assert!(a.ctx_link.is_none());
+    }
+
+    // ---------------------------------------------------------------------
+    // The "Select Model" panel: the composer's `/model`, and a way in from the
+    // model's own name on the border.
+    // ---------------------------------------------------------------------
+
+    /// A model as the binary sends it.
+    fn model(
+        id: &str,
+        name: &str,
+        context: Option<u64>,
+        thinking: model_panel::Thinking,
+    ) -> model_panel::Model {
+        model_panel::Model {
+            id: id.to_string(),
+            model: name.to_string(),
+            context,
+            thinking,
+        }
+    }
+
+    /// `/model` with nothing after it is a panel, not a line for the binary: it
+    /// docks where the composer was, and `Esc` gives the composer back.
+    #[test]
+    fn the_model_panel_opens_from_the_composer_and_esc_closes_it() {
+        let mut a = app();
+        let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+        a.requests = Some(tx);
+        a.input = "/model".into();
+
+        assert!(a.composer_command("/model"), "the composer takes it");
+        assert!(a.models.is_some(), "the panel is open");
+        assert!(a.input.is_empty(), "and the composer let go of the line");
+        assert!(
+            matches!(rx.try_recv(), Ok(UiRequest::Models)),
+            "the list was asked for: the surface reads no config"
+        );
+
+        let rows = drawn(&mut a, 80, 24);
+        let joined = rows.join("\n");
+        assert!(joined.contains(model_panel::TITLE), "{joined}");
+        // The dock stands where the composer would have: one slot, one thing.
+        assert!(!rows.iter().any(|row| row.contains("❯")), "{joined}");
+
+        // Every key is the panel's while it is up, `Esc` included.
+        assert!(a.panel_key(KeyCode::Esc));
+        assert!(a.models.is_none(), "Esc closes it");
+        let rows = drawn(&mut a, 80, 24);
+        let joined = rows.join("\n");
+        assert!(!joined.contains(model_panel::TITLE), "{joined}");
+        // The composer is back in its own slot, rule and all.
+        let (top, bottom) = composer_rules(&rows);
+        assert!(top < bottom, "the composer came back");
+
+        // `/model <id>` is still a change the binary makes: the panel never
+        // opens for it.
+        let mut b = app();
+        assert!(!b.composer_command("/model opus"));
+        assert!(b.models.is_none());
+    }
+
+    /// A dock too small to hold its own frame draws what fits and nothing else:
+    /// a narrow or short terminal is a smaller page, not a panic.
+    #[test]
+    fn the_model_panel_survives_a_narrow_terminal() {
+        let mut a = app();
+        a.open_models();
+        a.take_models(
+            vec![model(
+                "opus",
+                "claude-opus-4",
+                Some(200_000),
+                model_panel::Thinking::High,
+            )],
+            "opus",
+        );
+        for (width, height) in [(80u16, 24u16), (40, 12), (20, 10), (12, 6), (8, 4), (4, 3)] {
+            let rows = drawn(&mut a, width, height);
+            assert_eq!(rows.len(), height as usize);
+            // Nothing was drawn into a column the terminal does not have.
+            assert!(
+                rows.iter().all(|row| row.chars().count() <= width as usize),
+                "{width}x{height}: {rows:?}"
+            );
+        }
+    }
+
+    /// The model's name on the border is a link: the pointer tints it, the
+    /// columns beside it on the same row are not, and a click opens the panel.
+    #[test]
+    fn a_click_on_the_model_name_opens_the_panel() {
+        let mut a = app();
+        a.header.model = "agnes-3.0-flash".into();
+        a.header.thinking = "medium".into();
+        a.header.mode = "ask".into();
+        let rows = drawn(&mut a, 100, 30);
+        let rect = a.model_link.expect("the name was painted, so it is a link");
+        assert!(rect.width > 0 && rect.right() <= 100, "{rect:?}");
+        // The cells it names are the name's own, and the effort follows them.
+        let row: Vec<char> = rows[rect.y as usize].chars().collect();
+        let shown: String = row[rect.x as usize..(rect.x + rect.width) as usize]
+            .iter()
+            .collect();
+        assert_eq!(shown, "agnes-3.0-flash");
+        assert!(
+            rows[rect.y as usize].contains("[medium]"),
+            "the effort rides beside it: {:?}",
+            rows[rect.y as usize]
+        );
+
+        assert_eq!(a.hover_target(rect.x, rect.y), Some(Hover::ModelTitle));
+        // The mode on the same row is state, not a target.
+        assert_eq!(a.hover_target(rect.right() + 3, rect.y), None);
+
+        // Under the pointer the name takes the tint every link takes, and it
+        // keeps it only while the pointer is there.
+        let (_, fg, bg, _) = cell_at(&frame(&mut a, 100, 30), rect.x, rect.y);
+        assert_eq!((fg, bg), (Color::Rgb(226, 244, 255), Color::Reset));
+        a.hovered = Some(Hover::ModelTitle);
+        let (symbol, fg, bg, _) = cell_at(&frame(&mut a, 100, 30), rect.x, rect.y);
+        assert_eq!(symbol, "a", "the first letter of the name");
+        assert_eq!(bg, Color::Rgb(38, 47, 58));
+        assert_eq!(fg, Color::Rgb(56, 214, 238), "the name keeps the accent");
+
+        // Nothing behind the panel is hoverable, and the name can only be
+        // clicked while the composer is the thing in that slot.
+        a.hovered = None;
+        a.press(rect.x, rect.y);
+        a.release(rect.x, rect.y);
+        assert!(a.models.is_some(), "the name is a way in");
+    }
+
+    /// The list the binary answers with is what the panel draws, and the row the
+    /// session is running is what the title over the composer says.
+    #[test]
+    fn the_answer_fills_the_list_and_names_the_running_model() {
+        let mut a = app();
+        a.open_models();
+        a.take_models(
+            vec![
+                model(
+                    "opus",
+                    "claude-opus-4",
+                    Some(200_000),
+                    model_panel::Thinking::High,
+                ),
+                model("gpt", "gpt-5", None, model_panel::Thinking::Off),
+            ],
+            "gpt",
+        );
+        let view = a.models.as_ref().expect("still open").view();
+        assert_eq!(view.rows.len(), 2);
+        assert!(view.rows[1].current, "the running profile is marked");
+        // A profile that sends no effort puts no bracket on the border.
+        assert_eq!(a.header.thinking, "");
+
+        let rows = drawn(&mut a, 80, 24).join("\n");
+        assert!(rows.contains("claude-opus-4"), "{rows}");
+        assert!(rows.contains("ctx 200k"), "the window is drawn: {rows}");
+        assert!(rows.contains("[high]"), "and the effort: {rows}");
+
+        // The row the binary moves to is the row both surfaces agree on.
+        a.take_models(
+            vec![model(
+                "opus",
+                "claude-opus-4",
+                None,
+                model_panel::Thinking::High,
+            )],
+            "opus",
+        );
+        assert_eq!(a.header.thinking, "high");
+        // The model's own name is the binary's to send, not the list's: a run
+        // may name a model its profile does not, and `UiEvent::Model` is what
+        // moves it.
+        a.header.model = "flag-model".into();
+        a.take_models(
+            vec![model(
+                "opus",
+                "claude-opus-4",
+                None,
+                model_panel::Thinking::Low,
+            )],
+            "opus",
+        );
+        assert_eq!(a.header.model, "flag-model");
+        assert_eq!(a.header.thinking, "low", "the effort still follows");
+
+        // What the binary says back is the panel's note, where the reader asked.
+        if let Some(panel) = a.models.as_mut() {
+            panel.set_note(Some("đã lưu vào aivora.toml".into()));
+        }
+        let rows = drawn(&mut a, 80, 24).join("\n");
+        assert!(rows.contains("đã lưu vào aivora.toml"), "{rows}");
     }
 
     /// The panel says where the window went: the title's share, the mark the
