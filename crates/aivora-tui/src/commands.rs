@@ -58,6 +58,11 @@ pub const COMMANDS: &[Command] = &[
         summary: "discovered skills",
     },
     Command {
+        name: "mcp",
+        args: "",
+        summary: "MCP servers, their tools and their state",
+    },
+    Command {
         name: "plan",
         args: "",
         summary: "investigate read-only and propose a plan, then back",

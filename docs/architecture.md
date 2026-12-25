@@ -1,6 +1,6 @@
 # Architecture
 
-Aivora Code is a Cargo workspace: eleven library crates plus the
+Aivora Code is a Cargo workspace: twelve library crates plus the
 `aivora` binary. The design rule is simple — each concern lives in
 exactly one crate and dependencies point one way. Every surface (CLI,
 REPL, TUI, print mode) drives the same `AgentBackend` contract, renders
@@ -20,7 +20,8 @@ the protocol envelopes it subscribes to, and answers approvals through
 | `aivora-gate` | The single permission gate: modes, pattern/plain rules, catastrophic-command blocklist, session grants, decision records. |
 | `aivora-runtime` | The host layer: owns the agent, transcript, recorder and hooks for a turn and publishes its events, plus durable SQLite sessions — append-only event log, message history, list/resume, process lease, export/import. |
 | `aivora-telemetry` | SQLite event sink per workspace (in the state directory, never in the project) with queryable projections, usage summaries, and a verified one-time move of a database an older build left behind. |
-| `aivora-config` | TOML config and provider profiles, context files, skills discovery, JSON hooks. |
+| `aivora-config` | TOML config and provider profiles, context files, skills discovery, JSON hooks, and the `[mcp.servers.<id>]` tables — including the atomic `enabled` switch the panel writes without disturbing a comment. |
+| `aivora-mcp` | An MCP client: `initialize` → `notifications/initialized` → `tools/list` over a stdio child or an HTTP endpoint, the tools a server advertises, and one short `error` per failed server. A bearer token is read from the environment when the connection opens and is never written into a log, an error or a stored transcript. |
 | `aivora-tui` | The interactive surface: a transcript model rendered at draw time and wrapped to the real terminal width, scrollback, Markdown, an approval popup, slash commands and a usage footer. |
 | `aivora` (binary) | CLI surface: flags, subcommands, TUI/REPL dispatch, print-mode output contract, wiring. |
 

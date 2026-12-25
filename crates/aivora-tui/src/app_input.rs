@@ -37,6 +37,7 @@ impl App {
             "/context" => self.open_context(),
             "/model" => self.open_models(),
             "/skills" => self.open_skills(),
+            "/mcp" => self.open_mcp(),
             "/plan" => self.toggle_plan(),
             _ => return false,
         }
@@ -188,6 +189,10 @@ impl App {
         }
         if self.skills.is_some() {
             self.skills_key(code);
+            return true;
+        }
+        if self.mcp.is_some() {
+            self.mcp_key(code);
             return true;
         }
         if self.context.is_none() {

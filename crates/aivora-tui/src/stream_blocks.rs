@@ -53,6 +53,10 @@ fn app() -> App {
         skills_hits: Vec::new(),
         skills_mark: None,
         skill_pending: std::collections::BTreeMap::new(),
+        mcp: None,
+        mcp_rows: Vec::new(),
+        mcp_hits: Vec::new(),
+        mcp_mark: None,
         context: None,
         activity: Activity::default(),
         plan: todo_bar::Plan::default(),
@@ -4940,4 +4944,223 @@ fn the_plan_bar_survives_a_narrow_terminal() {
             }
         }
     }
+}
+
+/// One connected and one switched off, so the title has a fraction to say, both
+/// marks are on screen and the preview has a tool list to show.
+fn two_servers() -> Vec<mcp_panel::Server> {
+    vec![
+        mcp_panel::Server {
+            id: "docs".to_string(),
+            transport: "http".to_string(),
+            target: "https://example.test/mcp".to_string(),
+            state: mcp_panel::State::Connected,
+            tools: vec!["search".to_string(), "read".to_string()],
+        },
+        mcp_panel::Server {
+            id: "local".to_string(),
+            transport: "stdio".to_string(),
+            target: "node server.js".to_string(),
+            state: mcp_panel::State::Disabled,
+            tools: Vec::new(),
+        },
+    ]
+}
+
+/// The next question the surface asked about a server, skipping whatever came
+/// before it: opening the dock asks for the table first.
+fn next_mcp_request(rx: &std::sync::mpsc::Receiver<UiRequest>) -> UiRequest {
+    loop {
+        match rx.try_recv() {
+            Ok(UiRequest::Mcp) => continue,
+            Ok(
+                request @ (UiRequest::SetMcp { .. }
+                | UiRequest::SaveMcp { .. }
+                | UiRequest::ReloadMcp { .. }),
+            ) => return request,
+            Ok(_) => continue,
+            Err(_) => panic!("no server question was asked"),
+        }
+    }
+}
+
+/// Where the foot's button that asks for `act` was drawn.
+fn mcp_button(a: &App, act: mcp_panel::Act) -> Rect {
+    a.mcp_hits
+        .iter()
+        .find(|(_, here)| *here == act)
+        .map(|(rect, _)| *rect)
+        .unwrap_or_else(|| panic!("no target for {act:?}"))
+}
+
+/// The `/mcp` dock wears the same frame as `/skills` and draws the table it was
+/// sent: the count, the mark, the transport and the state, with the two rows about
+/// the chosen server under the list.
+#[test]
+fn the_mcp_dock_draws_the_table_it_was_sent() {
+    let mut a = app();
+    let (tx, _rx) = std::sync::mpsc::channel::<UiRequest>();
+    a.requests = Some(tx);
+    a.open_mcp();
+    assert!(a.mcp.is_some(), "the dock is open");
+    a.take_mcp(two_servers());
+
+    let rows = drawn(&mut a, 100, 30);
+    let joined = rows.join(
+        "
+",
+    );
+    assert!(joined.contains("MCP · 1/2 bật · 2 tool"), "{joined}");
+    assert!(joined.contains("[x] docs"), "{joined}");
+    assert!(joined.contains("http"), "{joined}");
+    assert!(joined.contains("connected · 2 tools"), "{joined}");
+    assert!(joined.contains("[ ] local"), "{joined}");
+    assert!(joined.contains("stdio"), "{joined}");
+    assert!(joined.contains("disabled"), "{joined}");
+    // The two rows about the chosen server: how it is reached, then its tools.
+    assert!(joined.contains("https://example.test/mcp"), "{joined}");
+    assert!(joined.contains("tools: search, read"), "{joined}");
+    // The foot names the keys the panel answers.
+    assert!(joined.contains("Space bật/tắt"), "{joined}");
+    assert!(joined.contains("r nạp lại"), "{joined}");
+    assert!(!a.mcp_hits.is_empty(), "the foot has buttons");
+    assert!(a.mcp_mark.is_some(), "and the mark has a column");
+
+    // `j` walks to the second row, and the preview follows it; `r` asks the binary
+    // to list that server's tools again, and changes nothing here by itself.
+    assert!(a.panel_key(KeyCode::Char('j'), false));
+    let rows = drawn(&mut a, 100, 30);
+    let joined = rows.join(
+        "
+",
+    );
+    assert!(joined.contains("node server.js"), "{joined}");
+    assert!(joined.contains("đang tắt — Space để bật lại"), "{joined}");
+    assert!(a.panel_key(KeyCode::Char('r'), false));
+    assert!(
+        matches!(next_mcp_request(&_rx), UiRequest::ReloadMcp { id } if id == "local"),
+        "`r` asks about the row the walk stopped on"
+    );
+
+    // A second answer replaces the table under the reader, chosen row and all.
+    a.take_mcp(vec![mcp_panel::Server {
+        id: "docs".to_string(),
+        transport: "http".to_string(),
+        target: "https://example.test/mcp".to_string(),
+        state: mcp_panel::State::Error("initialize failed".to_string()),
+        tools: Vec::new(),
+    }]);
+    let rows = drawn(&mut a, 100, 30);
+    let joined = rows.join(
+        "
+",
+    );
+    // A server that failed is still switched on, so the count does not move; what
+    // moved is the state, and the reason under it.
+    assert!(joined.contains("MCP · 1/1 bật · 0 tool"), "{joined}");
+    assert!(!joined.contains("stdio"), "the old table is gone: {joined}");
+    assert!(joined.contains("initialize failed"), "{joined}");
+}
+
+/// The foot's buttons are the keys they name, so a press there sends the question
+/// the keystroke would — and `Enter` asks for the whole table to be written down.
+#[test]
+fn a_press_on_the_mcp_foot_asks_for_what_the_button_names() {
+    let mut a = app();
+    let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+    a.requests = Some(tx);
+    a.open_mcp();
+    a.take_mcp(two_servers());
+    drawn(&mut a, 100, 30);
+
+    // `Space` turns the chosen row off for this session at once: nothing is written
+    // until `Enter`, and the title follows before the answer.
+    assert!(a.panel_key(KeyCode::Char(' '), false));
+    match next_mcp_request(&rx) {
+        UiRequest::SetMcp { id, on } => {
+            assert_eq!(id, "docs");
+            assert!(!on, "it was on, so it is off");
+        }
+        _ => panic!("a space asked for something else"),
+    }
+    let rows = drawn(&mut a, 100, 30);
+    let joined = rows.join(
+        "
+",
+    );
+    assert!(joined.contains("[ ] docs"), "{joined}");
+    assert!(joined.contains("MCP · 0/2 bật"), "{joined}");
+
+    // `r` is a button too, and it names the row the walk stopped on.
+    assert!(a.panel_key(KeyCode::Char('r'), false));
+    assert!(matches!(
+        next_mcp_request(&rx),
+        UiRequest::ReloadMcp { id } if id == "docs"
+    ));
+
+    // `Enter` asks for the whole table: the row the reader moved is the one that
+    // differs, and the other keeps its place rather than being left out.
+    drawn(&mut a, 100, 30);
+    let write = mcp_button(&a, mcp_panel::Act::Key(KeyCode::Enter));
+    a.press(write.x + 1, write.y);
+    a.release(write.x + 1, write.y);
+    match next_mcp_request(&rx) {
+        UiRequest::SaveMcp { switches } => {
+            assert_eq!(
+                switches,
+                vec![("docs".to_string(), false), ("local".to_string(), false)],
+                "both rows, as the panel draws them"
+            );
+        }
+        _ => panic!("`Enter` asked for something else"),
+    }
+    assert!(a.mcp.is_some(), "a save leaves the dock open to say so");
+}
+
+/// The `[x]`/`[ ]` is a button of its own, and `Esc` closes the dock: a press on
+/// the mark flips that row at once, where a press elsewhere on it only chooses it.
+#[test]
+fn a_press_on_the_mcp_mark_flips_the_row_without_choosing_it_first() {
+    let mut a = app();
+    let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+    a.requests = Some(tx);
+    a.open_mcp();
+    a.take_mcp(two_servers());
+    drawn(&mut a, 100, 30);
+
+    let mark = a.mcp_mark.expect("the dock drew a mark column");
+    let targets = a.mcp_rows.clone();
+    let second = targets
+        .iter()
+        .find(|(_, hit)| *hit == mcp_panel::Hit::Row(1))
+        .map(|(row, _)| *row)
+        .expect("the second row is on screen");
+    a.press(mark + 1, second);
+    a.release(mark + 1, second);
+    match next_mcp_request(&rx) {
+        UiRequest::SetMcp { id, on } => {
+            assert_eq!(id, "local");
+            assert!(on, "it was off, so it is on");
+        }
+        _ => panic!("the mark asked for something else"),
+    }
+    assert_eq!(
+        a.mcp.as_ref().expect("open").view().selected,
+        1,
+        "and chosen"
+    );
+
+    // The wheel walks the list rather than scrolling the dock's own rows.
+    a.mcp_wheel(true);
+    assert_eq!(
+        a.mcp.as_ref().expect("open").view().selected,
+        0,
+        "the wheel up is the row above, as `k` is"
+    );
+    a.mcp_wheel(false);
+    assert_eq!(a.mcp.as_ref().expect("open").view().selected, 1);
+    // `Esc` is the way out, and it leaves no target behind.
+    assert!(a.panel_key(KeyCode::Esc, false));
+    assert!(a.mcp.is_none(), "the dock is gone");
+    assert!(a.mcp_hits.is_empty(), "with no target left behind");
 }

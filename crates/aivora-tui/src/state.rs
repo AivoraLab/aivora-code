@@ -281,6 +281,18 @@ pub(crate) struct App {
     /// and `s` write down. A filter can hide the row that changed, so the
     /// decisions cannot be read back off the frame that is on screen.
     pub(crate) skill_pending: std::collections::BTreeMap<String, bool>,
+    /// The "MCP" dock, while it is open over the composer.
+    pub(crate) mcp: Option<mcp_panel::Panel>,
+    /// The dock's server rows and foot buttons on the last frame, so a click lands
+    /// where the frame drew: the row under the pointer, and the button whose cells
+    /// it fell in.
+    pub(crate) mcp_rows: Vec<(u16, mcp_panel::Hit)>,
+    /// Each button of the dock's foot on screen and what a press there asks for.
+    pub(crate) mcp_hits: Vec<(Rect, mcp_panel::Act)>,
+    /// The screen column the `[x]`/`[ ]` stands on, while the dock drew one: the
+    /// mark is a button of its own, so a press there toggles at once instead of
+    /// taking the choosing press the rest of the row needs.
+    pub(crate) mcp_mark: Option<u16>,
     /// Where the model's window went, while the panel is open. The numbers are
     /// the binary's: the surface draws them and asks nothing else.
     pub(crate) context: Option<ContextBreakdown>,

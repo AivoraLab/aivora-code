@@ -396,6 +396,170 @@ impl App {
         }
     }
 
+    /// Open the "MCP" dock over the composer.
+    ///
+    /// The panel starts empty and asks for the table: the servers live in the
+    /// config file, and the state each one is in lives with the process that
+    /// started it — this surface reads neither. An empty panel that fills in when
+    /// the answer lands is better than a panel of guesses, the same bargain
+    /// `/skills` makes.
+    pub(crate) fn open_mcp(&mut self) {
+        self.mcp = Some(mcp_panel::Panel::new(Vec::new()));
+        self.mcp_rows.clear();
+        self.mcp_hits.clear();
+        self.mcp_mark = None;
+        self.hovered = None;
+        self.ask(UiRequest::Mcp);
+    }
+
+    /// Close the dock. A switch the reader made is already the session's, so there
+    /// is nothing here to write down or take back.
+    fn close_mcp(&mut self) {
+        self.mcp = None;
+        self.mcp_rows.clear();
+        self.mcp_hits.clear();
+        self.mcp_mark = None;
+        self.hovered = None;
+    }
+
+    /// Take the table the binary answered with.
+    ///
+    /// The panel keeps the chosen row by id and clears the note it was showing,
+    /// because both described the state this answer just replaced.
+    pub(crate) fn take_mcp(&mut self, servers: Vec<mcp_panel::Server>) {
+        if let Some(panel) = self.mcp.as_mut() {
+            panel.set_servers(servers);
+        }
+    }
+
+    /// The one line the binary said back about a server.
+    ///
+    /// An answer about a dock that has already closed still reaches the transcript,
+    /// which is the only place left — a connection that failed, or a write that was
+    /// refused, must not disappear with the frame.
+    pub(crate) fn take_mcp_applied(&mut self, note: Option<String>) {
+        match self.mcp.as_mut() {
+            Some(panel) => panel.set_note(note),
+            None => {
+                if let Some(note) = note {
+                    self.push_entry(Entry::Note(note));
+                }
+            }
+        }
+    }
+
+    /// One key for the "MCP" dock.
+    ///
+    /// The panel turns a key into the one thing it wants done — flip a row, list a
+    /// server's tools again, write the switches down, or go away — and this carries
+    /// it out as a question for the binary, which owns the config file, the servers
+    /// and the tool surface the agent is offered.
+    pub(crate) fn mcp_key(&mut self, code: KeyCode) {
+        let Some(action) = self.mcp.as_mut().and_then(|panel| panel.key(code)) else {
+            return;
+        };
+        self.mcp_action(action);
+    }
+
+    /// One turn of the wheel over the "MCP" dock: the next row down, or the one
+    /// above it — the same trip `j` and `k` make, for the same reason the skills
+    /// dock's wheel walks its list rather than scrolling rows on its own.
+    pub(crate) fn mcp_wheel(&mut self, up: bool) {
+        let code = if up { KeyCode::Up } else { KeyCode::Down };
+        self.mcp_key(code);
+    }
+
+    /// The one thing the dock asked for, carried out. A key and a press are two ways
+    /// to say the same thing, so they leave by one door.
+    fn mcp_action(&mut self, action: mcp_panel::Action) {
+        match action {
+            // Applied to this session at once: the reader watched the mark and the
+            // title move, and the tool surface the next turn advertises is what they
+            // are reading about. `Enter` is what writes it down.
+            mcp_panel::Action::Toggle { id } => {
+                let on = self.mcp_on(&id);
+                self.ask(UiRequest::SetMcp { id, on });
+            }
+            mcp_panel::Action::Reload { id } => self.ask(UiRequest::ReloadMcp { id }),
+            mcp_panel::Action::Save => {
+                // The whole table, not the rows that moved: a switch applied by an
+                // earlier `Space` and never written is exactly the row the write has
+                // to pick up, and the panel is the only place that knows it.
+                let switches = self
+                    .mcp
+                    .as_ref()
+                    .map(|panel| {
+                        panel
+                            .view()
+                            .rows
+                            .into_iter()
+                            .map(|row| (row.id, row.state.is_on()))
+                            .collect::<Vec<(String, bool)>>()
+                    })
+                    .unwrap_or_default();
+                self.ask(UiRequest::SaveMcp { switches });
+            }
+            mcp_panel::Action::Close => self.close_mcp(),
+        }
+    }
+
+    /// The state `id` was just flipped to.
+    ///
+    /// The panel carries the new answer in its own copy before it says what happened,
+    /// so the surface reads it back instead of assuming the opposite of what it last
+    /// sent: a mark the reader clicked twice is where the click left it.
+    fn mcp_on(&self, id: &str) -> bool {
+        self.mcp.as_ref().is_some_and(|panel| {
+            panel
+                .view()
+                .rows
+                .iter()
+                .any(|row| row.id == id && row.state.is_on())
+        })
+    }
+
+    /// A click inside the dock.
+    ///
+    /// The foot answers first, because its buttons are their own cells: a press on
+    /// one runs the key it names. The `[x]`/`[ ]` answers next — it stands in the same
+    /// column on every row, and a press there flips that row at once. Any other cell
+    /// of a row only chooses it, and a second click on the row it chose flips it,
+    /// which is the pair the other two docks make.
+    pub(crate) fn mcp_click(&mut self, x: u16, y: u16) {
+        let pushed = self
+            .mcp_hits
+            .iter()
+            .find(|(rect, _)| mouse::contains(*rect, x, y))
+            .map(|(_, act)| *act);
+        if let Some(act) = pushed {
+            let action = self.mcp.as_mut().and_then(|panel| panel.press(act));
+            if let Some(action) = action {
+                self.mcp_action(action);
+            }
+            return;
+        }
+        let rows = self.mcp_rows.clone();
+        let landed = rows.iter().find(|(row, _)| *row == y).map(|(_, hit)| *hit);
+        if let (Some(mark), Some(mcp_panel::Hit::Row(row))) = (self.mcp_mark, landed) {
+            // The mark is three cells — `[x]`, `[ ]` — and every one of them is the
+            // button: a press on the letters of a button is a press on the button.
+            if x >= mark && x < mark.saturating_add(mcp_panel::MARK_WIDTH) {
+                let action = self
+                    .mcp
+                    .as_mut()
+                    .and_then(|panel| panel.press(mcp_panel::Act::Toggle { row }));
+                if let Some(action) = action {
+                    self.mcp_action(action);
+                }
+                return;
+            }
+        }
+        let clicked = self.mcp.as_mut().and_then(|panel| panel.click(y, &rows));
+        if let Some(action) = clicked {
+            self.mcp_action(action);
+        }
+    }
+
     /// Close the page and put the reader back at the tail of the conversation.
     pub(crate) fn close_page(&mut self) {
         self.page = None;

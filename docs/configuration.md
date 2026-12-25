@@ -287,6 +287,72 @@ back to the whole surface for work that needs it. (`core` gained `job_stop` and
 then `update_todos`, so its schemas grew by two; `/context` measures what the
 run really sends.)
 
+## MCP servers
+
+A Model Context Protocol server extends the tool surface with tools this build did
+not write. Each one lives in a `[mcp.servers.<id>]` table and is started with the
+run; the tools it advertises are offered to the model beside the built-in ones,
+under the name `mcp__<server>__<tool>`, and every call to one passes the same gate
+as any other tool.
+
+```toml
+# A subprocess, spoken to over its stdin and stdout.
+[mcp.servers.files]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+env = { FILES_ROOT = "." }
+timeout_secs = 30
+enabled = true
+
+# An endpoint, spoken to with JSON-RPC over HTTP.
+[mcp.servers.docs]
+url = "https://mcp.example.com/mcp"
+headers = { "X-Workspace" = "${WORKSPACE_ID}" }
+bearer_token_env = "DOCS_MCP_TOKEN"
+```
+
+| Key | Meaning |
+|---|---|
+| `command` | The program to run, for a stdio server. Exactly one of `command` and `url` belongs in a table: neither is a server with no way in, both is a table that was half-edited, and the loader refuses both cases by name. |
+| `args` | Arguments for `command`. |
+| `env` | Extra environment variables for the child process, as a table of strings. |
+| `url` | The endpoint to POST to, for an HTTP server. |
+| `headers` | Headers sent with every request. A value may hold `"${NAME}"`, filled in from the environment when the request is built. |
+| `bearer_token_env` | The *name* of the environment variable holding the token. The value is read when the client connects and is never written anywhere; a value that cannot be a variable name is refused at load, because a secret written into a file must not be echoed back either. |
+| `transport` | Optional, `"stdio"`, `"http"` or `"streamable-http"`. It has to agree with the shape of the table — the keys already say which one it is. |
+| `enabled` | Whether the server is used. Absent means on; `enabled = false` keeps a table in the file unstarted. |
+| `timeout_secs` | How long one request may take. Absent means the client's own budget; `0` is refused, because it is not a timeout. |
+
+A server that fails to start is a `warning:` line on stderr and a server that is not
+connected; it never fails the run. Its tools are simply not offered, and the servers
+beside it keep their place.
+
+### The `/mcp` command
+
+`/mcp` lists every configured server — its id, its transport and its state — on both
+surfaces: the TUI opens a dock over the composer, and the line REPL prints the same
+table as text. The dock is a table of four columns: `[x]`/`[ ]` for the switch, the
+id, `stdio`/`http`, and the state — `connected · N tools`, `disabled` or `error`.
+Under the list, two rows say what the chosen server is doing: the failure message
+for one whose last attempt failed, and otherwise the command or endpoint it uses
+followed by the tools it offers.
+
+| Key | What it does |
+|---|---|
+| `↑`/`↓`, `j`/`k` | Choose a server. |
+| `Space` | Switch the chosen server on or off for this session: it is connected at once, or stopped and its tools taken off the surface. The config file is not touched. |
+| `r` | List the chosen server's tools again, connecting it first if it is not connected. |
+| `Enter` | Write the whole table down, atomically, and apply whatever the session had not taken yet. |
+| `Esc` | Close the dock. |
+| Wheel | Walk the list, as `↑`/`↓` do. |
+| Click | Choose a row; a second click on the chosen row switches it; a click on the `[x]`/`[ ]` switches it at once; a click on a button of the foot is the key it names. |
+
+`Space` is the session's, so a server can be tried off without editing a file the
+user reviewed. `Enter` is what writes it down — and when a turn is running, the write
+waits for that turn to end instead of being dropped: a turn that already sent its
+request cannot take a new tool surface, so the switches land with the first request
+that can carry them, before the queued next line opens a turn.
+
 ## Run budget
 
 ```toml

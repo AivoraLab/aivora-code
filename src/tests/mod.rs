@@ -2,6 +2,7 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+mod mcp_cmd;
 mod model_cmd;
 mod models_fetch;
 mod page_conversation;
@@ -99,6 +100,8 @@ fn page_setup(cwd: &Path) -> SessionSetup {
         tool_execution: ToolExecutionMode::Sequential,
         run_budget: None,
         pending_system_prompt: None,
+        pending_mcp: Vec::new(),
+        pending_extra_tools: false,
         system_prompt: String::new(),
         session_skills: Arc::new(Mutex::new(BTreeMap::new())),
         mode: PermissionMode::Ask,

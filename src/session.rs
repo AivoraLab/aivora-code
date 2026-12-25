@@ -232,6 +232,16 @@ pub(crate) struct SessionSetup {
     /// the runtime will take it. A prompt dropped at that point would leave the
     /// reader's switch showing in `/context` and absent from the next request.
     pub(crate) pending_system_prompt: Option<String>,
+    /// The switches the `/mcp` panel asked to write while a turn held the agent, in
+    /// the order they were asked for: the server's id and whether it is on.
+    ///
+    /// A turn that is running already sent its request with the tool surface it
+    /// started with, so the file and the surface the switches describe wait here —
+    /// the same wait `pending_system_prompt` is, for the same reason.
+    pub(crate) pending_mcp: Vec<(String, bool)>,
+    /// Whether the tool surface changed while a turn ran and the backend refused to
+    /// take it. Made good when that turn ends, beside `pending_mcp`.
+    pub(crate) pending_extra_tools: bool,
     /// The system prompt that replaces the stored one at the head of history.
     ///
     /// It is rebuilt whenever the skill switch moves, so the session this

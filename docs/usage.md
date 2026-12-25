@@ -185,6 +185,7 @@ Slash commands:
 | `/model [id]` | Show or switch the model |
 | `/sessions` | List recent sessions |
 | `/skills` | List discovered skills |
+| `/mcp` | List the configured MCP servers and their state |
 | `/quit` | Exit |
 
 When the permission gate asks about a tool call, answer `y` to allow

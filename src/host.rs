@@ -300,6 +300,12 @@ pub(crate) async fn run_tui(
                         // that starts without it is a turn the reader's switch did
                         // not reach, which is the whole bug this waits out.
                         flush_pending_prompt(setup, &backend);
+                        // And the same for the MCP panel: the switches a save asked
+                        // for while this turn ran are written now, and the tool
+                        // surface it could not take goes in with them — before the
+                        // queue's next line opens a turn, so no request is sent with
+                        // a surface the reader has already changed.
+                        flush_pending_mcp(&event_tx, setup, &backend).await;
                         let _ = event_tx.send(aivora_tui::UiEvent::TurnDone);
                         continue;
                     }
@@ -350,6 +356,20 @@ pub(crate) async fn run_tui(
                     request @ (aivora_tui::UiRequest::Skills
                     | aivora_tui::UiRequest::SetSkill { .. }) => {
                         answer_skills(&event_tx, setup, &backend, skills, args, request);
+                        continue;
+                    }
+                    // The MCP panel's questions are answered here for the same
+                    // reason the skills panel's are: they start and stop processes,
+                    // write the config file and move the tool surface this loop
+                    // hands the agent. `running` is what says whether a turn is
+                    // holding the agent: `Enter` is the one verb that cannot land
+                    // under one, and it waits rather than being dropped.
+                    request @ (aivora_tui::UiRequest::Mcp
+                    | aivora_tui::UiRequest::SetMcp { .. }
+                    | aivora_tui::UiRequest::SaveMcp { .. }
+                    | aivora_tui::UiRequest::ReloadMcp { .. }) => {
+                        let busy = running.is_some();
+                        answer_mcp(&event_tx, setup, &backend, busy, request).await;
                         continue;
                     }
                     // A posture is the agent's, not the page's: the word goes to
@@ -484,6 +504,10 @@ pub(crate) async fn run_tui(
                     let disabled = disabled_names(&setup.cfg, &setup.session_skills.lock().unwrap());
                     skills_listing(&setup.cwd, skills, &disabled)
                 }
+                // The composer opens the dock for a bare `/mcp`, so this arm
+                // answers the name if it ever reaches the match: the same rows,
+                // printed instead of drawn.
+                "mcp" => mcp_listing(&setup.cfg, &setup.mcp.statuses().await),
                 "sessions" => {
                     // The page lists the sessions itself now, so no line list
                     // goes into the conversation: the rows are the answer, and

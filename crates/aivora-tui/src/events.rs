@@ -88,6 +88,23 @@ pub enum UiRequest {
     /// and `false` keeps it for this session only — the prompt still changes
     /// either way, which is what makes the row's tokens worth reading.
     SetSkill { name: String, on: bool, save: bool },
+    /// Send the configured MCP servers, with the state each one is in and the tools
+    /// each one offers, for the `/mcp` panel.
+    Mcp,
+    /// Switch server `id` on or off for this session: it is connected, or stopped
+    /// and its tools taken off the surface, before the answer comes back. The config
+    /// file is left alone — [`UiRequest::SaveMcp`] is what writes it down.
+    SetMcp { id: String, on: bool },
+    /// Write every switch the panel is showing into the config file, atomically, and
+    /// apply the ones the session has not taken yet.
+    ///
+    /// The whole table travels rather than the rows the reader moved, because the
+    /// panel holds what the session really is: a switch applied by an earlier
+    /// `Space` and never written is exactly the row this has to pick up.
+    SaveMcp { switches: Vec<(String, bool)> },
+    /// List server `id`'s tools again, connecting it first if it is not connected:
+    /// the dock's `r`.
+    ReloadMcp { id: String },
     /// Set the gate's posture to `mode`, spelled the way the config file spells
     /// it: `ask`, `plan`, `accept-edits`, `full-access`, `read-only`.
     ///
@@ -165,6 +182,17 @@ pub enum UiEvent {
     /// one line the panel prints back — what was written, or why it was refused
     /// — and the [`UiEvent::Skills`] before it carries the new switches.
     SkillsApplied {
+        note: Option<String>,
+    },
+    /// The configured MCP servers, each with its state and the tools it offers, for
+    /// the `/mcp` panel.
+    Mcp {
+        servers: Vec<mcp_panel::Server>,
+    },
+    /// What the binary did with the `/mcp` panel's last ask. `note` is the one line
+    /// the panel prints back — what was written, or why it was refused — and the
+    /// [`UiEvent::Mcp`] before it carries the states it left behind.
+    McpApplied {
         note: Option<String>,
     },
     /// What the run is doing that deserves a number: the todo list and the

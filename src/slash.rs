@@ -17,7 +17,7 @@ pub(crate) fn slash_while_busy(command: &str) -> String {
 /// answer them, and `every_advertised_command_has_a_handler_in_both_surfaces`
 /// keeps the two in step.
 pub(crate) const REPL_COMMANDS: &[&str] = &[
-    "help", "model", "sessions", "context", "skills", "plan", "compact", "quit", "exit",
+    "help", "model", "sessions", "context", "skills", "mcp", "plan", "compact", "quit", "exit",
 ];
 
 /// The same for the TUI. `quit` and `exit` are answered by the widget itself —
@@ -25,7 +25,7 @@ pub(crate) const REPL_COMMANDS: &[&str] = &[
 /// `/plan` is answered by the composer before it ever gets here, and still has
 /// an arm of its own, so the word means the same thing whichever path it takes.
 pub(crate) const TUI_COMMANDS: &[&str] = &[
-    "help", "model", "sessions", "context", "skills", "plan", "compact", "quit", "exit",
+    "help", "model", "sessions", "context", "skills", "mcp", "plan", "compact", "quit", "exit",
 ];
 
 /// What a surface says when the window cannot be counted.

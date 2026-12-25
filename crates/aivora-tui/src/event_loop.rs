@@ -196,6 +196,10 @@ fn run_inner(
         skills_hits: Vec::new(),
         skills_mark: None,
         skill_pending: std::collections::BTreeMap::new(),
+        mcp: None,
+        mcp_rows: Vec::new(),
+        mcp_hits: Vec::new(),
+        mcp_mark: None,
         context: None,
         activity: Activity::default(),
         plan: todo_bar::Plan::default(),
@@ -342,6 +346,8 @@ fn run_inner(
                 UiEvent::ModelsFetched { ids, note } => app.take_fetched(ids, note),
                 UiEvent::Skills { skills } => app.take_skills(skills),
                 UiEvent::SkillsApplied { note } => app.take_skills_applied(note),
+                UiEvent::Mcp { servers } => app.take_mcp(servers),
+                UiEvent::McpApplied { note } => app.take_mcp_applied(note),
                 UiEvent::Activity(activity) => app.activity = activity,
                 // The list itself, not its count: the bar above the composer
                 // names the step in hand, and the checklist it opens prints
@@ -493,6 +499,8 @@ fn run_inner(
                     MouseEventKind::ScrollUp => {
                         if app.skills.is_some() {
                             app.skills_wheel(true);
+                        } else if app.mcp.is_some() {
+                            app.mcp_wheel(true);
                         } else {
                             app.scroll_by(WHEEL_STEP);
                         }
@@ -500,6 +508,8 @@ fn run_inner(
                     MouseEventKind::ScrollDown => {
                         if app.skills.is_some() {
                             app.skills_wheel(false);
+                        } else if app.mcp.is_some() {
+                            app.mcp_wheel(false);
                         } else {
                             app.scroll_by(-WHEEL_STEP);
                         }

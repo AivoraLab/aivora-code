@@ -12,6 +12,9 @@ pub(crate) async fn run_repl(
     // The config's own switches and this session's, joined: the REPL prints the
     // same rows the panel draws, so it reads the same list.
     cfg: &AivoraConfig,
+    // The servers this process started: the listing prints the state each one is
+    // really in, which only the runtime knows.
+    mcp: &McpRuntime,
     session_skills: &SkillSwitch,
     session: &str,
     cwd: &Path,
@@ -124,6 +127,9 @@ pub(crate) async fn run_repl(
                         &disabled_names(cfg, &session_skills.lock().unwrap())
                     )
                 ),
+                // The plain listing is the REPL's version of the dock: one row per
+                // server, the same mark and the same three columns, without the frame.
+                "mcp" => println!("{}", mcp_listing(cfg, &mcp.statuses().await)),
                 // `/plan` toggles: into the posture that investigates read-only
                 // and proposes, and the same word brings back the default one. A
                 // toggle rather than a step round the ring because it is typed

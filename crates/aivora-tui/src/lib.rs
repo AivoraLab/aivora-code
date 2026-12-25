@@ -44,6 +44,9 @@ mod console;
 pub use console::Utf8Console;
 pub mod context_panel;
 mod layout;
+// The "MCP" dock: the panel the composer opens with `/mcp`, where each configured
+// server is switched on or off, reloaded or written down.
+pub mod mcp_panel;
 // The "Select Model" dock: the panel the composer opens with `/model`, and the
 // click target the model's name on the composer's border is.
 pub mod model_panel;

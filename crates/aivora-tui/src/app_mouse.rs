@@ -43,6 +43,13 @@ impl App {
             self.selection = None;
             return;
         }
+        // The MCP dock is a list and a foot as well: the release says what the
+        // cell it landed on means — a row, its mark, or a button of the foot.
+        if self.mcp.is_some() {
+            self.pressed = Some((x, y));
+            self.selection = None;
+            return;
+        }
         if self.palette.is_some() {
             self.pressed = None;
             self.selection = None;
@@ -99,6 +106,16 @@ impl App {
             if !moved {
                 if let Some((px, py)) = pressed {
                     self.skills_click(px, py);
+                }
+            }
+            return;
+        }
+        if self.mcp.is_some() {
+            // The dock covers the composer: a click there is a server row, its mark
+            // or a button of the foot, and a drag over it selects nothing.
+            if !moved {
+                if let Some((px, py)) = pressed {
+                    self.mcp_click(px, py);
                 }
             }
             return;
@@ -254,6 +271,13 @@ impl App {
             .position(|(rect, _)| mouse::contains(*rect, x, y))
         {
             return Some(Hover::SkillsKey(u8::try_from(at).unwrap_or(u8::MAX)));
+        }
+        if let Some(at) = self
+            .mcp_hits
+            .iter()
+            .position(|(rect, _)| mouse::contains(*rect, x, y))
+        {
+            return Some(Hover::McpKey(u8::try_from(at).unwrap_or(u8::MAX)));
         }
         if self
             .context_hits

@@ -136,6 +136,13 @@ pub(crate) fn skills_dock_rows(panel: &skills_panel::Panel, width: u16, height: 
     })
 }
 
+/// How many rows the `/mcp` dock asks for, on the same terms as the other two.
+pub(crate) fn mcp_dock_rows(panel: &mcp_panel::Panel, width: u16, height: u16) -> u16 {
+    dock_rows(width, height, |inside, content| {
+        mcp_panel::lines(&panel.view(), inside, content).len()
+    })
+}
+
 /// The model dock: the row above the footer, the full width of the terminal,
 /// where the composer would otherwise be.
 ///
@@ -299,4 +306,107 @@ pub(crate) fn draw_skills_dock(frame: &mut Frame, area: Rect, app: &mut App) {
     app.skill_rows = rows;
     app.skills_hits = hits;
     app.skills_mark = mark;
+}
+
+/// The MCP dock: the row above the footer, the full width of the terminal, where
+/// the composer would otherwise be.
+///
+/// The panel owns what is inside — the count of servers and tools, the rows with
+/// their `[x]`/`[ ]`, the two rows about the chosen server, the note and the keys —
+/// and this gives it the same thin frame the other three docks wear and nothing
+/// else, because the panel says its own name once, at the top.
+///
+/// The foot is the one part a click target cannot carry on its own: its five
+/// buttons share a row, and a [`mcp_panel::Hit::Foot`] carries only its index. So
+/// the row comes from [`mcp_panel::hits`] and the columns from
+/// [`mcp_panel::foot_columns`], read together into one rectangle per button, and
+/// the mark's own column is kept for the clicks that skip the choosing press.
+pub(crate) fn draw_mcp_dock(frame: &mut Frame, area: Rect, app: &mut App) {
+    if area.height < 3 || area.width < 8 {
+        app.mcp_rows.clear();
+        app.mcp_hits.clear();
+        app.mcp_mark = None;
+        return;
+    }
+    let body = dock_frame(frame, area);
+    if body.width == 0 || body.height == 0 {
+        app.mcp_rows.clear();
+        app.mcp_hits.clear();
+        app.mcp_mark = None;
+        return;
+    }
+    let hovered = match app.hovered {
+        Some(Hover::McpKey(at)) => Some(at as usize),
+        _ => None,
+    };
+    let mut rows: Vec<(u16, mcp_panel::Hit)> = Vec::new();
+    let mut hits: Vec<(Rect, mcp_panel::Act)> = Vec::new();
+    let mut mark = None;
+    if let Some(panel) = app.mcp.as_ref() {
+        let view = panel.view();
+        rows = mcp_panel::hits(&view, body.width, body.height, body.y);
+        let acts = mcp_panel::footer_acts(&view);
+        let columns = mcp_panel::foot_columns(&view, body.width, body.height);
+        hits = rows
+            .iter()
+            .filter_map(|(row, hit)| match hit {
+                mcp_panel::Hit::Foot(index) => {
+                    let at = *index as usize;
+                    // The button was drawn, so it has cells; one the frame cut off
+                    // whole is not here at all.
+                    let (column, width) = *columns.get(at)?;
+                    Some((
+                        Rect::new(body.x.saturating_add(column), *row, width, 1),
+                        *acts.get(at)?,
+                    ))
+                }
+                mcp_panel::Hit::Row(_) => None,
+            })
+            .collect();
+        // Only a list with rows has a mark column to press.
+        if rows
+            .iter()
+            .any(|(_, hit)| matches!(hit, mcp_panel::Hit::Row(_)))
+        {
+            mark = Some(body.x.saturating_add(mcp_panel::MARK_COLUMN));
+        }
+        frame.render_widget(
+            Paragraph::new(mcp_panel::lines_hovered(
+                &view,
+                body.width,
+                body.height,
+                hovered,
+            ))
+            .style(Style::default().bg(Color::Reset)),
+            body,
+        );
+        // The bar goes over the paragraph rather than inside it, so the rows can be
+        // one rectangle wide and still leave the reader a column that says how much
+        // of the list is off screen: the same thin dim bar the skills dock draws.
+        if let Some(scroll) = mcp_panel::scroll(&view, body.width, body.height) {
+            let track = Rect::new(
+                body.x.saturating_add(scroll.column),
+                body.y.saturating_add(scroll.row),
+                1,
+                scroll.height,
+            );
+            let mut bar = ScrollbarState::new(scroll.content)
+                .viewport_content_length(scroll.viewport)
+                .position(scroll.position);
+            frame.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .thumb_symbol("▐")
+                    .track_symbol(Some("│"))
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .thumb_style(Style::default().fg(CYAN.color()))
+                    .track_style(Style::default().fg(RULE.color())),
+                track,
+                &mut bar,
+            );
+        }
+    }
+    app.mcp_rows = rows;
+    app.mcp_hits = hits;
+    app.mcp_mark = mark;
 }

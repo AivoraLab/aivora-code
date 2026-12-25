@@ -17,7 +17,7 @@
 //! begin because one server was misconfigured is not.
 
 use super::*;
-use aivora_mcp::{McpManager, McpTool};
+use aivora_mcp::{McpManager, McpTool, ServerState};
 use aivora_tools::ExtraTools;
 use std::pin::Pin;
 
@@ -88,6 +88,51 @@ impl McpRuntime {
             .map(|tools| tools.clone() as Arc<dyn ExtraTools>)
     }
 
+    /// The state of every configured server, for the `/mcp` panel and the `/mcp`
+    /// listing.
+    ///
+    /// A process with no manager answers an empty list rather than failing: a config
+    /// that names no server has no state to report, and the caller draws the config's
+    /// own rows instead of pretending a server is there.
+    pub(crate) async fn statuses(&self) -> Vec<McpStatus> {
+        // The guard is taken for the read and dropped before the await: a reader is
+        // never queued behind a handshake.
+        let started = { self.servers.started.read().unwrap().clone() };
+        match started {
+            Some(tools) => tools.statuses().await,
+            None => Vec::new(),
+        }
+    }
+
+    /// Connect `id`, or stop it and forget the tools it offered: what one row's
+    /// `Space` asks for.
+    ///
+    /// Both halves are awaited here rather than in the surface, which is what keeps
+    /// the dock painting while a server is spawned or killed — a handshake is a
+    /// process start and several round trips, and none of it belongs on the thread
+    /// that draws.
+    pub(crate) async fn set_enabled(&self, id: &str, on: bool) -> anyhow::Result<()> {
+        let started = { self.servers.started.read().unwrap().clone() };
+        let Some(tools) = started else {
+            anyhow::bail!("config không khai báo server MCP nào")
+        };
+        tools.switch(id, on).await
+    }
+
+    /// List `id`'s tools again, connecting it first if it is not connected: the
+    /// dock's `r`.
+    ///
+    /// A refresh and a connection are the same request to a server that is not
+    /// there, which is why the answer is one `Result`: either the server now reports
+    /// its tools, or its state is `error` with the reason the caller prints.
+    pub(crate) async fn reload(&self, id: &str) -> anyhow::Result<()> {
+        let started = { self.servers.started.read().unwrap().clone() };
+        let Some(tools) = started else {
+            anyhow::bail!("config không khai báo server MCP nào")
+        };
+        tools.reload(id).await
+    }
+
     /// Stop every server. Called once, on the way out of the process.
     ///
     /// This is what keeps a server that was started from being a child nobody
@@ -99,6 +144,19 @@ impl McpRuntime {
             tools.shutdown().await;
         }
     }
+}
+
+/// One server as the panel and the listing describe it: the id its table is keyed
+/// under, the state the manager last saw, and the tools it offers right now.
+///
+/// The tools travel as the names a call has to use, because the two readers of this
+/// value both want names: the panel lists them on its second row, and the listing
+/// counts them. The schemas stay with the manager, where the request that sends them
+/// reads them.
+pub(crate) struct McpStatus {
+    pub(crate) id: String,
+    pub(crate) state: ServerState,
+    pub(crate) tools: Vec<String>,
 }
 
 /// The tools the connected servers offer, as a tool surface.
@@ -136,6 +194,63 @@ impl McpTools {
     async fn shutdown(&self) {
         self.manager.lock().await.shutdown_all().await;
         self.table.write().unwrap().clear();
+    }
+}
+
+impl McpTools {
+    /// What every configured server is doing, in the manager's own order.
+    async fn statuses(&self) -> Vec<McpStatus> {
+        let manager = self.manager.lock().await;
+        manager
+            .server_ids()
+            .into_iter()
+            .map(|id| McpStatus {
+                id: id.to_string(),
+                state: manager.state(id).cloned().unwrap_or(ServerState::Idle),
+                tools: manager
+                    .tools_of(id)
+                    .iter()
+                    .map(|tool| tool.tool.clone())
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Copy the manager's table into the one every request reads.
+    ///
+    /// Called in the same breath as anything that can move a server's tools: a
+    /// request that advertised a tool the manager no longer offers would be a call to
+    /// a process that is not there, and one that kept quiet about a tool it does
+    /// offer is a model that cannot reach it.
+    fn sync_table(&self, manager: &McpManager) {
+        *self.table.write().unwrap() = manager.tools();
+    }
+
+    /// One server's switch, carried out on the manager and reported to the table.
+    ///
+    /// The manager is locked for the length of the change, which is what a connect
+    /// takes anyway; the table is written under that lock rather than after it, so no
+    /// request can read a half-switched surface.
+    async fn switch(&self, id: &str, on: bool) -> anyhow::Result<()> {
+        let mut manager = self.manager.lock().await;
+        let outcome = if on {
+            manager.enable(id).await
+        } else {
+            // A stop has nothing to refuse: the server is stopped or it was not
+            // running, and either way the row is now off.
+            manager.disable(id).await;
+            Ok(())
+        };
+        self.sync_table(&manager);
+        outcome
+    }
+
+    /// One server's tools listed again, and the table told.
+    async fn reload(&self, id: &str) -> anyhow::Result<()> {
+        let mut manager = self.manager.lock().await;
+        let outcome = manager.refresh(id).await;
+        self.sync_table(&manager);
+        outcome
     }
 }
 
@@ -264,5 +379,70 @@ mod tests {
             after.names().is_empty(),
             "a stopped server offers no tool to the session that still holds it"
         );
+    }
+
+    /// A switch moves one server and nothing else: the state the panel lists is the
+    /// manager's own, and the table every request reads is the one the manager
+    /// reports after the change.
+    #[tokio::test]
+    async fn a_switch_moves_one_server_and_the_table_follows() {
+        let runtime = McpRuntime::new();
+        // A program that is not installed, and a table that says nothing about its
+        // switch: on, so the start-up attempts it and fails.
+        let cfg = config_with(&[(
+            "broken",
+            McpServerConfig {
+                command: Some("aivora-mcp-stand-in-that-is-not-installed".to_string()),
+                ..McpServerConfig::default()
+            },
+        )]);
+        assert_eq!(runtime.start(&cfg).await, 0);
+        let statuses = runtime.statuses().await;
+        assert_eq!(statuses.len(), 1, "one server, one row");
+        assert_eq!(statuses[0].id, "broken");
+        assert!(
+            matches!(statuses[0].state, ServerState::Error { .. }),
+            "{:?}",
+            statuses[0].state
+        );
+        assert!(statuses[0].tools.is_empty(), "a failed server offers none");
+
+        let tools = runtime
+            .extra()
+            .expect("a config with a server has a surface");
+
+        // Switched off: the state is the switch's, and the table every request reads
+        // offers nothing the server had.
+        assert!(runtime.set_enabled("broken", false).await.is_ok());
+        let statuses = runtime.statuses().await;
+        assert!(
+            matches!(statuses[0].state, ServerState::Disabled),
+            "{:?}",
+            statuses[0].state
+        );
+        assert!(tools.names().is_empty(), "a stopped server offers no tool");
+        assert!(tools.definitions().is_empty());
+
+        // A reload of a server that is switched off is refused with the reason, not
+        // silenced: the dock prints it.
+        let error = runtime.reload("broken").await.expect_err("switched off");
+        assert!(format!("{error:#}").contains("switched off"), "{error:#}");
+
+        // Switched on again: the connection is attempted, and what it says becomes
+        // the state a reader sees. The program is still not installed, so it fails —
+        // with a message, and still with nothing offered to the model.
+        assert!(runtime.set_enabled("broken", true).await.is_err());
+        let statuses = runtime.statuses().await;
+        assert!(
+            matches!(statuses[0].state, ServerState::Error { .. }),
+            "{:?}",
+            statuses[0].state
+        );
+        assert!(tools.names().is_empty());
+
+        // An id no config names is refused by the manager's own word rather than
+        // silently ignored.
+        assert!(runtime.set_enabled("nope", true).await.is_err());
+        runtime.shutdown().await;
     }
 }

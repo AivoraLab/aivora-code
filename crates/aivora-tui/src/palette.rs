@@ -443,17 +443,24 @@ mod tests {
 
     /// A popup that is told it shrank re-clamps the offset, so the highlighted
     /// row is still one of the rows drawn.
+    ///
+    /// The first height is the list's own length rather than a number: the popup is
+    /// tall enough for everything by definition, and a command added to the registry
+    /// does not make this test claim otherwise.
     #[test]
     fn shortening_the_popup_keeps_the_selection_in_view() {
         let mut palette = Palette::new(registry());
-        palette.set_height(8);
+        palette.set_height(COMMANDS.len());
         assert!(palette.sync("/"));
         for _ in 0..5 {
             palette.select_next();
         }
         let tall = palette.view();
         assert_eq!((tall.offset, tall.selected), (0, 5));
-        assert!(!tall.overflow, "the whole list does fit in eight rows");
+        assert!(
+            !tall.overflow,
+            "the whole list does fit in as many rows as it has"
+        );
 
         palette.set_height(2);
         let short = palette.view();

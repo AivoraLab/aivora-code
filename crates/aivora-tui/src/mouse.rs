@@ -54,6 +54,11 @@ pub(crate) enum Hover {
     /// reading with a `●`/`○` button on it, and the mark answers a press by its
     /// own column rather than taking a tint the way a button does.
     SkillsKey(u8),
+    /// One button of the `/mcp` dock's foot, by index into that panel's
+    /// `footer_acts`. A server row is a reading with a `[x]`/`[ ]` button on it, and
+    /// the mark answers a press by its own column rather than taking a tint the way a
+    /// button does — the same bargain the skills dock makes.
+    McpKey(u8),
     /// A folder row of the Sessions page.
     Folder(u16),
     /// A session row of it.

@@ -12,12 +12,14 @@ every tool call, and durable sessions you can resume.
   when it is redirected. For scripts, `--print` runs one turn and
   returns plain text, a single JSON result object, or a stream of JSON
   events (`stream-json`).
-- **Read and change the run without leaving it** — three docks open over the
+- **Read and change the run without leaving it** — four docks open over the
   composer. `/context` says where the model's window went, in six coloured parts
   and with the mark compaction starts at; `/model` switches profile, states a
   context window, walks the thinking level, and adds, edits or deletes a profile
   in place; `/skills` turns discovered packs on and off with the tokens each one
-  costs. All three take the mouse, all three rewrite the config file atomically,
+  costs; `/mcp` lists the configured MCP servers with their transport and state,
+  connects and stops them, reloads one server's tools, and writes the switches
+  down. All four take the mouse and all four rewrite the config file atomically,
   and the posture the gate is in (`ask`, `plan`, `accept-edits`, `full-access`,
   `read-only`) turns from the composer's border, with `Shift+Tab`, or with
   `/plan`.
@@ -162,7 +164,7 @@ pick a model from the endpoint's own list, and state a context window if you kno
 one. `aivora setup` asks the same five questions at any time, and nothing else in
 this section is required after it has run once. Type a task, or
 use a slash command: `/help`, `/model [id]`, `/sessions`, `/context`,
-`/skills`, `/plan`, `/compact`, `/quit`. When the gate asks about a tool
+`/skills`, `/mcp`, `/plan`, `/compact`, `/quit`. When the gate asks about a tool
 call, answer `1` to allow
 once, `2` to always allow that tool group for this session, or `3` /
 `Esc` to refuse; arrows move the selection and `Enter` confirms.
@@ -278,6 +280,28 @@ parentheses matched against the call's main argument (command, path, or
 search pattern). Decisions are `allow`, `ask`, or `deny`. A
 `--permission-mode` flag overrides the configured mode.
 
+MCP servers live under `[mcp.servers.<id>]`, one table each, and are started with
+the run. A server that names `command` is spoken to over stdio; one that names
+`url` is reached over HTTP, and `bearer_token_env` holds the *name* of the
+variable the token is read from, never the token. `timeout_secs` bounds one
+request, and `enabled = false` keeps a table in the file unstarted:
+
+```toml
+# One table per MCP server. `command` runs it as a subprocess; `url` reaches it
+# over HTTP. A table needs exactly one of the two.
+[mcp.servers.files]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+env = { FILES_ROOT = "." }            # optional, passed to the child
+enabled = true                        # optional; absent means on
+timeout_secs = 30                     # optional; absent means the client's budget
+
+[mcp.servers.docs]
+url = "https://mcp.example.com/mcp"
+headers = { "X-Workspace" = "${WORKSPACE_ID}" }   # ${NAME} comes from the environment
+bearer_token_env = "DOCS_MCP_TOKEN"               # a variable name, never the token
+```
+
 Data locations:
 
 - Sessions: `%USERPROFILE%\.aivora\sessions.db` (`~/.aivora/sessions.db`
@@ -299,7 +323,7 @@ Data locations:
 
 ## Architecture
 
-A Cargo workspace: eleven library crates plus the `aivora` binary.
+A Cargo workspace: twelve library crates plus the `aivora` binary.
 Surfaces only render protocol events; the turn engine, gate, and
 storage each live in exactly one crate, and dependencies point one way.
 
@@ -314,7 +338,8 @@ storage each live in exactly one crate, and dependencies point one way.
 | `aivora-gate` | The single permission gate: modes, pattern/plain rules, blocklist, session grants, decision records. |
 | `aivora-runtime` | The host layer: owns the agent, transcript and recorder for a turn and publishes its events, plus durable SQLite sessions — event log, message history, list/resume, lease, export/import. |
 | `aivora-telemetry` | Project-local SQLite event sink with queryable projections and usage summaries. |
-| `aivora-config` | TOML config and provider profiles, context files, skills discovery, JSON hooks. |
+| `aivora-config` | TOML config and provider profiles, context files, skills discovery, JSON hooks, and the `[mcp.servers.<id>]` tables with the atomic switch the panel writes. |
+| `aivora-mcp` | An MCP client: one handshake, two transports (stdio and HTTP), and the tools a server advertises — with a token that is read from the environment and never written anywhere. |
 | `aivora-tui` | Full-screen terminal UI: the transcript model rendered at draw time, scrollback, Markdown, approval popup, slash commands, usage footer. |
 | `aivora` (binary) | CLI surface: flags, subcommands, TUI/REPL dispatch, print-mode output contract, wiring. |
 

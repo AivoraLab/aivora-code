@@ -640,6 +640,13 @@ pub(crate) fn serve_page(
         // same reason: they edit the config file and the prompt, and a page
         // question is handed neither.
         aivora_tui::UiRequest::Skills | aivora_tui::UiRequest::SetSkill { .. } => None,
+        // The MCP panel's questions are answered before they get here too: they
+        // start and stop processes and edit the config file, and a page question is
+        // handed neither.
+        aivora_tui::UiRequest::Mcp
+        | aivora_tui::UiRequest::SetMcp { .. }
+        | aivora_tui::UiRequest::SaveMcp { .. }
+        | aivora_tui::UiRequest::ReloadMcp { .. } => None,
         // A posture is answered before it gets here too: the gate and the
         // prompt live with the loop, not with the page's store.
         aivora_tui::UiRequest::SetMode { .. } => None,

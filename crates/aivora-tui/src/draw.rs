@@ -116,6 +116,11 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             app.skills
                 .as_ref()
                 .map(|panel| skills_dock_rows(panel, area.width, area.height))
+        })
+        .or_else(|| {
+            app.mcp
+                .as_ref()
+                .map(|panel| mcp_dock_rows(panel, area.width, area.height))
         });
     let input_rows = if approval.is_some() {
         layout::APPROVAL_ROWS
@@ -457,6 +462,9 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     } else if app.skills.is_some() {
         // The skills dock takes the same slot, on the same terms.
         draw_skills_dock(frame, tiers.input, app);
+    } else if app.mcp.is_some() {
+        // And the MCP dock after it, which is the same table one crate over.
+        draw_mcp_dock(frame, tiers.input, app);
     } else {
         let links = draw_composer(frame, app, tiers.input, t);
         app.model_link = links.model;
