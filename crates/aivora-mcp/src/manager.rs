@@ -282,12 +282,17 @@ impl McpManager {
             Err(error) => {
                 if let Some(slot) = self.slots.get_mut(id) {
                     slot.tools.clear();
-                    slot.state = if slot.config.is_enabled() {
-                        ServerState::Error {
-                            message: short(&format!("{error:#}")),
-                        }
-                    } else {
-                        ServerState::Disabled
+                    // A connection that was attempted is one somebody asked for:
+                    // `enable` puts the slot live before it dials, and `connect_all`
+                    // skips the slots that are off, so nothing reaches here for a
+                    // server nobody switched on. That makes the failure this
+                    // server's error whatever the file says — the alternative was
+                    // reading the file's `enabled` back and reporting "switched
+                    // off", which trades the reason for the state and leaves the
+                    // reader with no idea why the switch they just threw did
+                    // nothing.
+                    slot.state = ServerState::Error {
+                        message: short(&format!("{error:#}")),
                     };
                     if let Some(mut link) = slot.link.get_mut().take() {
                         link.shutdown().await;
@@ -781,5 +786,45 @@ mod tests {
         assert!(!message.contains('\n'), "{message}");
         assert!(message.chars().count() <= MAX_STATE_MESSAGE_CHARS + 3);
         assert!(message.ends_with("..."));
+    }
+
+    /// A server switched on in this session and failing to connect is an error,
+    /// even when the config file says it is off.
+    ///
+    /// The switch and the file are two different statements. Reading the file back
+    /// after a failed connection reported "switched off" for a server the reader had
+    /// just turned on, and threw away the one thing they can act on — why it did not
+    /// connect. The program below does not exist, so the failure is immediate and
+    /// the message is the same on every machine.
+    #[tokio::test]
+    async fn switching_on_a_server_that_cannot_connect_keeps_the_reason() {
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "off".to_string(),
+            McpServerConfig {
+                enabled: Some(false),
+                command: Some("aivora-mcp-no-such-program".to_string()),
+                ..McpServerConfig::default()
+            },
+        );
+        let mut manager = McpManager::new(servers);
+        assert!(
+            manager.state("off").is_some_and(ServerState::is_disabled),
+            "the file says off, so the session starts with it off"
+        );
+
+        let outcome = manager.enable("off").await;
+
+        assert!(outcome.is_err(), "the program is not there");
+        let state = manager.state("off").expect("the slot is still there");
+        assert!(
+            state.error().is_some(),
+            "the reason is kept, not replaced by the file: {state:?}"
+        );
+        assert!(!state.is_disabled(), "{state:?}");
+        assert!(
+            manager.tools_of("off").is_empty(),
+            "a server that did not connect publishes nothing"
+        );
     }
 }
