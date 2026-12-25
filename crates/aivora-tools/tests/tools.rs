@@ -2527,3 +2527,21 @@ fn a_shell_refusal_is_text_and_not_an_xml_container() {
         );
     }
 }
+
+/// A name this build does not have is refused, not fatal.
+///
+/// The match inside `validate` used to end in an assertion that the arms above
+/// covered every case. A surface that offers tools of its own can hand a name
+/// this build never had to the same function, and a library that panics on a bad
+/// argument takes the process with it — including a session that was doing
+/// nothing wrong.
+#[test]
+fn an_unknown_name_is_refused_instead_of_asserted_away() {
+    let err = validate("mcp__srv__do_thing", &json!({})).unwrap_err();
+    assert!(err.starts_with("unknown tool: mcp__srv__do_thing"), "{err}");
+
+    // The same is true of a name that is merely misspelt, which is the case a
+    // model reaches by itself.
+    let err = validate("read_fiel", &json!({})).unwrap_err();
+    assert!(err.starts_with("unknown tool: read_fiel"), "{err}");
+}

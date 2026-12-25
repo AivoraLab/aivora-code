@@ -1117,7 +1117,12 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
             req_str(args, "content", false)?;
             opt_bool(args, "append")
         })()),
-        _ => unreachable!("known-tool match above covers this"),
+        // A name this build does not have is the caller's mistake, not an
+        // impossibility to assert away. A surface that offers tools of its own —
+        // a server's, say — can hand one here by accident, and a library that
+        // panics on a bad argument takes the whole process down with it. Saying
+        // so is the answer both callers can act on.
+        _ => Err(unknown_tool_message(name)),
     }
 }
 
