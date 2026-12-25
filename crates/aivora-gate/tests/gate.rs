@@ -1401,3 +1401,238 @@ fn a_rule_that_names_any_path_of_a_write_decides_it() {
         record.subject_summary
     );
 }
+
+// ------------------------------------------------------------------- mcp
+
+/// One MCP call, built the way the agent builds it: the arguments are the
+/// server's own schema, so nothing in them is a path, a command or a URL.
+fn mcp_call(name: &str) -> CallRequest {
+    CallRequest::new(name).with_args(serde_json::json!({"path": "ignored", "query": "x"}))
+}
+
+/// A qualified name is its own class, and only a whole qualified name is one:
+/// a prefix with a half missing is not an MCP tool and is decided as unknown.
+#[test]
+fn a_qualified_name_is_its_own_tool_kind() {
+    assert_eq!(classify_tool("mcp__srv__tool"), ToolKind::Mcp);
+    assert_eq!(mcp_parts("mcp__srv__do_thing"), Some(("srv", "do_thing")));
+    for name in [
+        "mcp__",
+        "mcp__srv",
+        "mcp__srv__",
+        "mcp____tool",
+        "mcp_srv_tool",
+    ] {
+        assert_ne!(classify_tool(name), ToolKind::Mcp, "{name}");
+        assert_eq!(mcp_parts(name), None, "{name}");
+    }
+    assert_eq!(classify_tool("read_file"), ToolKind::Read);
+}
+
+/// Every mode decides an MCP call the way it decides a command: two of them
+/// ask, two of them refuse, and full-access allows. Never a read, in any mode:
+/// what a server's tool does is not in the name or in its schema.
+#[test]
+fn the_modes_decide_an_mcp_call_like_a_command() {
+    let expected = [
+        (Mode::Ask, Decision::Ask),
+        (Mode::AcceptEdits, Decision::Ask),
+        (Mode::ReadOnly, Decision::Deny),
+        (Mode::Plan, Decision::Deny),
+        (Mode::FullAccess, Decision::Allow),
+    ];
+    for (mode, want) in expected {
+        let mut g = gate_with(mode, vec![]);
+        let v = g.decide(&mcp_call("mcp__srv__tool"));
+        assert_eq!(v.decision, want, "{mode:?}: {}", v.reason);
+        assert_eq!(v.layer, Layer::Mode, "{mode:?}");
+    }
+    // The refusal in a read-only mode says what would open it, in the rule
+    // spelling that names a server rather than a qualified name.
+    let mut g = gate_with(Mode::ReadOnly, vec![]);
+    let v = g.decide(&mcp_call("mcp__git__status"));
+    assert!(
+        v.reason.contains("mcp(git/*)"),
+        "the reason names the rule to add: {}",
+        v.reason
+    );
+    // A run with nobody to approve asks and does not get it, and the hint for
+    // adding a rule is the same one.
+    let mut g = Gate::default();
+    g.set_approver_available(false);
+    let v = g.decide(&mcp_call("mcp__git__status"));
+    assert_eq!(v.decision, Decision::Deny);
+    assert_eq!(v.layer, Layer::NoApprover);
+    assert!(v.reason.contains("mcp(git/*)"), "{}", v.reason);
+}
+
+/// The four rule spellings, and what each of them covers: one tool, one
+/// server's table, every server, and a bare `mcp` that means the last of those.
+#[test]
+fn mcp_rules_name_a_server_and_a_tool() {
+    // One tool.
+    let mut g = gate_with(
+        Mode::ReadOnly,
+        vec![rule("mcp(git/status)", Decision::Allow)],
+    );
+    let v = g.decide(&mcp_call("mcp__git__status"));
+    assert_eq!(v.decision, Decision::Allow, "{}", v.reason);
+    assert_eq!(v.rule_key.as_deref(), Some("mcp(git/status)"));
+    // A rule about one tool says nothing about the server's other tools.
+    assert_eq!(
+        g.decide(&mcp_call("mcp__git__commit")).decision,
+        Decision::Deny
+    );
+
+    // One server's whole table.
+    let mut g = gate_with(Mode::ReadOnly, vec![rule("mcp(git/*)", Decision::Allow)]);
+    assert_eq!(
+        g.decide(&mcp_call("mcp__git__status")).decision,
+        Decision::Allow
+    );
+    assert_eq!(
+        g.decide(&mcp_call("mcp__git__log")).decision,
+        Decision::Allow
+    );
+    // A different server is a different rule: this is the case that proves the
+    // subject is the pair and not the string's prefix.
+    assert_eq!(
+        g.decide(&mcp_call("mcp__fs__read")).decision,
+        Decision::Deny
+    );
+
+    // Every server.
+    let mut g = gate_with(Mode::ReadOnly, vec![rule("mcp(*)", Decision::Allow)]);
+    for name in ["mcp__git__status", "mcp__fs__read", "mcp__srv__tool"] {
+        assert_eq!(
+            g.decide(&mcp_call(name)).decision,
+            Decision::Allow,
+            "{name}"
+        );
+    }
+
+    // A bare `mcp`, which a config may write instead of `mcp(*)`.
+    let mut g = gate_with(Mode::ReadOnly, vec![rule("mcp", Decision::Allow)]);
+    let v = g.decide(&mcp_call("mcp__git__status"));
+    assert_eq!(v.decision, Decision::Allow, "{}", v.reason);
+    assert_eq!(v.rule_key.as_deref(), Some("mcp"));
+
+    // A rule for a server that is not this one decides nothing at all.
+    let mut g = gate_with(Mode::ReadOnly, vec![rule("mcp(fs/*)", Decision::Allow)]);
+    let v = g.decide(&mcp_call("mcp__git__status"));
+    assert_eq!(v.decision, Decision::Deny);
+    assert_eq!(v.layer, Layer::Mode);
+    assert_eq!(v.rule_key, None);
+
+    // The qualified name is a tool name too, so a rule written that way governs
+    // the call as any other plain rule does.
+    let mut g = gate_with(Mode::ReadOnly, vec![rule("mcp__git__*", Decision::Allow)]);
+    assert_eq!(
+        g.decide(&mcp_call("mcp__git__status")).decision,
+        Decision::Allow
+    );
+}
+
+/// A deny outranks a weaker allow, the way it does for every other rule: the
+/// mechanism is the one already there, so `mcp(*)`'s deny is not opened by an
+/// allow that names one tool.
+#[test]
+fn a_deny_rule_outranks_an_allow_rule_for_mcp() {
+    let mut g = gate_with(
+        Mode::ReadOnly,
+        vec![
+            rule("mcp(srv/tool)", Decision::Allow),
+            rule("mcp(*)", Decision::Deny),
+        ],
+    );
+    let v = g.decide(&mcp_call("mcp__srv__tool"));
+    assert_eq!(v.decision, Decision::Deny, "{}", v.reason);
+    assert_eq!(v.rule_key.as_deref(), Some("mcp(*)"));
+
+    // And the other way round: the most specific plain rule wins, so a deny
+    // naming one tool is not opened by a bare `mcp` allow.
+    let mut g = gate_with(
+        Mode::FullAccess,
+        vec![
+            rule("mcp", Decision::Allow),
+            rule("mcp(srv/tool)", Decision::Deny),
+        ],
+    );
+    let v = g.decide(&mcp_call("mcp__srv__tool"));
+    assert_eq!(v.decision, Decision::Deny, "{}", v.reason);
+    assert_eq!(v.rule_key.as_deref(), Some("mcp(srv/tool)"));
+}
+
+/// "Always" on an MCP call covers MCP tools and nothing else: never a shell
+/// command, never a file edit, and never a call in a mode that does not ask.
+#[test]
+fn an_mcp_grant_covers_mcp_and_nothing_else() {
+    assert_eq!(
+        GrantGroup::for_tool("mcp__srv__tool"),
+        Some(GrantGroup::Mcp)
+    );
+    assert_eq!("mcp".parse::<GrantGroup>().unwrap(), GrantGroup::Mcp);
+    assert_eq!(GrantGroup::Mcp.as_str(), "mcp");
+
+    let mut g = Gate::default();
+    assert_eq!(
+        g.decide(&mcp_call("mcp__srv__tool")).decision,
+        Decision::Ask
+    );
+    g.grant(GrantGroup::Mcp);
+    let v = g.decide(&mcp_call("mcp__srv__tool"));
+    assert_eq!(v.decision, Decision::Allow);
+    assert_eq!(v.layer, Layer::Grant);
+    // The tools it must not open.
+    assert_eq!(decide(&mut g, "shell", "ls").decision, Decision::Ask);
+    assert_eq!(decide(&mut g, "write_file", "x.rs").decision, Decision::Ask);
+    assert_eq!(
+        decide(&mut g, "web_fetch", "http://x").decision,
+        Decision::Ask
+    );
+
+    // A grant never overrides a mode that refuses, nor an explicit rule.
+    let mut g = gate_with(Mode::ReadOnly, vec![]);
+    g.grant(GrantGroup::Mcp);
+    assert_eq!(
+        g.decide(&mcp_call("mcp__srv__tool")).decision,
+        Decision::Deny
+    );
+    let mut g = gate_with(Mode::Ask, vec![rule("mcp(srv/tool)", Decision::Deny)]);
+    g.grant(GrantGroup::Mcp);
+    assert_eq!(
+        g.decide(&mcp_call("mcp__srv__tool")).decision,
+        Decision::Deny
+    );
+
+    // The grant is a flag in the stored set, and a blob from before it existed
+    // still loads with it switched off.
+    let mut set = GrantSet::default();
+    set.grant(GrantGroup::Mcp);
+    assert!(set.contains(GrantGroup::Mcp));
+    assert_eq!(set.granted_groups(), vec![GrantGroup::Mcp]);
+    let back: GrantSet = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+    assert_eq!(back, set);
+    let old: GrantSet = serde_json::from_str(r#"{"bash":true}"#).unwrap();
+    assert!(!old.mcp, "a stored set from before MCP opens no server");
+}
+
+/// The record says whose tool it was, and never what was passed to it: the
+/// arguments belong to the server's schema, not to this workspace's log.
+#[test]
+fn the_record_names_the_server_and_the_tool() {
+    let mut g = gate_with(Mode::Ask, vec![]);
+    let _ = g.decide(
+        &CallRequest::new("mcp__git__status")
+            .with_args(serde_json::json!({"token": "secret-value"})),
+    );
+    let record = g.log().last().expect("the decision was logged");
+    assert_eq!(record.tool, "mcp__git__status");
+    assert_eq!(record.subject_summary, "git/status");
+    assert!(
+        !serde_json::to_string(record)
+            .unwrap()
+            .contains("secret-value"),
+        "an argument value reached the log"
+    );
+}

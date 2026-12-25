@@ -41,6 +41,7 @@ use std::str::FromStr;
 mod cli;
 mod gate;
 mod host;
+mod mcp;
 mod model_cmd;
 mod page;
 mod prompt;
@@ -59,6 +60,7 @@ mod wiring;
 use cli::*;
 use gate::*;
 use host::*;
+use mcp::*;
 use model_cmd::*;
 use page::*;
 use prompt::*;
@@ -108,12 +110,20 @@ async fn main() -> ExitCode {
     } else {
         None
     };
-    let outcome = run(args, &mut trace).await;
+    // The MCP servers this process starts are children of it, and the handle is
+    // built here so they are stopped here too: a run can end on any of the
+    // surfaces below, and a server left running after the exit code is a process
+    // nobody owns. Nothing is created until the config names a server.
+    let mcp = McpRuntime::new();
+    let outcome = run(args, &mut trace, &mcp).await;
     // The run is over: nothing it started may outlive it. A command that
     // outlived its `shell` timeout is a whole process group, and the session
     // that started it is the only one who knows it is there. This runs on the
     // way out of every surface — print, repl, tui, a subcommand — and before the
-    // exit code is reported, so a wedged job cannot hold the process open.
+    // exit code is reported, so a wedged job cannot hold the process open. The
+    // MCP servers are the same kind of thing: stopped before the exit code, and
+    // after the run that used them.
+    mcp.shutdown().await;
     aivora_tools::stop_all_jobs();
     match outcome {
         Ok(code) => ExitCode::from(code),

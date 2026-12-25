@@ -27,7 +27,7 @@ pub(crate) fn shadowed_profile_message(written: &Path, read: Option<&Path>) -> S
     }
 }
 
-pub(crate) async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
+pub(crate) async fn run(args: Args, trace: &mut StartupTrace, mcp: &McpRuntime) -> Result<u8> {
     if let Some(command) = &args.command {
         // `aivora setup` reads a keyboard, so it refuses `--print` itself, in
         // words that name the command to run instead — which the shared sentence
@@ -320,9 +320,19 @@ pub(crate) async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
         cwd: cwd.clone(),
         pending_hook_context: Arc::new(Mutex::new(Vec::new())),
         debug: args.debug,
+        mcp: mcp.clone(),
         cfg,
     };
     let store = Arc::new(Mutex::new(store));
+    // The MCP servers the config names, started here so the first turn can call
+    // them. A config that names none costs nothing: no manager is built and no
+    // time is spent. A server that fails is one warning line, and the run
+    // carries on into whichever surface was asked for — a started server is a
+    // convenience, never a precondition.
+    let connected = mcp.start(&setup.cfg).await;
+    if connected > 0 {
+        trace.lap("mcp servers connected");
+    }
     // The header is for a screen: branch, worktree and PR for the banner.
     // Asking for it spawns `git` four times and `gh` once, which a `--print`
     // run — or a REPL reading a pipe, where the transcript is the only output
@@ -351,6 +361,12 @@ pub(crate) async fn run(args: Args, trace: &mut StartupTrace) -> Result<u8> {
     // has to finish itself. The backend cannot know which it is, and the agent
     // needs the answer before its first turn.
     backend.set_interactive(interactive);
+
+    // The tools the MCP servers advertise, handed to the session the way the
+    // surface's own facts are: the backend cannot discover them, and the agent
+    // needs them before its first turn. `None` for a process with no server,
+    // which leaves the built-in surface exactly as it was.
+    backend.set_extra_tools(mcp.extra());
 
     if let Some(prompt) = args.print.clone() {
         let text = Arc::new(Mutex::new(String::new()));

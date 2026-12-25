@@ -255,6 +255,12 @@ pub(crate) struct SessionSetup {
     pub(crate) pending_hook_context: Arc<Mutex<Vec<String>>>,
     /// Whether a missing extra is worth a line on stderr.
     pub(crate) debug: bool,
+    /// The MCP servers this process started, when it started any.
+    ///
+    /// Held here because a session the page switches to is built from these same
+    /// values, and its tools come from the same servers: one manager per process,
+    /// offered to every session it drives.
+    pub(crate) mcp: McpRuntime,
     pub(crate) cfg: AivoraConfig,
 }
 

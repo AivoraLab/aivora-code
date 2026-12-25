@@ -64,6 +64,11 @@ aivora-runtime = { path = "crates/aivora-runtime" }
 aivora-telemetry = { path = "crates/aivora-telemetry" }
 aivora-config = { path = "crates/aivora-config" }
 aivora-gate = { path = "crates/aivora-gate" }
+# The MCP servers this process starts, and the tools they advertise. Named here
+# rather than reached through the agent because the process, not the turn loop,
+# is what starts the servers at start-up and stops them on the way out — the two
+# moments that outlive any one session.
+aivora-mcp = { path = "crates/aivora-mcp" }
 # Direct, not only through aivora-agent: the run ending has to end the
 # background jobs the session started, and `main` is the only place that knows
 # the run is over.

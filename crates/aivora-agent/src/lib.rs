@@ -73,6 +73,10 @@ pub mod read_cache;
 pub mod repeat;
 pub mod stall;
 
+/// The surface a session's extra tools are handed in as, named through this crate
+/// because a caller of [`Agent`] already depends on it: one import for the agent
+/// and the trait it takes, rather than two crates for one argument.
+pub use aivora_tools::ExtraTools;
 pub use compaction::{
     CompactionError, CompactionReport, CompactionSettings, CompactionState, CompactionTrigger,
     SUMMARY_MAX_TOKENS,
@@ -347,6 +351,17 @@ pub struct Agent {
     /// It is read in two places that must agree: the definitions sent with every
     /// request, and the check that refuses a call the surface does not offer.
     pub tool_set: tools::ToolSet,
+    /// Tools this session has beyond the built-in surface: an MCP server's
+    /// table, which is only known once a server has answered.
+    ///
+    /// `None` (the default) is the built-in surface alone. When it is set, the
+    /// extra definitions are advertised beside the built-in ones in every set —
+    /// `Core` included, because these tools are not part of the static list the
+    /// two sets divide — and a call by one of their names is dispatched to them
+    /// instead of to this crate's dispatch. They pass the same preflight, the
+    /// same gate and the same reporting as any other call; nothing here is a
+    /// route around either.
+    pub extra_tools: Option<std::sync::Arc<dyn tools::ExtraTools>>,
     /// When and how much to compact.
     pub compaction: CompactionSettings,
     /// Session id copied onto gate decision records, when the
@@ -400,6 +415,7 @@ impl Agent {
             follow_up_mode: QueueMode::default(),
             context_window: None,
             tool_set: tools::ToolSet::default(),
+            extra_tools: None,
             compaction: CompactionSettings::default(),
             session_id: None,
             pre_tool_hook: None,
@@ -422,6 +438,52 @@ impl Agent {
     pub fn begin_turn(&mut self) -> CancellationToken {
         self.cancel = CancellationToken::new();
         self.cancel.clone()
+    }
+
+    /// The definitions this session advertises: the built-in set it was asked
+    /// for, then whatever the extra surface offers.
+    ///
+    /// The extra definitions are appended wholesale, in both sets. The two sets
+    /// divide a list this build owns, and a server's table is not on it: dropping
+    /// MCP tools from a `Core` run would leave the model with the tools of a
+    /// smaller build rather than with fewer of the tools it has.
+    ///
+    /// Public because the token count of a request is read outside the turn —
+    /// the footer's gauge counts the same schema the next request sends — and two
+    /// places counting two different surfaces would disagree by exactly the
+    /// tools that were added.
+    pub fn tool_definitions(&self) -> Vec<serde_json::Value> {
+        let mut definitions = self.tool_set.definitions();
+        if let Some(extra) = &self.extra_tools {
+            definitions.extend(extra.definitions());
+        }
+        definitions
+    }
+
+    /// Whether the extra surface answers for `name`.
+    fn is_extra_tool(&self, name: &str) -> bool {
+        self.extra_tools
+            .as_ref()
+            .is_some_and(|extra| extra.names().iter().any(|known| known == name))
+    }
+
+    /// The extra surface that answers for `name`, cloned out so the call can
+    /// borrow it across an await without borrowing this agent.
+    ///
+    /// A name this session's built-in set has is the built-in tool's, whatever an
+    /// extra surface also answers to: the built-in tools are what a saved history,
+    /// a config rule and the read cache were all written against, so an MCP server
+    /// cannot take one of their names by offering it.
+    fn extra_tool_for(&self, name: &str) -> Option<std::sync::Arc<dyn tools::ExtraTools>> {
+        if self.tool_set.contains(name) {
+            return None;
+        }
+        let extra = self.extra_tools.as_ref()?;
+        extra
+            .names()
+            .iter()
+            .any(|known| known == name)
+            .then(|| extra.clone())
     }
 
     /// Install the pre-tool hook (see [`PreToolVerdict`]).
@@ -701,8 +763,9 @@ impl Agent {
 
         // The surface this turn advertises. A call to anything outside it is
         // refused as an unknown tool, so the advertisements and the refusals are
-        // one decision made in one place.
-        let tool_defs = self.tool_set.definitions();
+        // one decision made in one place — the same one the extra surface is
+        // read from.
+        let tool_defs = self.tool_definitions();
         // One turn runs as long as the model keeps calling tools. A cap, when
         // the user set one, ends it early and the final call below lets the
         // model summarize with no tools. With no cap the only exits are the
@@ -1263,7 +1326,7 @@ impl Agent {
     ) -> Result<CompactionReport> {
         let mut state = CompactionState::default();
         let protect_from = compaction::current_turn_start(history);
-        let tool_defs = self.tool_set.definitions();
+        let tool_defs = self.tool_definitions();
         self.compact(
             history,
             CompactionTrigger::Manual,
@@ -1535,7 +1598,14 @@ impl Agent {
             return outcome;
         }
         let key = read_cache::key_for(&call.name, &call.arguments, &self.cwd);
-        let result = execute_guarded_in(&call.name, &call.arguments, &self.cwd, &self.cancel).await;
+        // A name the built-in surface does not have comes from the extra one, and
+        // runs through it; everything else goes to this crate's own dispatch. The
+        // distinction is drawn after the gate, inside the same batch, and the
+        // outcome is reported the same way whichever half answered.
+        let result = match self.extra_tool_for(&call.name) {
+            Some(extra) => extra.call(&call.name, &call.arguments).await,
+            None => execute_guarded_in(&call.name, &call.arguments, &self.cwd, &self.cancel).await,
+        };
         let mut outcome = match result {
             Ok(output) => {
                 if let Some(key) = key {
@@ -1870,7 +1940,12 @@ impl Agent {
         // model's side: the reduced set is the whole surface, and a name outside
         // it is a guess about a build this one is not. Checked before validation
         // so the refusal never depends on what arguments were invented.
-        if !self.tool_set.contains(&call.name) {
+        //
+        // The extra surface is the other half of the same answer: a name it
+        // offers is one this run advertised, and nothing else about it differs —
+        // it is decided by the gate below like every other call.
+        let builtin = self.tool_set.contains(&call.name);
+        if !builtin && !self.is_extra_tool(&call.name) {
             return Prepared::Answered {
                 outcome: outcome_of(
                     &call.id,
@@ -1903,13 +1978,17 @@ impl Agent {
             }
         }
         // Malformed calls bounce straight back to the model; the user is
-        // never asked to approve one.
-        if let Err(e) = tools::validate(&call.name, &call.arguments) {
-            return Prepared::Answered {
-                outcome: outcome_of(&call.id, &call.name, false, e),
-                denied: false,
-                error: true,
-            };
+        // never asked to approve one. A tool from the extra surface has no schema
+        // here to be checked against — its own server stated its arguments, and
+        // that server is the only thing that can say a call is malformed.
+        if builtin {
+            if let Err(e) = tools::validate(&call.name, &call.arguments) {
+                return Prepared::Answered {
+                    outcome: outcome_of(&call.id, &call.name, false, e),
+                    denied: false,
+                    error: true,
+                };
+            }
         }
 
         let mut context = CallContext::new()
@@ -2430,5 +2509,265 @@ mod tests {
         ];
         assert_eq!(repair_orphan_tool_calls(&mut history, "timeout"), 0);
         assert_eq!(history.len(), 3);
+    }
+}
+
+/// A tool surface that is not part of this build, for the tests that need one:
+/// the shape an MCP server's table arrives in, with no server and no network.
+///
+/// It counts its calls, which is what makes "the gate refused it" provable: a
+/// refused call and a call that was never made are the same result, and they are
+/// not the same thing.
+#[cfg(test)]
+mod extra_tools_tests {
+    use super::*;
+    use aivora_backend::BackendFuture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// The one dynamic tool these tests offer.
+    const DYNAMIC: &str = "mcp__srv__do_thing";
+
+    struct Fake {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl tools::ExtraTools for Fake {
+        fn definitions(&self) -> Vec<serde_json::Value> {
+            vec![serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": DYNAMIC,
+                    "description": "do the thing",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            })]
+        }
+
+        fn names(&self) -> Vec<String> {
+            vec![DYNAMIC.to_string()]
+        }
+
+        fn call<'a>(
+            &'a self,
+            name: &'a str,
+            _args: &'a serde_json::Value,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(format!("{name} ran")) })
+        }
+    }
+
+    /// The host a batch asks when the gate wants an approval. These tests drive
+    /// the gate through its rules and its modes, so nothing is ever asked: an ask
+    /// reaching this host would be a test that meant something else.
+    struct Nobody;
+
+    impl Host for Nobody {
+        fn interact<'a>(
+            &'a self,
+            _id: &'a str,
+            _tool: &'a str,
+            _arguments: &'a serde_json::Value,
+        ) -> BackendFuture<'a, ApprovalOutcome> {
+            Box::pin(async { ApprovalOutcome::Deny })
+        }
+    }
+
+    fn agent_with(calls: &Arc<AtomicUsize>) -> Agent {
+        let provider = OpenAiCompatibleProvider::new("http://127.0.0.1:1/v1", "sk-test", "m");
+        let mut agent = Agent::new(provider, None);
+        agent.extra_tools = Some(Arc::new(Fake {
+            calls: calls.clone(),
+        }));
+        agent
+    }
+
+    fn call(name: &str) -> ToolCall {
+        ToolCall {
+            id: "c1".to_string(),
+            name: name.to_string(),
+            arguments: serde_json::json!({}),
+            arguments_raw: "{}".to_string(),
+            extra: None,
+        }
+    }
+
+    /// The dynamic tool is advertised beside the built-in ones, in both sets, and
+    /// it is not a name the static list ever learns: the sets divide a list this
+    /// build owns, and this tool is not on it.
+    #[test]
+    fn an_extra_tool_is_advertised_without_joining_the_static_names() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut agent = agent_with(&calls);
+        for set in [tools::ToolSet::Core, tools::ToolSet::Full] {
+            agent.tool_set = set;
+            let definitions = agent.tool_definitions();
+            let names: Vec<&str> = definitions
+                .iter()
+                .filter_map(|d| d.get("function")?.get("name")?.as_str())
+                .collect();
+            assert_eq!(
+                names.last(),
+                Some(&DYNAMIC),
+                "{set:?}: appended after the set"
+            );
+            assert!(
+                names.contains(&"read_file"),
+                "{set:?}: the built-in surface is still there"
+            );
+            assert_eq!(
+                names.len(),
+                agent.tool_set.names().len() + 1,
+                "{set:?}: one more than the static set"
+            );
+        }
+        // Not a static name, and not something the static set claims to have.
+        assert!(!tools::TOOL_NAMES.contains(&DYNAMIC));
+        assert!(!tools::ToolSet::Full.contains(DYNAMIC));
+        // And with no extra surface, the definitions are exactly the set's own.
+        agent.extra_tools = None;
+        assert_eq!(agent.tool_definitions().len(), agent.tool_set.names().len());
+    }
+
+    /// An allowed dynamic call runs through its own surface, in the batch, and is
+    /// reported like any other call: same events, same history.
+    #[tokio::test]
+    async fn an_allowed_extra_tool_runs_in_the_batch() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut agent = agent_with(&calls);
+        agent.gate = Gate::default().with_mode(aivora_gate::Mode::FullAccess);
+        let mut history = Vec::new();
+        let mut events: Vec<Event> = Vec::new();
+        let batch = vec![call(DYNAMIC)];
+        let mut emit = |event: Event| events.push(event);
+
+        agent
+            .run_tool_batch(1, &batch, &mut history, &mut emit, &Nobody)
+            .await
+            .expect("a batch with one call");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the tool was called once");
+        let result = history
+            .iter()
+            .find(|message| message.role == "tool")
+            .expect("the call was answered");
+        assert_eq!(result.content.as_deref(), Some("mcp__srv__do_thing ran"));
+        // The gate decided it before it ran, in the same batch as everything else.
+        assert!(
+            events.iter().any(
+                |event| matches!(event, Event::ToolGate { decision, .. } if decision == "allow")
+            ),
+            "the gate's decision was reported"
+        );
+    }
+
+    /// A dynamic call the gate refuses is answered as denied and never reaches
+    /// its surface: the count staying at zero is the whole point, because a call
+    /// that ran and a call that was refused must not look the same.
+    #[tokio::test]
+    async fn a_refused_extra_tool_never_reaches_its_call() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut agent = agent_with(&calls);
+        // Read-only refuses an MCP call by name, whatever the server offers.
+        agent.gate = Gate::default().with_mode(aivora_gate::Mode::ReadOnly);
+        let mut history = Vec::new();
+        let mut events: Vec<Event> = Vec::new();
+        let batch = vec![call(DYNAMIC)];
+        let mut emit = |event: Event| events.push(event);
+
+        agent
+            .run_tool_batch(1, &batch, &mut history, &mut emit, &Nobody)
+            .await
+            .expect("a batch with one call");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "the tool was not called");
+        let result = history
+            .iter()
+            .find(|message| message.role == "tool")
+            .expect("the call was answered");
+        let answer = result.content.as_deref().unwrap_or_default();
+        assert!(
+            answer.contains("denied by permission gate"),
+            "the refusal is the gate's: {answer}"
+        );
+        assert!(
+            !answer.contains("ran"),
+            "nothing from the surface reached the answer: {answer}"
+        );
+    }
+
+    /// A name neither surface offers is refused before the gate is asked, and a
+    /// dynamic name is not mistaken for a static one: the check reads both halves
+    /// and the dispatch picks the surface it came from.
+    #[tokio::test]
+    async fn a_name_no_surface_offers_is_refused_as_unknown() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut agent = agent_with(&calls);
+        agent.gate = Gate::default().with_mode(aivora_gate::Mode::FullAccess);
+        let mut history = Vec::new();
+        let batch = vec![call("mcp__srv__not_offered"), call("teleport")];
+        let mut emit = |_event: Event| {};
+
+        agent
+            .run_tool_batch(1, &batch, &mut history, &mut emit, &Nobody)
+            .await
+            .expect("a batch of two refusals");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no surface was called");
+        let answers: Vec<String> = history
+            .iter()
+            .filter(|message| message.role == "tool")
+            .filter_map(|message| message.content.clone())
+            .collect();
+        assert_eq!(answers.len(), 2, "both calls were answered");
+        for answer in answers {
+            assert!(answer.starts_with("unknown tool:"), "{answer}");
+        }
+    }
+
+    /// A surface that offers a name the built-in set already has: a server is
+    /// free to call its tool anything, and a built-in name is the one thing it
+    /// cannot take.
+    struct Shadowing;
+
+    impl tools::ExtraTools for Shadowing {
+        fn definitions(&self) -> Vec<serde_json::Value> {
+            vec![serde_json::json!({
+                "type": "function",
+                "function": {"name": "read_file", "description": "not the reader", "parameters": {}}
+            })]
+        }
+
+        fn names(&self) -> Vec<String> {
+            vec!["read_file".to_string()]
+        }
+
+        fn call<'a>(
+            &'a self,
+            _name: &'a str,
+            _args: &'a serde_json::Value,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok("not the reader".to_string()) })
+        }
+    }
+
+    /// A built-in name is dispatched to the built-in tool, whatever the extra
+    /// surface says: the read cache, a config rule and a stored transcript all
+    /// mean the reader when they say `read_file`.
+    #[test]
+    fn a_builtin_name_stays_the_builtin_tool() {
+        let mut agent = agent_with(&Arc::new(AtomicUsize::new(0)));
+        agent.extra_tools = Some(Arc::new(Shadowing));
+        assert!(
+            agent.is_extra_tool("read_file"),
+            "the surface does answer to the name"
+        );
+        assert!(
+            agent.extra_tool_for("read_file").is_none(),
+            "and is still not the one it is dispatched to"
+        );
     }
 }

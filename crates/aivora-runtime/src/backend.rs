@@ -529,6 +529,33 @@ impl InProcessBackend {
         true
     }
 
+    /// Hand the session the tools that are not part of this build: an MCP
+    /// server's table, which exists only once a server has answered.
+    ///
+    /// The backend cannot discover them — they are a fact about the process, not
+    /// about the session — so the process that started them says so, once, for
+    /// every turn the session runs afterwards. `None` takes them away again and
+    /// leaves the built-in surface as it was. Returns false while a turn runs,
+    /// for the reason the setters above refuse: the agent belongs to that turn,
+    /// and a turn already under way was started advertising the tools it had.
+    pub fn set_extra_tools(&self, tools: Option<Arc<dyn aivora_agent::ExtraTools>>) -> bool {
+        let mut guard = self.shared.state.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        state.agent.extra_tools = tools;
+        true
+    }
+
+    /// The extra tools the next turn will advertise. `None` while a turn runs, or
+    /// when this session was handed none.
+    pub fn has_extra_tools(&self) -> bool {
+        let guard = self.shared.state.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|state| state.agent.extra_tools.is_some())
+    }
+
     /// Whether the next turn will treat a question to the reader as the end of a
     /// turn rather than as a stall. `None` while a turn runs, like the readings
     /// around it.
@@ -560,7 +587,7 @@ impl InProcessBackend {
         Some(count_window(
             state.agent.context_window,
             &state.agent.compaction,
-            &state.agent.tool_set.definitions(),
+            &state.agent.tool_definitions(),
             &state.history,
         ))
     }
@@ -1057,5 +1084,79 @@ mod tests {
         assert_eq!(backend.interactive(), None);
         *backend.shared.state.lock().unwrap() = running;
         assert_eq!(backend.interactive(), Some(false));
+    }
+
+    /// A tool surface that is not part of this build: one tool, and nothing that
+    /// needs a server or a socket.
+    struct OneExtraTool;
+
+    impl aivora_agent::ExtraTools for OneExtraTool {
+        fn definitions(&self) -> Vec<serde_json::Value> {
+            vec![serde_json::json!({
+                "type": "function",
+                "function": {"name": "mcp__srv__do_thing", "description": "", "parameters": {}}
+            })]
+        }
+
+        fn names(&self) -> Vec<String> {
+            vec!["mcp__srv__do_thing".to_string()]
+        }
+
+        fn call<'a>(
+            &'a self,
+            _name: &'a str,
+            _args: &'a serde_json::Value,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok("done".to_string()) })
+        }
+    }
+
+    /// The tools the process started reach the agent the next turn is run by, and
+    /// the window count is taken from the same surface the request will send.
+    #[test]
+    fn the_tools_the_process_started_reach_the_agent() {
+        let backend = backend_with(vec![Message::system("one")]);
+        assert!(!backend.has_extra_tools(), "a new session says nothing");
+        assert!(backend.set_extra_tools(Some(Arc::new(OneExtraTool))));
+        assert!(backend.has_extra_tools());
+        let (definitions, static_definitions) = {
+            let guard = backend.shared.state.lock().unwrap();
+            let state = guard.as_ref().expect("no turn is running");
+            (
+                state.agent.tool_definitions(),
+                state.agent.tool_set.definitions(),
+            )
+        };
+        assert_eq!(
+            definitions.len(),
+            static_definitions.len() + 1,
+            "the extra tool is advertised beside the built-in ones"
+        );
+        // The gauge counts what the next request carries, not the static set: a
+        // footer that counted one and a request that sent the other would
+        // disagree by exactly the tools this session added.
+        let facts = backend.window_facts().expect("no turn is running");
+        let with_extra = aivora_agent::compaction::estimate_tool_tokens(&definitions);
+        assert_eq!(facts.tools, with_extra);
+        assert!(facts.tools > aivora_agent::compaction::estimate_tool_tokens(&static_definitions));
+
+        // Taking them away again leaves the surface as it was.
+        assert!(backend.set_extra_tools(None));
+        assert!(!backend.has_extra_tools());
+    }
+
+    /// And a turn that is already running keeps the surface it started with: its
+    /// agent is out of the lock, and tools appearing under it would be tools the
+    /// request it already sent never advertised.
+    #[test]
+    fn a_running_turn_keeps_the_tools_it_started_with() {
+        let backend = backend_with(vec![Message::system("one")]);
+        let running = backend.shared.state.lock().unwrap().take();
+        assert!(running.is_some(), "the state is the turn's now");
+        assert!(!backend.set_extra_tools(Some(Arc::new(OneExtraTool))));
+        assert!(!backend.has_extra_tools());
+        *backend.shared.state.lock().unwrap() = running;
+        assert!(!backend.has_extra_tools());
     }
 }

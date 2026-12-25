@@ -20,6 +20,12 @@
 //! today's surface and the default; `Core` is the reading, editing and searching
 //! subset, there so the two can be compared on a real task instead of argued
 //! about.
+//!
+//! [`ExtraTools`] is how a surface adds tools this list cannot hold: an MCP
+//! server advertises its table at run time, and the table is different for every
+//! server and every run. The extra surface is handed in, never registered
+//! globally — two sessions in one process may have different servers, and a
+//! static registry would be one answer to a question asked once per session.
 
 mod budget;
 mod jobs;
@@ -273,6 +279,43 @@ pub fn unknown_tool_message_for(set: ToolSet, name: &str) -> String {
         set.as_str(),
         set.names().join(", ")
     )
+}
+
+/// Tools a session has beyond the ones this build ships.
+///
+/// The built-in surface is a list this crate owns; an MCP server's table is not:
+/// it is what one server answered when it was asked, for one session, and the
+/// next session may have a different one or none at all. So it is handed in as
+/// this trait rather than registered anywhere global — two sessions in one
+/// process can hold two different servers, and a static registry would answer
+/// for both of them with one of them. A caller that hands in nothing gets the
+/// built-in surface exactly as it was.
+///
+/// The three methods are read and called on the same object, so a name
+/// [`ExtraTools::names`] reports is a name [`ExtraTools::call`] answers for. The
+/// caller checks the name against `names` before dispatching, and the
+/// permission gate still decides whether the call may run: this surface says
+/// what exists, never what is allowed.
+///
+/// `call` returns a boxed future rather than being an `async fn` in a trait,
+/// which needs a dependency this workspace does not carry. The future is `Send`
+/// and borrows the surface, the name and the arguments for its own lifetime, so
+/// the caller awaits it where it already is and nothing is copied or kept.
+pub trait ExtraTools: Send + Sync {
+    /// The definitions this surface advertises, in the shape the built-in ones
+    /// use: `{"type": "function", "function": {name, description, parameters}}`.
+    fn definitions(&self) -> Vec<Value>;
+
+    /// Every name this surface answers for.
+    fn names(&self) -> Vec<String>;
+
+    /// Run one call. The name is one [`ExtraTools::names`] reported; an error is
+    /// the tool's own failure, in words a model can read.
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>;
 }
 
 /// The name this build answers to for `name`.

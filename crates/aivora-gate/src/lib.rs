@@ -35,6 +35,22 @@
 //!    `accept-edits`, `full-access`, `plan` (read-only behaviour;
 //!    plan approval itself lives outside the gate). See [`Mode`].
 //!
+//! # MCP tools
+//!
+//! A tool an MCP server advertises is called `mcp__<server>__<tool>` and is
+//! [`ToolKind::Mcp`]. It is not a read, whatever it is named: a schema says
+//! what a tool's arguments are, never what the tool does, and the same server
+//! may offer one tool that reads a file and another that writes one, reaches
+//! the network or starts a process. So the modes treat an MCP call the way
+//! they treat a shell command — `ask` and `accept-edits` ask, `read-only` and
+//! `plan` refuse it, `full-access` allows it — and a rule is what opens it in
+//! the two cautious modes.
+//!
+//! The rules name the server and the tool rather than the qualified name:
+//! `mcp(git/status)` for one tool, `mcp(git/*)` for one server's whole table,
+//! `mcp(*)` for every server, and a bare `mcp` that means `mcp(*)`. The glob
+//! is the same one every other rule uses, so `*` means what it already means.
+//!
 //! Between the rule layers and the mode, a caller may run pre-tool
 //! hooks: [`Gate::hard_deny`] exposes layers 1-3's deny (blocklist
 //! and deny rules, which no hook can override), a hook may then
@@ -227,13 +243,23 @@ impl Layer {
 }
 
 /// A group of tools the user can accept wholesale for the session
-/// ("accept all file edits / bash / web for this session").
+/// ("accept all file edits / bash / web / mcp for this session").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GrantGroup {
     FileEdits,
     Bash,
     Web,
+    /// Every MCP tool this session, whichever server offers it.
+    ///
+    /// One group rather than one per server, because a grant is remembered as a
+    /// handful of flags in the stored session and a per-server set would change
+    /// that shape — and every reader of it — for a refinement a user who wants
+    /// it can already write down exactly: `mcp(<server>/*)`. What the group
+    /// must not do is stand for more than it says: it opens MCP tools and
+    /// nothing else, so accepting one server's tools never turns a shell
+    /// command or a file edit into a silent pass.
+    Mcp,
 }
 
 impl GrantGroup {
@@ -242,6 +268,7 @@ impl GrantGroup {
             GrantGroup::FileEdits => "file-edits",
             GrantGroup::Bash => "bash",
             GrantGroup::Web => "web",
+            GrantGroup::Mcp => "mcp",
         }
     }
 
@@ -257,6 +284,7 @@ impl GrantGroup {
             ToolKind::Write | ToolKind::Delete | ToolKind::Move => Some(GrantGroup::FileEdits),
             ToolKind::Bash => Some(GrantGroup::Bash),
             ToolKind::Web => Some(GrantGroup::Web),
+            ToolKind::Mcp => Some(GrantGroup::Mcp),
             _ => None,
         }
     }
@@ -270,8 +298,12 @@ impl FromStr for GrantGroup {
             "file-edits" | "edits" | "files" => Ok(GrantGroup::FileEdits),
             "bash" | "shell" => Ok(GrantGroup::Bash),
             "web" => Ok(GrantGroup::Web),
+            // An MCP tool is grouped under the name of the prefix its qualified
+            // name carries, so "accept all mcp for this session" says exactly
+            // which tools it covers.
+            "mcp" => Ok(GrantGroup::Mcp),
             other => Err(RuleError(format!(
-                "unknown grant group `{other}` (expected file-edits|bash|web)"
+                "unknown grant group `{other}` (expected file-edits|bash|web|mcp)"
             ))),
         }
     }
@@ -288,6 +320,10 @@ pub struct GrantSet {
     pub bash: bool,
     #[serde(default)]
     pub web: bool,
+    /// Every MCP tool, whichever server offers it. A new field, and `default`,
+    /// so the blobs a previous build wrote still load with it switched off.
+    #[serde(default)]
+    pub mcp: bool,
 }
 
 impl GrantSet {
@@ -296,6 +332,7 @@ impl GrantSet {
             GrantGroup::FileEdits => self.file_edits = true,
             GrantGroup::Bash => self.bash = true,
             GrantGroup::Web => self.web = true,
+            GrantGroup::Mcp => self.mcp = true,
         }
     }
 
@@ -304,6 +341,7 @@ impl GrantSet {
             GrantGroup::FileEdits => self.file_edits = false,
             GrantGroup::Bash => self.bash = false,
             GrantGroup::Web => self.web = false,
+            GrantGroup::Mcp => self.mcp = false,
         }
     }
 
@@ -312,14 +350,20 @@ impl GrantSet {
             GrantGroup::FileEdits => self.file_edits,
             GrantGroup::Bash => self.bash,
             GrantGroup::Web => self.web,
+            GrantGroup::Mcp => self.mcp,
         }
     }
 
     pub fn granted_groups(&self) -> Vec<GrantGroup> {
-        [GrantGroup::FileEdits, GrantGroup::Bash, GrantGroup::Web]
-            .into_iter()
-            .filter(|g| self.contains(*g))
-            .collect()
+        [
+            GrantGroup::FileEdits,
+            GrantGroup::Bash,
+            GrantGroup::Web,
+            GrantGroup::Mcp,
+        ]
+        .into_iter()
+        .filter(|g| self.contains(*g))
+        .collect()
     }
 }
 
@@ -342,10 +386,64 @@ pub enum ToolKind {
     Move,
     Bash,
     Web,
+    /// A tool an MCP server advertises, called `mcp__<server>__<tool>`.
+    ///
+    /// Its own class rather than an unknown name, because the decisions are its
+    /// own: it is decided like a shell command (never like a read) and it has
+    /// rules of its own that name a server and a tool.
+    Mcp,
     Unknown,
 }
 
+/// The prefix every MCP tool's qualified name carries.
+///
+/// Repeated here rather than read from the client crate, for the reason
+/// [`canonical_tool`] repeats the tool names: it is the spelling of a name that
+/// arrives as a string, and taking it from the crate that builds the client
+/// would put an HTTP client and an async runtime under the layer that has to
+/// answer "may this run" in a few microseconds. The two-line split below is the
+/// whole of what this crate needs to know about the naming, and
+/// `aivora_mcp::parse_tool_name` is the other side of it.
+const MCP_PREFIX: &str = "mcp__";
+
+/// What separates the server from the tool in a qualified name.
+const MCP_SEPARATOR: &str = "__";
+
+/// The server and the tool a qualified MCP name is built from.
+///
+/// `None` for any name that is not one, including a prefix with a half missing.
+/// The halves come back exactly as the name spells them, which is the spelling
+/// a rule has to match and a person has to be able to write down.
+pub fn mcp_parts(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix(MCP_PREFIX)?;
+    let (server, tool) = rest.split_once(MCP_SEPARATOR)?;
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    Some((server, tool))
+}
+
+/// What a rule and a decision record call one MCP tool: `<server>/<tool>`.
+///
+/// The qualified name is how a call is addressed; the slash form is how it is
+/// named in a rule and shown in a record. Both halves of a qualified name are
+/// normalised without a double underscore, so the separator can be found again
+/// on the way back. A name that is not qualified comes back unchanged, which is
+/// what the summary of an unclassifiable call should say anyway.
+fn mcp_subject(name: &str) -> String {
+    match mcp_parts(name) {
+        Some((server, tool)) => format!("{server}/{tool}"),
+        None => name.to_string(),
+    }
+}
+
 pub fn classify_tool(tool: &str) -> ToolKind {
+    // Before the spellings below, and case-sensitively: `mcp__` is a prefix this
+    // workspace puts on a name, not a name a config or a model made up, so a
+    // name that carries it is an MCP tool and nothing else.
+    if mcp_parts(tool).is_some() {
+        return ToolKind::Mcp;
+    }
     match tool.to_lowercase().as_str() {
         // New spellings first, then the pre-rename aliases aivora-tools still
         // answers to: both take the same class, so a stored session and a new
@@ -596,6 +694,12 @@ fn any_spelling_matches(rule_key: &str, called: &str) -> bool {
     glob_match(rule_key, called)
         || glob_match(rule_key, canonical)
         || legacy_tool(canonical).is_some_and(|old| glob_match(rule_key, old))
+        // A bare `mcp` is the one spelling no glob test reaches: every MCP name
+        // begins with it and goes on, so `mcp` matches none of them literally.
+        // It is read the way a person writing it in a config means it — "every
+        // MCP tool" — which is what keeps it a rule about a whole surface
+        // rather than a glob that happens to share a prefix with names.
+        || (mcp_parts(called).is_some() && rule_key.trim() == "mcp")
 }
 
 /// Specificity of a plain tool rule for ordering matches: an exact
@@ -773,6 +877,11 @@ fn extract_subjects(tool: &str, args: &serde_json::Value) -> Vec<String> {
         ToolKind::Search => &["pattern", "query", "path"],
         ToolKind::Todo => &[],
         ToolKind::Web => &["url", "query"],
+        // An MCP tool's arguments are whatever its server's schema says, so no
+        // key in them is a path, a command or a URL this gate could read. The
+        // subject of an MCP call is the server and the tool it names; see
+        // `mcp_subject`.
+        ToolKind::Mcp => &[],
         ToolKind::Unknown => &["command", "path", "pattern", "url", "query"],
     };
     let present = || {
@@ -1505,6 +1614,13 @@ impl Gate {
         pattern: &str,
         decision: Decision,
     ) -> bool {
+        // An MCP call has no argument this gate can read, so its subject is the
+        // server and the tool the name is built from — one subject, whatever the
+        // arguments hold, and the same one every time the call is made.
+        if kind == ToolKind::Mcp {
+            let subject = mcp_subject(&req.tool);
+            return self.pattern_matches_subject(&subject, kind, pattern, decision);
+        }
         let subjects = req.subjects();
         if subjects.is_empty() {
             return self.pattern_matches_subject("", kind, pattern, decision);
@@ -1564,6 +1680,10 @@ impl Gate {
                     .iter()
                     .any(|candidate| glob_match(&pat, candidate))
             }
+            // The server and the tool, read by the same glob every other rule
+            // uses: `mcp(git/status)` names one tool, `mcp(git/*)` names a
+            // server's whole table, `mcp(*)` names every server there is.
+            ToolKind::Mcp => glob_match(pattern, subject),
             _ => glob_match(pattern, subject),
         }
     }
@@ -1645,6 +1765,21 @@ impl Gate {
                             mode, req.tool
                         ),
                     ),
+                    // Never read-only, whatever the tool is called: a server
+                    // tool may write a file, reach the network or run a command,
+                    // and neither its name nor its schema says which. A rule is
+                    // the only way to open one in this mode.
+                    ToolKind::Mcp => (
+                        Decision::Deny,
+                        format!(
+                            "{} mode denies MCP tool `{}`: a server's tool may write, reach \
+                             the network or run a command, and nothing it advertises says \
+                             which; add an allow rule (e.g. `{}`) to permit it",
+                            mode,
+                            req.tool,
+                            mcp_allow_hint(&req.tool)
+                        ),
+                    ),
                     ToolKind::Unknown => (
                         Decision::Deny,
                         format!("{} mode denies unknown tool `{}`", mode, req.tool),
@@ -1675,6 +1810,12 @@ impl Gate {
                         "ask mode asks before running commands".to_string(),
                     ),
                     ToolKind::Web => (Decision::Ask, "ask mode asks before web access".to_string()),
+                    // Asked like a command, not passed like a read: the same
+                    // reasoning as the read-only refusal above.
+                    ToolKind::Mcp => (
+                        Decision::Ask,
+                        format!("ask mode asks before calling MCP tool `{}`", req.tool),
+                    ),
                     ToolKind::Unknown => (
                         Decision::Ask,
                         format!("ask mode asks before unknown tool `{}`", req.tool),
@@ -1696,6 +1837,15 @@ impl Gate {
                 ToolKind::Web => (
                     Decision::Ask,
                     "accept-edits mode still asks before web access".to_string(),
+                ),
+                // Accepting edits says nothing about what a server does with its
+                // own files, its own network and its own processes.
+                ToolKind::Mcp => (
+                    Decision::Ask,
+                    format!(
+                        "accept-edits mode still asks before an MCP tool (`{}`)",
+                        req.tool
+                    ),
                 ),
                 ToolKind::Unknown => (
                     Decision::Ask,
@@ -1738,6 +1888,19 @@ impl Gate {
     }
 }
 
+/// The narrowest rule that would allow one MCP tool: its own server's table.
+///
+/// A rule names the `<server>/<tool>` pair, not the qualified name, so a hint
+/// that said `mcp__git__status(*)` would be a rule that matches nothing. Naming
+/// the whole table rather than the single tool is the one shape a reader can
+/// act on without also deciding about every sibling the server offers later.
+fn mcp_allow_hint(name: &str) -> String {
+    match mcp_parts(name) {
+        Some((server, _)) => format!("mcp({server}/*)"),
+        None => "mcp(*)".to_string(),
+    }
+}
+
 /// Explanation of what would allow a call that was denied for lack of
 /// an approver: a rule, a grant, a mode, or the `--yes` flag.
 fn allow_hint(req: &CallRequest) -> String {
@@ -1763,6 +1926,7 @@ fn allow_hint(req: &CallRequest) -> String {
                 None => format!("{}(*)", req.tool),
             }
         }
+        ToolKind::Mcp => mcp_allow_hint(&req.tool),
         _ => format!("{}(*)", req.tool),
     };
     let mut hint = format!("To allow it, add rule \"{example_rule}\": \"allow\"");
@@ -1978,6 +2142,9 @@ fn subject_summary(req: &CallRequest, kind: ToolKind) -> String {
         }
         ToolKind::Todo => "todo".to_string(),
         ToolKind::Web => host_summary(subject),
+        // Whose tool it is, in the spelling a rule and a server id share. The
+        // call's arguments are the server's business and never reach the log.
+        ToolKind::Mcp => mcp_subject(&req.tool),
         ToolKind::Unknown => String::new(),
     };
     sanitize_summary(&summary)

@@ -758,6 +758,10 @@ pub(crate) fn serve_page(
                     // after a switch would treat a question to the reader as a
                     // stall and answer it on their behalf.
                     let _ = next.set_interactive(true);
+                    // The same for the tools: the servers belong to this
+                    // process, and a session the page switches to is driven by
+                    // the same manager the one it left was.
+                    let _ = next.set_extra_tools(setup.mcp.extra());
                     // The session being left keeps its lease through the old
                     // runtime, which lives until this loop lets it go: release it
                     // by hand so the next process to want that session does not

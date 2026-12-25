@@ -109,6 +109,7 @@ fn page_setup(cwd: &Path) -> SessionSetup {
         cwd: cwd.to_path_buf(),
         pending_hook_context: Arc::new(Mutex::new(Vec::new())),
         debug: false,
+        mcp: McpRuntime::new(),
         cfg: AivoraConfig::default(),
     }
 }
