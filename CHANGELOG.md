@@ -16,7 +16,7 @@ list, and the pieces that had grown too large to read are broken up.
 
 ### Added
 
-- The editor extension protocol, end to end: a `[mcp.servers.<id>]` table, a new
+- Model Context Protocol (MCP), end to end: a `[mcp.servers.<id>]` table, a new
   `aivora-mcp` crate that speaks JSON-RPC 2.0 over a child process or over HTTP
   with either a JSON body or an event stream, and the server's tools offered to the
   model under their own namespaced names. One server failing is that server's
