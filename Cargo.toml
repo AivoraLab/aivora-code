@@ -29,7 +29,7 @@ rust-version = "1.88"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.29"
-dirs = "5"
+dirs = "7"
 font8x8 = "0.3"
 md-5 = "0.10"
 ratatui = "0.30"
