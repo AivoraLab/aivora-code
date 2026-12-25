@@ -1,0 +1,31 @@
+[package]
+name = "aivora-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# The shape of a `[mcp.servers.<id>]` table, and the one function that fills an
+# environment placeholder into a header. The config crate owns the file; this one
+# owns the wire.
+aivora-config = { path = "../aivora-config" }
+anyhow.workspace = true
+serde_json.workspace = true
+# The client is asynchronous because one of its two transports is HTTP, and the
+# async HTTP client it uses is the one the workspace already pins. The other
+# transport reads a child's stdout and waits on a budget, which is the same
+# runtime.
+tokio.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+# Tests: the loopback server binds a socket and is driven from the test's own
+# threads, and a test that spawns a real child waits on it.
+tokio.workspace = true
+# Tests: the stand-in server reads and writes JSON-RPC itself.
+serde_json.workspace = true
+# Tests only: a qualified MCP tool name must never be one a built-in tool already
+# answers to, and the built-in list is what says so. Read, never changed from here,
+# and not part of what a release builds.
+aivora-tools = { path = "../aivora-tools" }

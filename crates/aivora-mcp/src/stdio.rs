@@ -1,0 +1,179 @@
+//! A server started as a child process, spoken to over its stdin and stdout.
+//!
+//! Three things go wrong here, and each has one answer:
+//!
+//! - The child's **stdout is the protocol**, so it is read line by line and every
+//!   line that is not the answer being waited for is dropped
+//!   ([`crate::protocol::read_reply`]).
+//! - The child's **stderr is not read at all** — it is sent to nowhere. A piped
+//!   stderr that nobody drains fills its buffer and stops the server mid-answer,
+//!   which is a hang that looks like a slow server; a server that has a lot to say
+//!   therefore says it on a stream this crate does not touch, and writing some of it
+//!   into the protocol stream is skipped by the reader anyway.
+//! - **Stopping the child is not one signal.** Windows has no `SIGTERM`, and a
+//!   console control event would be aimed at this process's console rather than at
+//!   one child, so the way to ask a server to stop is to close its stdin: a server
+//!   that reads the protocol from stdin sees end-of-file and exits. Only a server
+//!   that ignores that is killed, after a short grace, so a well-behaved one is
+//!   never terminated mid-write.
+
+use crate::manager::Shutdown;
+use crate::protocol::{self, with_timeout};
+use anyhow::{anyhow, Context, Result};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+/// How long a child is given to exit by itself once its stdin is closed.
+///
+/// Short on purpose: this is the tail of a shutdown, and a server that has not
+/// taken the hint in half a second is one that is going to be killed anyway. Long
+/// enough for a server whose own exit means flushing a file or closing a socket.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+/// How long the wait for a killed child is given. A kill that has been sent but not
+/// yet reaped leaves the process in the table; the wait is what turns that into a
+/// child that is really gone.
+const REAP_GRACE: Duration = Duration::from_secs(2);
+
+pub(crate) struct StdioTransport {
+    id: String,
+    child: Option<Child>,
+    /// Taken and dropped to ask the child to stop; `None` once it has been asked.
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    next_id: i64,
+}
+
+impl StdioTransport {
+    /// Start `command` and take hold of its pipes.
+    ///
+    /// The three standard streams are set here and nowhere else, which is the whole
+    /// of the safety argument about them: stdin and stdout are the protocol, stderr
+    /// goes nowhere, and a child that outlives this struct is killed rather than
+    /// orphaned ([`Self::shutdown`], and `Drop` as the backstop).
+    pub(crate) async fn spawn(
+        id: &str,
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<Self> {
+        let mut builder = Command::new(command);
+        builder.args(args);
+        for (name, value) in env {
+            builder.env(name, value);
+        }
+        let mut child = builder
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("mcp server {id:?}: cannot start {command}"))?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            anyhow!("mcp server {id:?}: {command} did not give this process its stdin")
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            anyhow!("mcp server {id:?}: {command} did not give this process its stdout")
+        })?;
+        Ok(Self {
+            id: id.to_string(),
+            child: Some(child),
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            next_id: 0,
+        })
+    }
+
+    /// One request, answered within `budget`.
+    pub(crate) async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        budget: Duration,
+    ) -> Result<Value> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let line = protocol::request_line(id, method, params)?;
+        self.write(&line).await?;
+        with_timeout(
+            budget,
+            &format!("{method} to mcp server {:?}", self.id),
+            protocol::read_reply(&mut self.stdout, id),
+        )
+        .await
+    }
+
+    /// One notification: written, and not answered.
+    pub(crate) async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
+        let line = protocol::notification_line(method, params)?;
+        self.write(&line).await
+    }
+
+    async fn write(&mut self, line: &str) -> Result<()> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(anyhow!(
+                "mcp server {:?} is not running: its stdin is already closed",
+                self.id
+            ));
+        };
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .with_context(|| format!("mcp server {:?}: cannot write a request", self.id))?;
+        // Flushed before the wait starts: a request still sitting in this process's
+        // buffer is a request the server has not seen, and the timeout would then
+        // blame the server for a write that never left.
+        stdin
+            .flush()
+            .await
+            .with_context(|| format!("mcp server {:?}: cannot flush a request", self.id))
+    }
+
+    /// Ask the child to stop, and answer how it went.
+    ///
+    /// Closing stdin first, then waiting a short while, then killing, is the order
+    /// the comment at the top of this module gives the reasons for. The wait is
+    /// what makes the difference between a server that closed its files and one
+    /// that was terminated in the middle of a write.
+    pub(crate) async fn shutdown(&mut self) -> Shutdown {
+        drop(self.stdin.take());
+        let Some(mut child) = self.child.take() else {
+            return Shutdown::Nothing;
+        };
+        let exited = matches!(
+            tokio::time::timeout(EXIT_GRACE, child.wait()).await,
+            Ok(Ok(_))
+        );
+        if exited {
+            return Shutdown::ExitedOnEof;
+        }
+        let _ = child.start_kill();
+        // The wait is bounded too: a killed process that the operating system has
+        // not reaped yet must not hold the session open.
+        let _ = tokio::time::timeout(REAP_GRACE, child.wait()).await;
+        Shutdown::Killed
+    }
+}
+
+impl Drop for StdioTransport {
+    /// The backstop for every path that never reaches [`StdioTransport::shutdown`]:
+    /// a panic, an early return, a session ending mid-handshake.
+    ///
+    /// `Drop` cannot wait — it is not async, and blocking a worker thread on a child
+    /// that may never exit is the stall this crate is written to avoid — so the
+    /// graceful half lives in `shutdown` and the manager always calls it first. What
+    /// is left here is the same order with no wait: close stdin, which gives a
+    /// cooperative server its own way out, then kill, which stops one that has not
+    /// taken it. `kill_on_drop` on the command is the third line of defence and
+    /// says nothing about stdin, which is why it is not the only one.
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+    }
+}

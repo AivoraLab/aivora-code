@@ -1,0 +1,453 @@
+//! The stdio transport against a real child process.
+//!
+//! The child here is this test binary itself: it is spawned with the name of the one
+//! test below, which then reads JSON-RPC from stdin and answers on stdout. That is a
+//! real process with real pipes and real process teardown, which is what these tests
+//! are about, and it adds nothing to the crate: no second binary, nothing for a
+//! release build to pick up (the release workflow builds `--bin aivora` only) and no
+//! interpreter this machine has to happen to have. The parent ignores the lines the
+//! test harness prints around the answers, which is exactly what the framing is
+//! written to survive.
+
+use aivora_config::McpServerConfig;
+use aivora_mcp::{McpManager, ServerState, Shutdown};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Set by the parent when it spawns this test binary as a server.
+const FAKE_SERVER: &str = "AIVORA_MCP_FAKE_SERVER";
+/// Written on the way out, so the parent can tell "exited on end-of-file" from
+/// "was killed".
+const FAKE_MARKER: &str = "AIVORA_MCP_FAKE_MARKER";
+/// Never answer: the parent is meant to time out.
+const FAKE_SILENT: &str = "AIVORA_MCP_FAKE_SILENT";
+/// Ignore end-of-file and stay alive: the parent is meant to kill this.
+const FAKE_STUBBORN: &str = "AIVORA_MCP_FAKE_STUBBORN";
+/// Write far more than a pipe holds on stderr before answering anything.
+const FAKE_NOISY: &str = "AIVORA_MCP_FAKE_NOISY";
+
+/// How long a fake server that is not being spoken to keeps itself alive. A child
+/// that nobody kills is an orphan holding a pipe, so none of them outlive this.
+const SELF_DESTRUCT: Duration = Duration::from_secs(30);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "aivora-mcp-stdio-{}-{}-{}",
+        tag,
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn say(value: &Value) {
+    println!("{value}");
+    // Piped stdout is block-buffered: a reply still in this buffer is a reply nobody
+    // has read.
+    std::io::stdout().flush().ok();
+}
+
+/// The stand-in MCP server.
+///
+/// Under `cargo test` this is an ordinary test that returns at once. Spawned by the
+/// parent, with [`FAKE_SERVER`] set, it is a server: it answers `initialize`,
+/// `tools/list` in two pages and `tools/call`, and it prints a log line among the
+/// answers on purpose — a real server does, and stdout is the protocol's channel.
+#[test]
+fn fake_server() {
+    if std::env::var(FAKE_SERVER).is_err() {
+        // The normal run of this test file: only the assertions matter.
+        return;
+    }
+    let stubborn = std::env::var(FAKE_STUBBORN).is_ok();
+    let silent = std::env::var(FAKE_SILENT).is_ok();
+    let noisy = std::env::var(FAKE_NOISY).is_ok();
+    let marker = std::env::var(FAKE_MARKER).ok();
+    let deadline = Instant::now() + SELF_DESTRUCT;
+
+    if noisy {
+        // Far more than a pipe buffer holds. A client that piped stderr and never
+        // read it would stop this process here, and the answer below would never
+        // arrive.
+        let mut stderr = std::io::stderr();
+        for _ in 0..4096 {
+            let _ = writeln!(
+                stderr,
+                "a log line a real server would print on stderr, and this is a long one"
+            );
+        }
+        let _ = stderr.flush();
+    }
+    println!("fake mcp server starting up");
+    std::io::stdout().flush().ok();
+
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(request) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        // A notification carries no id, so there is nothing to answer.
+        let Some(id) = request.get("id").cloned().filter(|id| !id.is_null()) else {
+            continue;
+        };
+        if silent {
+            continue;
+        }
+        let method = request
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let params = request.get("params").cloned().unwrap_or(Value::Null);
+        let result = match method {
+            "initialize" => json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake", "version": "0"},
+            }),
+            // Two pages, so the client's cursor handling is exercised by a server
+            // that really does paginate.
+            "tools/list" => match params.get("cursor").and_then(Value::as_str) {
+                None => json!({
+                    "tools": [{
+                        "name": "first_tool",
+                        "description": "the first page",
+                        "inputSchema": {"type": "object", "properties": {}},
+                    }],
+                    "nextCursor": "page-2",
+                }),
+                Some("page-2") => json!({
+                    "tools": [
+                        {
+                            "name": "second_tool",
+                            "description": "the second page",
+                            "inputSchema": {"type": "object", "properties": {}},
+                        },
+                        {
+                            "name": "explode",
+                            "description": "fails on purpose",
+                            "inputSchema": {"type": "object"},
+                        },
+                    ],
+                }),
+                Some(_) => json!({"tools": []}),
+            },
+            "tools/call" => {
+                let name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if name == "explode" {
+                    json!({
+                        "content": [{"type": "text", "text": "it went wrong on purpose"}],
+                        "isError": true,
+                    })
+                } else {
+                    json!({
+                        "content": [{"type": "text", "text": format!("{name} ran")}],
+                        "isError": false,
+                    })
+                }
+            }
+            _ => json!({}),
+        };
+        say(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        // A log line on the protocol channel, after the answer, on purpose.
+        println!("answered {method}");
+        std::io::stdout().flush().ok();
+    }
+
+    if stubborn || silent {
+        // The parent is meant to have to kill this: staying alive is the point.
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    // The last thing this process does, so the marker being there means it walked out
+    // on its own: a process that was killed never reaches this line.
+    if let Some(marker) = marker {
+        let _ = std::fs::write(marker, "the child exited on end-of-file");
+    }
+}
+
+/// A config that starts this test binary as the stand-in server.
+fn fake_config(marker: Option<&Path>, variable: Option<&str>) -> McpServerConfig {
+    let exe = std::env::current_exe().expect("this test binary");
+    let mut env = BTreeMap::new();
+    env.insert(FAKE_SERVER.to_string(), "1".to_string());
+    if let Some(marker) = marker {
+        env.insert(FAKE_MARKER.to_string(), marker.display().to_string());
+    }
+    if let Some(variable) = variable {
+        env.insert(variable.to_string(), "1".to_string());
+    }
+    McpServerConfig {
+        command: Some(exe.display().to_string()),
+        // The harness needs to be told which test to run, and one test at a time so
+        // that nothing else competes for the pipes.
+        args: vec![
+            "--exact".to_string(),
+            "fake_server".to_string(),
+            "--nocapture".to_string(),
+            "--test-threads=1".to_string(),
+        ],
+        env,
+        ..McpServerConfig::default()
+    }
+}
+
+fn manager_with(servers: &[(&str, McpServerConfig)]) -> McpManager {
+    let mut map = BTreeMap::new();
+    for (id, config) in servers {
+        map.insert(id.to_string(), config.clone());
+    }
+    McpManager::new(map)
+}
+
+/// The whole handshake against a real process, both pages of the tool list, calls,
+/// and a clean stop that the child chose itself.
+#[tokio::test]
+async fn a_real_child_process_answers_the_whole_handshake() {
+    let dir = temp_dir("handshake");
+    let marker = dir.join("exited.txt");
+    let mut manager = manager_with(&[("fake", fake_config(Some(&marker), None))]);
+
+    assert_eq!(
+        manager.connect_all().await,
+        1,
+        "state: {:?}",
+        manager.state("fake")
+    );
+    assert_eq!(manager.state("fake"), Some(&ServerState::Connected));
+
+    let tools = manager.tools();
+    assert_eq!(tools.len(), 3, "both pages of the list are read: {tools:?}");
+    assert_eq!(tools[0].qualified_name, "mcp__fake__first_tool");
+    assert_eq!(tools[0].description, "the first page");
+    assert_eq!(tools[1].qualified_name, "mcp__fake__second_tool");
+    assert_eq!(
+        tools[1].input_schema["type"], "object",
+        "the schema the server sent is kept"
+    );
+    assert_eq!(tools[2].qualified_name, "mcp__fake__explode");
+
+    assert_eq!(
+        manager
+            .call("mcp__fake__first_tool", &json!({"path": "."}))
+            .await
+            .unwrap(),
+        "first_tool ran"
+    );
+    let failed = manager
+        .call("mcp__fake__explode", &json!({}))
+        .await
+        .unwrap_err();
+    let message = format!("{failed:#}");
+    assert!(
+        message.contains("it went wrong on purpose"),
+        "the tool's own text is the error: {message}"
+    );
+
+    // Switching it off: the child sees end-of-file on its stdin and exits on its own,
+    // which is why the marker is written by the child and not by the parent.
+    assert_eq!(manager.disable("fake").await, Shutdown::ExitedOnEof);
+    assert!(marker.exists(), "the child exited by itself");
+    assert_eq!(manager.state("fake"), Some(&ServerState::Disabled));
+    assert!(
+        manager.tools().is_empty(),
+        "a stopped server offers nothing"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A server that ignores end-of-file is killed rather than left behind, and a call on
+/// it afterwards fails instead of hanging on a pipe nobody reads.
+#[tokio::test]
+async fn a_child_that_ignores_end_of_file_is_killed() {
+    let dir = temp_dir("stubborn");
+    let marker = dir.join("exited.txt");
+    let mut manager =
+        manager_with(&[("stubborn", fake_config(Some(&marker), Some(FAKE_STUBBORN)))]);
+    assert_eq!(manager.connect_all().await, 1);
+    assert_eq!(manager.state("stubborn"), Some(&ServerState::Connected));
+
+    let started = Instant::now();
+    assert_eq!(manager.disable("stubborn").await, Shutdown::Killed);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the stop is bounded: {:?}",
+        started.elapsed()
+    );
+    // The child never reached the line that writes the marker, which is what being
+    // killed means from outside.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !marker.exists(),
+        "a killed child does not get to write its way out"
+    );
+    let refused = manager.call("mcp__stubborn__first_tool", &json!({})).await;
+    assert!(refused.is_err(), "{refused:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A server that never answers costs its own budget and nothing else: the state is a
+/// short error naming the step, and the child is stopped on the way out.
+#[tokio::test]
+async fn a_silent_child_times_out_on_its_own_budget() {
+    let dir = temp_dir("silent");
+    let marker = dir.join("exited.txt");
+    let mut config = fake_config(Some(&marker), Some(FAKE_SILENT));
+    config.timeout_secs = Some(1);
+    let mut manager = manager_with(&[("silent", config)]);
+
+    let started = Instant::now();
+    assert_eq!(manager.connect_all().await, 0);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "one budget, not a wait that never ends: {:?}",
+        started.elapsed()
+    );
+    let state = manager.state("silent").expect("the server is known");
+    let message = state.error().unwrap_or_default();
+    assert!(message.contains("initialize"), "{message}");
+    assert!(message.contains("timed out"), "{message}");
+    assert!(manager.tools().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One server that cannot even be started is that server's error: the one beside it
+/// connects, offers its tools, and is called as usual.
+#[tokio::test]
+async fn a_server_that_cannot_start_does_not_cost_the_one_beside_it() {
+    let dir = temp_dir("independence");
+    let marker = dir.join("exited.txt");
+    let missing = McpServerConfig {
+        command: Some("aivora-mcp-no-such-program".to_string()),
+        ..McpServerConfig::default()
+    };
+    let mut manager = manager_with(&[
+        ("absent", missing),
+        ("fake", fake_config(Some(&marker), None)),
+    ]);
+
+    assert_eq!(manager.connect_all().await, 1, "one of the two connected");
+    let state = manager
+        .state("absent")
+        .expect("the absent server is listed");
+    let message = state.error().unwrap_or_default().to_string();
+    assert!(
+        message.contains("aivora-mcp-no-such-program"),
+        "the message names what could not start: {message}"
+    );
+    assert!(
+        message.chars().count() <= 300,
+        "the message stays short: {message}"
+    );
+    assert_eq!(manager.state("fake"), Some(&ServerState::Connected));
+    let tools = manager.tools();
+    assert_eq!(tools.len(), 3, "{tools:?}");
+    assert!(tools.iter().all(|tool| tool.server == "fake"));
+    assert_eq!(
+        manager
+            .call("mcp__fake__first_tool", &json!({}))
+            .await
+            .unwrap(),
+        "first_tool ran"
+    );
+    manager.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A call to a name no server offers is refused with the names that do exist, and a
+/// built-in name is not an MCP tool however plausible it looks.
+#[tokio::test]
+async fn an_unknown_tool_name_is_refused_with_the_ones_that_exist() {
+    let dir = temp_dir("unknown");
+    let marker = dir.join("exited.txt");
+    let mut manager = manager_with(&[("fake", fake_config(Some(&marker), None))]);
+    assert_eq!(manager.connect_all().await, 1);
+
+    let error = manager
+        .call("mcp__fake__no_such_tool", &json!({}))
+        .await
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("mcp__fake__no_such_tool"), "{message}");
+    assert!(
+        message.contains("mcp__fake__first_tool"),
+        "the refusal names what it does offer: {message}"
+    );
+    assert!(
+        manager.call("read_file", &json!({})).await.is_err(),
+        "a built-in name is not an MCP tool"
+    );
+    manager.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The child is not left holding the pipe after the manager is dropped without a
+/// `shutdown_all`: the drop path closes stdin, and the child takes it.
+#[tokio::test]
+async fn dropping_the_manager_leaves_no_child_behind() {
+    let dir = temp_dir("dropped");
+    let marker = dir.join("exited.txt");
+    {
+        let mut manager = manager_with(&[("fake", fake_config(Some(&marker), None))]);
+        assert_eq!(manager.connect_all().await, 1);
+    }
+    // A drop cannot wait, so the marker may arrive a moment later; what must not
+    // happen is a child still there long afterwards.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        marker.exists(),
+        "the child took the end-of-file it was given on drop"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A server that writes far more than a pipe buffer holds on stderr still answers:
+/// stderr is not a pipe this crate owns, so nothing it writes there can stall it.
+#[tokio::test]
+async fn a_child_flooding_stderr_still_answers() {
+    let mut manager = manager_with(&[("noisy", fake_config(None, Some(FAKE_NOISY)))]);
+    assert_eq!(
+        manager.connect_all().await,
+        1,
+        "state: {:?}",
+        manager.state("noisy")
+    );
+    assert_eq!(manager.tools().len(), 3);
+    manager.shutdown_all().await;
+}
+
+/// Several calls in a row are all answered, which is what a request that is buffered
+/// rather than flushed would break: the second would be blamed for the first's
+/// silence.
+#[tokio::test]
+async fn several_calls_in_a_row_are_all_answered() {
+    let dir = temp_dir("several");
+    let marker = dir.join("exited.txt");
+    let mut manager = manager_with(&[("fake", fake_config(Some(&marker), None))]);
+    assert_eq!(manager.connect_all().await, 1);
+    for _ in 0..5 {
+        assert_eq!(
+            manager
+                .call("mcp__fake__first_tool", &json!({}))
+                .await
+                .unwrap(),
+            "first_tool ran"
+        );
+    }
+    manager.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

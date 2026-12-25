@@ -107,6 +107,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aivora-mcp"
+version = "0.3.1"
+dependencies = [
+ "aivora-config",
+ "aivora-tools",
+ "anyhow",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "aivora-protocol"
 version = "0.3.1"
 dependencies = [

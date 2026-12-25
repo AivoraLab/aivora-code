@@ -23,6 +23,7 @@
 
 mod context;
 mod hooks;
+mod mcp;
 mod models;
 mod skills;
 
@@ -32,6 +33,10 @@ pub use context::{
 pub use hooks::{
     glob_match, load_hooks, run_hooks, run_hooks_cancellable, Hook, HookAction, HookDecision,
     HookEventKind, HookLoad, HookOutcome,
+};
+pub use mcp::{
+    expand_env_placeholders, set_mcp_server_enabled, McpConfig, McpServerConfig, McpServerEntry,
+    McpTransport,
 };
 pub use models::{
     add_profile, parse_context_window, remove_profile, set_context_window, set_model,
@@ -287,6 +292,14 @@ pub struct AivoraConfig {
     /// later comes back off.
     #[serde(default)]
     pub disabled_skills: Vec<String>,
+    /// MCP servers (`[mcp.servers.<id>]`), keyed by id.
+    ///
+    /// A table holds either a `command` to start a subprocess or a `url` to reach
+    /// an endpoint, and the shape is what a client acts on; see
+    /// [`McpServerConfig::transport`]. The servers are listed and switched from
+    /// here, and nothing in this crate starts one.
+    #[serde(default)]
+    pub mcp: McpConfig,
     /// File this config was read from, for `--debug` / `aivora config`.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
@@ -362,6 +375,12 @@ impl AivoraConfig {
                         p.display()
                     );
                 }
+                // A server table that cannot be reached is refused here, with the
+                // server's id in the message: a start-up that skipped it would
+                // leave the user with a server they can see in the file and a model
+                // that never gets its tools.
+                mcp::check_servers(&cfg)
+                    .map_err(|err| anyhow::anyhow!("parse config {}: {err:#}", p.display()))?;
                 for (id, profile) in cfg.providers.iter_mut() {
                     if profile.id.is_empty() {
                         profile.id = id.clone();

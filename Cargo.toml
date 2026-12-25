@@ -12,6 +12,7 @@ members = [
   "crates/aivora-tui",
   "crates/aivora-exec",
   "crates/aivora-backend",
+  "crates/aivora-mcp",
 ]
 resolver = "2"
 
