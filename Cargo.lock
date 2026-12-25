@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-agent"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aivora-backend",
  "aivora-gate",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-backend"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aivora-protocol",
  "serde",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-code"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aivora-agent",
  "aivora-backend",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-config"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "dirs",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-exec"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "md-5",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-gate"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-mcp"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aivora-config",
  "aivora-tools",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-protocol"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-provider"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-runtime"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aivora-agent",
  "aivora-backend",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-telemetry"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aivora-protocol",
  "anyhow",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-tools"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aivora-exec",
  "anyhow",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "aivora-tui"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "crossterm",
  "font8x8",

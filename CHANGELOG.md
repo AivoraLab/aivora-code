@@ -7,6 +7,93 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-25
+
+Five rounds, in one release. The interface stops being a window onto the model and
+becomes a place to work: it shows the plan, the skills, the servers, and how to get
+back to the tail of what it said. Under that, the tool surface stops being a closed
+list, and the pieces that had grown too large to read are broken up.
+
+### Added
+
+- The editor extension protocol, end to end: a `[mcp.servers.<id>]` table, a new
+  `aivora-mcp` crate that speaks JSON-RPC 2.0 over a child process or over HTTP
+  with either a JSON body or an event stream, and the server's tools offered to the
+  model under their own namespaced names. One server failing is that server's
+  warning and nothing else's; a session starts regardless. Every call is decided by
+  the gate before it happens — `mcp(<server>/<tool>)`, `mcp(<server>/*)`, `mcp(*)`,
+  or the mode's own answer — and there is no second path to a server.
+- A `/mcp` dock in the table form the skills dock uses: the mark, the server, the
+  transport and the state, two rows about the chosen one, a bar when the list is
+  taller than the frame, and keys and presses that follow the same rules.
+- The plan on screen: `≡ 2/5 · <step>` above the composer, opening on a press or
+  `Ctrl+T` into a checklist that tells done, in hand and waiting apart. A session
+  with no plan spends no row at all. `update_todos` joins the reduced set, which is
+  twelve tools now, and the prompt asks for a plan on work with several steps while
+  telling a one-line question not to bother.
+- A first run that can be configured: `aivora setup` asks five questions — endpoint,
+  key with the echo off, model from the endpoint's own listing, window — and writes
+  the profile through the config layer, then carries on into the screen it was
+  started for. It opens by itself when there is no profile and nothing in the
+  environment, and refuses under `--print` or without a terminal.
+- A way back out: `aivora uninstall` takes the install directory off the user `Path`
+  and deletes the binary once the process holding it has exited, or hands the job to
+  the installer's own uninstaller. Config and sessions survive; `--purge` removes
+  them, `--yes` answers the question, and `scripts/uninstall.ps1` does the same from
+  a prompt for a machine with no working command left.
+- A chip that takes a reader back to the tail: `↓ Jump to bottom End`, pressable,
+  shown only while the view is scrolled away from it and costing no row when it is
+  not.
+- `edit_file` takes `replace_all` and a list of edits applied as one decision — every
+  one matched before anything is written, so a batch that cannot be completed leaves
+  the file exactly as it was.
+
+### Changed
+
+- The two files that had grown past eight thousand lines are now the module lists
+  they should have been: one module per responsibility on each side, with the public
+  names and every snapshot left where they were.
+- On Windows the shell call runs in PowerShell rather than the older command
+  interpreter, which is what stopped quotes, pipes, `$_` and Vietnamese names from
+  arriving mangled. `pwsh` is preferred when the machine has it and the prompt says
+  which one is in use, so the `&&` it documents is the `&&` that will run. The
+  command line reaches the shell as one encoded argument, and the POSIX runner no
+  longer intercepts `find`, `cd` or `echo %CD%`.
+- The skills dock is a table with columns that line up, a fixed two-row preview of
+  the chosen description, and a scrollbar when the list outgrows the frame.
+- Catching a turn that stopped too early moved into the turn loop every surface
+  runs through, so the interactive ones have it too — and it now stays quiet when
+  the turn ended by asking the reader a question, which is the one case where
+  stopping is the right answer. Reading the same file twice with the same arguments
+  is answered from the last answer, invalidated by anything that could have changed
+  it.
+- The one-line install is served at `https://aivoralab.tech/install.ps1`.
+
+### Fixed
+
+- The reduced tool set no longer points at tools it does not offer, and an unknown
+  name is refused with the names the session does have rather than a bare sentence.
+- `validate` refuses a name this build does not have instead of asserting that it
+  cannot happen; a surface with tools of its own can reach that path, and a panic
+  takes the session with it.
+- `edit_file` says which nearby text it did not match, notices the line-number
+  prefix that comes from pasting a numbered read back in, and keeps each line's own
+  ending instead of rewriting the file to one convention.
+- `search_text` searches a file it cannot decode lossily and reports the lines,
+  rather than skipping it in silence; `target` and `node_modules` are skipped without
+  needing a `.gitignore` to say so.
+- `scripts/install.ps1` edits the user `Path` through the registry, so an entry
+  another installer wrote as `%USERPROFILE%\...` stays a variable rather than being
+  flattened into this account's absolute path.
+- An update that died halfway leaves `<exe>.new` behind no longer: both leftovers
+  are swept at the next start.
+- Switching sessions in the screen keeps the reader: the new session's backend is
+  told it is interactive, so a turn that asks a question is not answered on their
+  behalf.
+- A server switched on in the session and failing to connect keeps its error and the
+  reason, instead of reporting the file's "off" back to the reader who just switched
+  it on.
+
 ## [0.3.1] - 2026-12-24
 
 A distribution release with a round of fixes behind it: this build can install
@@ -785,7 +872,8 @@ First release.
 - Windows-first build; CI runs format, clippy, check, and tests on
   Windows and Ubuntu for every push.
 
-[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/AivoraLab/aivora-code/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/AivoraLab/aivora-code/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/AivoraLab/aivora-code/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/AivoraLab/aivora-code/compare/v0.2.3...v0.2.4
