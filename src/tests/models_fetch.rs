@@ -161,17 +161,79 @@ fn the_fetch_uses_the_variable_the_form_names_or_the_profiles_key() {
         ..AivoraConfig::default()
     };
 
-    let refused = fetch_api_key(&cfg, "AIVORA_TEST_UNSET_KEY")
+    let refused = fetch_api_key(&cfg, "AIVORA_TEST_UNSET_KEY", Lang::En)
         .expect_err("a variable nobody set is not a key");
     assert!(refused.contains("AIVORA_TEST_UNSET_KEY"), "{refused}");
     assert_eq!(
-        fetch_api_key(&cfg, "AIVORA_TEST_INLINE_KEY").expect("the profile carries one"),
+        fetch_api_key(&cfg, "AIVORA_TEST_INLINE_KEY", Lang::En).expect("the profile carries one"),
         "sk-inline"
     );
     assert_eq!(
-        fetch_api_key(&cfg, "").expect("a local endpoint needs no key"),
+        fetch_api_key(&cfg, "", Lang::En).expect("a local endpoint needs no key"),
         ""
     );
+}
+
+/// A key pasted into the form's key cell is the key the request carries.
+///
+/// The cell takes three shapes and the fetch has to read it the way the way the
+/// write path does. Handing a pasted key to the loader as though it were a
+/// variable's name made every fetch from a form holding one fail with a refusal
+/// about a field the reader had not touched — the request had the key in hand and
+/// asked a question about it instead of using it.
+#[test]
+fn a_pasted_key_is_the_key_the_fetch_uses() {
+    let cfg = AivoraConfig {
+        providers: [(
+            "inline".to_string(),
+            ProviderProfile {
+                id: "inline".to_string(),
+                base_url: "https://example.invalid/v1".to_string(),
+                api_key_env: "AIVORA_TEST_INLINE_KEY".to_string(),
+                api_key: "sk-kept-in-the-file".to_string(),
+                model: String::new(),
+                context_limit: None,
+                max_output_tokens: None,
+                referer: String::new(),
+                title: String::new(),
+                reasoning_effort: String::new(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..AivoraConfig::default()
+    };
+
+    // (1) A key typed over the variable's name: no variable, no profile lookup.
+    let pasted =
+        fetch_api_key(&cfg, "sk-pasted-1234567890", Lang::En).expect("a pasted key is a key");
+    assert_eq!(pasted, "sk-pasted-1234567890");
+    assert!(
+        !pasted.contains("api_key_env"),
+        "the loader's refusal must not be what a pasted key gets: {pasted}"
+    );
+
+    // (2) A variable's name: the profile that names it still answers with the key
+    // it keeps in the file, which is the case of editing such a profile.
+    assert_eq!(
+        fetch_api_key(&cfg, "AIVORA_TEST_INLINE_KEY", Lang::En).expect("the profile carries one"),
+        "sk-kept-in-the-file"
+    );
+
+    // (3) A name nobody set and no profile carries: the answer names the variable,
+    // so a reader can tell this apart from the two cases above.
+    let refused = fetch_api_key(&cfg, "AIVORA_TEST_UNSET_KEY", Lang::En)
+        .expect_err("a variable nobody set is not a key");
+    assert!(refused.contains("AIVORA_TEST_UNSET_KEY"), "{refused}");
+    assert!(
+        !refused.contains("looks like a key"),
+        "this is a missing variable, not a key in the wrong field: {refused}"
+    );
+
+    // And something that is neither a name nor a key is refused by the same rule
+    // the write path uses, rather than reaching the loader.
+    let neither = fetch_api_key(&cfg, "not a name", Lang::En).expect_err("neither shape");
+    assert!(neither.contains("not a name"), "{neither}");
 }
 
 /// An endpoint the form has not named is not asked: the answer is the one line

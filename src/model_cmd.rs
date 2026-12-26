@@ -889,7 +889,7 @@ fn ask_endpoint_for_models(
         });
         return;
     }
-    let api_key = match fetch_api_key(cfg, &api_key_env) {
+    let api_key = match fetch_api_key(cfg, &api_key_env, lang) {
         Ok(key) => key,
         Err(why) => {
             let _ = event_tx.send(aivora_tui::UiEvent::ModelsFetched {
@@ -934,8 +934,29 @@ fn ask_endpoint_for_models(
 /// answer — so this only has to say which variable and which inline key the form
 /// named. An endpoint that needs no key at all (a local server) names no variable
 /// and carries no key, and that is the one case where an empty string is right.
-pub(crate) fn fetch_api_key(cfg: &AivoraConfig, api_key_env: &str) -> Result<String, String> {
-    let name = api_key_env.trim();
+/// The bearer token a `/models` request carries, resolved from what the form's key
+/// cell holds.
+///
+/// The cell takes three shapes and the panel sends whichever one is in it: empty, a
+/// variable's name, or a key typed over that name. Only the first two are fields of
+/// a profile. A key typed in is not an `api_key_env`, and handing it to the loader
+/// as one made every fetch from a form with a pasted key fail with a refusal naming
+/// a field the reader had not touched — the request had the key in hand and threw it
+/// away to ask a question about it.
+pub(crate) fn fetch_api_key(cfg: &AivoraConfig, typed: &str, lang: Lang) -> Result<String, String> {
+    match read_key_field(typed, lang)? {
+        // A key typed in the cell is the key. There is no variable to read and no
+        // profile to find, and the fetch is the only thing it was for.
+        KeyField::Inline(key) => Ok(key),
+        KeyField::Env(name) => fetch_named_key(cfg, &name),
+    }
+}
+
+/// A key named by a variable: the variable when it is set, the profile that names it
+/// otherwise — which is how a profile keeping its key in the file still answers a
+/// fetch started from the form that opened on it.
+fn fetch_named_key(cfg: &AivoraConfig, name: &str) -> Result<String, String> {
+    let name = name.trim();
     let inline = cfg
         .providers
         .values()
