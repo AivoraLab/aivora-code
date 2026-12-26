@@ -25,6 +25,7 @@ mod context;
 mod hooks;
 mod mcp;
 mod models;
+mod settings;
 mod skills;
 
 pub use context::{
@@ -42,6 +43,10 @@ pub use models::{
     add_profile, parse_context_window, parse_output_tokens, parse_token_count, remove_profile,
     set_context_window, set_max_output_tokens, set_model, set_reasoning_effort, update_profile,
     ModelEntry, DEFAULT_PROFILE_ID,
+};
+pub use settings::{
+    set_auto_update, set_co_author, set_language, Language, AUTO_UPDATE_KEY, CO_AUTHOR_KEY,
+    LANGUAGE_KEY,
 };
 pub use skills::{
     discover_skills, enabled_skills, format_skills_for_prompt, format_skills_for_prompt_for,
@@ -332,6 +337,25 @@ pub struct AivoraConfig {
     /// here, and nothing in this crate starts one.
     #[serde(default)]
     pub mcp: McpConfig,
+    /// The language the interface speaks (`language = "en" | "vi"`).
+    ///
+    /// Absent means [`Language::En`], because an installation that has configured
+    /// nothing has not chosen a language either, and English is the choice that
+    /// asks the fewest readers to learn something first.
+    #[serde(default)]
+    pub language: Option<Language>,
+    /// Whether this installation keeps itself current
+    /// (`auto_update = true | false`).
+    ///
+    /// Absent means on: a tool that can replace its own executable safely should
+    /// not need to be told to, and the reader who disagrees writes one key. The
+    /// environment still wins over the file — see [`AivoraConfig::auto_update`].
+    #[serde(default)]
+    pub auto_update: Option<bool>,
+    /// Whether a commit the agent writes carries the co-author trailer
+    /// (`co_author = true | false`). Absent means yes.
+    #[serde(default)]
+    pub co_author: Option<bool>,
     /// File this config was read from, for `--debug` / `aivora config`.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
@@ -540,6 +564,32 @@ impl AivoraConfig {
     /// above it without configuring anything first.
     pub fn sticky_prompt(&self) -> bool {
         self.enable_sticky_prompt.unwrap_or(true)
+    }
+
+    /// The language the interface speaks: the one written, or English.
+    pub fn language(&self) -> Language {
+        self.language.unwrap_or_default()
+    }
+
+    /// Whether this installation updates itself without being asked.
+    ///
+    /// The file's answer, unless the environment says otherwise: a machine that
+    /// must not reach the network — a build agent, an air-gapped box — cannot rely
+    /// on a file inside the home directory of the account it happens to run as, so
+    /// `AIVORA_NO_UPDATE_CHECK` is read last and wins. It is the same variable the
+    /// background check has always honoured, and it still means what it meant.
+    pub fn auto_update(&self) -> bool {
+        if std::env::var("AIVORA_NO_UPDATE_CHECK")
+            .is_ok_and(|value| !value.is_empty() && value != "0")
+        {
+            return false;
+        }
+        self.auto_update.unwrap_or(true)
+    }
+
+    /// Whether a commit the agent writes should name it as a co-author.
+    pub fn co_author(&self) -> bool {
+        self.co_author.unwrap_or(true)
     }
 }
 
