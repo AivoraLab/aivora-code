@@ -70,7 +70,7 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     // Four tiers, top to bottom: the transcript, what is running, the composer
     // it feeds, and one line of where you are. The approval panel borrows the
     // composer's slot, so the two never share a frame.
-    let loading = bottom_bar::loading_lines(
+    let status = bottom_bar::loading_lines(
         app.busy,
         &app.status,
         app.busy_elapsed(),
@@ -98,7 +98,17 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     // no row is spent on saying so.
     let jump = !app.follow;
     let jump_rows = if jump { jump::ROWS } else { 0 };
-    let air = u16::from(plan_rows > 0 || !loading.is_empty() || !strip.is_empty() || jump);
+    let air = u16::from(plan_rows > 0 || !status.is_empty() || !strip.is_empty() || jump);
+    // The counts the run is holding, at the right end of the running line. They
+    // are read here, before the tier's height is decided, because they can be a
+    // row of that tier on their own: a session whose agent wrote a plan while
+    // no turn is running draws `todos x/y` on a row no other line claims, and a
+    // height that did not count it spent the row the chip is painted on — the
+    // chip went missing exactly while a plan was on screen and the reader had
+    // scrolled away from the tail. A summary that fits beside the running line
+    // adds no row, which is why the idle frame is the one it always was.
+    let summary = app.activity.summary();
+    let loading = with_summary(status, &summary, area.width);
     let loading_rows = (plan_rows + loading.len() as u16 + strip_rows + air + jump_rows).max(1);
     // The gate's question needs its own height, and it is never shown beside
     // the composer, so the slot simply takes whichever of the two is asking.
@@ -323,8 +333,8 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     }
 
     // The loading tier: nothing at all while idle, so the line stays quiet —
-    // and at its right end, the counts the run is actually holding.
-    let loading = with_summary(loading, &app.activity.summary(), tiers.loading.width);
+    // and at its right end, the counts read above, before the tier's own height
+    // was decided.
     app.cancel_link = None;
     // The plan first, on the rows the tier opens with: it is the session's, out of
     // the same tier's arithmetic as the three things below it, so the running

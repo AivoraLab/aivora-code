@@ -1,4 +1,5 @@
 use super::*;
+use ratatui::crossterm::event::KeyEvent;
 
 /// Run the TUI on the calling thread. User submissions go out on
 /// `input_tx`; agent events arrive on `event_rx`. Approval requests
@@ -31,6 +32,12 @@ pub fn run(
         ratatui::crossterm::style::Print(format!("\u{1b}]0;{WINDOW_TITLE}\u{7}")),
     );
     let _ = ratatui::crossterm::execute!(io::stdout(), EnableMouseCapture);
+    // A paste reaches the app as one event instead of a burst of keypresses, so
+    // a block of text lands in the composer whole: without the mode, every
+    // newline in it arrives as `Enter` and sends the message before the reader
+    // has read it. The mode is held by a value (see `BracketedPaste`) so it goes
+    // back on the ways out that never reach the teardown below.
+    let _paste = BracketedPaste::enable();
     // On Windows crossterm's capture is a console-mode call only: it writes no
     // terminal sequences at all, so Windows Terminal never hears that the app
     // wants the mouse and keeps it for text selection. Ask in VT terms too:
@@ -70,6 +77,41 @@ pub fn run(
     );
     ratatui::restore();
     result
+}
+
+/// Bracketed paste, held for as long as this value lives.
+///
+/// While the mode is on, the terminal wraps what the reader pastes between
+/// `\u{1b}[200~` and `\u{1b}[201~` and crossterm hands the whole block over as
+/// one [`Event::Paste`]. A terminal left in the mode keeps wrapping for the
+/// shell that follows, so it has to go back on every way out — which is why it
+/// is a value with a `Drop` rather than a line beside the mouse's own teardown:
+/// the frame that panics and the channel that closes under the loop both leave
+/// without reaching that line.
+struct BracketedPaste;
+
+impl BracketedPaste {
+    /// Ask the terminal for the mode and return the value that gives it back.
+    ///
+    /// Nothing fails loudly here: a terminal that does not know the sequence
+    /// ignores it and keeps sending a paste as keystrokes, which is what this
+    /// app did before.
+    fn enable() -> Self {
+        let _ = ratatui::crossterm::execute!(
+            io::stdout(),
+            ratatui::crossterm::event::EnableBracketedPaste
+        );
+        Self
+    }
+}
+
+impl Drop for BracketedPaste {
+    fn drop(&mut self) {
+        let _ = ratatui::crossterm::execute!(
+            io::stdout(),
+            ratatui::crossterm::event::DisableBracketedPaste
+        );
+    }
 }
 
 /// Record the console input mode when `AIVORA_TUI_MOUSE_LOG` names a file: the
@@ -398,6 +440,13 @@ fn run_inner(
                     app.tokens_out = 0;
                     app.last_usage = None;
                     app.turn_opened = false;
+                    // The plan goes with the conversation it was written in,
+                    // and so does the counts line beside it: the store's answer
+                    // to this header arrives right after it, and a list left
+                    // over from the session just left would be a plan nobody
+                    // wrote in this one.
+                    app.plan.set(Vec::new());
+                    app.activity.todos = None;
                     app.top = 0;
                     app.scroll_to_end();
                 }
@@ -521,6 +570,17 @@ fn run_inner(
                 }
                 continue;
             }
+            if let Event::Paste(text) = &ev {
+                // A block of text is what the box is for, on the same terms a
+                // typed character is: the line breaks inside it are lines of the
+                // message, never the `Enter` that sends it. Nothing leaves here
+                // for the input channel — the box fills up, and Enter stays the
+                // reader's own keypress.
+                if composer_takes(&app, intro_done) {
+                    paste(&mut app, text);
+                }
+                continue;
+            }
             if let Event::Key(key) = ev {
                 if key.kind != KeyEventKind::Press {
                     continue;
@@ -544,25 +604,12 @@ fn run_inner(
                 }
                 // The page has every key while it is open: nothing meant for
                 // it may reach the composer underneath, and Esc is the way out.
-                // Scrollback: positive is older. End returns to the tail, and
-                // it answers on the same terms `Up` and `Down` do — a line
-                // being typed belongs to the composer, not to the page.
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-                match key.code {
-                    KeyCode::PageUp => app.scroll_by(10),
-                    KeyCode::PageDown => app.scroll_by(-10),
-                    KeyCode::Char('u') if ctrl => app.scroll_by(10),
-                    KeyCode::Char('d') if ctrl => app.scroll_by(-10),
-                    KeyCode::Up if shift || app.input.is_empty() => app.scroll_by(1),
-                    KeyCode::Down if shift || app.input.is_empty() => app.scroll_by(-1),
-                    KeyCode::Home => app.scroll_to_top(),
-                    KeyCode::End if shift || app.input.is_empty() => app.scroll_to_end(),
-                    KeyCode::Char('e') if ctrl => app.toggle_all_groups(),
-                    // The plan's checklist, on the same terms the pointer
-                    // opens it: nothing happens when the run holds no list.
-                    KeyCode::Char('t') if ctrl => app.toggle_todos(),
-                    _ => {}
+                // The surface's own keys, and a chord is spent here: the frame
+                // keeps the key and none of the arms below can take it, which is
+                // how a `Control+u` used to scroll the page *and* type a `u`.
+                if chord(&mut app, key) {
+                    continue;
                 }
                 if !intro_done {
                     match key.code {
@@ -676,14 +723,115 @@ fn run_inner(
                         app.input.pop();
                         app.refresh_palette();
                     }
-                    KeyCode::Char(c) => {
-                        app.input.push(c);
-                        app.refresh_palette();
-                    }
+                    KeyCode::Char(c) => typed(&mut app, c, ctrl),
                     KeyCode::Esc => return Ok(()),
                     _ => {}
                 }
             }
         }
     }
+}
+
+/// Whether the composer is the thing the keyboard is reaching.
+///
+/// A paste is text for the box on the same terms a typed character is, and the
+/// box is only on screen while nothing else owns the frame: the splash, the
+/// gate's question, a dock and the Sessions page each take the keyboard, so a
+/// block dropped into a box behind one of them would be text the reader never
+/// saw.
+pub(crate) fn composer_takes(app: &App, intro_done: bool) -> bool {
+    intro_done
+        && app.page.is_none()
+        && app.approval.is_none()
+        && app.context.is_none()
+        && app.models.is_none()
+        && app.skills.is_none()
+        && app.mcp.is_none()
+}
+
+/// Put a pasted block into the composer, as the reader's own text.
+///
+/// The box holds one string and its caret sits at the end of it — there is no
+/// cursor to move — so a block lands where a typed character lands. What is
+/// special about a paste is its length, not its place: the line breaks inside
+/// it are lines of the message, and nothing here sends anything, so a block of
+/// prose arrives whole instead of being mailed off at its first newline.
+///
+/// The terminal's own line ending is folded to `\n`, which is the break the box
+/// wraps on, and every other control character is dropped — a tab included,
+/// since it has no width of its own in the box's arithmetic. The frame prints
+/// what the box holds, so a pasted escape sequence would be read by the
+/// terminal rather than drawn on it.
+pub(crate) fn paste(app: &mut App, text: &str) {
+    let pasted: String = text
+        .replace("\r\n", "\n")
+        .chars()
+        .filter(|ch| *ch == '\n' || !ch.is_control())
+        .collect();
+    if pasted.is_empty() {
+        return;
+    }
+    app.input.push_str(&pasted);
+    app.refresh_palette();
+}
+
+/// Take a typed character into the composer, unless the key was a chord.
+///
+/// `ctrl` is what the keypress arrived with. A chord that spells a letter is a
+/// shortcut and not text: `Control+u` scrolls the page, and the box must not
+/// also receive a `u`. A control character is refused for the reason a paste
+/// drops one: the frame prints the text, and the terminal would read an escape.
+pub(crate) fn typed(app: &mut App, ch: char, ctrl: bool) {
+    if ctrl || ch.is_control() {
+        return;
+    }
+    app.input.push(ch);
+    app.refresh_palette();
+}
+
+/// The surface's own keys: the scrollback, the folds, the plan and the way back
+/// to the tail.
+///
+/// Returns whether the key was spent here, and a spent key reaches nothing
+/// below: `Control+u` used to scroll the page *and* type a `u` into the box,
+/// because the arm that answered it fell through to the arm that takes any
+/// character.
+///
+/// The bare keys are not spent, and that is deliberate: `Up`, `End` and the two
+/// page keys keep reaching whatever stands behind the frame — a dock, the gate's
+/// question, the Sessions page — because each of them answers those keys on its
+/// own terms. Scrollback is positive for older lines, and `End` answers on the
+/// same terms `Up` does: a line being typed belongs to the composer, not to the
+/// page.
+pub(crate) fn chord(app: &mut App, key: KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    match key.code {
+        KeyCode::PageUp => app.scroll_by(10),
+        KeyCode::PageDown => app.scroll_by(-10),
+        KeyCode::Char('u') if ctrl => {
+            app.scroll_by(10);
+            return true;
+        }
+        KeyCode::Char('d') if ctrl => {
+            app.scroll_by(-10);
+            return true;
+        }
+        KeyCode::Up if shift || app.input.is_empty() => app.scroll_by(1),
+        KeyCode::Down if shift || app.input.is_empty() => app.scroll_by(-1),
+        KeyCode::Home => app.scroll_to_top(),
+        KeyCode::End if shift || app.input.is_empty() => app.scroll_to_end(),
+        KeyCode::Char('e') if ctrl => {
+            app.toggle_all_groups();
+            return true;
+        }
+        // The plan's checklist, on the same terms the pointer opens it: nothing
+        // happens when the run holds no list.
+        KeyCode::Char('t') if ctrl => {
+            app.toggle_todos();
+            return true;
+        }
+        _ => {}
+    }
+    false
 }

@@ -401,6 +401,13 @@ pub(crate) async fn run_tui(
                         ) {
                             backend = next_backend;
                             session = next_session;
+                            // The count on the status row belongs to the list a
+                            // session wrote, and this is a different session: the
+                            // surface is sent the plan that one ended on, out of
+                            // its own store, and nothing from the one just left
+                            // may answer for it. It reads as no count at all until
+                            // the session writes a list of its own.
+                            *todos.lock().unwrap() = None;
                             {
                                 let mut current = target.lock().unwrap();
                                 current.backend = backend.clone();

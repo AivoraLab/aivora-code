@@ -1,4 +1,5 @@
 use super::*;
+use ratatui::crossterm::event::KeyEvent;
 
 fn app() -> App {
     App {
@@ -5163,4 +5164,286 @@ fn a_press_on_the_mcp_mark_flips_the_row_without_choosing_it_first() {
     assert!(a.panel_key(KeyCode::Esc, false));
     assert!(a.mcp.is_none(), "the dock is gone");
     assert!(a.mcp_hits.is_empty(), "with no target left behind");
+}
+
+// ---------------------------------------------------------------------
+// A pasted block, the surface's own chords, and the rows the tier spends.
+// ---------------------------------------------------------------------
+
+/// A paste is text for the box and nothing else.
+///
+/// The terminal hands the whole block over as one event, so its line breaks are
+/// lines of the message rather than the `Enter` that would send it: what was
+/// pasted arrives whole, and no turn starts. Nothing on this path reads a
+/// channel, which is the point — the block cannot leave the box before the
+/// reader presses the key that sends it.
+#[test]
+fn a_pasted_block_lands_in_the_composer_and_starts_no_turn() {
+    let mut a = app();
+    let block = "dòng 1\ndòng 2 tiếng Việt";
+    event_loop::paste(&mut a, block);
+    assert_eq!(a.input, block, "the box holds the block as it arrived");
+    assert_eq!(
+        a.input.lines().count(),
+        2,
+        "a line break in the paste is a line of the message: {:?}",
+        a.input
+    );
+    assert!(!a.busy, "nothing was sent, so no turn started");
+    assert!(a.entries.is_empty(), "and no prompt block opened");
+    assert!(
+        a.pending_line.is_none(),
+        "a paste is not a line the surface hands over"
+    );
+
+    // The box has no cursor to move — its caret sits at the end of the text —
+    // so a block lands where a typed character lands: at the end of what is
+    // already there.
+    let mut a = app();
+    a.input = "trước ".to_string();
+    event_loop::paste(&mut a, "sau");
+    assert_eq!(a.input, "trước sau");
+
+    // The terminal's own line ending is one line break, and a control character
+    // is dropped: the frame prints the text it holds, so the escape byte of a
+    // pasted sequence never reaches the terminal that would act on it. What
+    // followed it is only letters on the row.
+    let mut a = app();
+    event_loop::paste(&mut a, "một\r\nha\u{1b}[2J");
+    assert_eq!(a.input, "một\nha[2J");
+
+    // A paste of nothing at all leaves the box as it was.
+    let mut a = app();
+    event_loop::paste(&mut a, "");
+    assert_eq!(a.input, "");
+
+    // And it lands nowhere the reader cannot see it. The composer is only on
+    // screen while nothing else owns the frame, so the boxes below are the ones
+    // a block is dropped into and the rest are the ones it is not.
+    let mut a = app();
+    assert!(
+        event_loop::composer_takes(&a, true),
+        "the idle box takes it"
+    );
+    assert!(
+        !event_loop::composer_takes(&a, false),
+        "the splash has the keyboard"
+    );
+    a.open_page();
+    assert!(a.page.is_some(), "the Sessions page is up");
+    assert!(
+        !event_loop::composer_takes(&a, true),
+        "the page takes the keyboard, and the box is not even drawn"
+    );
+    let mut a = app();
+    let (reply, _asked) = std::sync::mpsc::channel();
+    a.approval = Some(("bash".into(), "{}".into(), reply, 0));
+    assert!(
+        !event_loop::composer_takes(&a, true),
+        "a question the gate waits on outranks the box"
+    );
+}
+
+/// `Control+u`, `Control+d`, `Control+e` and `Control+t` are the surface's own
+/// keys: each one does its work and the composer is left alone.
+///
+/// They used to fall through to the arm that takes any character, so a reader
+/// scrolling back through a long answer found the letter of the key they pressed
+/// in the box they were about to type in.
+#[test]
+fn the_chords_act_and_never_type_their_letter() {
+    let ctrl = |ch: char| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+
+    // `Control+u` and `Control+d`: the scrollback, ten lines at a time. The
+    // page is drawn first, because how far it can scroll is what the frame it
+    // last drew said.
+    let mut a = scrolled_app();
+    drawn(&mut a, 80, 30);
+    a.scroll_to_top();
+    assert_eq!(a.input, "", "nothing in the box to start with");
+    assert!(
+        event_loop::chord(&mut a, ctrl('d')),
+        "the key is spent here"
+    );
+    assert_eq!(a.input, "", "and it typed nothing");
+    assert_eq!(a.top, 10, "ten lines towards the tail");
+    assert!(event_loop::chord(&mut a, ctrl('u')));
+    assert_eq!(a.input, "");
+    assert_eq!(a.top, 0, "and ten lines back");
+
+    // `Control+e`: the turns open, and fold again.
+    let mut a = app();
+    turn(&mut a);
+    assert!(!a.folded.is_empty(), "a turn arrives folded");
+    assert!(event_loop::chord(&mut a, ctrl('e')));
+    assert_eq!(a.input, "");
+    assert!(
+        a.folded.is_empty() && a.folded_items.is_empty(),
+        "the run of steps opened"
+    );
+    assert!(event_loop::chord(&mut a, ctrl('e')));
+    assert_eq!(a.input, "");
+    assert!(!a.folded.is_empty(), "and folded back to one line");
+
+    // `Control+t`: the plan's checklist.
+    let mut a = planned_app();
+    assert!(!a.plan.open);
+    assert!(event_loop::chord(&mut a, ctrl('t')));
+    assert_eq!(a.input, "");
+    assert!(a.plan.open, "the checklist opened");
+    assert!(event_loop::chord(&mut a, ctrl('t')));
+    assert_eq!(a.input, "");
+    assert!(!a.plan.open, "and folded away again");
+
+    // The box refuses a chord that is not one of the surface's too: the guard is
+    // on Control itself, and a chord is never text.
+    let mut a = app();
+    event_loop::typed(&mut a, 'a', true);
+    assert_eq!(a.input, "", "a chord is not text");
+    event_loop::typed(&mut a, 'a', false);
+    assert_eq!(a.input, "a", "a plain character is");
+
+    // `End` is not spent, and it still takes the reader to the tail.
+    let mut a = scrolled_app();
+    drawn(&mut a, 80, 30);
+    a.scroll_to_top();
+    assert!(!event_loop::chord(
+        &mut a,
+        KeyEvent::new(KeyCode::End, KeyModifiers::NONE)
+    ));
+    assert!(a.follow, "`End` is the way back to the tail");
+    // With a line in the box the page stays where it is: the text being typed is
+    // the composer's, and `End` is not a trip back from it.
+    let mut a = scrolled_app();
+    drawn(&mut a, 80, 30);
+    a.scroll_to_top();
+    a.input = "đang viết".to_string();
+    assert!(!event_loop::chord(
+        &mut a,
+        KeyEvent::new(KeyCode::End, KeyModifiers::NONE)
+    ));
+    assert!(!a.follow, "a line in the box keeps the page where it is");
+    assert_eq!(a.input, "đang viết", "and the chord typed nothing");
+}
+
+/// The way back to the tail is drawn while a plan is the only thing the tier
+/// says.
+///
+/// A session whose agent wrote a plan while no turn is running draws the bar and
+/// the counts and no status line of its own; the counts used to be added after
+/// the tier's height had been decided, so they took the row the chip is painted
+/// on and the chip went missing exactly while a plan was on screen.
+#[test]
+fn the_chip_is_drawn_while_a_plan_is_the_only_thing_the_tier_says() {
+    let mut a = planned_app();
+    assert!(!a.busy, "no turn is running");
+    assert_eq!(a.status, "ready", "and no status line is drawn for it");
+    a.follow = false;
+    let rows = drawn(&mut a, 80, 30);
+
+    let chip = a.jump_link.expect("the way back is drawn");
+    assert_eq!(
+        usize::from(chip.y),
+        chip_row(&rows),
+        "on the tier's last row: {rows:#?}"
+    );
+    assert_eq!(
+        rows[usize::from(chip.y)].trim_end(),
+        " ↓ Jump to bottom End"
+    );
+    // Above it, the counts on a row of their own, and the bar over them.
+    let (_, summary) = find(&rows, "todos 1/3");
+    let (_, bar) = find(&rows, "≡ 1/3");
+    assert!(bar < summary, "the bar opens the tier: {rows:#?}");
+    assert!(
+        summary < chip.y,
+        "the counts sit between the bar and the chip: {rows:#?}"
+    );
+    // And the composer keeps both of its rules: the counts were inside the tier,
+    // not painted over the box below it.
+    let rules = rules_on_screen(&rows);
+    assert_eq!(rules.len(), 2, "the box has two rules: {rows:#?}");
+}
+
+/// The idle frame is the frame this tier drew before the counts were counted
+/// into its height — compared row for row, because "nothing moved" is a claim
+/// about every row and not about the tier alone.
+///
+/// A frame with no plan and nothing running pays no row for a count that is not
+/// there, and one that carries a count beside no status line spends the row it
+/// always spent: the tier's own.
+#[test]
+fn the_idle_frame_is_row_for_row_the_frame_it_was() {
+    let mut quiet = app();
+    assert_eq!(
+        drawn(&mut quiet, 60, 14),
+        vec![
+            "",
+            "         ▄▀▀          AIVORA CODE",
+            "     ▄▄▀▀▀▀▀▄▄   ▄▀   Chào cậu · Kaiyo Shark trông chừng",
+            "   ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  Gõ /help để xem danh sách lệnh",
+            "    ▀▀▀▀▀▀▀▀▀▀▀▀   ▀",
+            "      ▀▀▀▀▀▀▀",
+            "",
+            "",
+            "",
+            "",
+            "────────────────────────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────────────────────────",
+            "",
+        ],
+        "a session with no plan and nothing running"
+    );
+
+    let mut jobs = app();
+    jobs.activity = Activity {
+        todos: None,
+        jobs: 2,
+    };
+    assert_eq!(
+        drawn(&mut jobs, 60, 14),
+        vec![
+            "",
+            "         ▄▀▀          AIVORA CODE",
+            "     ▄▄▀▀▀▀▀▄▄   ▄▀   Chào cậu · Kaiyo Shark trông chừng",
+            "   ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  Gõ /help để xem danh sách lệnh",
+            "    ▀▀▀▀▀▀▀▀▀▀▀▀   ▀",
+            "      ▀▀▀▀▀▀▀",
+            "",
+            "",
+            "",
+            "                                                      2 jobs",
+            "────────────────────────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────────────────────────",
+            "",
+        ],
+        "the counts sit on the tier's own row, as they did"
+    );
+}
+
+/// A plan restored from a session's history is drawn by the bar that draws one
+/// written during a turn: the count and the step in hand are the list's, not the
+/// turn's, so a session reopened from the page says where it stopped.
+#[test]
+fn a_restored_plan_names_its_count_and_the_step_in_hand() {
+    let mut a = app();
+    // The list a reopened session's history holds — the last `update_todos` it
+    // kept: one step done, one in hand.
+    a.plan.set(vec![
+        step("dọn build", TodoStatus::Completed),
+        step("viết test cho plan", TodoStatus::InProgress),
+    ]);
+    let rows = drawn(&mut a, 80, 30);
+    let (_, row) = find(&rows, "≡ 1/2");
+    let bar = rows[usize::from(row)].clone();
+    assert!(
+        bar.contains("viết test cho plan"),
+        "the step in hand is named: {bar:?}"
+    );
+    assert!(
+        !bar.contains("dọn build"),
+        "and a step already done is not: {bar:?}"
+    );
 }

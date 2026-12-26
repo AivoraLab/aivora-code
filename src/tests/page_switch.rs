@@ -323,3 +323,199 @@ fn rows_sent(
         }
     }
 }
+/// A conversation that wrote a plan twice, the way a turn does: the second call
+/// replaces the first whole, so the list the session ended on is the second.
+fn planned_conversation() -> Vec<String> {
+    let call = |id: &str, steps: serde_json::Value| Message {
+        role: "assistant".into(),
+        content: None,
+        tool_calls: Some(serde_json::json!([{
+            "id": id,
+            "type": "function",
+            "function": {
+                "name": "update_todos",
+                "arguments": serde_json::json!({ "todos": steps }).to_string(),
+            },
+        }])),
+        tool_call_id: None,
+        reasoning_content: None,
+    };
+    let answer = |id: &str| Message {
+        role: "tool".into(),
+        content: Some("đã ghi".into()),
+        tool_calls: None,
+        tool_call_id: Some(id.into()),
+        reasoning_content: None,
+    };
+    [
+        Message::user("dọn build đi"),
+        // The first list: one step, and it is the one the agent thought of
+        // first rather than the one the session ended on.
+        call(
+            "call_1",
+            serde_json::json!([{ "content": "xem build", "status": "completed" }]),
+        ),
+        answer("call_1"),
+        call(
+            "call_2",
+            serde_json::json!([
+                { "content": "dọn build", "status": "completed" },
+                { "content": "viết test cho plan", "status": "in_progress" },
+                { "content": "chạy lại bộ kiểm", "status": "pending" },
+            ]),
+        ),
+        answer("call_2"),
+        Message {
+            role: "assistant".into(),
+            content: Some("xong".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+    ]
+    .iter()
+    .map(|message| serde_json::to_string(message).expect("a message serialises"))
+    .collect()
+}
+
+/// The plan the page was just sent, skipping the conversation that came first.
+fn plan_sent(
+    event_rx: &std::sync::mpsc::Receiver<aivora_tui::UiEvent>,
+) -> Vec<aivora_tui::TodoItem> {
+    loop {
+        match event_rx
+            .try_recv()
+            .expect("the plan follows the conversation")
+        {
+            aivora_tui::UiEvent::Todos(items) => return items,
+            aivora_tui::UiEvent::PageNotice(text) => panic!("the switch said: {text}"),
+            _ => continue,
+        }
+    }
+}
+
+/// The checklist is part of the session, not of the turn that wrote it: a
+/// session reopened from the page gets its plan back out of its history, so the
+/// bar above the composer names the step that was in hand when the reader left.
+///
+/// The last `update_todos` the store holds is the list, because the tool
+/// replaces it whole; the call before it wrote a different plan and must not be
+/// merged into this one.
+#[tokio::test]
+async fn a_switch_brings_back_the_plan_the_session_ended_on() {
+    let dir = TempDir::new("plan-switch");
+    let store = Arc::new(Mutex::new(
+        SessionStore::open(&dir.0.join("sessions.db")).expect("a store"),
+    ));
+    let cwd = dir.0.to_string_lossy().to_string();
+    {
+        let store_handle = store.lock().unwrap();
+        store_handle
+            .create_session("planned", &cwd)
+            .expect("a session");
+        store_handle
+            .replace_messages("planned", &planned_conversation())
+            .expect("a stored conversation");
+    }
+    let setup = page_setup(&dir.0);
+    let (event_tx, event_rx) = mpsc::channel();
+    let stats = Arc::new(Mutex::new(TurnStats::default()));
+
+    let switched = serve_page(
+        aivora_tui::UiRequest::Open("planned".into()),
+        &setup,
+        &store,
+        &event_tx,
+        "current",
+        false,
+        &stats,
+    );
+    assert!(switched.is_some(), "the page switched to the session");
+
+    // The header first, because it is what clears the frame the reader was
+    // looking at; the plan is a later message, and the bar it draws sits over a
+    // conversation that is already back.
+    match event_rx
+        .try_recv()
+        .expect("the surface hears about the session")
+    {
+        aivora_tui::UiEvent::Session(header) => assert_eq!(header.session, "planned"),
+        _ => panic!("a switch announces the session before anything else"),
+    }
+    let plan = plan_sent(&event_rx);
+    assert_eq!(
+        plan.iter()
+            .map(|item| (item.content.as_str(), item.status))
+            .collect::<Vec<(&str, aivora_tui::TodoStatus)>>(),
+        vec![
+            ("dọn build", aivora_tui::TodoStatus::Completed),
+            ("viết test cho plan", aivora_tui::TodoStatus::InProgress),
+            ("chạy lại bộ kiểm", aivora_tui::TodoStatus::Pending),
+        ],
+        "the list the session ended on, not the one it started with"
+    );
+    let in_hand: Vec<&str> = plan
+        .iter()
+        .filter(|item| item.status == aivora_tui::TodoStatus::InProgress)
+        .map(|item| item.content.as_str())
+        .collect();
+    assert_eq!(
+        in_hand,
+        vec!["viết test cho plan"],
+        "the bar names exactly one step, because the agent asked for one"
+    );
+    rows_sent(&event_rx);
+}
+
+/// A session that never wrote a list sends no plan: the header took the bar of
+/// the session that was left down, and an empty plan would be a bar nobody
+/// asked for over a conversation that has no steps.
+#[tokio::test]
+async fn a_switch_to_a_session_without_a_plan_sends_no_plan() {
+    let dir = TempDir::new("plan-none");
+    let store = Arc::new(Mutex::new(
+        SessionStore::open(&dir.0.join("sessions.db")).expect("a store"),
+    ));
+    let cwd = dir.0.to_string_lossy().to_string();
+    {
+        let store_handle = store.lock().unwrap();
+        store_handle
+            .create_session("stored", &cwd)
+            .expect("a session");
+        store_handle
+            .replace_messages("stored", &stored_conversation())
+            .expect("a stored conversation");
+    }
+    let setup = page_setup(&dir.0);
+    let (event_tx, event_rx) = mpsc::channel();
+    let stats = Arc::new(Mutex::new(TurnStats::default()));
+
+    let switched = serve_page(
+        aivora_tui::UiRequest::Open("stored".into()),
+        &setup,
+        &store,
+        &event_tx,
+        "current",
+        false,
+        &stats,
+    );
+    assert!(switched.is_some(), "the page switched to the session");
+
+    // Everything the switch says, up to and including the list.
+    let mut said = Vec::new();
+    loop {
+        match event_rx.try_recv().expect("the switch says something") {
+            aivora_tui::UiEvent::Sessions(rows) => {
+                assert_eq!(rows.len(), 1, "one stored session is listed");
+                break;
+            }
+            other => said.push(other),
+        }
+    }
+    assert!(
+        !said
+            .iter()
+            .any(|event| matches!(event, aivora_tui::UiEvent::Todos(_))),
+        "a session with no plan sends none"
+    );
+}

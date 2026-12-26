@@ -303,7 +303,7 @@ pub(crate) fn session_preview(
     }
     facts.push(("Id".to_string(), info.id.clone()));
 
-    let body = conversation_lines(store, id)?;
+    let body = conversation_lines(&store.load_messages(id)?);
     Ok(Some(aivora_tui::sessions::Preview {
         id: info.id,
         facts,
@@ -323,11 +323,8 @@ pub(crate) fn session_preview(
 /// starts with a note saying how many were left behind, so a reader who is
 /// looking at the end of a long session is told they are not looking at its
 /// beginning. The note is nobody's words, which is why it is a note.
-fn conversation_lines(
-    store: &SessionStore,
-    id: &str,
-) -> Result<Vec<aivora_tui::sessions::PreviewLine>> {
-    let (hidden, mut lines) = preview_lines(&store.load_messages(id)?);
+fn conversation_lines(stored: &[String]) -> Vec<aivora_tui::sessions::PreviewLine> {
+    let (hidden, mut lines) = preview_lines(stored);
     if hidden > 0 {
         lines.insert(
             0,
@@ -337,11 +334,62 @@ fn conversation_lines(
             },
         );
     }
-    Ok(lines)
+    lines
 }
 
-/// Put a session's stored conversation back on the page the reader just
-/// switched into.
+/// The checklist a session's history holds: the last `update_todos` call it
+/// kept, step by step.
+///
+/// The tool replaces the whole list, so the last call the store holds *is* the
+/// list the session ended on — merging what several calls wrote would invent a
+/// plan nobody wrote. Only a call whose arguments arrived whole is read, which
+/// is what the live turn does: a call that never parsed moved nothing, and the
+/// list beside it stayed where it was.
+///
+/// This is what makes a reopened session the session it was: the transcript
+/// comes back from the same messages, and the bar above the composer names the
+/// step that was in hand when the reader left. Only a call that wrote no step
+/// at all leaves nothing behind, since an empty list is the bar taken down.
+fn stored_plan(stored: &[String]) -> Option<Vec<aivora_tui::TodoItem>> {
+    let mut plan = None;
+    for json in stored {
+        let Ok(message) = serde_json::from_str::<Message>(json) else {
+            continue;
+        };
+        for call in message
+            .tool_calls
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let Some(function) = call.get("function") else {
+                continue;
+            };
+            let name = function
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            // The call's arguments travel as the string the provider sent, and
+            // that is what the store keeps; a store that kept the object
+            // instead is the same call, already parsed.
+            let arguments = function.get("arguments").and_then(|raw| match raw {
+                serde_json::Value::String(text) => serde_json::from_str(text).ok(),
+                other if other.is_object() => Some(other.clone()),
+                _ => None,
+            });
+            if let Some(arguments) = arguments {
+                if let Some(written) = todo_plan(name, &arguments) {
+                    plan = Some(written);
+                }
+            }
+        }
+    }
+    plan
+}
+
+/// Put a session's stored conversation and its checklist back on the page the
+/// reader just switched into.
 ///
 /// The switch clears the transcript, and clearing it for a conversation that
 /// exists would leave the reader looking at an empty page where a session they
@@ -349,16 +397,22 @@ fn conversation_lines(
 /// conversation they picked is the one on screen, in the kinds the TUI turns
 /// back into prompts, answers, steps and notes.
 ///
+/// The plan travels with it, out of the same read: the bar above the composer is
+/// the session's, and a bar left empty until the model happens to write a list
+/// again would say this session never had one. It is sent after the
+/// conversation, because a step named on a bar over a page that is still empty
+/// would be the only thing the switch had restored.
+///
 /// A session with nothing stored sends nothing: its page was cleared by the
 /// header already, and a replay of no lines would be a second clear of a
 /// transcript that is correctly empty because the session is new.
-fn send_replay(
+fn restore(
     event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
     store: &Arc<Mutex<SessionStore>>,
     id: &str,
 ) {
-    let lines = match conversation_lines(&store.lock().unwrap(), id) {
-        Ok(lines) => lines,
+    let stored = match store.lock().unwrap().load_messages(id) {
+        Ok(stored) => stored,
         Err(error) => {
             let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
                 "Không đọc được hội thoại của phiên {id}: {error:#}"
@@ -366,8 +420,12 @@ fn send_replay(
             return;
         }
     };
+    let lines = conversation_lines(&stored);
     if !lines.is_empty() {
         let _ = event_tx.send(aivora_tui::UiEvent::SessionReplay(lines));
+    }
+    if let Some(plan) = stored_plan(&stored) {
+        let _ = event_tx.send(aivora_tui::UiEvent::Todos(plan));
     }
 }
 
@@ -793,8 +851,9 @@ pub(crate) fn serve_page(
                     }
                     // Right after the header, because the header is what
                     // cleared the transcript: the stored conversation follows it
-                    // into the page the reader is now standing in.
-                    send_replay(event_tx, store, &target);
+                    // into the page the reader is now standing in, and the plan
+                    // it ended on follows the conversation.
+                    restore(event_tx, store, &target);
                     send_rows(event_tx, store);
                     Some((next, target))
                 }
