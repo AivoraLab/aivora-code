@@ -294,6 +294,11 @@ fn run_inner(
                 }
             }
         }
+        // The model form asks its endpoint on its own once the reader has stopped
+        // typing. The deadline is the panel's and it is spent here, on the clock
+        // this loop is already reading: a keypress never waits for a request, and
+        // the request itself is the binary's task, not a thread of this one.
+        app.models_tick(Instant::now());
         let ms = start.elapsed().as_millis();
         let t = start.elapsed().as_secs_f32();
         let delta = last.elapsed();

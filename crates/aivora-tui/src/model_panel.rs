@@ -1,4 +1,4 @@
-//! The "Select Model" dock: the profiles a config offers, the four things the
+//! The "Select Model" dock: the profiles a config offers, the few things the
 //! panel can change about one of them, and the form that adds another.
 //!
 //! Two halves, in this order. [`Panel`] is the state machine: it holds the
@@ -64,10 +64,38 @@
 //! `f` cannot be used to write either of them down. So `f` alone types an `f`,
 //! and the request is spelled `Ctrl+F` on the foot — the one button of the form
 //! whose key carries more than a letter.
+//!
+//! The form also asks on its own, without a keypress, once it names enough of an
+//! endpoint to be worth asking: a base URL and a key — or no key at all, which is
+//! how a local server is described. [`Panel::tick`] is that half, and the loop
+//! hands it the clock it is already keeping, so nothing sleeps and no key waits.
+//! A change to either cell restarts a short deadline ([`FETCH_DELAY`]) and only
+//! the deadline that outlives the typing asks, which is what keeps a request per
+//! keystroke off the wire. An answer nobody asked for arrives as
+//! [`Panel::set_fetched`] with [`Panel::auto_wait`] set, and it takes no keys: it
+//! is a list of suggestions under the cells, and the caret stays where the reader
+//! left it. `Ctrl+F` is still the way to open the list properly.
+//!
+//! The layout is the table the other docks draw, not a column of labels: five
+//! rows, each with its name in a fixed column and its value under the one beside
+//! it, so the eye can run down either edge. The last row holds three cells side
+//! by side — `in: 300k · out: 20k · thinking: high` — because they are one
+//! thought: how large the window is, how long the answer may be, and how hard the
+//! model is asked to think. A value is never reformatted here: the two token
+//! cells travel as the reader typed them (`128k`, `20k`, blank) and the config
+//! crate's own parser is the only thing that decides what they mean.
+//!
+//! The key cell is the one place the frame prints something other than what it
+//! holds. A variable's name is printed as itself — the reader is editing a name —
+//! while a key pasted into the same cell is starred out, and a word beside the
+//! value says which of the two the cell holds. That is drawing only: the string
+//! the form submits is the string the reader typed, and the crate that writes the
+//! file decides whether it lands in `api_key_env` or in `api_key`.
 
 use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::time::Instant;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// What the dock calls itself. It is said once, at the top of the panel, in the
@@ -158,7 +186,7 @@ const KEYS: [Key; 10] = [
 const KEYS_FIRST_LINE: usize = 4;
 
 /// The form's own foot. The list's keys are not the form's — `j` is a letter
-/// here, not a row — so the dock says what the six fields answer to instead.
+/// here, not a row — so the dock says what the cells answer to instead.
 ///
 /// `Enter` is [`Act::Save`] rather than the bare key: the button says "lưu", and
 /// a press on it must save whatever cell the caret happens to be in, while the
@@ -240,6 +268,53 @@ const PICK_KEYS: [Key; 3] = [
     },
 ];
 
+/// The foot while the endpoint's answer stands under the cells: the arrows walk
+/// that list and `Enter` fills the model cell instead of walking on, because the
+/// caret is in the one cell an id lands in. `Ctrl+F` still asks again — a listing
+/// that came back empty, or an endpoint that was down, is one key from a retry.
+const FORM_KEYS_SUGGEST: [Key; 5] = [
+    Key {
+        glyph: "↑↓",
+        what: "chọn model",
+        act: Act::Key(KeyCode::Down),
+    },
+    Key {
+        glyph: "Tab",
+        what: "ô sau",
+        act: Act::Key(KeyCode::Tab),
+    },
+    Key {
+        glyph: "Enter",
+        what: "điền model",
+        act: Act::Key(KeyCode::Enter),
+    },
+    Key {
+        glyph: "Ctrl+F",
+        what: "tải lại /models",
+        act: Act::Fetch,
+    },
+    Key {
+        glyph: "Esc",
+        what: "quay lại",
+        act: Act::Key(KeyCode::Esc),
+    },
+];
+
+/// How long the form waits after the last keystroke before asking the endpoint
+/// what it lists.
+///
+/// The wait is what turns "the reader is typing a URL" into "the reader has
+/// finished one": a request per keystroke would be ten requests for one endpoint
+/// and ten answers for the list the reader is about to type over. Half a second
+/// is longer than the gap between two keystrokes and shorter than the pause a
+/// reader takes before wondering whether anything is happening.
+pub const FETCH_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The most rows the answer stands under the cells for. Beyond this the list is
+/// what `Ctrl+F` is for: the form is a form, and a listing of two hundred ids
+/// would push the cells it belongs to off the dock.
+const SUGGEST_ROWS: usize = 4;
+
 /// How much a model thinks before it answers.
 ///
 /// `Off` is the empty string in the config file — the profile states no
@@ -316,6 +391,10 @@ pub struct Model {
     /// A context window the profile states, or `None` to size from the
     /// endpoint. `None` is the honest default and the common case.
     pub context: Option<u64>,
+    /// An answer cap the profile states, or `None` to let the endpoint decide how
+    /// much the model may write. The list prints both numbers on every row, and
+    /// the form's `out` cell starts from this one.
+    pub output: Option<u64>,
     pub thinking: Thinking,
 }
 
@@ -325,6 +404,7 @@ pub struct Row {
     pub id: String,
     pub model: String,
     pub context: Option<u64>,
+    pub output: Option<u64>,
     pub thinking: Thinking,
     /// Whether this is the profile the session is running right now: the `•`
     /// row, the one `Enter` would change nothing about.
@@ -343,19 +423,25 @@ pub enum Action {
         thinking: Thinking,
         save: bool,
     },
-    /// `c` and a typed window: `None` clears the override so the run sizes
-    /// itself from the endpoint.
-    SetContext { id: String, window: Option<u64> },
+    /// `c` and a typed window, as typed: blank clears the override so the run
+    /// sizes itself from the endpoint, and anything else is a count the config
+    /// crate reads — the panel does not decide what `128k` is.
+    SetContext { id: String, window: String },
     /// `t`: one turn of the thinking ring for the chosen row.
     SetThinking { id: String, thinking: Thinking },
-    /// `a` and a filled form: a new profile. `context` is `None` when the field
-    /// was left blank.
+    /// `a` and a filled form: a new profile.
+    ///
+    /// `context` and `output` are the two token cells exactly as they were typed
+    /// — `300k`, `20k`, or blank for "the default" — because what a count means is
+    /// the config crate's answer and not this one's: the panel draws the number
+    /// the reader typed and hands the words over.
     Add {
         id: String,
         model: String,
         base_url: String,
         api_key_env: String,
-        context: Option<u64>,
+        context: String,
+        output: String,
         thinking: Thinking,
     },
     /// `e` and a form filled from a row: the profile written over the one the
@@ -371,7 +457,8 @@ pub enum Action {
         model: String,
         base_url: String,
         api_key_env: String,
-        context: Option<u64>,
+        context: String,
+        output: String,
         thinking: Thinking,
     },
     /// `d` pressed twice: the profile's table goes.
@@ -466,7 +553,12 @@ pub struct Press {
     pub act: Act,
 }
 
-/// The six cells of the add form, in tab order.
+/// The cells of the add form, in tab order.
+///
+/// Six rows' worth of values in five rows of frame: the last row holds the three
+/// answers about size — the window (`in`), the cap on the answer (`out`) and the
+/// effort — because a reader who is sizing a profile is deciding all three at
+/// once, and three rows for them cost the list the height it needs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
     Id,
@@ -474,34 +566,64 @@ pub enum Field {
     BaseUrl,
     ApiKeyEnv,
     Context,
+    Output,
     Thinking,
 }
 
+/// The rows the form draws, in the order `Tab` walks them.
+///
+/// [`Field::ALL`] is the tab ring and this is the page: every cell in a row is a
+/// cell of the same line, so a press on one of the three cells of the last row
+/// lands on that cell and not on its neighbour.
+const ROWS: [&[Field]; 5] = [
+    &[Field::Id],
+    &[Field::Model],
+    &[Field::BaseUrl],
+    &[Field::ApiKeyEnv],
+    &[Field::Context, Field::Output, Field::Thinking],
+];
+
 impl Field {
     /// Every field, in the order `Tab` walks them.
-    const ALL: [Field; 6] = [
+    const ALL: [Field; 7] = [
         Field::Id,
         Field::Model,
         Field::BaseUrl,
         Field::ApiKeyEnv,
         Field::Context,
+        Field::Output,
         Field::Thinking,
     ];
 
-    /// The name in the form's left column. Every one is short enough to sit in a
-    /// fixed column, so the values line up under each other.
+    /// The name in the form's left column: the row's own name, which the three
+    /// cells of the last row share — that row says `limits`, and each of its
+    /// cells says which limit it is in front of its own value.
+    ///
+    /// Every one is short enough to sit in a fixed column, so the values line up
+    /// under each other the way the other docks' tables do.
     pub fn label(self) -> &'static str {
         match self {
             Field::Id => "id",
             Field::Model => "model",
             Field::BaseUrl => "base url",
-            Field::ApiKeyEnv => "api key env",
-            Field::Context => "context",
-            Field::Thinking => "thinking",
+            Field::ApiKeyEnv => "api key",
+            Field::Context | Field::Output | Field::Thinking => "limits",
         }
     }
 
-    /// Where it sits in [`Field::ALL`], for the tab ring and the scrolling.
+    /// The word in front of the cell's value, for the cells that share a row:
+    /// `in:`, `out:`, `thinking:`. The four rows that hold one cell each need
+    /// none, because their left column already says what they are.
+    fn cell_name(self) -> Option<&'static str> {
+        match self {
+            Field::Context => Some("in"),
+            Field::Output => Some("out"),
+            Field::Thinking => Some("thinking"),
+            _ => None,
+        }
+    }
+
+    /// Where it sits in [`Field::ALL`], for the tab ring.
     fn index(self) -> usize {
         match self {
             Field::Id => 0,
@@ -509,13 +631,26 @@ impl Field {
             Field::BaseUrl => 2,
             Field::ApiKeyEnv => 3,
             Field::Context => 4,
-            Field::Thinking => 5,
+            Field::Output => 5,
+            Field::Thinking => 6,
+        }
+    }
+
+    /// Which row of the frame it is drawn on, for the scrolling: three cells
+    /// share the last one, so seven cells are five rows.
+    fn row(self) -> usize {
+        match self {
+            Field::Id => 0,
+            Field::Model => 1,
+            Field::BaseUrl => 2,
+            Field::ApiKeyEnv => 3,
+            Field::Context | Field::Output | Field::Thinking => 4,
         }
     }
 }
 
-/// The form: six values, the field the keys are going into, and the reason
-/// the last `Enter` was refused.
+/// The form: six values in five rows, the cell the keys are going into, and the
+/// reason the last `Enter` was refused.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Form {
     pub id: String,
@@ -523,8 +658,14 @@ pub struct Form {
     pub base_url: String,
     pub api_key_env: String,
     /// A window as typed — `200000`, `128k`, `1m`, or blank for none. It stays
-    /// text until `Enter`, so a half-typed window is not a half-applied one.
+    /// text until `Enter`, so a half-typed window is not a half-applied one, and
+    /// it stays text after it too: what a count means is the config crate's
+    /// answer, and the panel never has the second opinion that would let the two
+    /// disagree.
     pub context: String,
+    /// The answer cap, typed the same way: `20k`, `8192`, or blank for "the
+    /// endpoint decides".
+    pub output: String,
     pub thinking: Thinking,
     pub field: Field,
     pub note: Option<String>,
@@ -546,6 +687,7 @@ impl Form {
             base_url: String::new(),
             api_key_env: String::new(),
             context: String::new(),
+            output: String::new(),
             thinking: Thinking::Off,
             field: Field::Id,
             note: None,
@@ -555,16 +697,17 @@ impl Form {
 
     /// The form over `model`: every cell holding what the row holds, so an edit
     /// starts from the profile rather than from a blank the reader would have to
-    /// retype. The window is written the way [`parse_window`] reads it back
-    /// (`128k`), and a profile that states none leaves the cell empty, which is
-    /// how the cell says "size this from the endpoint".
+    /// retype. Both counts are written the way a reader would type them back
+    /// (`128k`, `20k`), and a profile that states none leaves its cell empty,
+    /// which is how the cell says "let the default decide".
     fn filled(model: &Model) -> Form {
         Form {
             id: model.id.clone(),
             model: model.model.clone(),
             base_url: model.base_url.clone(),
             api_key_env: model.api_key_env.clone(),
-            context: model.context.map(window_label).unwrap_or_default(),
+            context: model.context.map(token_label).unwrap_or_default(),
+            output: model.output.map(token_label).unwrap_or_default(),
             thinking: model.thinking,
             field: Field::Id,
             note: None,
@@ -581,6 +724,7 @@ impl Form {
             Field::BaseUrl => Some(&mut self.base_url),
             Field::ApiKeyEnv => Some(&mut self.api_key_env),
             Field::Context => Some(&mut self.context),
+            Field::Output => Some(&mut self.output),
             Field::Thinking => None,
         }
     }
@@ -605,7 +749,12 @@ impl Form {
         self.field = Field::ALL[(self.field.index() + Field::ALL.len() - 1) % Field::ALL.len()];
     }
 
-    /// What the form's right column shows for `field`.
+    /// What the form's right column holds for `field`, before any of the drawing
+    /// decides how to show it: the cell's own string, or the ring's word.
+    ///
+    /// The key cell is the one value this cannot answer for, because what a
+    /// secret looks like on screen is [`key_cell`]'s business — but the string in
+    /// it is the string the form submits, and nothing here or there changes it.
     fn value(&self, field: Field) -> String {
         match field {
             Field::Id => self.id.clone(),
@@ -613,6 +762,7 @@ impl Form {
             Field::BaseUrl => self.base_url.clone(),
             Field::ApiKeyEnv => self.api_key_env.clone(),
             Field::Context => self.context.clone(),
+            Field::Output => self.output.clone(),
             // The blank `Off` label would read as an empty cell, so the form
             // spells it out; the list's `[high]` bracket keeps the blank out of
             // the rows instead.
@@ -622,6 +772,28 @@ impl Form {
             },
         }
     }
+
+    /// The two cells that name an endpoint, when the form names enough of one to
+    /// be worth asking: the base URL, and the key.
+    ///
+    /// A form with no base URL has nothing to ask. A form with no key is either a
+    /// local server — which is what an empty key cell says, and what a profile
+    /// whose `api_key_env` is empty looks like — or a form the reader has not
+    /// finished, and those two cannot be told apart from an empty cell. So the
+    /// second reading is only taken for a form that was filled from a profile
+    /// which really holds an empty key: a new profile gets its list from `Ctrl+F`,
+    /// which is one key and always right.
+    fn endpoint(&self) -> Option<(String, String)> {
+        let base_url = self.base_url.trim();
+        if base_url.is_empty() {
+            return None;
+        }
+        let api_key_env = self.api_key_env.trim();
+        if api_key_env.is_empty() && self.original.is_none() {
+            return None;
+        }
+        Some((base_url.to_string(), api_key_env.to_string()))
+    }
 }
 
 /// Which surface the keys are going into.
@@ -630,8 +802,8 @@ pub enum Mode {
     List,
     /// The form, over a profile that does not exist yet.
     Add,
-    /// The form, over a profile the config already holds: the same six cells,
-    /// filled in and submitted as a write over one table rather than a new one.
+    /// The form, over a profile the config already holds: the same cells, filled
+    /// in and submitted as a write over one table rather than a new one.
     Edit,
 }
 
@@ -666,6 +838,9 @@ pub struct View {
     pub fetched: Vec<(String, Option<u32>)>,
     /// Whether that list is open.
     pub picking: bool,
+    /// Whether the ids stand under the form's cells instead: an answer nobody
+    /// asked for, which is offered rather than imposed.
+    pub suggesting: bool,
     /// Which of [`View::fetched`] the marker stands on.
     pub picked: usize,
     /// Whether a `/models` fetch is in flight, so the form can say it is waiting
@@ -693,13 +868,25 @@ pub struct Panel {
     /// binary — spends it, because the confirmation is only ever about the row the
     /// note names.
     pending_delete: Option<String>,
-    /// What the last `/models` fetch returned, and the three answers the form
-    /// makes of it: whether the list is open, which row the marker is on, and
-    /// whether another fetch is in flight.
+    /// What the last `/models` fetch returned, and the answers the form makes of
+    /// it: whether the list is open over the body, which row the marker is on,
+    /// whether it stands under the cells instead, and whether another fetch is in
+    /// flight.
     fetched: Vec<(String, Option<u32>)>,
     picking: bool,
+    suggesting: bool,
     picked: usize,
     loading: bool,
+    /// The endpoint the last request named, so the same two cells are not asked
+    /// twice: a listing that came back unchanged is not a reason to ask again,
+    /// and a form left open must not spend the session's requests on one endpoint.
+    asked: Option<(String, String)>,
+    /// When the debounce the reader's typing restarted runs out, on the clock the
+    /// event loop is already keeping. `None` while there is nothing to ask.
+    due: Option<Instant>,
+    /// Whether the request in flight is one the form sent by itself, which is
+    /// what decides whether its answer stands under the cells or over them.
+    auto_wait: bool,
     /// The row the last click landed on, while it is still the same click.
     ///
     /// A click on a row selects it and a second click on the *same* row applies
@@ -731,8 +918,12 @@ impl Panel {
             pending_delete: None,
             fetched: Vec::new(),
             picking: false,
+            suggesting: false,
             picked: 0,
             loading: false,
+            asked: None,
+            due: None,
+            auto_wait: false,
             clicked: None,
         };
         panel.selected = panel.rows().iter().position(|row| row.current).unwrap_or(0);
@@ -779,9 +970,10 @@ impl Panel {
         } else {
             self.selected.min(rows.len() - 1)
         };
-        // The ids the endpoint listed, narrowed by the same filter the list uses:
-        // the picker is narrowable without a second box to learn.
-        let fetched = if self.picking {
+        // The ids the endpoint listed, narrowed by the same word the reader is
+        // typing: the picker's filter box while the list is open over the body,
+        // or the model cell while the answer stands under it.
+        let fetched = if self.picking || self.suggesting {
             self.pick_ids()
         } else {
             Vec::new()
@@ -815,6 +1007,7 @@ impl Panel {
             base_urls: self.base_urls(),
             fetched,
             picking: self.picking,
+            suggesting: self.suggesting,
             picked,
             loading: self.loading,
         }
@@ -881,7 +1074,9 @@ impl Panel {
             }
             // A press on one of the fetched ids is the whole gesture: the reader
             // pointed at the model they want, which is what `Enter` says too.
-            Act::Pick(at) if self.picking => {
+            // The ids the form asked for itself answer the same way, whether they
+            // are open over the body or standing under the cells.
+            Act::Pick(at) if self.picking || self.suggesting => {
                 self.clicked = None;
                 self.picked = at;
                 self.take_pick();
@@ -987,17 +1182,25 @@ impl Panel {
                 id: model.id.clone(),
                 model: model.model.clone(),
                 context: model.context,
+                output: model.output,
                 thinking: model.thinking,
                 current: model.id == self.current,
             })
             .collect()
     }
 
-    /// The ids the endpoint listed, narrowed by the filter. The picker shares the
-    /// list's box rather than growing a second one: a reader who narrowed the
-    /// profiles to `sonnet` is narrowing the same word.
+    /// The ids the endpoint listed, narrowed by what the reader is spelling.
+    ///
+    /// Which word that is depends on where the answer is: the picker's own filter
+    /// box while it is open over the body — the box a reader who narrowed the
+    /// profiles to `sonnet` already knows — and the model cell while the ids stand
+    /// under the cells, because there the cell is what the reader is writing and
+    /// the list is what it could become.
     fn pick_ids(&self) -> Vec<(String, Option<u32>)> {
-        let needle = self.filter.trim().to_lowercase();
+        let needle = match self.picking {
+            true => self.filter.trim().to_lowercase(),
+            false => self.form.model.trim().to_lowercase(),
+        };
         self.fetched
             .iter()
             .filter(|(id, _)| needle.is_empty() || id.to_lowercase().contains(&needle))
@@ -1037,23 +1240,33 @@ impl Panel {
 
     /// Close the fetched list and leave the form standing: the reader was picking
     /// a value for a cell, not leaving the dock.
+    ///
+    /// The endpoint the list came from is remembered across this, so closing a
+    /// list — or choosing from one — is not a reason to ask the same endpoint
+    /// again.
     fn close_pick(&mut self) {
         self.picking = false;
+        self.suggesting = false;
         self.fetched.clear();
         self.picked = 0;
         self.filter.clear();
     }
 
     /// `Enter` on a fetched id: the model cell holds it, and the window cell holds
-    /// the window the endpoint stated — as the text [`parse_window`] reads back,
-    /// so the save that follows is the same save as one typed by hand.
+    /// the window the endpoint stated — as the text [`token_label`] reads back, so
+    /// the save that follows is the same save as one typed by hand.
+    ///
+    /// The window is written only into a cell the reader has left empty. A window
+    /// they typed is theirs: a listing is an offer about the model, not a licence
+    /// to overwrite a decision about the run, and the picker fills a blank cell
+    /// the way it always did.
     fn take_pick(&mut self) {
         let Some((id, window)) = self.picked_id() else {
             return;
         };
         self.form.model = id;
-        if let Some(window) = window {
-            self.form.context = window_label(u64::from(window));
+        if let Some(window) = window.filter(|_| self.form.context.trim().is_empty()) {
+            self.form.context = token_label(u64::from(window));
         }
         self.close_pick();
         self.note = None;
@@ -1177,7 +1390,8 @@ impl Panel {
                 None
             }
             // Anything printable goes in, not only digits: a typo has to be
-            // typable to be refused with a message that can name it.
+            // typable to be refused with a message that can name it, and the
+            // refusal comes from the one parser that knows what a count is.
             KeyCode::Char(ch) if !ch.is_control() && self.context_text.chars().count() < 12 => {
                 self.context_text.push(ch);
                 self.note = None;
@@ -1187,43 +1401,43 @@ impl Panel {
         }
     }
 
-    /// `Enter` in the context prompt: a window, or a refusal that keeps what was
-    /// typed so the reader can fix one character instead of starting over.
+    /// `Enter` in the context prompt: the window the reader typed, written down by
+    /// whoever owns that file.
+    ///
+    /// The text travels as it was typed — blank is the one that drops the override
+    /// — because what a count means is the config crate's answer and not this
+    /// crate's. A count that cannot be read comes back as the note, which is the
+    /// same line the panel uses for every other refusal the binary makes.
     fn commit_context(&mut self) -> Option<Action> {
         let row = self.chosen()?;
-        match parse_window(&self.context_text) {
-            Ok(window) => {
-                self.inserting_context = false;
-                self.context_text.clear();
-                self.note = None;
-                if let Some(model) = self.models.iter_mut().find(|model| model.id == row.id) {
-                    model.context = window;
-                }
-                Some(Action::SetContext { id: row.id, window })
-            }
-            Err(why) => {
-                self.note = Some(why);
-                None
-            }
-        }
+        let window = self.context_text.trim().to_string();
+        self.inserting_context = false;
+        self.context_text.clear();
+        self.note = None;
+        Some(Action::SetContext { id: row.id, window })
     }
 
     /// Open the add form: `a`, and the click on [`ADD_ROW`], are the same door.
+    ///
+    /// A fresh form names no endpoint, so there is nothing to ask yet: the
+    /// debounce is cleared and the reader types a base URL and a key into a dock
+    /// that is not waiting on anything.
     pub fn open_form(&mut self) {
         self.mode = Mode::Add;
         self.form = Form::empty();
         self.note = None;
         self.close_pick();
         self.loading = false;
+        self.due = None;
     }
 
     /// Open the form over the chosen row: `e`, and the `e sửa` button, are the
     /// same door.
     ///
     /// Every cell is filled from the profile the row stands for — the row is a
-    /// reading with four of the six values on it, so the row is the index and the
-    /// list is the answer. A list with no rows has nothing to edit and leaves the
-    /// dock where it was.
+    /// reading with two of the counts on it, so the row is the index and the list
+    /// is the answer. A list with no rows has nothing to edit and leaves the dock
+    /// where it was.
     pub fn open_edit(&mut self) {
         let Some(row) = self.chosen() else {
             return;
@@ -1236,6 +1450,11 @@ impl Panel {
         self.note = None;
         self.close_pick();
         self.loading = false;
+        // The profile the form was filled from usually names both halves of an
+        // endpoint already, so the list of what it offers is one debounce away:
+        // opening a form is not typing, and the wait starts from the moment the
+        // cells are filled rather than from a keypress that may never come.
+        self.touch(Instant::now());
     }
 
     /// `d`: the first press asks, the second one deletes.
@@ -1281,30 +1500,106 @@ impl Panel {
     /// and the note goes, because the last refusal described the form this
     /// request is about to change.
     pub fn fetch(&mut self) -> Option<Action> {
+        // Asking by hand spends whatever wait the typing had started: this
+        // request says the same thing, sooner.
+        self.due = None;
+        let pair = (
+            self.form.base_url.trim().to_string(),
+            self.form.api_key_env.trim().to_string(),
+        );
+        self.asked = Some(pair.clone());
+        self.auto_wait = false;
+        Some(self.begin_fetch(pair))
+    }
+
+    /// Ask for the ids the endpoint lists, if the form names one and has not
+    /// asked it already — the form's own half of [`Action::FetchModels`].
+    ///
+    /// The loop calls this every turn of its clock, which is why it takes that
+    /// clock rather than reading one: a test can walk a debounce without waiting
+    /// for it, and the answer to "is it time" is never a sleep inside a keypress.
+    ///
+    /// Three things hold a request back, and each is a different question. Nothing
+    /// is asked while the form names no endpoint — half a URL is not an endpoint,
+    /// and a new profile's empty key cell cannot be told apart from a keyless
+    /// server. Nothing is asked while a request is in flight, because the answer
+    /// to that one is the answer this one would ask for. And nothing is asked
+    /// twice about the same two cells: an endpoint that has answered is an
+    /// endpoint with nothing new to say, so a form left open costs one request
+    /// rather than one per tick.
+    pub fn tick(&mut self, now: Instant) -> Option<Action> {
+        let due = self.due?;
+        if now < due {
+            return None;
+        }
+        self.due = None;
+        if self.loading {
+            self.due = Some(now + FETCH_DELAY);
+            return None;
+        }
+        let pair = self.form.endpoint()?;
+        if self.asked.as_ref() == Some(&pair) {
+            return None;
+        }
+        self.asked = Some(pair.clone());
+        self.auto_wait = true;
+        Some(self.begin_fetch(pair))
+    }
+
+    /// Restart the wait the reader's typing keeps restarting.
+    ///
+    /// Called on every edit of the two cells that name an endpoint, and once when
+    /// a form is opened over a profile that already names one. Two cells that have
+    /// not moved — and been asked about — leave no wait behind: the debounce is
+    /// over the *cells*, not over the keystrokes, so typing a model id does not
+    /// ask the endpoint for its list a second time.
+    fn touch(&mut self, now: Instant) {
+        self.due = match self.form.endpoint() {
+            Some(pair) if self.asked.as_ref() != Some(&pair) => Some(now + FETCH_DELAY),
+            _ => None,
+        };
+    }
+
+    /// The request itself: what leaves the dock, and what the form says while it
+    /// is in flight.
+    ///
+    /// The list and the note both go: they described the endpoint this request is
+    /// asking again, and leaving them up would show one endpoint's answer under
+    /// another endpoint's cells.
+    fn begin_fetch(&mut self, pair: (String, String)) -> Action {
         self.loading = true;
         self.picking = false;
+        self.suggesting = false;
         self.fetched.clear();
         self.picked = 0;
         self.note = None;
-        Some(Action::FetchModels {
-            base_url: self.form.base_url.trim().to_string(),
-            api_key_env: self.form.api_key_env.trim().to_string(),
-        })
+        Action::FetchModels {
+            base_url: pair.0,
+            api_key_env: pair.1,
+        }
     }
 
-    /// The ids the endpoint listed, as the dock shows them: the list opens on the
-    /// first id, or on a note when there is nothing to show. A fetch that failed
-    /// leaves the form exactly as it was — the reader's typing is not the thing
-    /// that went wrong.
+    /// The ids the endpoint listed, as the dock shows them.
+    ///
+    /// Which shape they take is the reader's to have chosen: an answer to `Ctrl+F`
+    /// is a list they asked for, so it stands over the body and takes the keys; an
+    /// answer the form asked for itself is a suggestion, so it stands under the
+    /// cells and takes nothing, and the reader's next letter lands in the cell they
+    /// were writing in. A fetch that failed leaves every cell exactly as it was —
+    /// the reader's typing is not the thing that went wrong — and says why in the
+    /// one line the form has for it.
     pub fn set_fetched(&mut self, ids: Vec<(String, Option<u32>)>, note: Option<String>) {
         self.loading = false;
+        let auto = std::mem::take(&mut self.auto_wait);
         if !self.mode.is_form() {
             return;
         }
+        let filled = !ids.is_empty();
         self.filter.clear();
         self.picked = 0;
-        self.picking = !ids.is_empty();
         self.fetched = ids;
+        self.picking = filled && !auto;
+        self.suggesting = filled && auto;
         self.note = note;
     }
 
@@ -1323,6 +1618,10 @@ impl Panel {
                 self.note = None;
                 self.close_pick();
                 self.loading = false;
+                // Leaving takes the wait with it: the cells are gone, and a
+                // deadline read against an empty form would ask for an endpoint
+                // nobody named.
+                self.due = None;
                 None
             }
             // crossterm reports Shift+Tab as its own code, so the ring walks both
@@ -1333,6 +1632,30 @@ impl Panel {
             }
             KeyCode::BackTab => {
                 self.form.prev_field();
+                None
+            }
+            // The answer the form asked for itself stands under the cells, and the
+            // arrows walk it while the caret is in the one cell an id lands in.
+            // Nowhere else: the other cells are text fields whose reader is
+            // mid-word, and a list that took their arrow would be a list that took
+            // their typing.
+            KeyCode::Up if self.suggesting && self.form.field == Field::Model => {
+                self.step_pick(false);
+                None
+            }
+            KeyCode::Down if self.suggesting && self.form.field == Field::Model => {
+                self.step_pick(true);
+                None
+            }
+            // `Enter` in that cell takes the id the marker stands on. A list the
+            // model cell has narrowed to nothing leaves `Enter` what it always was
+            // there: the next cell.
+            KeyCode::Enter
+                if self.suggesting
+                    && self.form.field == Field::Model
+                    && self.picked_id().is_some() =>
+            {
+                self.take_pick();
                 None
             }
             // The foot promises the arrows too, so they walk the same ring as
@@ -1358,6 +1681,7 @@ impl Panel {
             KeyCode::Backspace => {
                 self.form.backspace();
                 self.note = None;
+                self.after_edit();
                 None
             }
             // `Enter` on the last field submits; anywhere else it moves on, which
@@ -1379,9 +1703,23 @@ impl Panel {
             KeyCode::Char(ch) if !ch.is_control() => {
                 self.form.push(ch);
                 self.note = None;
+                self.after_edit();
                 None
             }
             _ => None,
+        }
+    }
+
+    /// What every edit of a cell is followed by: the wait the endpoint's list is
+    /// behind starts again, so it is the *last* keystroke of a URL that asks.
+    ///
+    /// The call sits beside the arms that changed the text rather than at the top
+    /// of the handler, because a deadline is about what the two cells hold now: a
+    /// key that typed nothing — `Tab`, an arrow, `Enter` — leaves the wait it
+    /// found, and a run of keystrokes leaves one wait, the last of them.
+    fn after_edit(&mut self) {
+        if matches!(self.form.field, Field::BaseUrl | Field::ApiKeyEnv) {
+            self.touch(Instant::now());
         }
     }
 
@@ -1390,9 +1728,11 @@ impl Panel {
     /// The checks are the ones the config file would enforce anyway — a key has
     /// to be spellable as `[providers.<id>]` and the id has to be free — and they
     /// are done here so the form keeps what was typed instead of losing it to a
-    /// write that was never going to land. An edit is the same six checks with the
+    /// write that was never going to land. An edit is the same checks with the
     /// row's own name taken out of them: keeping the id is not a collision, and a
-    /// new id has to be free exactly as a new profile's would.
+    /// new id has to be free exactly as a new profile's would. The two token cells
+    /// are not checked here at all — what a count is, is the config crate's answer,
+    /// and the note that refuses one comes back from the crate that read it.
     fn submit_form(&mut self) -> Option<Action> {
         let id = self.form.id.trim().to_string();
         let model = self.form.model.trim().to_string();
@@ -1420,13 +1760,13 @@ impl Panel {
             self.note = Some(format!("id {id:?} đã có trong cấu hình"));
             return None;
         }
-        let window = match parse_window(&self.form.context) {
-            Ok(window) => window,
-            Err(why) => {
-                self.note = Some(why);
-                return None;
-            }
-        };
+        // The two token cells are handed over as the reader typed them. What
+        // `300k` means is the config crate's parser's answer — one parser, so the
+        // number on screen and the number written into the file cannot disagree —
+        // and a count it refuses comes back as the note, from the one place that
+        // knows what a count is.
+        let context = self.form.context.trim().to_string();
+        let output = self.form.output.trim().to_string();
         let base_url = self.form.base_url.trim().to_string();
         let api_key_env = self.form.api_key_env.trim().to_string();
         let thinking = self.form.thinking;
@@ -1434,6 +1774,8 @@ impl Panel {
         self.form = Form::empty();
         self.close_pick();
         self.loading = false;
+        self.due = None;
+        self.auto_wait = false;
         self.note = None;
         if let Some(original) = original {
             // A write over the row the form was filled from: the row it lands on
@@ -1449,7 +1791,6 @@ impl Panel {
                 existing.model = model.clone();
                 existing.base_url = base_url.clone();
                 existing.api_key_env = api_key_env.clone();
-                existing.context = window;
                 existing.thinking = thinking;
             }
             if self.current == original {
@@ -1466,7 +1807,8 @@ impl Panel {
                 model,
                 base_url,
                 api_key_env,
-                context: window,
+                context,
+                output,
                 thinking,
             });
         }
@@ -1475,19 +1817,26 @@ impl Panel {
             model: model.clone(),
             base_url: base_url.clone(),
             api_key_env: api_key_env.clone(),
-            context: window,
+            context,
+            output,
             thinking,
         };
         // Optimistic: the row appears before the caller answers, so the reader
         // sees what they added. The answer replaces the list anyway, which is
         // what removes it again if the write failed. The endpoint comes along so
         // the next profile can pick it instead of typing it again.
+        //
+        // The two counts are the one thing this row cannot say: they are words
+        // (`300k`) until the parser that owns them has read them, and a row that
+        // guessed would be a second answer to a question the binary is about to
+        // answer. The list that follows carries the numbers.
         self.models.push(Model {
             id,
             model,
             base_url,
             api_key_env,
-            context: window,
+            context: None,
+            output: None,
             thinking,
         });
         let selected = self.rows().len().saturating_sub(1);
@@ -1566,52 +1915,80 @@ impl Panel {
     }
 }
 
-/// A typed context window: `200000`, `128k`, `1m`, or blank for "no override".
+/// How a token count is written back into a row or a cell: `128k`, `1m`, or the
+/// plain number when it is neither.
 ///
-/// Decimal multipliers, not binary ones: this is the number the reader typed and
-/// will read back, and 128k means 128_000 wherever else they have typed it.
-/// Anything else — a word, a stray letter, zero — is refused with the reason,
-/// because a window of zero would silently silence a model rather than resize it.
-pub fn parse_window(text: &str) -> Result<Option<u64>, String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    // The last byte is ASCII in every branch, so slicing it off stays on a char
-    // boundary whatever the digits in front of it are.
-    let (digits, multiplier) = match text.as_bytes().last() {
-        Some(b'k' | b'K') => (&text[..text.len() - 1], 1_000u64),
-        Some(b'm' | b'M') => (&text[..text.len() - 1], 1_000_000u64),
-        _ => (text, 1u64),
-    };
-    let refuse = |why: &str| {
-        format!(
-            "{text:?} không phải context window: {why}. Gõ số token (200000) hoặc số kèm k/m \
-             (128k = 128000, 1m = 1000000); để trống để bỏ override."
-        )
-    };
-    let Ok(count) = digits.trim_end().parse::<u64>() else {
-        return Err(refuse("nó không phải một số"));
-    };
-    let Some(window) = count.checked_mul(multiplier) else {
-        return Err(refuse("nó nhiều token hơn một window có thể là"));
-    };
-    if window == 0 {
-        return Err(refuse("0 token không phải một window"));
-    }
-    Ok(Some(window))
-}
-
-/// How a window is written back into a row: `128k`, `1m`, or the plain number
-/// when it is neither. The inverse of [`parse_window`] for everything the panel
-/// would have accepted as a round number, and honest for the rest.
-fn window_label(tokens: u64) -> String {
+/// A label, not a parser: it is what the picker writes into the window cell when
+/// the endpoint states one, and what an edit starts from. Both counts use it,
+/// because both are typed in the same shapes and should read back the same way.
+fn token_label(tokens: u64) -> String {
     if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
         format!("{}m", tokens / 1_000_000)
     } else if tokens >= 1_000 && tokens.is_multiple_of(1_000) {
         format!("{}k", tokens / 1_000)
     } else {
         tokens.to_string()
+    }
+}
+
+/// What the key cell holds, as the frame reads it: the name of a variable, a key
+/// somebody pasted where the name belongs, or nothing at all.
+///
+/// The last is a statement and not a gap: an endpoint that needs no key — a local
+/// server — is described by a cell that names no variable and holds no key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyShape {
+    /// The cell is empty: the endpoint needs no key.
+    Empty,
+    /// A name an environment variable could have.
+    Env,
+    /// One token of printable characters, which is what a key looks like.
+    Inline,
+}
+
+/// Whether `text` reads as the name of an environment variable: letters, digits
+/// and underscores, not starting with a digit.
+///
+/// This is the *drawing's* copy of a rule the loader enforces, and it exists for
+/// one reason: the crate that owns the rule is a layer above this one and is not
+/// a dependency here. Nothing is decided by it — the key cell submits the string
+/// it holds, and the loader is what puts it in `api_key_env` or in `api_key` — so
+/// a disagreement between the two could only ever mis-colour one cell.
+fn looks_like_env_name(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with(|ch: char| ch.is_ascii_digit())
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// The shortest thing the cell will call a key rather than a half-typed name: a
+/// key is one long token, and eight printable characters cannot be a variable's
+/// name that has not started yet.
+const MIN_KEY_SHAPE: usize = 8;
+
+/// The key cell as the frame draws it, and which of the three shapes it holds.
+///
+/// A variable's name is printed as itself — it is not a secret, and the reader is
+/// editing it — while a key pasted into the same cell is starred out, so a secret
+/// is not on screen every time the form is. The stars are one per character, so
+/// the caret lands where it would have landed in the value behind them: that is
+/// the whole of the trick, and the value itself is never touched.
+pub fn key_cell(text: &str) -> (String, KeyShape) {
+    let value = text.trim();
+    if value.is_empty() {
+        return (String::new(), KeyShape::Empty);
+    }
+    if looks_like_env_name(value) {
+        return (value.to_string(), KeyShape::Env);
+    }
+    let pasted =
+        value.chars().count() >= MIN_KEY_SHAPE && value.chars().all(|ch| ch.is_ascii_graphic());
+    match pasted {
+        true => ("*".repeat(value.chars().count()), KeyShape::Inline),
+        // Half-typed, or something that is neither shape: shown as it is, because
+        // hiding what cannot be read would hide the typo the reader has to see.
+        false => (value.to_string(), KeyShape::Env),
     }
 }
 
@@ -1730,16 +2107,19 @@ fn first_visible(view: &View, room: usize) -> usize {
     selected.saturating_sub(room - 1).min(len - room)
 }
 
-/// The first field of the form on screen: a short dock follows the field the keys
-/// are going into instead of cutting the form off above it.
-fn first_field(field: Field, room: usize) -> usize {
+/// The first row of the form on screen: a short dock follows the row the keys are
+/// going into instead of cutting the form off above it.
+///
+/// Rows and not cells: three of the seven cells share one row, so a page that
+/// counted cells would scroll a dock that already shows the whole form.
+fn first_row(field: Field, room: usize) -> usize {
     if room == 0 {
         return 0;
     }
     field
-        .index()
+        .row()
         .saturating_sub(room - 1)
-        .min(Field::ALL.len().saturating_sub(room))
+        .min(ROWS.len().saturating_sub(room))
 }
 
 /// The first row of the fetched list on screen, by the same rule as the model
@@ -1925,14 +2305,14 @@ fn filter_line(view: &View) -> Line<'static> {
     Line::from(spans)
 }
 
-/// One model row: `› opus  claude-opus-4  ctx 200k  [high]`.
+/// One model row: `› opus  claude-opus-4  in 200k · out 20k  [high]`.
 ///
-/// Every row says the same four things in the same order, so the column a reader
-/// is looking for is in the same place on every line: the profile id (what
-/// `--provider` takes), the model it sends, the window it is sized against, and
-/// the effort it asks for. A window the profile does not state is `ctx —` rather
-/// than nothing at all, because a row with a gap in it reads as a row still
-/// loading. The chosen row takes the session's mark and a band behind it.
+/// Every row says the same things in the same order, so the column a reader is
+/// looking for is in the same place on every line: the profile id (what
+/// `--provider` takes), the model it sends, the two numbers that size it, and the
+/// effort it asks for. A count the profile does not state is `in —` rather than
+/// nothing at all, because a row with a gap in it reads as a row still loading.
+/// The chosen row takes the session's mark and a band behind it.
 fn row_line(row: &Row, selected: bool) -> Line<'static> {
     let (mark, mark_style) = if selected {
         (
@@ -1965,11 +2345,19 @@ fn row_line(row: &Row, selected: bool) -> Line<'static> {
             Style::default().fg(crate::NOTE.color()),
         ));
     }
+    // Both numbers, on every row and in one run: a profile sized by the endpoint
+    // and one that states one number are the same question asked twice, and a row
+    // that printed only what it had would leave the reader counting columns.
+    let count = |value: Option<u64>| match value {
+        Some(tokens) => token_label(tokens),
+        None => "—".to_string(),
+    };
     spans.push(Span::styled(
-        match row.context {
-            Some(context) => format!("  ctx {}", window_label(context)),
-            None => "  ctx —".to_string(),
-        },
+        format!("  in {}", count(row.context)),
+        Style::default().fg(crate::CYAN.color()),
+    ));
+    spans.push(Span::styled(
+        format!(" · out {}", count(row.output)),
         Style::default().fg(crate::CYAN.color()),
     ));
     if !row.thinking.label().is_empty() {
@@ -2009,8 +2397,11 @@ fn fetch_line(id: &str, window: Option<u32>, chosen: bool) -> Line<'static> {
         ),
     ];
     if let Some(window) = window {
+        // The window the endpoint stated, under the name the cell it fills has:
+        // choosing this row writes `200k` into the form's `in` cell, so the list
+        // says `in 200k` rather than teaching a second word for the same number.
         spans.push(Span::styled(
-            format!("  ctx {}", window_label(u64::from(window))),
+            format!("  in {}", token_label(u64::from(window))),
             Style::default().fg(crate::CYAN.color()),
         ));
     }
@@ -2030,43 +2421,188 @@ fn add_line() -> Line<'static> {
     ])
 }
 
-/// One field of the form: its name in a fixed column, its value, and a caret on
-/// the field the keys are going into.
-fn field_line(form: &Form, field: Field) -> Line<'static> {
-    let active = form.field == field;
-    let mut spans = vec![
+/// Where the form's columns stand inside the dock, in cells from the panel's
+/// first column.
+///
+/// The marker and the label are the same width on every row and the gap between
+/// them and the value is fixed, so the value column is one edge the reader can run
+/// down — which is what makes five rows read as a table rather than as five
+/// sentences. The label column is the longest name plus one, so no value ever
+/// starts against the last letter of `base url`.
+const MARK_COLUMN: usize = 2;
+const LABEL_COLUMN: usize = 9;
+const GAP_COLUMN: usize = 2;
+const VALUE_COLUMN: usize = MARK_COLUMN + LABEL_COLUMN + GAP_COLUMN;
+
+/// What one row of the form asked the frame for: its line, and the cells a press
+/// can land on within it, as `(column, width, field)`.
+struct FormLine {
+    line: Line<'static>,
+    cells: Vec<(u16, u16, Field)>,
+}
+
+/// One row of the form: the marker, the row's name, and its value in the column
+/// every row shares.
+///
+/// The cell the keys are going into is the one thing on the row that is lit: its
+/// value runs to the right edge under the selection band, so the box the reader is
+/// typing into is the box they see, and a row they are not in is a reading. The
+/// three cells of the last row share the row and are lit one at a time, because
+/// there the row holds three answers and the caret has to say which one it is in.
+fn form_row(form: &Form, row: usize, width: usize, hovered: Option<Field>) -> FormLine {
+    let active_row = form.field.row() == row;
+    let marker = if active_row { "› " } else { "  " };
+    let name = ROWS[row][0].label();
+    let mut spans: Vec<Span<'static>> = vec![
         Span::styled(
-            if active { "› " } else { "  " },
-            Style::default().fg(crate::CYAN.color()),
+            marker,
+            Style::default()
+                .fg(crate::CYAN.color())
+                .add_modifier(if active_row {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
         ),
-        // Two columns wider than the longest label, so the value never starts
-        // against the last letter of "api key env".
         Span::styled(
-            format!("{:<13}", field.label()),
+            format!("{name:<LABEL_COLUMN$}"),
             Style::default()
                 .fg(crate::NOTE.color())
-                .add_modifier(if active {
+                .add_modifier(if active_row {
                     Modifier::empty()
                 } else {
                     Modifier::DIM
                 }),
         ),
-        Span::styled(
-            form.value(field),
-            Style::default().fg(if active {
-                crate::ASSIST_TEXT.color()
-            } else {
-                crate::NOTE.color()
-            }),
-        ),
+        Span::styled(" ".repeat(GAP_COLUMN), Style::default()),
     ];
-    if active {
-        spans.push(Span::styled(
-            "▏",
-            Style::default().fg(crate::PROMPT.color()),
+    // The gutter `gutter` paints takes the first column of the row, so the body is
+    // one column narrower than the width this was handed. Every column here is
+    // measured in the body's own cells.
+    let room = width.saturating_sub(1);
+    let mut cells: Vec<(u16, u16, Field)> = Vec::with_capacity(ROWS[row].len());
+    let mut used = width_of(&spans);
+    for (at, field) in ROWS[row].iter().enumerate() {
+        if at > 0 {
+            spans.push(Span::styled(
+                " · ",
+                Style::default().fg(crate::RULE.color()),
+            ));
+            used += 3;
+        }
+        let active = form.field == *field;
+        // A cell under the pointer takes the tint every target takes, and a cell
+        // the keys are going into keeps the band it has when it is not.
+        let band = if hovered == Some(*field) {
+            crate::mouse::hover_style().bg
+        } else if active {
+            Some(crate::SELECT_BG.color())
+        } else {
+            None
+        };
+        let fill = match band {
+            Some(color) => Style::default().bg(color),
+            None => Style::default(),
+        };
+        let word = match field.cell_name() {
+            Some(cell_name) => {
+                let span = Span::styled(format!("{cell_name}: "), fill.fg(crate::NOTE.color()));
+                used += UnicodeWidthStr::width(span.content.as_ref());
+                spans.push(span);
+                cell_name.len() + 2
+            }
+            None => 0,
+        };
+        // The one cell whose value is not its string: a key on screen is starred
+        // out, and the shape says which of the three things the cell holds.
+        let (text, shape) = match field {
+            Field::ApiKeyEnv => {
+                let (masked, shape) = key_cell(&form.api_key_env);
+                (masked, Some(shape))
+            }
+            _ => (form.value(*field), None),
+        };
+        let value_style = match band {
+            Some(color) => Style::default()
+                .bg(color)
+                .fg(crate::ASSIST_TEXT.color())
+                .add_modifier(Modifier::BOLD),
+            None => Style::default().fg(crate::NOTE.color()),
+        };
+        used += UnicodeWidthStr::width(text.as_str());
+        spans.push(Span::styled(text, value_style));
+        let mut cell_width = word + UnicodeWidthStr::width(form.value(*field).as_str());
+        if field == &Field::ApiKeyEnv {
+            cell_width = word + UnicodeWidthStr::width(form.value(*field).trim());
+        }
+        if active {
+            // The caret is the one column that says where a letter would land, and
+            // it lands after the stars for the same reason it lands after the value:
+            // one star per character, so the column is the same one.
+            spans.push(Span::styled("▏", fill.fg(crate::PROMPT.color())));
+            used += 1;
+            cell_width += 1;
+        }
+        if let Some(shape) = shape {
+            // What the cell holds, said in words after the caret: a reader can see
+            // that a starred value is a key and that a plain one is a variable's
+            // name, and the words never stand between the caret and the value.
+            let tag = match shape {
+                KeyShape::Empty => " · không cần key",
+                KeyShape::Env => " · dạng env",
+                KeyShape::Inline => " · dạng key",
+            };
+            used += UnicodeWidthStr::width(tag);
+            cell_width += UnicodeWidthStr::width(tag);
+            spans.push(Span::styled(tag.to_string(), fill.fg(crate::NOTE.color())));
+        }
+        cells.push((
+            used.saturating_sub(cell_width) as u16,
+            cell_width as u16,
+            *field,
         ));
+        // The box the reader is typing into runs to the edge of the dock: a lit
+        // cell on a row of its own is the whole of what is beside it, which is
+        // what makes it read as an input rather than as a word that changed
+        // colour.
+        if active && ROWS[row].len() == 1 && used < room {
+            let rest = room - used;
+            spans.push(Span::styled(" ".repeat(rest), fill));
+            used += rest;
+            if let Some(cell) = cells.last_mut() {
+                cell.1 = cell.1.saturating_add(rest as u16);
+            }
+        }
     }
-    Line::from(spans)
+    // A target is where the frame drew something, and a row narrower than the
+    // cells want is a row whose last cell was cut: a cell keeps what is left of
+    // it, and a cell with nothing left is not a target at all. An empty cell — a
+    // form the reader has not filled in — is still a cell: it is where the typing
+    // would go, so it answers with the column it starts on.
+    let cells = cells
+        .into_iter()
+        .filter_map(|(column, wide, field)| {
+            let left = width.saturating_sub(usize::from(column));
+            (left > 0).then(|| (column, usize::from(wide).clamp(1, left) as u16, field))
+        })
+        .collect();
+    FormLine {
+        line: Line::from(spans),
+        cells,
+    }
+}
+
+/// One row of the list the endpoint answered with, as it stands under the cells:
+/// the two answers a listing has — the id, and the window when it stated one —
+/// indented to the value column, so it reads as the model cell's own list rather
+/// than as a second panel.
+fn suggest_line(id: &str, window: Option<u32>, chosen: bool) -> Line<'static> {
+    let mut line = fetch_line(id, window, chosen);
+    line.spans.insert(
+        0,
+        Span::styled(" ".repeat(VALUE_COLUMN - MARK_COLUMN), Style::default()),
+    );
+    line
 }
 
 /// The note row. The "nothing matched" line is information and takes the muted
@@ -2161,11 +2697,17 @@ fn foot_row(
 }
 
 /// The foot of the form, which changes with what is on its body: on the base URL
-/// the arrows pick a URL the config already holds instead of walking the fields,
-/// and while the endpoint's ids are open they walk those instead of both.
+/// the arrows pick a URL the config already holds instead of walking the cells,
+/// while the endpoint's ids are open they walk those instead of both, and while
+/// they stand under the cells they walk those and `Enter` fills the model cell.
+///
+/// What each foot says is what the keys do in that state, and the state they are
+/// read in is the one the body is in — so the two cannot describe different forms.
 fn form_keys(view: &View) -> &'static [Key] {
     if view.picking {
         &PICK_KEYS
+    } else if view.suggesting && view.form.field == Field::Model {
+        &FORM_KEYS_SUGGEST
     } else if view.form.field == Field::BaseUrl && !view.base_urls.is_empty() {
         &FORM_KEYS_BASE_URL
     } else {
@@ -2201,12 +2743,14 @@ pub fn lines_hovered(
 }
 
 /// The places in the dock that answer a press, in the order they are drawn: every
-/// row of the form, then every button of the foot.
+/// cell of the form and every id it asked for, then every button of the foot.
 ///
-/// The list's model rows are not here — [`rows_at`] owns those, because a click
-/// on a row has two meanings and a click on a button has one. A press is only
-/// ever where the frame drew something, so a target cannot name a row the height
-/// cut off.
+/// A row of the form holds one cell or three, and a row of three answers the cell
+/// the pointer is on rather than the row: the three are one line, not one answer.
+/// The list's model rows are not here — [`rows_at`] owns those, because a click on
+/// a row has two meanings and a click on a button has one. A press is only ever
+/// where the frame drew something, so a target cannot name a row the height cut
+/// off.
 pub fn hits(view: &View, width: u16, height: u16) -> Vec<Press> {
     draw(view, width, height, None).1
 }
@@ -2291,23 +2835,81 @@ fn draw(
                     });
                 }
             } else {
-                let first = first_field(view.form.field, plan.body);
-                for (at, field) in Field::ALL.iter().skip(first).take(plan.body).enumerate() {
-                    // A cell of the form answers a press by taking the caret, so the
-                    // band that shows where the pointer is is the band the chosen row
-                    // takes — the whole row, from the gutter to the fill.
-                    let band = if hovered == Some(presses.len()) {
-                        crate::mouse::hover_style().bg
-                    } else {
-                        None
-                    };
-                    out.push(gutter(field_line(&view.form, *field), width, band));
-                    presses.push(Press {
-                        row: top.saturating_add(at) as u16,
-                        column: 0,
-                        width: width as u16,
-                        act: Act::Focus(*field),
-                    });
+                // The cells take the body first, and the answer the form asked for
+                // itself takes whatever rows are left under them: a short dock
+                // loses the suggestions, not the cells the reader is typing into.
+                let first = first_row(view.form.field, plan.body);
+                let shown = ROWS.len().saturating_sub(first).min(plan.body);
+                for (at, row) in (first..ROWS.len()).take(shown).enumerate() {
+                    // A press on a cell takes the caret there, and the band that
+                    // shows where the pointer is is the band the lit cell already
+                    // has — one ray of tint per cell, on the row the frame drew.
+                    let base = presses.len();
+                    let under = ROWS[row]
+                        .iter()
+                        .enumerate()
+                        .find(|(cell, _)| hovered == Some(base + cell))
+                        .map(|(_, field)| *field);
+                    let drawn = form_row(&view.form, row, width, under);
+                    let top_row = top.saturating_add(at) as u16;
+                    match drawn.cells.as_slice() {
+                        // A row with one cell is one target, label and all: a
+                        // reader pointing at the name of a field means the field.
+                        [(_, _, field)] => presses.push(Press {
+                            row: top_row,
+                            column: 0,
+                            width: width as u16,
+                            act: Act::Focus(*field),
+                        }),
+                        // A row holding three answers can only answer the one the
+                        // pointer is on, so each answers for its own cells.
+                        cells => {
+                            for (column, wide, field) in cells {
+                                // The gutter is the dock's own first column, and
+                                // the cells are counted from the row's, so a cell
+                                // that ends on the last column of the row ends one
+                                // short of the width here.
+                                let left = usize::from(*column).saturating_add(1);
+                                let wide = usize::from(*wide).min(width.saturating_sub(left));
+                                if wide == 0 {
+                                    continue;
+                                }
+                                presses.push(Press {
+                                    row: top_row,
+                                    column: left as u16,
+                                    width: wide as u16,
+                                    act: Act::Focus(*field),
+                                });
+                            }
+                        }
+                    }
+                    out.push(gutter(drawn.line, width, None));
+                }
+                let room = plan.body.saturating_sub(shown).min(SUGGEST_ROWS);
+                if view.suggesting && room > 0 {
+                    let first = first_pick(view, room);
+                    let shown = view.fetched.len().saturating_sub(first).min(room);
+                    for (at, (id, window)) in
+                        view.fetched.iter().enumerate().skip(first).take(shown)
+                    {
+                        let chosen = at == view.picked;
+                        let band = if hovered == Some(presses.len()) {
+                            crate::mouse::hover_style().bg
+                        } else {
+                            chosen.then(|| crate::SELECT_BG.color())
+                        };
+                        out.push(gutter(suggest_line(id, *window, chosen), width, band));
+                        // The row is one gesture, like a row of the picker: it is a
+                        // value offered, not a row to act on after. The row it was
+                        // drawn on is the one just pushed, counted from the dock's
+                        // own first row.
+                        presses.push(Press {
+                            row: (out.len() - 1) as u16,
+                            column: 0,
+                            width: width as u16,
+                            act: Act::Pick(at),
+                        });
+                    }
                 }
             }
         }
@@ -2400,6 +3002,7 @@ mod tests {
                     base_url: "https://api.anthropic.com/v1".to_string(),
                     api_key_env: "ANTHROPIC_API_KEY".to_string(),
                     context: Some(200_000),
+                    output: Some(20_000),
                     thinking: Thinking::High,
                 },
                 Model {
@@ -2408,6 +3011,7 @@ mod tests {
                     base_url: "https://api.openai.com/v1".to_string(),
                     api_key_env: "OPENAI_API_KEY".to_string(),
                     context: None,
+                    output: None,
                     thinking: Thinking::Off,
                 },
                 Model {
@@ -2418,6 +3022,7 @@ mod tests {
                     base_url: "https://api.anthropic.com/v1".to_string(),
                     api_key_env: "ANTHROPIC_API_KEY".to_string(),
                     context: Some(1_000_000),
+                    output: Some(64_000),
                     thinking: Thinking::Low,
                 },
             ],
@@ -2433,6 +3038,7 @@ mod tests {
                 base_url: String::new(),
                 api_key_env: String::new(),
                 context: None,
+                output: None,
                 thinking: Thinking::Off,
             })
             .collect();
@@ -2602,10 +3208,11 @@ mod tests {
         assert_eq!(panel.view().selected, 0);
     }
 
-    /// (3) A typed window: blank drops the override, `k` and `m` multiply, a bare
-    /// number is tokens, and rubbish is refused without losing the typing.
+    /// (3) A typed window travels as it was typed: blank drops the override, and
+    /// `128k` is a request the crate owning the file reads. The panel has no
+    /// opinion about what a count is, which is what keeps one parser in the tree.
     #[test]
-    fn typed_context_parses_or_is_refused_in_place() {
+    fn a_typed_window_travels_as_it_was_typed() {
         let enter = |text: &str| {
             let mut panel = sample();
             panel.key(KeyCode::Char('c'));
@@ -2619,73 +3226,48 @@ mod tests {
             action,
             Some(Action::SetContext {
                 id: "gpt".to_string(),
-                window: None,
-            })
-        );
-        assert_eq!(
-            panel
-                .view()
-                .rows
-                .iter()
-                .find(|row| row.id == "gpt")
-                .and_then(|row| row.context),
-            None,
-            "the row forgets a window the file would no longer state"
-        );
-
-        let (panel, action) = enter("128k");
-        assert_eq!(
-            action,
-            Some(Action::SetContext {
-                id: "gpt".to_string(),
-                window: Some(128_000),
-            })
+                window: String::new(),
+            }),
+            "a blank cell is how the override is dropped"
         );
         assert!(!panel.view().inserting_context);
+        assert_eq!(panel.view().note, None);
+
+        for (given, wanted) in [
+            ("128k", "128k"),
+            ("1m", "1m"),
+            ("200000", "200000"),
+            // What cannot be read is not the panel's to refuse: the words go out
+            // and the answer comes back as the note, from the parser that owns
+            // them.
+            ("abc", "abc"),
+        ] {
+            let (panel, action) = enter(given);
+            assert_eq!(
+                action,
+                Some(Action::SetContext {
+                    id: "gpt".to_string(),
+                    window: wanted.to_string(),
+                }),
+                "the prompt hands {given:?} over untouched"
+            );
+            let view = panel.view();
+            assert!(!view.inserting_context, "the prompt closes on `Enter`");
+            assert!(view.context_text.is_empty());
+            assert_eq!(view.note, None, "and the panel has refused nothing");
+        }
+
+        // The row is not written here either: it is what the file says, and the
+        // answer that follows the write is what states the new number.
         assert_eq!(
-            panel
+            sample()
                 .view()
                 .rows
                 .iter()
                 .find(|row| row.id == "gpt")
                 .and_then(|row| row.context),
-            Some(128_000)
+            None
         );
-
-        let (_, action) = enter("1m");
-        assert_eq!(
-            action,
-            Some(Action::SetContext {
-                id: "gpt".to_string(),
-                window: Some(1_000_000),
-            })
-        );
-
-        let (_, action) = enter("200000");
-        assert_eq!(
-            action,
-            Some(Action::SetContext {
-                id: "gpt".to_string(),
-                window: Some(200_000),
-            })
-        );
-
-        // Rubbish: no action, a note that names it, and the typing is kept so one
-        // character can be fixed instead of all of them retyped.
-        let (panel, action) = enter("abc");
-        assert_eq!(action, None);
-        let view = panel.view();
-        assert!(view.inserting_context, "the prompt stays open to retype");
-        assert_eq!(view.context_text, "abc");
-        let note = view.note.expect("a refusal has words");
-        assert!(
-            note.contains("\"abc\""),
-            "the note names what it read: {note}"
-        );
-
-        // The same refusal for a window of zero, which is not a window.
-        let (_, action) = enter("0");
-        assert_eq!(action, None);
 
         // `Esc` throws the half-typed window away and closes nothing else.
         let mut panel = sample();
@@ -2770,8 +3352,8 @@ mod tests {
         );
     }
 
-    /// (5) The form: `Tab` walks the fields, the refused submissions keep the
-    /// form, and the accepted one carries all six values.
+    /// (5) The form: `Tab` walks the cells, the refused submissions keep the form,
+    /// and the accepted one carries every value it holds.
     #[test]
     fn the_form_walks_validates_and_submits() {
         let mut panel = sample();
@@ -2846,6 +3428,8 @@ mod tests {
         panel.key(KeyCode::Tab);
         typed(&mut panel, "200k");
         panel.key(KeyCode::Tab);
+        typed(&mut panel, "20k");
+        panel.key(KeyCode::Tab);
         // `t` turns the ring while the cursor is in the thinking cell.
         panel.key(KeyCode::Char('t'));
         assert_eq!(panel.view().form.thinking, Thinking::Low);
@@ -2857,7 +3441,8 @@ mod tests {
                 model: "glm-4.6".to_string(),
                 base_url: "https://api.example.com/v1".to_string(),
                 api_key_env: "GLM_API_KEY".to_string(),
-                context: Some(200_000),
+                context: "200k".to_string(),
+                output: "20k".to_string(),
                 thinking: Thinking::Low,
             })
         );
@@ -2886,7 +3471,8 @@ mod tests {
                 model: "qwen3".to_string(),
                 base_url: String::new(),
                 api_key_env: String::new(),
-                context: None,
+                context: String::new(),
+                output: String::new(),
                 thinking: Thinking::Off,
             })
         );
@@ -2972,7 +3558,8 @@ mod tests {
                 model: "qwen3".to_string(),
                 base_url: "https://api.anthropic.com/v1".to_string(),
                 api_key_env: String::new(),
-                context: None,
+                context: String::new(),
+                output: String::new(),
                 thinking: Thinking::Off,
             })
         );
@@ -3365,13 +3952,61 @@ mod tests {
             Field::ALL.to_vec(),
             "every cell is a target, in order"
         );
-        for press in presses
-            .iter()
-            .filter(|press| matches!(press.act, Act::Focus(_)))
-        {
+        // Four of the five rows hold one cell, and a row with one cell answers as
+        // a row: a reader pointing at the name of a field means the field.
+        for press in presses.iter().filter(|press| {
+            matches!(
+                press.act,
+                Act::Focus(Field::Id | Field::Model | Field::BaseUrl | Field::ApiKeyEnv)
+            )
+        }) {
             assert_eq!(press.column, 0, "the row is the target, not a word on it");
             assert_eq!(press.width, 80, "the whole row answers");
         }
+
+        // The last row holds three answers, so each answers for its own cells:
+        // three targets, left to right, covering the rest of the row between them
+        // and never each other.
+        let counted: Vec<Press> = presses
+            .iter()
+            .filter(|press| {
+                matches!(
+                    press.act,
+                    Act::Focus(Field::Context | Field::Output | Field::Thinking)
+                )
+            })
+            .copied()
+            .collect();
+        assert_eq!(counted.len(), 3, "one cell each: {counted:?}");
+        for pair in counted.windows(2) {
+            assert!(
+                pair[0].column + pair[0].width <= pair[1].column,
+                "the cells do not overlap: {pair:?}"
+            );
+        }
+        let last = counted[counted.len() - 1];
+        assert_eq!(
+            last.row, counted[0].row,
+            "one row of three cells, not three rows"
+        );
+        assert!(
+            last.column + last.width <= 80,
+            "and every one of them ends inside the dock: {last:?}"
+        );
+        let row = &lines(&view, 80, 24)[counted[0].row as usize];
+        let words: Vec<String> = counted
+            .iter()
+            .map(|press| cells(row, press.column, press.width))
+            .collect();
+        assert_eq!(
+            words,
+            vec![
+                "in: ".to_string(),
+                "out: ".to_string(),
+                "thinking: off".to_string(),
+            ],
+            "one row, three named cells"
+        );
 
         // A press on `base url` takes the caret there without walking through
         // the cells in between.
@@ -3784,6 +4419,7 @@ mod tests {
                     base_url: String::new(),
                     api_key_env: String::new(),
                     context: None,
+                    output: None,
                     thinking: Thinking::Off,
                 },
                 Model {
@@ -3792,6 +4428,7 @@ mod tests {
                     base_url: String::new(),
                     api_key_env: String::new(),
                     context: Some(128_000),
+                    output: Some(8_000),
                     thinking: Thinking::Off,
                 },
             ],
@@ -3800,6 +4437,11 @@ mod tests {
         let view = panel.view();
         assert_eq!(view.rows[view.selected].id, "sonnet");
         assert_eq!(view.rows[view.selected].context, Some(128_000));
+        assert_eq!(
+            view.rows[view.selected].output,
+            Some(8_000),
+            "the cap the answer states is on the row too"
+        );
         assert!(view.rows[0].current, "the answer moves the session's mark");
         assert_eq!(view.note, None);
 
@@ -3812,6 +4454,7 @@ mod tests {
                 base_url: String::new(),
                 api_key_env: String::new(),
                 context: None,
+                output: None,
                 thinking: Thinking::Off,
             }],
             "opus",
@@ -3834,34 +4477,21 @@ mod tests {
         assert_eq!(panel.view().note, None, "the form is not an empty list");
     }
 
-    /// The windows the panel writes back are the ones it would accept again, and a
-    /// row with no window says so instead of saying nothing.
+    /// A count is written back the way it was typed, and a row with no count says
+    /// so instead of saying nothing.
     #[test]
-    fn a_window_reads_back_as_it_was_typed() {
-        for (text, label) in [
-            ("128k", "128k"),
-            ("1m", "1m"),
-            ("200000", "200k"),
-            ("131072", "131072"),
-            ("1000000", "1m"),
+    fn a_count_reads_back_as_a_reader_would_type_it() {
+        for (tokens, label) in [
+            (128_000, "128k"),
+            (1_000_000, "1m"),
+            (200_000, "200k"),
+            (131_072, "131072"),
+            (1_500_000, "1500k"),
         ] {
-            let window = parse_window(text)
-                .expect("the panel accepts what it labels")
-                .expect("a typed window is a window");
-            assert_eq!(window_label(window), label);
-
-            let mut panel = sample();
-            panel.key(KeyCode::Char('c'));
-            typed(&mut panel, text);
-            panel.key(KeyCode::Enter);
-            let drawn = lines(&panel.view(), 80, 12);
-            assert!(
-                drawn.iter().map(shown).any(|line| line.contains(label)),
-                "{text} is drawn as {label}"
-            );
+            assert_eq!(token_label(tokens), label, "{tokens} is drawn as {label}");
         }
 
-        // Every row says all four things, and a row without a window says `ctx —`
+        // Every row says all four things, and a row without a count says `in —`
         // rather than leaving a hole where a number belongs.
         let drawn = lines(&sample().view(), 80, 12);
         let gpt = drawn
@@ -3869,7 +4499,10 @@ mod tests {
             .map(shown)
             .find(|line| line.contains("gpt-5"))
             .expect("the row is drawn");
-        assert!(gpt.contains("ctx —"), "{gpt}");
+        assert!(
+            gpt.contains("in —") && gpt.contains("out —"),
+            "both counts, and a dash for each the profile does not state: {gpt}"
+        );
         assert!(
             !gpt.contains("["),
             "no bracket for a profile that is off: {gpt}"
@@ -3880,7 +4513,7 @@ mod tests {
             .find(|line| line.contains("claude-opus-4"))
             .expect("the row is drawn");
         assert!(
-            opus.contains("ctx 200k") && opus.contains("[high]"),
+            opus.contains("in 200k") && opus.contains("out 20k") && opus.contains("[high]"),
             "{opus}"
         );
     }
@@ -3944,7 +4577,8 @@ mod tests {
                 model: "gpt-5-mini".to_string(),
                 base_url: "https://api.openai.com/v1".to_string(),
                 api_key_env: "OPENAI_API_KEY".to_string(),
-                context: None,
+                context: String::new(),
+                output: String::new(),
                 thinking: Thinking::Off,
             })
         );
@@ -4210,7 +4844,7 @@ mod tests {
         assert!(
             drawn
                 .iter()
-                .any(|line| line.contains("deepseek-chat") && line.contains("ctx 128k")),
+                .any(|line| line.contains("deepseek-chat") && line.contains("in 128k")),
             "{drawn:?}"
         );
 
@@ -4356,5 +4990,594 @@ mod tests {
         let mut listed = sample();
         assert_eq!(listed.press(Act::Fetch), None);
         assert!(!listed.view().loading, "no request left the list");
+    }
+
+    /// The row a form draws under `label`, as characters: the marker, the label
+    /// column and the value, in the columns the frame painted them on.
+    ///
+    /// A row is found by its name rather than by its index, because the tests that
+    /// follow are about what a reader sees: five rows, and one of them holds three
+    /// answers.
+    fn row_chars(drawn: &[Line<'static>], label: &str) -> Vec<char> {
+        drawn
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .flat_map(|span| span.content.chars())
+                    .collect::<Vec<char>>()
+            })
+            .find(|chars| {
+                let rest: String = chars.iter().collect();
+                let rest = rest.trim_start().trim_start_matches('›').trim_start();
+                rest.starts_with(label)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "no row says {label:?}: {:?}",
+                    drawn.iter().map(shown).collect::<Vec<_>>()
+                )
+            })
+    }
+
+    /// Where a needle starts on a row, counted in columns from the panel's first.
+    fn at(chars: &[char], needle: &str) -> Option<usize> {
+        let wanted: Vec<char> = needle.chars().collect();
+        (0..chars.len()).find(|start| {
+            start + wanted.len() <= chars.len() && chars[*start..start + wanted.len()] == wanted[..]
+        })
+    }
+
+    /// The same row as one string, for the assertions that read words.
+    fn row_text(chars: &[char]) -> String {
+        chars.iter().collect()
+    }
+
+    /// The row of the frame a form draws under `label`, as a line: what a target's
+    /// colours can be read off.
+    fn row_labelled(drawn: &[Line<'static>], label: &str) -> Line<'static> {
+        let wanted = row_chars(drawn, label);
+        drawn
+            .iter()
+            .find(|line| {
+                let chars: Vec<char> = line
+                    .spans
+                    .iter()
+                    .flat_map(|span| span.content.chars())
+                    .collect();
+                chars == wanted
+            })
+            .expect("the row the chars came from")
+            .clone()
+    }
+
+    /// A form filled in the way a reader fills one: every cell holds something, so
+    /// every row of the layout has a value to place.
+    fn filled_form() -> Panel {
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        typed(&mut panel, "glm");
+        panel.key(KeyCode::Tab);
+        typed(&mut panel, "glm-4.6");
+        panel.key(KeyCode::Tab);
+        typed(&mut panel, "https://api.example.com/v1");
+        panel.key(KeyCode::Tab);
+        typed(&mut panel, "GLM_API_KEY");
+        panel.key(KeyCode::Tab);
+        typed(&mut panel, "200k");
+        panel.key(KeyCode::Tab);
+        typed(&mut panel, "20k");
+        panel
+    }
+
+    /// Walk the ring until the caret is in `wanted`, from wherever it is.
+    fn walk_to(panel: &mut Panel, wanted: Field) {
+        for _ in 0..Field::ALL.len() {
+            if panel.view().form.field == wanted {
+                return;
+            }
+            panel.key(KeyCode::Tab);
+        }
+        assert_eq!(panel.view().form.field, wanted, "the ring never reached it");
+    }
+
+    /// The form is a table, not a column of labels: the five rows share one value
+    /// column at every width the dock can be given, so an eye can run down the edge
+    /// of it. The labels sit in a column of their own, and neither column moves when
+    /// the dock is narrowed.
+    #[test]
+    fn the_forms_two_columns_line_up_at_every_width() {
+        for width in [40u16, 72, 120] {
+            let view = filled_form().view();
+            let drawn = lines(&view, width, 24);
+            let mut columns: Vec<(String, usize)> = Vec::new();
+            for (label, value) in [
+                ("id", "glm "),
+                ("model", "glm-4.6"),
+                // The URL is the longest value in the form, and the row it is on is
+                // the one a narrow dock cuts first.
+                ("base url", "https://api.example.com/v1"),
+                ("api key", "GLM_API_KEY"),
+                ("limits", "in: 200k"),
+            ] {
+                let chars = row_chars(&drawn, label);
+                let column =
+                    at(&chars, value).unwrap_or_else(|| panic!("{label} at {width}: no {value}"));
+                columns.push((label.to_string(), column));
+            }
+            let first = columns[0].1;
+            for (label, column) in &columns {
+                assert_eq!(
+                    *column, first,
+                    "the {label} value does not start where the id does: {columns:?} at {width}"
+                );
+            }
+            // The gutter the panel reserves on the left is one column, and the
+            // marker, the label and the gap take the rest of what is in front.
+            assert_eq!(
+                first,
+                VALUE_COLUMN + 1,
+                "the shared value column at {width}"
+            );
+            // And the label column is the same width on every row: the longest name
+            // in it is `base url`, and no value ever starts against it.
+            for label in ["id", "model", "base url", "api key", "limits"] {
+                let chars = row_chars(&drawn, label);
+                assert_eq!(
+                    at(&chars, label),
+                    Some(MARK_COLUMN + 1),
+                    "{label} sits in its own column, one gutter in: {:?}",
+                    row_text(&chars)
+                );
+            }
+        }
+    }
+
+    /// The cell the keys are going into is the one the frame lights: a row with one
+    /// cell is a box from the value column to the edge of the dock, and the row of
+    /// three lights the one cell the caret is in and leaves its neighbours alone.
+    #[test]
+    fn the_cell_the_keys_are_going_into_is_the_one_that_is_lit() {
+        let mut panel = filled_form();
+        walk_to(&mut panel, Field::Id);
+        let view = panel.view();
+        let drawn = lines(&view, 60, 24);
+        let id = row_labelled(&drawn, "id");
+        assert_eq!(
+            tinted(&id, crate::SELECT_BG.color()),
+            ((VALUE_COLUMN + 1) as u16, 60 - (VALUE_COLUMN + 1) as u16),
+            "the cell the keys are going into is a box that runs to the edge: {:?}",
+            id.spans
+                .iter()
+                .map(|span| (span.content.to_string(), span.style.bg))
+                .collect::<Vec<_>>()
+        );
+        for label in ["model", "base url", "api key", "limits"] {
+            assert_eq!(
+                tinted(&row_labelled(&drawn, label), crate::SELECT_BG.color()),
+                (60, 0),
+                "{label} is a reading while the caret is elsewhere"
+            );
+        }
+
+        // The row of three: the caret says which of them it is in, and one cell of
+        // the row carries the band.
+        let mut panel = filled_form();
+        walk_to(&mut panel, Field::Thinking);
+        let view = panel.view();
+        let drawn = lines(&view, 60, 24);
+        let limits = row_labelled(&drawn, "limits");
+        let (start, wide) = tinted(&limits, crate::SELECT_BG.color());
+        assert!(wide > 0, "one of the three cells is lit: {limits:?}");
+        let lit = cells(&limits, start, wide);
+        assert!(
+            lit.contains("thinking:"),
+            "and it is the cell the caret is in: {lit:?}"
+        );
+        // The other two are still on the row, unlit, with their own numbers.
+        let text: String = limits
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(text.contains("in: 200k"), "{text:?}");
+        assert!(text.contains("out: 20k"), "{text:?}");
+
+        // The caret is a column of the cell it is in: nothing else on the row has it.
+        assert!(
+            lit.ends_with('▏'),
+            "the caret marks where a letter would land: {lit:?}"
+        );
+        assert_eq!(
+            text.matches('▏').count(),
+            1,
+            "one caret on the row: {text:?}"
+        );
+    }
+
+    /// The two token cells are one row and two answers: each takes the shorthand,
+    /// each is its own cell for the keys, and what leaves the form is what was typed
+    /// into each — this crate does not turn words into numbers.
+    #[test]
+    fn the_two_token_cells_share_a_row_and_keep_what_is_typed() {
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        typed(&mut panel, "glm");
+        panel.key(KeyCode::Tab);
+        typed(&mut panel, "glm-4.6");
+        walk_to(&mut panel, Field::Context);
+        typed(&mut panel, "300k");
+        // `Enter` here is not the form's: it walks to the cell beside this one.
+        panel.key(KeyCode::Enter);
+        assert_eq!(panel.view().form.field, Field::Output);
+        typed(&mut panel, "20k");
+        let view = panel.view();
+        assert_eq!(view.form.context, "300k", "the window cell keeps its text");
+        assert_eq!(view.form.output, "20k", "and so does the cap");
+
+        // One row, both cells.
+        let drawn = lines(&view, 80, 24);
+        let text = row_text(&row_chars(&drawn, "limits"));
+        assert!(text.contains("in: 300k"), "{text:?}");
+        assert!(text.contains("out: 20k"), "{text:?}");
+        assert_eq!(
+            drawn
+                .iter()
+                .map(shown)
+                .filter(|line| line.contains("in:") && line.contains("out:"))
+                .count(),
+            1,
+            "the window and the cap share one row: {:?}",
+            drawn.iter().map(shown).collect::<Vec<_>>()
+        );
+
+        // Each cell is a press of its own, on the row they share.
+        let presses = hits(&view, 80, 24);
+        let context_cell = presses
+            .iter()
+            .find(|press| press.act == Act::Focus(Field::Context))
+            .expect("the window cell is a target");
+        let output_cell = presses
+            .iter()
+            .find(|press| press.act == Act::Focus(Field::Output))
+            .expect("the cap cell is a target");
+        assert_eq!(context_cell.row, output_cell.row, "one row, two targets");
+        assert!(
+            context_cell.column < output_cell.column,
+            "the window is left of the cap: {context_cell:?} {output_cell:?}"
+        );
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        panel.press(output_cell.act);
+        assert_eq!(
+            panel.view().form.field,
+            Field::Output,
+            "a press lands in the cell it covered"
+        );
+        assert_eq!(
+            panel.press(context_cell.act),
+            None,
+            "and the cell beside it is a press of its own"
+        );
+        assert_eq!(panel.view().form.field, Field::Context);
+
+        // What leaves the form is the words, not a number invented here.
+        let mut panel = filled_form();
+        walk_to(&mut panel, Field::Thinking);
+        match panel.key(KeyCode::Enter) {
+            Some(Action::Add {
+                context, output, ..
+            }) => assert_eq!((context.as_str(), output.as_str()), ("200k", "20k")),
+            other => panic!("the form's `Enter` did not leave as an add: {other:?}"),
+        }
+    }
+
+    /// The key cell prints a variable's name as itself and stars out a key pasted
+    /// into the same cell, says which of the two it holds, and submits the string it
+    /// was given either way: the stars are the frame's, not the value's.
+    #[test]
+    fn a_pasted_key_is_starred_on_screen_and_sent_whole() {
+        // The rule on its own: three shapes, and only one of them is hidden.
+        assert_eq!(
+            key_cell("MY_KEY"),
+            ("MY_KEY".to_string(), KeyShape::Env),
+            "a variable's name is not a secret"
+        );
+        assert_eq!(
+            key_cell("sk-abc123"),
+            ("*".repeat(9), KeyShape::Inline),
+            "one star per character, so the caret lands where it would have"
+        );
+        assert_eq!(key_cell("  "), (String::new(), KeyShape::Empty));
+        assert_eq!(
+            key_cell("9lives"),
+            ("9lives".to_string(), KeyShape::Env),
+            "a name cannot start with a digit, and eight characters is the floor for \
+             a key: what is neither is shown as it was typed"
+        );
+
+        // A name on screen: the cell says so and prints the name.
+        let mut panel = filled_form();
+        walk_to(&mut panel, Field::ApiKeyEnv);
+        let view = panel.view();
+        let text = row_text(&row_chars(&lines(&view, 80, 24), "api key"));
+        assert!(text.contains("GLM_API_KEY"), "{text:?}");
+        assert!(
+            text.contains("dạng env"),
+            "the cell says what it holds: {text:?}"
+        );
+        assert!(!text.contains('*'), "{text:?}");
+
+        // A key in the same cell: starred on screen, and the cell says which shape
+        // it is holding now.
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        typed(&mut panel, "glm");
+        panel.key(KeyCode::Tab);
+        typed(&mut panel, "glm-4.6");
+        panel.key(KeyCode::Tab);
+        typed(&mut panel, "https://api.example.com/v1");
+        panel.key(KeyCode::Tab);
+        typed(&mut panel, "sk-abc123");
+        let view = panel.view();
+        assert_eq!(
+            view.form.api_key_env, "sk-abc123",
+            "the value is the key, whatever the frame does with it"
+        );
+        let chars = row_chars(&lines(&view, 80, 24), "api key");
+        let text = row_text(&chars);
+        assert!(
+            text.contains("*********"),
+            "the key is not on screen: {text:?}"
+        );
+        assert!(!text.contains("sk-abc123"), "{text:?}");
+        assert!(text.contains("dạng key"), "{text:?}");
+        // The caret lands one column past the last star, which is where it would
+        // land in the key behind them.
+        let stars = at(&chars, "*****").expect("the stars");
+        let caret = at(&chars, "▏").expect("the cell the keys are going into keeps a caret");
+        assert_eq!(
+            caret,
+            stars + 9,
+            "one star per character, and the caret after them: {text:?}"
+        );
+
+        // And what leaves the form is the key itself: the stars were drawing.
+        walk_to(&mut panel, Field::Thinking);
+        match panel.key(KeyCode::Enter) {
+            Some(Action::Add { api_key_env, .. }) => assert_eq!(
+                api_key_env, "sk-abc123",
+                "the value that leaves is the string that came in"
+            ),
+            other => panic!("the form's `Enter` did not leave as an add: {other:?}"),
+        }
+    }
+
+    /// The form asks its endpoint by itself once the reader has stopped typing, and
+    /// asks once: a keystroke restarts the wait, an endpoint already asked costs no
+    /// second request, and a form that names half an endpoint asks for nothing.
+    #[test]
+    fn the_form_asks_once_the_typing_stops() {
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        walk_to(&mut panel, Field::BaseUrl);
+        typed(&mut panel, "https://api.example.com/v1");
+        // The base URL is there and the key is not: an empty key cell on a new form
+        // cannot be told apart from a form that is not finished, so nothing is asked
+        // and the reader has `Ctrl+F`.
+        assert_eq!(
+            panel.tick(Instant::now() + FETCH_DELAY * 4),
+            None,
+            "half an endpoint is not an endpoint"
+        );
+
+        // Typing: the wait restarts with every letter, and nothing leaves the dock
+        // while the reader is still writing.
+        walk_to(&mut panel, Field::ApiKeyEnv);
+        for ch in "EXAMPLE_KEY".chars() {
+            panel.key(KeyCode::Char(ch));
+            assert_eq!(
+                panel.tick(Instant::now() + FETCH_DELAY / 2),
+                None,
+                "a request while the reader is typing"
+            );
+        }
+        // The last keystroke's wait is the one that asks, and it asks once.
+        assert_eq!(
+            panel.tick(Instant::now() + FETCH_DELAY * 4),
+            Some(Action::FetchModels {
+                base_url: "https://api.example.com/v1".to_string(),
+                api_key_env: "EXAMPLE_KEY".to_string(),
+            }),
+            "one request, for the two cells that were typed"
+        );
+        assert!(panel.view().loading, "and the form says it is waiting");
+
+        // The answer lands. The same endpoint is not asked again: a form left open
+        // costs one request, not one per turn of the clock.
+        panel.set_fetched(vec![("glm-4.6".to_string(), None)], None);
+        for _ in 0..5 {
+            assert_eq!(
+                panel.tick(Instant::now() + FETCH_DELAY * 4),
+                None,
+                "the same endpoint, asked twice"
+            );
+        }
+
+        // A different endpoint is a different question.
+        panel.key(KeyCode::Char('x'));
+        assert_eq!(
+            panel.tick(Instant::now() + FETCH_DELAY * 4),
+            Some(Action::FetchModels {
+                base_url: "https://api.example.com/v1".to_string(),
+                api_key_env: "EXAMPLE_KEYx".to_string(),
+            })
+        );
+
+        // A profile whose key cell is empty and stayed empty needs no key: the form
+        // an edit opens knows that, because it was filled from the profile.
+        let mut panel = sample();
+        panel.set_models(
+            vec![Model {
+                id: "local".to_string(),
+                model: "qwen3".to_string(),
+                base_url: "http://localhost:1234/v1".to_string(),
+                api_key_env: String::new(),
+                context: Some(8_192),
+                output: None,
+                thinking: Thinking::Off,
+            }],
+            "local",
+        );
+        panel.key(KeyCode::Char('e'));
+        assert_eq!(
+            panel.tick(Instant::now() + FETCH_DELAY * 4),
+            Some(Action::FetchModels {
+                base_url: "http://localhost:1234/v1".to_string(),
+                api_key_env: String::new(),
+            }),
+            "a local endpoint is asked without a key"
+        );
+
+        // And `Ctrl+F` is still the way to ask again, whatever the clock thinks.
+        let mut panel = filled_form();
+        panel.set_fetched(vec![("glm-4.6".to_string(), None)], None);
+        assert_eq!(
+            panel.fetch(),
+            Some(Action::FetchModels {
+                base_url: "https://api.example.com/v1".to_string(),
+                api_key_env: "GLM_API_KEY".to_string(),
+            }),
+            "the chord asks for the same two cells, by hand"
+        );
+    }
+
+    /// An answer the form asked for itself is a suggestion and not a list: it stands
+    /// under the cells, takes no keys, and the reader can still type in the cell they
+    /// were in. `↑`/`↓` in the model cell walk it and `Enter` fills that cell — and a
+    /// click on one of its rows is the same gesture.
+    #[test]
+    fn the_answer_the_form_asked_for_stands_under_the_cells() {
+        let mut panel = filled_form();
+        walk_to(&mut panel, Field::Output);
+        assert!(
+            panel.tick(Instant::now() + FETCH_DELAY * 4).is_some(),
+            "the form asked, because it could"
+        );
+        panel.set_fetched(
+            vec![
+                ("glm-4.6".to_string(), Some(200_000)),
+                ("glm-4.5-air".to_string(), None),
+            ],
+            None,
+        );
+        let view = panel.view();
+        assert!(view.suggesting, "the ids stand under the cells");
+        assert!(!view.picking, "and not over them");
+
+        // The cells are still the cells, and the ids are beneath them: the row that
+        // says `ctx 200k` is the first id, and it is below the row of three.
+        let drawn = lines(&view, 80, 24).iter().map(shown).collect::<Vec<_>>();
+        let cells_row = drawn
+            .iter()
+            .position(|line| line.contains("in: 200k"))
+            .expect("the row of three is drawn");
+        let first_id = drawn
+            .iter()
+            .position(|line| line.contains("glm-4.6  in"))
+            .expect("the first id is drawn");
+        assert!(
+            first_id > cells_row,
+            "the answer is under the cells, not over them: {drawn:?}"
+        );
+
+        // Every letter is still a letter in the cell the caret is in: the answer
+        // took no keys.
+        typed(&mut panel, "5");
+        assert_eq!(panel.view().form.output, "20k5");
+
+        // The model cell narrows the list it stands over: `glm-4.6` is the only id
+        // that says `glm-4.6`, so the arrows have one place to go.
+        walk_to(&mut panel, Field::Model);
+        assert_eq!(
+            panel.view().fetched.len(),
+            1,
+            "one id says what the cell does"
+        );
+        // Emptied, the cell shows both again and the arrows walk them.
+        for _ in 0.."glm-4.6".len() {
+            panel.key(KeyCode::Backspace);
+        }
+        assert_eq!(panel.view().fetched.len(), 2);
+        panel.key(KeyCode::Down);
+        assert_eq!(panel.view().picked, 1, "the marker moved down the list");
+        assert_eq!(panel.key(KeyCode::Enter), None);
+        let view = panel.view();
+        assert_eq!(view.form.model, "glm-4.5-air", "`Enter` filled the cell");
+        assert!(!view.suggesting, "and the list went with the choice");
+        assert_eq!(
+            view.form.context, "200k",
+            "the window the reader typed is theirs, and this id stated none"
+        );
+
+        // A row of the list is a press of its own.
+        let mut panel = filled_form();
+        panel.tick(Instant::now() + FETCH_DELAY * 4);
+        panel.set_fetched(
+            vec![
+                ("glm-4.6".to_string(), Some(200_000)),
+                ("glm-4.5-air".to_string(), None),
+            ],
+            None,
+        );
+        let view = panel.view();
+        let row = hits(&view, 80, 24)
+            .into_iter()
+            .find(|press| matches!(press.act, Act::Pick(_)))
+            .expect("a suggestion is a target");
+        assert_eq!(panel.press(row.act), None);
+        assert_eq!(panel.view().form.model, "glm-4.6");
+        assert_eq!(
+            panel.view().form.context,
+            "200k",
+            "a window the reader typed is not overwritten by the listing"
+        );
+    }
+
+    /// A fetch that fails is one short line in the form, the cells are exactly what
+    /// the reader typed, and typing carries on: a model id can always be written by
+    /// hand, and an endpoint that does not list what it serves is not a reason to
+    /// stop.
+    #[test]
+    fn a_failed_fetch_is_one_line_and_keeps_the_typing() {
+        let mut panel = filled_form();
+        panel.tick(Instant::now() + FETCH_DELAY * 4);
+        panel.set_fetched(
+            Vec::new(),
+            Some("tải /models quá 8s không xong: endpoint không trả lời".to_string()),
+        );
+        let view = panel.view();
+        assert!(!view.loading, "the form stopped waiting");
+        assert!(!view.picking && !view.suggesting, "and there is no list");
+        assert_eq!(
+            view.form.base_url, "https://api.example.com/v1",
+            "the endpoint the reader typed is still there"
+        );
+        assert_eq!(view.form.api_key_env, "GLM_API_KEY");
+        let drawn = lines(&view, 80, 24).iter().map(shown).collect::<Vec<_>>();
+        let complained = drawn
+            .iter()
+            .filter(|line| line.contains("endpoint không trả lời"))
+            .count();
+        assert_eq!(complained, 1, "one line, not a paragraph: {drawn:?}");
+
+        // Typing into the cell the caret is in still works, and a model id is still
+        // a word a reader can write: the letters land at the end of what is there.
+        walk_to(&mut panel, Field::Model);
+        typed(&mut panel, "-x");
+        assert_eq!(panel.view().form.model, "glm-4.6-x");
+        // And `Esc` is still the way out of the form.
+        panel.key(KeyCode::Esc);
+        assert_eq!(panel.view().mode, Mode::List);
     }
 }

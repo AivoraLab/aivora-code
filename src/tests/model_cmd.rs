@@ -11,6 +11,7 @@ base_url = "https://api.deepseek.com/v1"
 api_key_env = "AIVORA_API_KEY"
 model = "deepseek-chat"
 context_limit = 131072
+max_output_tokens = 8000
 reasoning_effort = "high"
 "#;
 
@@ -35,6 +36,13 @@ fn a_profile_becomes_the_row_the_panel_draws() {
     // `/models` fetch is authorised with it.
     assert_eq!(models[0].api_key_env, "AIVORA_API_KEY");
     assert_eq!(models[0].context, Some(131_072));
+    // The cap rides beside the window, so the list can print both numbers and the
+    // form's `out` cell can start from what the file holds.
+    assert_eq!(
+        models[0].output,
+        Some(8_000),
+        "the answer cap the profile states"
+    );
     assert_eq!(models[0].thinking, model_panel::Thinking::High);
 
     // A profile that states neither a window nor an effort is the honest
@@ -119,15 +127,36 @@ fn an_apply_saves_only_when_it_was_asked_to() {
     assert_eq!(cfg.providers["deepseek"].reasoning_effort, "medium");
 }
 
-/// A window nobody can honour is refused before it reaches the file, and a
-/// number the config crate cannot hold is refused before that.
+/// The form's two token cells are read by the config crate's parser and by
+/// nothing else: the same words mean the same numbers here as in the file, a
+/// blank cell is the default rather than a zero, the window keeps the loader's
+/// floor and the cap does not.
 #[test]
-fn a_typed_window_is_bounded_before_it_is_written() {
-    assert_eq!(window_size(None), Ok(None), "empty means drop the override");
-    assert_eq!(window_size(Some(200_000)), Ok(Some(200_000)));
+fn the_two_token_cells_are_read_by_the_shared_parser() {
+    assert_eq!(
+        parse_limits("", ""),
+        Ok((None, None)),
+        "two blank cells are two defaults, not two zeros"
+    );
+    assert_eq!(
+        parse_limits("200k", "20k"),
+        Ok((Some(200_000), Some(20_000))),
+        "the shorthand is the config crate's, in both cells"
+    );
+    assert_eq!(
+        parse_limits(" 65536 ", "512"),
+        Ok((Some(65_536), Some(512))),
+        "a count the window floor would refuse is a fine cap: 512 tokens is an answer"
+    );
+    // The window has a floor the cap does not: below it compaction cannot work.
+    let refused = parse_limits("1k", "20k").expect_err("1k is under the loader's floor");
+    assert!(refused.starts_with("in:"), "{refused}");
+    // And a cell that is not a count says which of the two it is.
+    let refused = parse_limits("300k", "lots").expect_err("a word is not a count");
+    assert!(refused.starts_with("out:"), "{refused}");
     assert!(
-        window_size(Some(u64::from(u32::MAX) + 1)).is_err(),
-        "a window larger than the config's own type is refused"
+        parse_limits("0", "").is_err(),
+        "zero tokens is not a window either"
     );
 }
 
@@ -367,7 +396,8 @@ fn editing_the_running_profile_moves_the_endpoint_with_it() {
             model: "deepseek-reasoner".to_string(),
             base_url: "https://api.deepseek.com/beta".to_string(),
             api_key_env: String::new(),
-            context: Some(200_000),
+            context: "200k".to_string(),
+            output: String::new(),
             thinking: model_panel::Thinking::Medium,
         },
     );
@@ -428,7 +458,8 @@ fn editing_another_profile_leaves_the_endpoint_alone() {
             // A name this machine does not have: the row is not running, so nothing
             // here needs the key it points at.
             api_key_env: "AIVORA_TEST_NOT_SET_FOR_OTHER".to_string(),
-            context: None,
+            context: String::new(),
+            output: String::new(),
             thinking: model_panel::Thinking::Off,
         },
     );
@@ -477,7 +508,8 @@ fn a_key_pasted_into_the_form_is_written_as_the_key() {
             model: "some-model".to_string(),
             base_url: "https://openrouter.ai/api/v1".to_string(),
             api_key_env: "sk-abc123".to_string(),
-            context: None,
+            context: String::new(),
+            output: String::new(),
             thinking: model_panel::Thinking::Off,
         },
     );
@@ -535,7 +567,8 @@ fn a_variable_name_typed_into_the_form_stays_a_variable_name() {
             model: "deepseek-chat".to_string(),
             base_url: "https://api.deepseek.com/v1".to_string(),
             api_key_env: "MY_KEY".to_string(),
-            context: Some(128_000),
+            context: "128k".to_string(),
+            output: String::new(),
             thinking: model_panel::Thinking::Off,
         },
     );
@@ -602,7 +635,8 @@ fn a_key_cell_that_is_neither_a_name_nor_a_key_is_refused() {
             model: "some-model".to_string(),
             base_url: "https://api.example.com/v1".to_string(),
             api_key_env: "sk-abc 123".to_string(),
-            context: None,
+            context: String::new(),
+            output: String::new(),
             thinking: model_panel::Thinking::Off,
         },
     );
@@ -803,7 +837,8 @@ fn an_edit_writes_over_the_profile_the_form_came_from() {
             model: "deepseek-reasoner".to_string(),
             base_url: "https://api.deepseek.com/v1".to_string(),
             api_key_env: "DEEPSEEK_KEY".to_string(),
-            context: Some(65_536),
+            context: "65536".to_string(),
+            output: String::new(),
             thinking: model_panel::Thinking::Medium,
         },
     );
@@ -872,7 +907,8 @@ fn an_edit_of_another_profile_leaves_the_running_model_alone() {
             model: "gpt-5-mini".to_string(),
             base_url: "https://api.example.com/v1".to_string(),
             api_key_env: "OTHER_KEY".to_string(),
-            context: None,
+            context: String::new(),
+            output: String::new(),
             thinking: model_panel::Thinking::Off,
         },
     );
@@ -892,6 +928,133 @@ fn an_edit_of_another_profile_leaves_the_running_model_alone() {
     assert!(
         sent.iter()
             .any(|event| event.starts_with("applied other-2 đã đổi tên other")),
+        "{sent:?}"
+    );
+}
+
+/// The form's `out` cell is the profile's answer cap, and the `in` cell beside it
+/// is the window: both are written where the profile states them, both are read by
+/// the config crate's parser, and emptying either one drops it — the same bargain
+/// the two cells make on screen.
+#[test]
+fn the_answer_cap_the_form_typed_is_written_and_dropped() {
+    let dir = TempDir::new("panel-cap");
+    let path = dir.0.join("aivora.toml");
+    std::fs::write(&path, "max_rounds = 2\n").expect("a config");
+    let mut setup = page_setup(&dir.0);
+    setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+    let backend = prompt_backend(&dir.0, "skills: none");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let args = Args::parse_from(["aivora"]);
+
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::AddModel {
+            id: "glm".to_string(),
+            model: "glm-4.6".to_string(),
+            base_url: "https://api.example.com/v1".to_string(),
+            api_key_env: "GLM_API_KEY".to_string(),
+            context: "300k".to_string(),
+            output: "20k".to_string(),
+            thinking: model_panel::Thinking::Off,
+        },
+    );
+    let cfg = AivoraConfig::load_from(&dir.0).expect("the file the panel wrote still parses");
+    let saved = cfg.providers.get("glm").expect("the profile is there");
+    assert_eq!(saved.context_limit, Some(300_000), "the window it typed");
+    assert_eq!(
+        saved.max_output_tokens,
+        Some(20_000),
+        "and the cap, read by the same parser"
+    );
+
+    // An edit that empties both cells is an edit that drops both numbers.
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::UpdateModel {
+            id: "glm".to_string(),
+            original: "glm".to_string(),
+            model: "glm-4.6".to_string(),
+            base_url: "https://api.example.com/v1".to_string(),
+            api_key_env: "GLM_API_KEY".to_string(),
+            context: String::new(),
+            output: String::new(),
+            thinking: model_panel::Thinking::Off,
+        },
+    );
+    let cfg = AivoraConfig::load_from(&dir.0).expect("the file still parses");
+    let saved = cfg
+        .providers
+        .get("glm")
+        .expect("the profile is still there");
+    assert_eq!(
+        saved.context_limit, None,
+        "an empty cell dropped the window"
+    );
+    assert_eq!(saved.max_output_tokens, None, "and the cap beside it");
+
+    // A count the parser will not read is refused before the file is touched, and
+    // the line says which of the two cells it was about.
+    let before = std::fs::read_to_string(&path).expect("read");
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::AddModel {
+            id: "broken".to_string(),
+            model: "some-model".to_string(),
+            base_url: "https://api.example.com/v1".to_string(),
+            api_key_env: "GLM_API_KEY".to_string(),
+            context: "300k".to_string(),
+            output: "lots".to_string(),
+            thinking: model_panel::Thinking::Off,
+        },
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        before,
+        "a refused form wrote a config"
+    );
+    let sent = events_sent(&rx);
+    assert!(
+        sent.iter()
+            .any(|event| event.starts_with("applied broken out:")),
+        "the refusal names the cell it read: {sent:?}"
+    );
+
+    // And a window under the loader's floor is refused by the same parser, from
+    // the cell it belongs to.
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::AddModel {
+            id: "tiny".to_string(),
+            model: "some-model".to_string(),
+            base_url: "https://api.example.com/v1".to_string(),
+            api_key_env: "GLM_API_KEY".to_string(),
+            context: "1k".to_string(),
+            output: "20k".to_string(),
+            thinking: model_panel::Thinking::Off,
+        },
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        before,
+        "a window under the floor wrote a config"
+    );
+    let sent = events_sent(&rx);
+    assert!(
+        sent.iter()
+            .any(|event| event.starts_with("applied tiny in:")),
         "{sent:?}"
     );
 }

@@ -42,7 +42,7 @@ pub(crate) fn answer_models(
             window: typed,
         } => {
             id = chosen.clone();
-            match window_size(typed) {
+            match aivora_config::parse_context_window(&typed) {
                 Ok(size) => match set_context_window(&path, &chosen, size) {
                     Ok(()) => {
                         let word = match size {
@@ -65,7 +65,10 @@ pub(crate) fn answer_models(
                     }
                     Err(error) => note = Some(format!("{error:#}")),
                 },
-                Err(why) => note = Some(why),
+                // The parser's own sentence, after the name of the field it is
+                // about: the panel hands the words over untouched, so the refusal
+                // has to say which of the two cells asked for them.
+                Err(why) => note = Some(format!("ctx: {why:#}")),
             }
         }
         aivora_tui::UiRequest::SetThinking {
@@ -103,12 +106,13 @@ pub(crate) fn answer_models(
             base_url,
             api_key_env,
             context,
+            output,
             thinking,
         } => {
             id = wanted.clone();
-            note = Some(match window_size(context) {
+            note = Some(match parse_limits(&context, &output) {
                 Err(why) => why,
-                Ok(context_limit) => match read_key_field(&api_key_env) {
+                Ok((context_limit, max_output_tokens)) => match read_key_field(&api_key_env) {
                     Err(why) => why,
                     Ok(key) => {
                         let key_note = key.note();
@@ -120,10 +124,10 @@ pub(crate) fn answer_models(
                             api_key,
                             model: model.clone(),
                             context_limit,
-                            // The form asks for a window and a thinking level,
-                            // not for an answer cap: a profile added here states
-                            // none, and the endpoint decides.
-                            max_output_tokens: None,
+                            // The cap the form's `out` cell asked for, or none
+                            // when it was left blank: a profile that states no
+                            // cap lets the endpoint decide how much it may write.
+                            max_output_tokens,
                             referer: String::new(),
                             title: String::new(),
                             reasoning_effort: thinking.as_config().to_string(),
@@ -143,6 +147,7 @@ pub(crate) fn answer_models(
             base_url,
             api_key_env,
             context,
+            output,
             thinking,
         } => {
             id = wanted.clone();
@@ -153,6 +158,7 @@ pub(crate) fn answer_models(
                 base_url,
                 api_key_env,
                 context,
+                output,
                 thinking,
             };
             let answer = update_model(setup, backend, args, &path, &form);
@@ -243,14 +249,19 @@ struct Choice {
     endpoint: Endpoint,
 }
 
-/// The six cells of the edit form, plus the profile it was filled from.
+/// The cells of the edit form, plus the profile it was filled from.
+///
+/// The two token cells are the words the reader typed — `128k`, `20k`, blank for
+/// the default — and are read by [`parse_limits`] the one time an answer here
+/// needs numbers.
 struct Edit {
     id: String,
     original: String,
     model: String,
     base_url: String,
     api_key_env: String,
-    context: Option<u64>,
+    context: String,
+    output: String,
     thinking: model_panel::Thinking,
 }
 
@@ -330,8 +341,8 @@ fn apply_model(
     }
 }
 
-/// Answer an `UpdateModel`: write the form's six cells over the profile it was
-/// filled from, and move the session with it when that profile is the one running.
+/// Answer an `UpdateModel`: write the form's cells over the profile it was filled
+/// from, and move the session with it when that profile is the one running.
 ///
 /// The endpoint is resolved only for the running row. Another row's key may live in
 /// an environment this machine does not have, and a write that describes a run
@@ -347,8 +358,8 @@ fn update_model(
 ) -> Answer {
     let existing = profile_of(&setup.cfg, &form.original);
     let running = form.original == setup.profile;
-    let context_limit = match window_size(form.context) {
-        Ok(context_limit) => context_limit,
+    let (context_limit, max_output_tokens) = match parse_limits(&form.context, &form.output) {
+        Ok(limits) => limits,
         Err(why) => return Answer::said(why),
     };
     let key = match read_key_field(&form.api_key_env) {
@@ -358,12 +369,9 @@ fn update_model(
     let key_note = key.note();
     let profile = edited_profile(
         existing.as_ref(),
-        &form.id,
-        &form.model,
-        &form.base_url,
+        form,
         key,
-        context_limit,
-        form.thinking,
+        (context_limit, max_output_tokens),
     );
     let endpoint = match running {
         true => match endpoint_of(&setup.cfg, &profile) {
@@ -616,8 +624,8 @@ fn api_key_env_of(cfg: &AivoraConfig, id: &str) -> String {
 }
 
 /// One configured profile as the panel draws it: the id it runs under, the model
-/// it sends, the endpoint behind it, the variable its key comes from, its window,
-/// and how much it thinks.
+/// it sends, the endpoint behind it, the variable its key comes from, its window
+/// and answer cap, and how much it thinks.
 pub(crate) fn panel_model(entry: &ModelEntry, cfg: &AivoraConfig) -> model_panel::Model {
     model_panel::Model {
         id: entry.id.clone(),
@@ -625,29 +633,30 @@ pub(crate) fn panel_model(entry: &ModelEntry, cfg: &AivoraConfig) -> model_panel
         base_url: base_url_of(cfg, &entry.id),
         api_key_env: api_key_env_of(cfg, &entry.id),
         // The panel's rows count in the same tokens the footer does; the config
-        // stores a `u32` because a window larger than that is not a window.
+        // stores a `u32` because a window larger than that is not a window. The cap
+        // travels beside it, so the list can print both numbers and the form's
+        // `out` cell can start from what the file holds.
         context: entry.context.map(u64::from),
+        output: entry.output.map(u64::from),
         thinking: model_panel::Thinking::from_config(&entry.thinking),
     }
 }
 
-/// The profile an edit writes back: the six values the form holds, over the
-/// profile the file already has.
+/// The profile an edit writes back: the values the form holds, over the profile
+/// the file already has.
 ///
-/// The form shows six of the eight keys a profile may hold, and
-/// [`update_profile`] writes the whole table — a key the profile leaves empty is
-/// removed. So the three the form cannot show (`api_key`, `referer`, `title`) are
-/// carried over from what the file holds: an edit that changed a model's name
-/// must not silently drop the key it needs to reach the endpoint.
+/// The form shows the seven keys that size a run, and [`update_profile`] writes
+/// the whole table — a key the profile leaves empty is removed. So the ones the
+/// form cannot show (`api_key`, `referer`, `title`) are carried over from what the
+/// file holds: an edit that changed a model's name must not silently drop the key
+/// it needs to reach the endpoint.
 fn edited_profile(
     existing: Option<&ProviderProfile>,
-    id: &str,
-    model: &str,
-    base_url: &str,
+    form: &Edit,
     key: KeyField,
-    context_limit: Option<u32>,
-    thinking: model_panel::Thinking,
+    limits: (Option<u32>, Option<u32>),
 ) -> ProviderProfile {
+    let (context_limit, max_output_tokens) = limits;
     let (api_key_env, pasted) = key.into_fields();
     // A name the form typed leaves the key the file already holds alone: the reader
     // edited where the key comes from, not which key it is. A pasted key replaces
@@ -657,19 +666,19 @@ fn edited_profile(
         false => pasted,
     };
     ProviderProfile {
-        id: id.to_string(),
-        base_url: base_url.to_string(),
+        id: form.id.clone(),
+        base_url: form.base_url.clone(),
         api_key_env,
         api_key,
-        model: model.to_string(),
+        model: form.model.clone(),
         context_limit,
-        // One of the keys the form cannot show, carried over like the key,
-        // `referer` and `title`: an edit of a model's name must not silently
-        // drop the cap that keeps its answers in bounds.
-        max_output_tokens: existing.and_then(|p| p.max_output_tokens),
+        // The cap the form's `out` cell asked for, and nothing else: emptying that
+        // cell is how the cap is dropped, which is the bargain the window beside
+        // it already makes.
+        max_output_tokens,
         referer: existing.map(|p| p.referer.clone()).unwrap_or_default(),
         title: existing.map(|p| p.title.clone()).unwrap_or_default(),
-        reasoning_effort: thinking.as_config().to_string(),
+        reasoning_effort: form.thinking.as_config().to_string(),
     }
 }
 
@@ -719,15 +728,23 @@ fn fallback_window(model: &str) -> u32 {
     aivora_provider::resolve_context_window(model, None, None).0
 }
 
-/// A window the panel typed, as the config crate takes it: `None` for "drop the
-/// override", and a refusal for a number no window can be.
-pub(crate) fn window_size(typed: Option<u64>) -> Result<Option<u32>, String> {
-    match typed {
-        None => Ok(None),
-        Some(tokens) => u32::try_from(tokens)
-            .map(Some)
-            .map_err(|_| format!("{tokens} token là nhiều hơn một context window có thể là")),
-    }
+/// The two token cells of the panel's form, as the config crate reads them.
+///
+/// The form keeps them as typed — `300k`, `20k`, blank for the default — so the
+/// shared parser is the only place that decides what a count is. That is the point
+/// of handing the words over rather than a number: the figure the frame prints and
+/// the figure written into the file are read by one function, and a second copy of
+/// the rule is exactly what would let the two drift apart. The window carries the
+/// loader's floor; the cap has none, because an answer has no such invariant.
+pub(crate) fn parse_limits(
+    context: &str,
+    output: &str,
+) -> Result<(Option<u32>, Option<u32>), String> {
+    let window =
+        aivora_config::parse_context_window(context).map_err(|error| format!("in: {error:#}"))?;
+    let cap =
+        aivora_config::parse_output_tokens(output).map_err(|error| format!("out: {error:#}"))?;
+    Ok((window, cap))
 }
 
 /// The word the panel's note uses for a thinking level; `Off` has no label of

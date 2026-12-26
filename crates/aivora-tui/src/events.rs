@@ -43,20 +43,25 @@ pub enum UiRequest {
         thinking: model_panel::Thinking,
         save: bool,
     },
-    /// State `id`'s context window, or drop the override with `None`.
-    SetContext { id: String, window: Option<u64> },
+    /// State `id`'s context window, or drop the override with an empty cell. The
+    /// count travels as it was typed — `200000`, `128k`, blank — because what it
+    /// means is the config crate's parse, and the surface has no second copy of it.
+    SetContext { id: String, window: String },
     /// Set `id`'s thinking level.
     SetThinking {
         id: String,
         thinking: model_panel::Thinking,
     },
-    /// Add a profile from the panel's form.
+    /// Add a profile from the panel's form. `context` and `output` are the two
+    /// token cells as typed, for the same reason [`UiRequest::SetContext`]'s window
+    /// is.
     AddModel {
         id: String,
         model: String,
         base_url: String,
         api_key_env: String,
-        context: Option<u64>,
+        context: String,
+        output: String,
         thinking: model_panel::Thinking,
     },
     /// Write the panel's form over the profile the file already holds: `original`
@@ -68,7 +73,8 @@ pub enum UiRequest {
         model: String,
         base_url: String,
         api_key_env: String,
-        context: Option<u64>,
+        context: String,
+        output: String,
         thinking: model_panel::Thinking,
     },
     /// Remove profile `id` from the config file.

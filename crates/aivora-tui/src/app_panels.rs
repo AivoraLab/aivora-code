@@ -105,6 +105,20 @@ impl App {
         }
     }
 
+    /// The dock's own clock, once per frame of the loop.
+    ///
+    /// The form asks its endpoint for the ids it lists without being told to, and
+    /// this is where that happens: the panel holds the deadline and this hands it
+    /// the time, so the wait is the loop's tick rather than a sleep on the thread
+    /// that reads keys. A dock that is not open, and a form that names no endpoint
+    /// — or one it has already asked — answer nothing and cost nothing.
+    pub(crate) fn models_tick(&mut self, now: Instant) {
+        let action = self.models.as_mut().and_then(|panel| panel.tick(now));
+        if let Some(action) = action {
+            self.model_action(action);
+        }
+    }
+
     /// The one thing the panel asked for, carried out.
     ///
     /// A key and a press are two ways to say the same thing, so they leave by one
@@ -127,6 +141,7 @@ impl App {
                 base_url,
                 api_key_env,
                 context,
+                output,
                 thinking,
             } => {
                 self.ask(UiRequest::AddModel {
@@ -135,6 +150,7 @@ impl App {
                     base_url,
                     api_key_env,
                     context,
+                    output,
                     thinking,
                 });
             }
@@ -146,6 +162,7 @@ impl App {
                 base_url,
                 api_key_env,
                 context,
+                output,
                 thinking,
             } => {
                 self.ask(UiRequest::UpdateModel {
@@ -155,6 +172,7 @@ impl App {
                     base_url,
                     api_key_env,
                     context,
+                    output,
                     thinking,
                 });
             }

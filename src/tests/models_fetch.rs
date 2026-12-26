@@ -173,3 +173,36 @@ fn the_fetch_uses_the_variable_the_form_names_or_the_profiles_key() {
         ""
     );
 }
+
+/// An endpoint the form has not named is not asked: the answer is the one line
+/// that says so, and no connection leaves the process.
+#[test]
+fn a_form_with_no_endpoint_asks_nothing() {
+    let dir = TempDir::new("panel-no-endpoint");
+    std::fs::write(dir.0.join("aivora.toml"), "max_rounds = 2\n").expect("a config");
+    let mut setup = page_setup(&dir.0);
+    setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+    let backend = prompt_backend(&dir.0, "skills: none");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let args = Args::parse_from(["aivora"]);
+
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::FetchModels {
+            base_url: "   ".to_string(),
+            api_key_env: "ANY_KEY".to_string(),
+        },
+    );
+
+    let note = match rx.try_recv() {
+        Ok(aivora_tui::UiEvent::ModelsFetched { ids, note }) => {
+            assert!(ids.is_empty(), "nothing was listed by nothing");
+            note.expect("the line that says why")
+        }
+        _ => panic!("no answer left the binary"),
+    };
+    assert!(note.contains("base url"), "{note}");
+}

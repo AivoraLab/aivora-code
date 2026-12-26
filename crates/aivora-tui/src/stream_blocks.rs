@@ -2716,6 +2716,7 @@ fn model(
         base_url: "https://api.example.com/v1".to_string(),
         api_key_env: "EXAMPLE_API_KEY".to_string(),
         context,
+        output: None,
         thinking,
     }
 }
@@ -2868,7 +2869,10 @@ fn the_answer_fills_the_list_and_names_the_running_model() {
 
     let rows = drawn(&mut a, 80, 24).join("\n");
     assert!(rows.contains("claude-opus-4"), "{rows}");
-    assert!(rows.contains("ctx 200k"), "the window is drawn: {rows}");
+    assert!(
+        rows.contains("in 200k") && rows.contains("out —"),
+        "both counts are drawn, and the dash for the one the profile states not at all: {rows}"
+    );
     assert!(rows.contains("[high]"), "and the effort: {rows}");
 
     // The row the binary moves to is the row both surfaces agree on.
@@ -3351,6 +3355,55 @@ fn the_model_docks_foot_answers_the_pointer() {
     );
 }
 
+/// The form asks the binary for its endpoint's list without being told to: the
+/// deadline is the dock's and the loop hands it the clock, so a request leaves the
+/// surface as the same question `Ctrl+F` asks — and none leaves before the wait is
+/// over.
+#[test]
+fn the_form_asks_the_binary_for_the_endpoints_list_by_itself() {
+    let mut a = app();
+    let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+    a.requests = Some(tx);
+    a.open_models();
+    a.take_models(
+        vec![model(
+            "opus",
+            "claude-opus-4",
+            Some(128_000),
+            model_panel::Thinking::High,
+        )],
+        "opus",
+    );
+    assert!(matches!(rx.try_recv(), Ok(UiRequest::Models)));
+
+    // The form opens over a profile that names both halves of an endpoint, so it
+    // has something to ask — but not yet: the reader has only just opened it.
+    a.models_key(KeyCode::Char('e'), false);
+    assert!(
+        matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "the dock asked before the wait was over"
+    );
+    // The clock runs out: one request, for the two cells the form holds.
+    a.models_tick(Instant::now() + model_panel::FETCH_DELAY * 4);
+    match rx.try_recv() {
+        Ok(UiRequest::FetchModels {
+            base_url,
+            api_key_env,
+        }) => {
+            assert_eq!(base_url, "https://api.example.com/v1");
+            assert_eq!(api_key_env, "EXAMPLE_API_KEY");
+        }
+        _ => panic!("the form did not ask the binary"),
+    }
+    // And it asks once: the same endpoint, a second turn of the clock later, is
+    // the same question it already answered.
+    a.models_tick(Instant::now() + model_panel::FETCH_DELAY * 8);
+    assert!(
+        matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "the same endpoint was asked twice"
+    );
+}
+
 /// The three answers the panel grew leave the surface the way every other one
 /// does: as a question for the binary, because this crate writes no config and
 /// opens no connection of its own.
@@ -3402,12 +3455,16 @@ fn the_model_docks_new_answers_are_questions_for_the_binary() {
             model,
             api_key_env,
             context,
+            output,
             ..
         }) => {
             assert_eq!((id.as_str(), original.as_str()), ("opus", "opus"));
             assert_eq!(model, "claude-opus-4");
             assert_eq!(api_key_env, "EXAMPLE_API_KEY");
-            assert_eq!(context, Some(128_000));
+            // The two token cells travel as the form holds them — words — for the
+            // parser that owns what a count is.
+            assert_eq!(context, "128k");
+            assert_eq!(output, "");
         }
         _ => panic!("the form's `Enter` did not leave as an update"),
     }
