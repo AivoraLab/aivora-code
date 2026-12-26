@@ -18,11 +18,17 @@ pub(crate) struct Preset {
     pub(crate) label: &'static str,
     /// The endpoint step 2 offers as the default answer for this row.
     pub(crate) base_url: &'static str,
-    /// One line saying what the row is, so the choice is not made on a name
-    /// alone.
-    pub(crate) note: &'static str,
     /// Whether an endpoint at this base URL needs a key.
     pub(crate) needs_key: bool,
+}
+
+/// The one line saying what a row is, so the choice is not made on a name alone.
+///
+/// The words live in `lang::setup::preset`, because they are a sentence rather
+/// than data: a table can hold an id and a URL in one language, and this is not
+/// one of those.
+fn preset_note(lang: Lang, index: usize) -> &'static str {
+    lang::setup::preset::note(lang, index)
 }
 
 pub(crate) const PRESETS: &[Preset] = &[
@@ -30,31 +36,36 @@ pub(crate) const PRESETS: &[Preset] = &[
         id: "deepseek",
         label: "DeepSeek",
         base_url: "https://api.deepseek.com/v1",
-        note: "endpoint của DeepSeek, cần key",
         needs_key: true,
     },
     Preset {
         id: "openai",
         label: "OpenAI",
         base_url: "https://api.openai.com/v1",
-        note: "endpoint công khai lớn, cần key",
         needs_key: true,
     },
     Preset {
         id: "openrouter",
         label: "OpenRouter",
         base_url: "https://openrouter.ai/api/v1",
-        note: "cổng tổng hợp nhiều nhà cung cấp model, cần key",
         needs_key: true,
     },
     Preset {
         id: "local",
-        label: "Máy cục bộ",
+        label: "Local machine",
         base_url: "http://localhost:1234/v1",
-        note: "endpoint local, không cần key",
         needs_key: false,
     },
 ];
+
+/// What a row is called on screen: a product's own name, or the word for the row
+/// that is not a product.
+fn preset_label(lang: Lang, preset: &Preset) -> &'static str {
+    match preset.id {
+        "local" => lang::setup::preset::local_label(lang),
+        _ => preset.label,
+    }
+}
 
 /// The variable name a profile without one falls back to.
 ///
@@ -285,7 +296,7 @@ pub(crate) type ModelListing<'a> = std::pin::Pin<
 /// over a canned listing. Nothing in the wizard opens a socket by itself, which
 /// is the property that keeps the tests off the network.
 pub(crate) trait ModelSource {
-    fn list<'a>(&'a self, base_url: &'a str, api_key: &'a str) -> ModelListing<'a>;
+    fn list<'a>(&'a self, base_url: &'a str, api_key: &'a str, lang: Lang) -> ModelListing<'a>;
 }
 
 /// The endpoint's own `/models` listing.
@@ -297,19 +308,18 @@ pub(crate) trait ModelSource {
 pub(crate) struct Endpoints;
 
 impl ModelSource for Endpoints {
-    fn list<'a>(&'a self, base_url: &'a str, api_key: &'a str) -> ModelListing<'a> {
+    fn list<'a>(&'a self, base_url: &'a str, api_key: &'a str, lang: Lang) -> ModelListing<'a> {
         Box::pin(async move {
             let urls = models_urls(base_url);
             if urls.is_empty() {
-                return Err("chưa có base url: không biết hỏi /models ở đâu".to_string());
+                return Err(lang::setup::no_base_url(lang).to_string());
             }
-            match tokio::time::timeout(MODELS_FETCH_TIMEOUT, fetch_model_ids(&urls, api_key)).await
+            match tokio::time::timeout(MODELS_FETCH_TIMEOUT, fetch_model_ids(&urls, api_key, lang))
+                .await
             {
                 Ok(answer) => answer,
-                Err(_) => Err(format!(
-                    "tải /models quá {}s không xong: endpoint không trả lời",
-                    MODELS_FETCH_TIMEOUT.as_secs()
-                )),
+                Err(_) => Err(lang::listing::timeout(lang)
+                    .replace("{seconds}", &MODELS_FETCH_TIMEOUT.as_secs().to_string())),
             }
         })
     }
@@ -465,9 +475,9 @@ fn ask_preset(lang: Lang) -> Result<usize> {
         println!(
             "  {}. {:<12} {} — {}",
             index + 1,
-            lang::setup::preset::label(lang, preset.label),
+            preset_label(lang, preset),
             preset.base_url,
-            lang::setup::preset::note(lang, index, preset.note)
+            preset_note(lang, index)
         );
     }
     println!("  {last}. {}", lang::setup::custom_row(lang));
@@ -618,7 +628,7 @@ async fn ask_model(
             "{}",
             lang::setup::asking(lang).replace("{base_url}", base_url)
         );
-        model_choices(source.list(base_url, api_key).await, lang)
+        model_choices(source.list(base_url, api_key, lang).await, lang)
     } else {
         (
             Vec::new(),

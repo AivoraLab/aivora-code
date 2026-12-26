@@ -104,7 +104,7 @@ pub(crate) async fn answer_mcp(
         aivora_tui::UiRequest::Mcp => {}
         aivora_tui::UiRequest::SetMcp { id, on } => {
             let spoken = lang::mcp_cmd::word(lang, on);
-            let line = match setup.mcp.set_enabled(&id, on).await {
+            let line = match setup.mcp.set_enabled(&id, on, lang).await {
                 Ok(()) => lang::mcp_cmd::switched(lang)
                     .replace("{id}", &id)
                     .replace("{word}", spoken),
@@ -130,7 +130,7 @@ pub(crate) async fn answer_mcp(
             }
         }
         aivora_tui::UiRequest::ReloadMcp { id } => {
-            let line = match setup.mcp.reload(&id).await {
+            let line = match setup.mcp.reload(&id, lang).await {
                 Ok(()) => lang::mcp_cmd::reloaded(lang).replace("{id}", &id),
                 Err(error) => lang::mcp_cmd::reload_refused(lang)
                     .replace("{id}", &id)
@@ -212,7 +212,7 @@ async fn apply_switches(setup: &SessionSetup, switches: &[(String, bool)]) -> Op
         if is_on == *on {
             continue;
         }
-        if let Err(error) = setup.mcp.set_enabled(id, *on).await {
+        if let Err(error) = setup.mcp.set_enabled(id, *on, lang_of(&setup.cfg)).await {
             let spoken = lang::mcp_cmd::word(lang_of(&setup.cfg), *on);
             refused = Some(
                 lang::mcp_cmd::switch_write_refused(lang_of(&setup.cfg))

@@ -15,6 +15,10 @@ pub(crate) fn answer_models(
     request: aivora_tui::UiRequest,
 ) {
     let path = panel_config_path(&setup.cfg);
+    // The notes below are read inside the dock, so they are written in the
+    // language the dock is drawn in: one read here, from the config this session
+    // carries, and every answer below it speaks that language.
+    let lang = lang_of(&setup.cfg);
     let mut note: Option<String> = None;
     let mut id = String::new();
     let mut window: Option<u32> = None;
@@ -47,7 +51,7 @@ pub(crate) fn answer_models(
                     Ok(()) => {
                         let word = match size {
                             Some(tokens) => tokens.to_string(),
-                            None => "bỏ override".to_string(),
+                            None => lang::model_cmd::no_override(lang).to_string(),
                         };
                         // Only the running profile changes this session's
                         // window now; the others describe a run that has not
@@ -59,8 +63,10 @@ pub(crate) fn answer_models(
                             window = Some(live);
                             note = Some(format!("ctx {chosen}: {word}"));
                         } else {
-                            note =
-                                Some(format!("ctx {chosen}: {word} · dùng khi chọn profile này"));
+                            note = Some(format!(
+                                "ctx {chosen}: {word}{}",
+                                lang::model_cmd::ctx_other_profile(lang)
+                            ));
                         }
                     }
                     Err(error) => note = Some(format!("{error:#}")),
@@ -112,32 +118,37 @@ pub(crate) fn answer_models(
             id = wanted.clone();
             note = Some(match parse_limits(&context, &output) {
                 Err(why) => why,
-                Ok((context_limit, max_output_tokens)) => match read_key_field(&api_key_env) {
-                    Err(why) => why,
-                    Ok(key) => {
-                        let key_note = key.note();
-                        let (api_key_env, api_key) = key.into_fields();
-                        let profile = ProviderProfile {
-                            id: wanted.clone(),
-                            base_url,
-                            api_key_env,
-                            api_key,
-                            model: model.clone(),
-                            context_limit,
-                            // The cap the form's `out` cell asked for, or none
-                            // when it was left blank: a profile that states no
-                            // cap lets the endpoint decide how much it may write.
-                            max_output_tokens,
-                            referer: String::new(),
-                            title: String::new(),
-                            reasoning_effort: thinking.as_config().to_string(),
-                        };
-                        match add_profile(&path, &wanted, &profile) {
-                            Ok(()) => format!("đã thêm {wanted}: {model}{key_note}"),
-                            Err(error) => format!("{error:#}"),
+                Ok((context_limit, max_output_tokens)) => {
+                    match read_key_field(&api_key_env, lang) {
+                        Err(why) => why,
+                        Ok(key) => {
+                            let key_note = key.note(lang);
+                            let (api_key_env, api_key) = key.into_fields();
+                            let profile = ProviderProfile {
+                                id: wanted.clone(),
+                                base_url,
+                                api_key_env,
+                                api_key,
+                                model: model.clone(),
+                                context_limit,
+                                // The cap the form's `out` cell asked for, or none
+                                // when it was left blank: a profile that states no
+                                // cap lets the endpoint decide how much it may write.
+                                max_output_tokens,
+                                referer: String::new(),
+                                title: String::new(),
+                                reasoning_effort: thinking.as_config().to_string(),
+                            };
+                            match add_profile(&path, &wanted, &profile) {
+                                Ok(()) => lang::model_cmd::added(lang)
+                                    .replacen("{id}", &wanted, 1)
+                                    .replacen("{model}", &model, 1)
+                                    .replace("{key_note}", key_note),
+                                Err(error) => format!("{error:#}"),
+                            }
                         }
                     }
-                },
+                }
             });
         }
         aivora_tui::UiRequest::UpdateModel {
@@ -176,11 +187,10 @@ pub(crate) fn answer_models(
                     // The session keeps the model it is running: a profile is
                     // what the next run selects, and taking the row away is not a
                     // reason to change what is answering now.
-                    Ok(()) if wanted == setup.profile => format!(
-                        "đã xoá {wanted} · phiên này vẫn chạy {}",
-                        shown_model(&setup.model)
-                    ),
-                    Ok(()) => format!("đã xoá {wanted}"),
+                    Ok(()) if wanted == setup.profile => lang::model_cmd::deleted_running(lang)
+                        .replacen("{id}", &wanted, 1)
+                        .replacen("{model}", shown_model(&setup.model, lang), 1),
+                    Ok(()) => lang::model_cmd::deleted(lang).replace("{id}", &wanted),
                     Err(error) => format!("{error:#}"),
                 },
             });
@@ -288,12 +298,18 @@ fn apply_model(
         .into_iter()
         .find(|entry| entry.id == chosen)
     else {
-        return Answer::said(format!("không có profile {chosen:?} trong config"));
+        return Answer::said(
+            lang::model_cmd::no_profile(lang_of(&setup.cfg))
+                .replace("{id}", &format!("{chosen:?}")),
+        );
     };
     // The row and the profile are two readings of one table, and a row no profile
     // answers for is a row nothing here can send a request with.
     let Some(profile) = profile_of(&setup.cfg, chosen) else {
-        return Answer::said(format!("không đọc được profile {chosen:?} trong config"));
+        return Answer::said(
+            lang::model_cmd::unreadable_profile(lang_of(&setup.cfg))
+                .replace("{id}", &format!("{chosen:?}")),
+        );
     };
     let endpoint = match endpoint_of(&setup.cfg, &profile) {
         Ok(endpoint) => endpoint,
@@ -307,32 +323,33 @@ fn apply_model(
         endpoint,
     };
     let (applied, sized) = apply_to_session(setup, backend, args, &choice);
+    let lang = lang_of(&setup.cfg);
+    let model = shown_model(&entry.model, lang);
     let note = match (
         applied,
         save_applied(path, chosen, &entry.model, thinking, save),
     ) {
-        (true, Ok(())) if save => format!(
-            "{chosen}: {} · thinking {} · đã lưu vào {}",
-            shown_model(&entry.model),
-            thinking_word(thinking),
-            path.display()
-        ),
-        (true, Ok(())) => format!(
-            "{chosen}: {} · thinking {} · chỉ phiên này",
-            shown_model(&entry.model),
-            thinking_word(thinking)
-        ),
+        (true, Ok(())) if save => lang::model_cmd::applied_saved(lang)
+            .replacen("{id}", chosen, 1)
+            .replacen("{model}", model, 1)
+            .replace("{thinking}", thinking_word(thinking))
+            .replace("{path}", &path.display().to_string()),
+        (true, Ok(())) => lang::model_cmd::applied_session(lang)
+            .replacen("{id}", chosen, 1)
+            .replacen("{model}", model, 1)
+            .replace("{thinking}", thinking_word(thinking)),
         // A turn owns the agent, so the next one is the first this can reach;
         // saying so is better than a panel that looks like it took.
-        (false, Ok(())) if save => format!(
-            "{chosen}: đã lưu vào {} · lượt đang chạy giữ model cũ",
-            path.display()
-        ),
-        (false, Ok(())) => format!("{chosen}: lượt đang chạy nên chưa đổi được model"),
-        (true, Err(error)) => {
-            format!("đang chạy {chosen}, nhưng chưa ghi được config: {error:#}")
+        (false, Ok(())) if save => lang::model_cmd::saved_turn_running(lang)
+            .replacen("{id}", chosen, 1)
+            .replace("{path}", &path.display().to_string()),
+        (false, Ok(())) => lang::model_cmd::turn_running(lang).replace("{id}", chosen),
+        (true, Err(error)) => lang::model_cmd::running_write_failed(lang)
+            .replace("{id}", chosen)
+            .replace("{error}", &format!("{error:#}")),
+        (false, Err(error)) => {
+            lang::model_cmd::not_changed(lang).replace("{error}", &format!("{error:#}"))
         }
-        (false, Err(error)) => format!("chưa đổi được: {error:#}"),
     };
     Answer {
         note,
@@ -362,11 +379,11 @@ fn update_model(
         Ok(limits) => limits,
         Err(why) => return Answer::said(why),
     };
-    let key = match read_key_field(&form.api_key_env) {
+    let key = match read_key_field(&form.api_key_env, lang_of(&setup.cfg)) {
         Ok(key) => key,
         Err(why) => return Answer::said(why),
     };
-    let key_note = key.note();
+    let key_note = key.note(lang_of(&setup.cfg));
     let profile = edited_profile(
         existing.as_ref(),
         form,
@@ -399,21 +416,21 @@ fn update_model(
         // claim a window the next request will not be measured against.
         applied.then_some(sized)
     });
+    let lang = lang_of(&setup.cfg);
+    let shown = shown_model(&form.model, lang);
     let wrote = match form.original == form.id {
-        true => format!(
-            "đã sửa {}: {} · thinking {}{key_note}",
-            form.id,
-            shown_model(&form.model),
-            thinking_word(form.thinking)
-        ),
+        true => lang::model_cmd::edited(lang)
+            .replacen("{id}", &form.id, 1)
+            .replacen("{model}", shown, 1)
+            .replace("{thinking}", thinking_word(form.thinking))
+            .replace("{key_note}", key_note),
         // The table moved, so the note says both names: the one the reader was
         // looking at and the one the next list will show.
-        false => format!(
-            "đã đổi tên {} thành {}: {}{key_note}",
-            form.original,
-            form.id,
-            shown_model(&form.model)
-        ),
+        false => lang::model_cmd::renamed(lang)
+            .replacen("{original}", &form.original, 1)
+            .replacen("{id}", &form.id, 1)
+            .replacen("{model}", shown, 1)
+            .replace("{key_note}", key_note),
     };
     Answer {
         note: wrote,
@@ -475,21 +492,22 @@ pub(crate) fn endpoint_of(
     cfg: &AivoraConfig,
     profile: &ProviderProfile,
 ) -> Result<Endpoint, String> {
+    let lang = lang_of(cfg);
     let name = profile.id.trim();
     let which = if name.is_empty() {
-        "profile này".to_string()
+        lang::model_cmd::this_profile(lang).to_string()
     } else {
-        format!("profile {name}")
+        lang::model_cmd::profile_named(lang).replace("{id}", name)
     };
     let base_url = profile.base_url.trim().to_string();
     if base_url.is_empty() {
-        return Err(format!(
-            "{which} chưa có base url: điền ô base url rồi áp dụng lại"
-        ));
+        return Err(lang::model_cmd::no_base_url(lang).replace("{which}", &which));
     }
-    let api_key = cfg
-        .api_key_for(Some(profile))
-        .map_err(|error| format!("chưa dùng được {which}: {error:#}"))?;
+    let api_key = cfg.api_key_for(Some(profile)).map_err(|error| {
+        lang::model_cmd::key_unusable(lang)
+            .replace("{which}", &which)
+            .replace("{error}", &format!("{error:#}"))
+    })?;
     Ok(Endpoint {
         base_url,
         api_key,
@@ -535,7 +553,7 @@ const MIN_KEY_LEN: usize = 8;
 /// here so the two cannot drift — and a pasted key, which is one token of printable
 /// ASCII at least [`MIN_KEY_LEN`] characters long. Anything else is neither a name
 /// nor a key, and storing it would produce a config the next start-up refuses.
-pub(crate) fn read_key_field(typed: &str) -> Result<KeyField, String> {
+pub(crate) fn read_key_field(typed: &str, lang: Lang) -> Result<KeyField, String> {
     let value = typed.trim();
     if aivora_config::is_api_key_env_name(value) {
         return Ok(KeyField::Env(value.to_string()));
@@ -544,11 +562,7 @@ pub(crate) fn read_key_field(typed: &str) -> Result<KeyField, String> {
     if pasted_key {
         return Ok(KeyField::Inline(value.to_string()));
     }
-    Err(format!(
-        "{value:?} không dùng được: ô này nhận tên biến môi trường — chữ, số và dấu gạch dưới, \
-         không bắt đầu bằng số — hoặc một API key dán thẳng vào; bỏ trống nếu endpoint không cần \
-         key"
-    ))
+    Err(lang::model_cmd::key_field_refused(lang).replace("{value}", &format!("{value:?}")))
 }
 
 impl KeyField {
@@ -564,9 +578,9 @@ impl KeyField {
     /// What the note adds when the cell held a key: the reader typed it into the
     /// field the panel labels for a variable, and the file records it under another
     /// name — worth saying, because the panel's own row will show that field empty.
-    fn note(&self) -> &'static str {
+    fn note(&self, lang: Lang) -> &'static str {
         match self {
-            KeyField::Inline(_) => " · key đã lưu vào api_key",
+            KeyField::Inline(_) => lang::model_cmd::key_written(lang),
             KeyField::Env(_) => "",
         }
     }
@@ -716,10 +730,11 @@ pub(crate) fn delete_refusal(cfg: &AivoraConfig, current: &str, id: &str) -> Opt
     if cfg.models().len() > 1 {
         return None;
     }
+    let lang = lang_of(cfg);
     Some(if id == current {
-        format!("không xoá được {id}: đây là model duy nhất đang chạy")
+        lang::model_cmd::delete_refused_running(lang).replace("{id}", id)
     } else {
-        format!("không xoá được {id}: đây là model duy nhất trong config")
+        lang::model_cmd::delete_refused_only(lang).replace("{id}", id)
     })
 }
 
@@ -758,9 +773,9 @@ fn thinking_word(thinking: model_panel::Thinking) -> &'static str {
 
 /// A model id as the note spells it, so an empty one reads as "the endpoint
 /// decides" rather than as a gap in the sentence.
-fn shown_model(model: &str) -> &str {
+fn shown_model(model: &str, lang: Lang) -> &str {
     if model.is_empty() {
-        "(endpoint chọn)"
+        lang::model_cmd::endpoint_decides(lang)
     } else {
         model
     }
@@ -801,7 +816,10 @@ pub(crate) fn reload_config(setup: &mut SessionSetup) -> Option<String> {
             setup.cfg = cfg;
             None
         }
-        Err(error) => Some(format!("chưa đọc lại được config: {error:#}")),
+        Err(error) => Some(
+            lang::model_cmd::re_read_failed(lang_of(&setup.cfg))
+                .replace("{error}", &format!("{error:#}")),
+        ),
     }
 }
 
@@ -840,10 +858,11 @@ fn ask_endpoint_for_models(
     api_key_env: String,
 ) {
     let urls = models_urls(&base_url);
+    let lang = lang_of(cfg);
     if urls.is_empty() {
         let _ = event_tx.send(aivora_tui::UiEvent::ModelsFetched {
             ids: Vec::new(),
-            note: Some("chưa có base url: điền ô base url rồi bấm Ctrl+F lần nữa".to_string()),
+            note: Some(lang::listing::no_base_url(lang).to_string()),
         });
         return;
     }
@@ -861,21 +880,20 @@ fn ask_endpoint_for_models(
     tokio::spawn(async move {
         let (ids, note) = match tokio::time::timeout(
             MODELS_FETCH_TIMEOUT,
-            fetch_model_ids(&urls, &api_key),
+            fetch_model_ids(&urls, &api_key, lang),
         )
         .await
         {
             Err(_) => (
                 Vec::new(),
-                Some(format!(
-                    "tải /models quá {}s không xong: endpoint không trả lời",
-                    MODELS_FETCH_TIMEOUT.as_secs()
-                )),
+                Some(
+                    lang::listing::timeout(lang)
+                        .replace("{seconds}", &MODELS_FETCH_TIMEOUT.as_secs().to_string()),
+                ),
             ),
-            Ok(Ok(ids)) if ids.is_empty() => (
-                Vec::new(),
-                Some("endpoint không liệt kê model nào".to_string()),
-            ),
+            Ok(Ok(ids)) if ids.is_empty() => {
+                (Vec::new(), Some(lang::listing::no_models(lang).to_string()))
+            }
             Ok(Ok(ids)) => (ids, None),
             Ok(Err(why)) => (Vec::new(), Some(why)),
         };
@@ -951,6 +969,7 @@ pub(crate) fn models_urls(base_url: &str) -> Vec<String> {
 pub(crate) async fn fetch_model_ids(
     urls: &[String],
     api_key: &str,
+    lang: Lang,
 ) -> Result<Vec<(String, Option<u32>)>, String> {
     let client = reqwest::Client::new();
     let mut refusals: Vec<String> = Vec::new();
@@ -969,18 +988,22 @@ pub(crate) async fn fetch_model_ids(
             }
         };
         if !response.status().is_success() {
-            refusals.push(format!("{url} trả về HTTP {}", response.status()));
+            refusals.push(
+                lang::listing::http_status(lang)
+                    .replace("{url}", url)
+                    .replace("{status}", &response.status().to_string()),
+            );
             continue;
         }
         match response.text().await {
-            Ok(body) => match parse_models(&body) {
+            Ok(body) => match parse_models(&body, lang) {
                 Ok(ids) => return Ok(ids),
                 Err(why) => refusals.push(format!("{url}: {why}")),
             },
             Err(error) => refusals.push(format!("{url}: {error}")),
         }
     }
-    Err(format!("không tải được /models — {}", refusals.join(" · ")))
+    Err(lang::listing::failed(lang).replace("{refusals}", &refusals.join(" · ")))
 }
 
 /// The model ids a `/models` body lists, each with the window it states.
@@ -991,13 +1014,14 @@ pub(crate) async fn fetch_model_ids(
 /// skipped rather than refused: an entry with no id names no model, a body with
 /// no `data` array is not a listing at all, and a body that is not JSON is a
 /// proxy's error page. The caller turns all three into the one line it prints.
-pub(crate) fn parse_models(body: &str) -> Result<Vec<(String, Option<u32>)>, String> {
-    let listing: serde_json::Value =
-        serde_json::from_str(body).map_err(|error| format!("body không phải JSON: {error}"))?;
+pub(crate) fn parse_models(body: &str, lang: Lang) -> Result<Vec<(String, Option<u32>)>, String> {
+    let listing: serde_json::Value = serde_json::from_str(body).map_err(|error| {
+        lang::listing::body_not_json(lang).replace("{error}", &error.to_string())
+    })?;
     let data = listing
         .get("data")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "JSON không có mảng data: không phải một /models listing".to_string())?;
+        .ok_or_else(|| lang::listing::not_a_listing(lang).to_string())?;
     let mut ids: Vec<(String, Option<u32>)> = Vec::new();
     for entry in data {
         let Some(id) = entry

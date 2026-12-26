@@ -91,34 +91,35 @@ pub(crate) mod setup {
     pub(crate) mod preset {
         use super::Lang;
 
-        /// The English of the note the table holds in Vietnamese: the two are
-        /// written in one place per row, and the row's own field is the one the
-        /// config file's history already used.
-        pub(crate) fn note_en(index: usize) -> &'static str {
+        /// The one row whose label is words rather than a product's name.
+        pub(crate) fn local_label(lang: Lang) -> &'static str {
+            match lang {
+                Lang::En => "Local machine",
+                Lang::Vi => "Máy cục bộ",
+            }
+        }
+
+        /// One line saying what the row is, in the order [`PRESETS`] lists them:
+        /// the same four rows the wizard offers, and nothing else can be asked
+        /// for.
+        pub(crate) fn note(lang: Lang, index: usize) -> &'static str {
             const EN: [&str; 4] = [
                 "DeepSeek's endpoint, key required",
                 "the big public endpoint, key required",
                 "a gateway over many model vendors, key required",
                 "a local endpoint, no key needed",
             ];
-            EN.get(index).copied().unwrap_or_default()
-        }
-
-        /// The row that is not a vendor: the local server, whose label is a
-        /// sentence and not a product name.
-        pub(crate) fn label(lang: Lang, label: &'static str) -> &'static str {
-            match (lang, label) {
-                (Lang::En, "Máy cục bộ") => "Local machine",
-                _ => label,
-            }
-        }
-
-        /// The note as this run says it.
-        pub(crate) fn note(lang: Lang, index: usize, vi: &'static str) -> &'static str {
-            match lang {
-                Lang::En => note_en(index),
-                Lang::Vi => vi,
-            }
+            const VI: [&str; 4] = [
+                "endpoint của DeepSeek, cần key",
+                "endpoint công khai lớn, cần key",
+                "cổng tổng hợp nhiều nhà cung cấp model, cần key",
+                "endpoint local, không cần key",
+            ];
+            let table = match lang {
+                Lang::En => &EN,
+                Lang::Vi => &VI,
+            };
+            table.get(index).copied().unwrap_or_default()
         }
     }
 
@@ -278,6 +279,13 @@ pub(crate) mod setup {
         match lang {
             Lang::En => "5/6 ask /models for the list of models? [Y/n]: ",
             Lang::Vi => "5/6 hỏi /models để lấy danh sách model? [Y/n]: ",
+        }
+    }
+
+    pub(crate) fn no_base_url(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "no base url yet: there is nowhere to ask /models",
+            Lang::Vi => "chưa có base url: không biết hỏi /models ở đâu",
         }
     }
 
@@ -676,6 +684,263 @@ pub(crate) mod uninstall {
     }
 }
 
+/// The `/models` fetch both surfaces make: the panel's `Ctrl+F` and the wizard's
+/// step 5 walk the same two URLs with the same ceiling, so they say the same
+/// thing when it fails.
+pub(crate) mod listing {
+    use super::Lang;
+
+    pub(crate) fn no_base_url(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "no base url yet: fill the base url cell and press Ctrl+F again",
+            Lang::Vi => "chưa có base url: điền ô base url rồi bấm Ctrl+F lần nữa",
+        }
+    }
+
+    pub(crate) fn timeout(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "loading /models did not finish within {seconds}s: the endpoint did not answer"
+            }
+            Lang::Vi => "tải /models quá {seconds}s không xong: endpoint không trả lời",
+        }
+    }
+
+    pub(crate) fn no_models(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "the endpoint lists no model",
+            Lang::Vi => "endpoint không liệt kê model nào",
+        }
+    }
+
+    pub(crate) fn http_status(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{url} answered HTTP {status}",
+            Lang::Vi => "{url} trả về HTTP {status}",
+        }
+    }
+
+    pub(crate) fn failed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not load /models — {refusals}",
+            Lang::Vi => "không tải được /models — {refusals}",
+        }
+    }
+
+    pub(crate) fn body_not_json(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "the body is not JSON: {error}",
+            Lang::Vi => "body không phải JSON: {error}",
+        }
+    }
+
+    pub(crate) fn not_a_listing(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "the JSON holds no data array: it is not a /models listing",
+            Lang::Vi => "JSON không có mảng data: không phải một /models listing",
+        }
+    }
+}
+
+/// The one line each `/model` answer prints back into the dock.
+///
+/// Every entry here is a note a reader reads *inside* the dock, so a note left in
+/// the language the run started in would be the one Vietnamese sentence on an
+/// English screen. What names a config value — `thinking`, `ctx`, `api_key` —
+/// stays as it is: it is the word the file holds.
+pub(crate) mod model_cmd {
+    use super::Lang;
+
+    // The window cell.
+    pub(crate) fn no_override(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "no override",
+            Lang::Vi => "bỏ override",
+        }
+    }
+
+    /// What `ctx <profile>: <window>` adds when the row is not the one running.
+    pub(crate) fn ctx_other_profile(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => " · used when this profile runs",
+            Lang::Vi => " · dùng khi chọn profile này",
+        }
+    }
+
+    // Adding a profile from the form.
+    pub(crate) fn added(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "added {id}: {model}{key_note}",
+            Lang::Vi => "đã thêm {id}: {model}{key_note}",
+        }
+    }
+
+    // Deleting one.
+    pub(crate) fn deleted(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "deleted {id}",
+            Lang::Vi => "đã xoá {id}",
+        }
+    }
+
+    pub(crate) fn deleted_running(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "deleted {id} · this session still runs {model}",
+            Lang::Vi => "đã xoá {id} · phiên này vẫn chạy {model}",
+        }
+    }
+
+    pub(crate) fn delete_refused_running(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "cannot delete {id}: it is the only model running",
+            Lang::Vi => "không xoá được {id}: đây là model duy nhất đang chạy",
+        }
+    }
+
+    pub(crate) fn delete_refused_only(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "cannot delete {id}: it is the only model in the config",
+            Lang::Vi => "không xoá được {id}: đây là model duy nhất trong config",
+        }
+    }
+
+    // Applying a profile to the session.
+    pub(crate) fn no_profile(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "no profile {id} in the config",
+            Lang::Vi => "không có profile {id} trong config",
+        }
+    }
+
+    pub(crate) fn unreadable_profile(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not read profile {id} in the config",
+            Lang::Vi => "không đọc được profile {id} trong config",
+        }
+    }
+
+    pub(crate) fn applied_saved(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{id}: {model} · thinking {thinking} · saved into {path}",
+            Lang::Vi => "{id}: {model} · thinking {thinking} · đã lưu vào {path}",
+        }
+    }
+
+    pub(crate) fn applied_session(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{id}: {model} · thinking {thinking} · this session only",
+            Lang::Vi => "{id}: {model} · thinking {thinking} · chỉ phiên này",
+        }
+    }
+
+    pub(crate) fn saved_turn_running(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{id}: saved into {path} · the running turn keeps the old model",
+            Lang::Vi => "{id}: đã lưu vào {path} · lượt đang chạy giữ model cũ",
+        }
+    }
+
+    pub(crate) fn turn_running(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{id}: a turn is running, so the model was not changed",
+            Lang::Vi => "{id}: lượt đang chạy nên chưa đổi được model",
+        }
+    }
+
+    pub(crate) fn running_write_failed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "running {id}, but the config could not be written: {error}",
+            Lang::Vi => "đang chạy {id}, nhưng chưa ghi được config: {error}",
+        }
+    }
+
+    pub(crate) fn not_changed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "not changed: {error}",
+            Lang::Vi => "chưa đổi được: {error}",
+        }
+    }
+
+    // Editing a profile in the form.
+    pub(crate) fn edited(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "edited {id}: {model} · thinking {thinking}{key_note}",
+            Lang::Vi => "đã sửa {id}: {model} · thinking {thinking}{key_note}",
+        }
+    }
+
+    pub(crate) fn renamed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "renamed {original} to {id}: {model}{key_note}",
+            Lang::Vi => "đã đổi tên {original} thành {id}: {model}{key_note}",
+        }
+    }
+
+    // Resolving the endpoint a profile sends to.
+    pub(crate) fn this_profile(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "this profile",
+            Lang::Vi => "profile này",
+        }
+    }
+
+    pub(crate) fn profile_named(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "profile {id}",
+            Lang::Vi => "profile {id}",
+        }
+    }
+
+    pub(crate) fn no_base_url(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{which} has no base url: fill the base url cell and apply again",
+            Lang::Vi => "{which} chưa có base url: điền ô base url rồi áp dụng lại",
+        }
+    }
+
+    pub(crate) fn key_unusable(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "cannot use {which}: {error}",
+            Lang::Vi => "chưa dùng được {which}: {error}",
+        }
+    }
+
+    // The key cell of the form.
+    pub(crate) fn key_field_refused(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "{value} is not usable: this cell takes an environment variable name — letters,                  digits and underscores, not starting with a digit — or an API key pasted in;                  leave it empty if the endpoint needs no key"
+            }
+            Lang::Vi => {
+                "{value} không dùng được: ô này nhận tên biến môi trường — chữ, số và dấu gạch dưới,                  không bắt đầu bằng số — hoặc một API key dán thẳng vào; bỏ trống nếu endpoint không cần                  key"
+            }
+        }
+    }
+
+    pub(crate) fn key_written(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => " · the key was written into api_key",
+            Lang::Vi => " · key đã lưu vào api_key",
+        }
+    }
+
+    /// A model id as a note spells it: an empty one is the endpoint's choice, not
+    /// a gap in the sentence.
+    pub(crate) fn endpoint_decides(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "(the endpoint decides)",
+            Lang::Vi => "(endpoint chọn)",
+        }
+    }
+
+    pub(crate) fn re_read_failed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not re-read the config: {error}",
+            Lang::Vi => "chưa đọc lại được config: {error}",
+        }
+    }
+}
+
 /// The one line the `/skills` dock prints back after a switch.
 pub(crate) mod skills_cmd {
     use super::Lang;
@@ -787,6 +1052,37 @@ pub(crate) mod mcp_cmd {
         match lang {
             Lang::En => "{line} · the tools apply when the turn is done",
             Lang::Vi => "{line} · tool áp khi lượt xong",
+        }
+    }
+}
+
+/// The CLI's own refusals, for a command that needs a table nobody wrote.
+pub(crate) mod mcp {
+    use super::Lang;
+
+    pub(crate) fn no_servers_declared(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "the config declares no MCP server",
+            Lang::Vi => "config không khai báo server MCP nào",
+        }
+    }
+}
+
+/// The lines a turn's own bookkeeping says when it cannot finish.
+pub(crate) mod report {
+    use super::Lang;
+
+    pub(crate) fn tokens_failed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not add up the tokens of session {session}: {error}",
+            Lang::Vi => "Không cộng được token của phiên {session}: {error}",
+        }
+    }
+
+    pub(crate) fn branch_failed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not record the branch of session {session}: {error}",
+            Lang::Vi => "Không ghi được nhánh của phiên {session}: {error}",
         }
     }
 }

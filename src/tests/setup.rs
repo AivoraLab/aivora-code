@@ -342,7 +342,7 @@ fn the_context_window_step_writes_what_was_typed_and_nothing_when_left_empty() {
 /// the same name, which would make the fourth choice quietly overwrite the first.
 #[test]
 fn every_preset_names_a_distinct_endpoint() {
-    for preset in PRESETS {
+    for (at, preset) in PRESETS.iter().enumerate() {
         assert!(!preset.id.trim().is_empty(), "{preset:?}");
         assert!(
             preset.base_url.starts_with("http://") || preset.base_url.starts_with("https://"),
@@ -351,7 +351,15 @@ fn every_preset_names_a_distinct_endpoint() {
             preset.base_url
         );
         assert!(!preset.label.trim().is_empty(), "{}", preset.id);
-        assert!(!preset.note.trim().is_empty(), "{}", preset.id);
+        // The row's one line is a sentence, so it comes from the table of words
+        // rather than from the row: both languages have one, and neither is empty.
+        for lang in [Lang::En, Lang::Vi] {
+            assert!(
+                !crate::lang::setup::preset::note(lang, at).trim().is_empty(),
+                "{} has no note in {lang:?}",
+                preset.id
+            );
+        }
     }
     let mut ids: Vec<&str> = PRESETS.iter().map(|preset| preset.id).collect();
     let offered = ids.len();
@@ -419,7 +427,12 @@ async fn the_model_step_asks_the_source_it_was_given() {
     struct Stub;
 
     impl ModelSource for Stub {
-        fn list<'a>(&'a self, base_url: &'a str, api_key: &'a str) -> ModelListing<'a> {
+        fn list<'a>(
+            &'a self,
+            base_url: &'a str,
+            api_key: &'a str,
+            _lang: Lang,
+        ) -> ModelListing<'a> {
             let answer = if base_url.is_empty() {
                 Err("không có endpoint".to_string())
             } else {
@@ -429,7 +442,10 @@ async fn the_model_step_asks_the_source_it_was_given() {
         }
     }
 
-    let listed = model_choices(Stub.list("http://127.0.0.1:1/v1", "k-test").await, Lang::Vi);
+    let listed = model_choices(
+        Stub.list("http://127.0.0.1:1/v1", "k-test", Lang::Vi).await,
+        Lang::Vi,
+    );
     assert_eq!(
         listed.0,
         vec![("http://127.0.0.1:1/v1|k-test".to_string(), Some(128_000u32))],
@@ -439,7 +455,7 @@ async fn the_model_step_asks_the_source_it_was_given() {
 
     // A source that answers with a failure lands on the invitation, not on a
     // panic: the wizard's next step is a typed id either way.
-    let failed = model_choices(Stub.list("", "k-test").await, Lang::Vi);
+    let failed = model_choices(Stub.list("", "k-test", Lang::Vi).await, Lang::Vi);
     assert!(failed.0.is_empty());
     assert!(failed
         .1

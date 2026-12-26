@@ -111,10 +111,10 @@ impl McpRuntime {
     /// the dock painting while a server is spawned or killed — a handshake is a
     /// process start and several round trips, and none of it belongs on the thread
     /// that draws.
-    pub(crate) async fn set_enabled(&self, id: &str, on: bool) -> anyhow::Result<()> {
+    pub(crate) async fn set_enabled(&self, id: &str, on: bool, lang: Lang) -> anyhow::Result<()> {
         let started = { self.servers.started.read().unwrap().clone() };
         let Some(tools) = started else {
-            anyhow::bail!("config không khai báo server MCP nào")
+            anyhow::bail!(lang::mcp::no_servers_declared(lang))
         };
         tools.switch(id, on).await
     }
@@ -125,10 +125,10 @@ impl McpRuntime {
     /// A refresh and a connection are the same request to a server that is not
     /// there, which is why the answer is one `Result`: either the server now reports
     /// its tools, or its state is `error` with the reason the caller prints.
-    pub(crate) async fn reload(&self, id: &str) -> anyhow::Result<()> {
+    pub(crate) async fn reload(&self, id: &str, lang: Lang) -> anyhow::Result<()> {
         let started = { self.servers.started.read().unwrap().clone() };
         let Some(tools) = started else {
-            anyhow::bail!("config không khai báo server MCP nào")
+            anyhow::bail!(lang::mcp::no_servers_declared(lang))
         };
         tools.reload(id).await
     }
@@ -413,7 +413,7 @@ mod tests {
 
         // Switched off: the state is the switch's, and the table every request reads
         // offers nothing the server had.
-        assert!(runtime.set_enabled("broken", false).await.is_ok());
+        assert!(runtime.set_enabled("broken", false, Lang::En).await.is_ok());
         let statuses = runtime.statuses().await;
         assert!(
             matches!(statuses[0].state, ServerState::Disabled),
@@ -425,13 +425,16 @@ mod tests {
 
         // A reload of a server that is switched off is refused with the reason, not
         // silenced: the dock prints it.
-        let error = runtime.reload("broken").await.expect_err("switched off");
+        let error = runtime
+            .reload("broken", Lang::En)
+            .await
+            .expect_err("switched off");
         assert!(format!("{error:#}").contains("switched off"), "{error:#}");
 
         // Switched on again: the connection is attempted, and what it says becomes
         // the state a reader sees. The program is still not installed, so it fails —
         // with a message, and still with nothing offered to the model.
-        assert!(runtime.set_enabled("broken", true).await.is_err());
+        assert!(runtime.set_enabled("broken", true, Lang::En).await.is_err());
         let statuses = runtime.statuses().await;
         assert!(
             matches!(statuses[0].state, ServerState::Error { .. }),
@@ -442,7 +445,7 @@ mod tests {
 
         // An id no config names is refused by the manager's own word rather than
         // silently ignored.
-        assert!(runtime.set_enabled("nope", true).await.is_err());
+        assert!(runtime.set_enabled("nope", true, Lang::En).await.is_err());
         runtime.shutdown().await;
     }
 }

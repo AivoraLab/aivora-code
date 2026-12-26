@@ -12,7 +12,7 @@ fn a_models_listing_is_read_into_ids_and_windows() {
         {"id":"gpt-5","context_length":1}
     ]}"#;
     assert_eq!(
-        parse_models(body).expect("a listing"),
+        parse_models(body, Lang::Vi).expect("a listing"),
         vec![
             ("gpt-5".to_string(), Some(200_000)),
             ("local".to_string(), Some(8192)),
@@ -32,12 +32,12 @@ fn a_body_that_is_not_a_listing_is_refused() {
         r#"{"data": "gpt-5"}"#,
         r#"{"data": null}"#,
     ] {
-        let refused = parse_models(body).expect_err(body);
+        let refused = parse_models(body, Lang::Vi).expect_err(body);
         assert!(!refused.is_empty(), "{body}");
     }
     // An empty list is a listing with nothing in it, which is an answer: the
     // caller says so rather than pretending the endpoint failed.
-    assert_eq!(parse_models(r#"{"data":[]}"#), Ok(Vec::new()));
+    assert_eq!(parse_models(r#"{"data":[]}"#, Lang::Vi), Ok(Vec::new()));
 }
 
 /// The URL is tried as the profile states it, and under `/v1` only when that
@@ -102,7 +102,7 @@ fn the_fetch_reads_an_answer_and_refuses_an_error_page() {
         .enable_all()
         .build()
         .expect("a runtime")
-        .block_on(fetch_model_ids(std::slice::from_ref(&ok), ""))
+        .block_on(fetch_model_ids(std::slice::from_ref(&ok), "", Lang::Vi))
         .expect("a listing");
     assert_eq!(ids, vec![("gpt-5".to_string(), Some(200_000))]);
 
@@ -113,7 +113,7 @@ fn the_fetch_reads_an_answer_and_refuses_an_error_page() {
         .enable_all()
         .build()
         .expect("a runtime")
-        .block_on(fetch_model_ids(&[missing], ""))
+        .block_on(fetch_model_ids(&[missing], "", Lang::Vi))
         .expect_err("a 404 is not a listing");
     assert!(refused.contains("404"), "{refused}");
 }

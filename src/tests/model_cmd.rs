@@ -534,7 +534,7 @@ fn a_key_pasted_into_the_form_is_written_as_the_key() {
     let sent = events_sent(&rx);
     assert!(
         sent.iter()
-            .any(|event| event.contains("key đã lưu vào api_key")),
+            .any(|event| event.contains("the key was written into api_key")),
         "the note says where the key went: {sent:?}"
     );
 }
@@ -587,15 +587,15 @@ fn a_variable_name_typed_into_the_form_stays_a_variable_name() {
 fn a_key_cell_that_is_neither_a_name_nor_a_key_is_refused() {
     // The rule on its own, in the shapes the cell can hold.
     assert!(matches!(
-        read_key_field("MY_KEY"),
+        read_key_field("MY_KEY", Lang::Vi),
         Ok(KeyField::Env(name)) if name == "MY_KEY"
     ));
     assert!(matches!(
-        read_key_field("  "),
+        read_key_field("  ", Lang::Vi),
         Ok(KeyField::Env(name)) if name.is_empty()
     ));
     assert!(matches!(
-        read_key_field("sk-abc123"),
+        read_key_field("sk-abc123", Lang::Vi),
         Ok(KeyField::Inline(key)) if key == "sk-abc123"
     ));
     // A space is not something a key or a name has in it, and a six-character token
@@ -603,10 +603,15 @@ fn a_key_cell_that_is_neither_a_name_nor_a_key_is_refused() {
     for bad in ["sk-abc 123", "??", "9lives"] {
         // Matched rather than unwrapped: the accepted shapes carry a key, and a
         // failure message is no place to print one.
-        let Err(why) = read_key_field(bad) else {
+        let Err(why) = read_key_field(bad, Lang::Vi) else {
             panic!("{bad:?} must be refused");
         };
         assert!(why.contains("tên biến môi trường"), "{bad:?}: {why}");
+        // The same refusal in English, which is the default a run reads.
+        let Err(english) = read_key_field(bad, Lang::En) else {
+            panic!("{bad:?} must be refused in either language");
+        };
+        assert!(english.contains("environment variable name"), "{english}");
     }
 
     // And through the panel: nothing is added, and the note says why.
@@ -648,7 +653,7 @@ fn a_key_cell_that_is_neither_a_name_nor_a_key_is_refused() {
     );
     let sent = events_sent(&rx);
     assert!(
-        sent.iter().any(|event| event.contains("không dùng được")),
+        sent.iter().any(|event| event.contains("is not usable")),
         "{sent:?}"
     );
 }
@@ -875,8 +880,69 @@ fn an_edit_writes_over_the_profile_the_form_came_from() {
     );
     assert!(
         sent.iter()
-            .any(|event| event.starts_with("applied deepseek đã sửa")),
+            .any(|event| event.starts_with("applied deepseek edited")),
         "{sent:?}"
+    );
+}
+
+/// A note the reader reads *inside* the dock follows the language of the config
+/// the session was built from: the same save says the same thing in two languages,
+/// and neither is a fallback for the other.
+///
+/// Without this, a note left in the language the run started in would be the one
+/// Vietnamese sentence on an English screen, and no test would notice.
+#[test]
+fn a_saved_profile_says_so_in_the_language_of_the_run() {
+    let note_for = |language: &str| {
+        let dir = TempDir::new("panel-language");
+        let path = dir.0.join("aivora.toml");
+        // `language` is a key of the file, so it goes above the first table; the
+        // key is in the profile because an endpoint with no key is refused before
+        // anything is written, and this test is about the note a write prints.
+        std::fs::write(
+            &path,
+            format!("language = \"{language}\"\n\n{PANEL_CONFIG}\napi_key = \"sk-deepseek\"\n"),
+        )
+        .expect("a config");
+        let mut setup = page_setup(&dir.0);
+        setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+        setup.profile = "deepseek".to_string();
+        setup.model = "deepseek-chat".to_string();
+        let backend = prompt_backend(&dir.0, "skills: none");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let args = Args::parse_from(["aivora"]);
+        answer_models(
+            &tx,
+            &mut setup,
+            &backend,
+            &args,
+            aivora_tui::UiRequest::ApplyModel {
+                id: "deepseek".to_string(),
+                thinking: model_panel::Thinking::High,
+                save: true,
+            },
+        );
+        let sent = events_sent(&rx);
+        sent.iter()
+            .find(|event| event.starts_with("applied deepseek"))
+            .cloned()
+            .unwrap_or_else(|| panic!("the dock is answered: {sent:?}"))
+    };
+
+    let english = note_for("en");
+    let vietnamese = note_for("vi");
+    assert_ne!(english, vietnamese, "the same note, two languages");
+    assert!(
+        english.starts_with("applied deepseek deepseek: deepseek-chat · thinking high · saved"),
+        "the English note: {english}"
+    );
+    assert!(
+        vietnamese.contains("đã lưu vào"),
+        "the Vietnamese note: {vietnamese}"
+    );
+    assert!(
+        !vietnamese.contains("saved into"),
+        "and only that language: {vietnamese}"
     );
 }
 
@@ -927,7 +993,7 @@ fn an_edit_of_another_profile_leaves_the_running_model_alone() {
     );
     assert!(
         sent.iter()
-            .any(|event| event.starts_with("applied other-2 đã đổi tên other")),
+            .any(|event| event.starts_with("applied other-2 renamed other to other-2")),
         "{sent:?}"
     );
 }
@@ -1085,6 +1151,15 @@ fn a_delete_is_refused_for_the_only_profile_and_writes_for_any_other() {
         ..AivoraConfig::default()
     };
     let why = delete_refusal(&solo, "solo", "solo").expect("the last profile is refused");
+    assert!(
+        why.contains("only model running") && why.contains("solo"),
+        "{why}"
+    );
+    // The same refusal to a reader who chose Vietnamese: the sentence lives in the
+    // table, and the config this reads is the run's.
+    let mut vietnamese = solo.clone();
+    vietnamese.language = Some(aivora_config::Language::Vi);
+    let why = delete_refusal(&vietnamese, "solo", "solo").expect("still refused");
     assert!(why.contains("duy nhất") && why.contains("solo"), "{why}");
 
     // Through the panel's own question: the file is not touched and the note
@@ -1118,7 +1193,7 @@ fn a_delete_is_refused_for_the_only_profile_and_writes_for_any_other() {
     let sent = events_sent(&rx);
     assert!(
         sent.iter()
-            .any(|event| event.contains("không xoá được deepseek")),
+            .any(|event| event.contains("cannot delete deepseek")),
         "{sent:?}"
     );
 
@@ -1144,7 +1219,7 @@ fn a_delete_is_refused_for_the_only_profile_and_writes_for_any_other() {
     let sent = events_sent(&rx);
     assert!(
         sent.iter()
-            .any(|event| event.starts_with("applied other đã xoá other")),
+            .any(|event| event.starts_with("applied other deleted other")),
         "{sent:?}"
     );
 }

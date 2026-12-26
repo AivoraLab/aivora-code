@@ -169,18 +169,82 @@ fn the_questions_after_the_language_are_asked_in_it() {
     assert_ne!(vi, en);
     assert!(vi.contains("chọn nhà cung cấp"), "{vi}");
     assert!(en.contains("which provider"), "{en}");
+    // The four rows of step 2 read their one line from the same table, and the
+    // row that is not a vendor says its name in words.
     assert_eq!(
-        crate::lang::setup::preset::note(Lang::Vi, 0, "endpoint của DeepSeek, cần key"),
+        crate::lang::setup::preset::note(Lang::Vi, 0),
         "endpoint của DeepSeek, cần key"
     );
     assert!(
-        crate::lang::setup::preset::note(Lang::En, 0, "irrelevant").contains("DeepSeek"),
+        crate::lang::setup::preset::note(Lang::En, 0).contains("DeepSeek"),
         "the English row says the same thing"
+    );
+    assert_eq!(
+        crate::lang::setup::preset::local_label(Lang::En),
+        "Local machine"
+    );
+    assert_eq!(
+        crate::lang::setup::preset::local_label(Lang::Vi),
+        "Máy cục bộ"
     );
     // The one question that has to be readable before a language exists asks in
     // both at once.
     assert!(crate::lang::setup::LANGUAGE.contains("Language"));
     assert!(crate::lang::setup::LANGUAGE.contains("Ngôn ngữ"));
+}
+
+/// The two refusals a CLI reader can hit with no table to act on, and the two lines
+/// a failed write leaves behind, follow the same rule: the same sentence in the
+/// language in force, and never one of them in the other.
+#[test]
+fn the_cli_and_the_turn_report_speak_the_configured_language() {
+    assert_eq!(
+        crate::lang::mcp::no_servers_declared(Lang::En),
+        "the config declares no MCP server"
+    );
+    assert_eq!(
+        crate::lang::mcp::no_servers_declared(Lang::Vi),
+        "config không khai báo server MCP nào"
+    );
+
+    let english = crate::lang::report::tokens_failed(Lang::En)
+        .replace("{session}", "s1")
+        .replace("{error}", "disk full");
+    let vietnamese = crate::lang::report::tokens_failed(Lang::Vi)
+        .replace("{session}", "s1")
+        .replace("{error}", "disk full");
+    assert!(
+        english.contains("could not add up the tokens of session s1"),
+        "{english}"
+    );
+    assert!(
+        vietnamese.contains("Không cộng được token của phiên s1"),
+        "{vietnamese}"
+    );
+    assert_ne!(english, vietnamese);
+    assert_ne!(
+        crate::lang::report::branch_failed(Lang::En),
+        crate::lang::report::branch_failed(Lang::Vi)
+    );
+
+    // And through the runtime: a command that names a server where the config
+    // declares none is refused in the language it was given.
+    let runtime = McpRuntime::new();
+    let runtime_lang = |lang| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(async { runtime.set_enabled("docs", true, lang).await })
+            .expect_err("nothing is declared")
+    };
+    let english = format!("{:#}", runtime_lang(Lang::En));
+    let vietnamese = format!("{:#}", runtime_lang(Lang::Vi));
+    assert!(english.contains("declares no MCP server"), "{english}");
+    assert!(
+        vietnamese.contains("không khai báo server MCP nào"),
+        "{vietnamese}"
+    );
 }
 
 /// `aivora update` speaks the language in the config: at least one of its lines

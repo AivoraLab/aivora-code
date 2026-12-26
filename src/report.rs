@@ -78,9 +78,11 @@ pub(crate) fn record_turn_end(
         let store = store.lock().unwrap();
         if reported {
             if let Err(error) = store.add_tokens(session, input, output) {
-                notice(format!(
-                    "Không cộng được token của phiên {session}: {error:#}"
-                ));
+                notice(
+                    lang::report::tokens_failed(lang())
+                        .replace("{session}", session)
+                        .replace("{error}", &format!("{error:#}")),
+                );
             }
         }
         store
@@ -99,10 +101,23 @@ pub(crate) fn record_turn_end(
     }
     let branch = working_branch(&cwd);
     if let Err(error) = store.lock().unwrap().set_branch(session, branch.as_deref()) {
-        notice(format!(
-            "Không ghi được nhánh của phiên {session}: {error:#}"
-        ));
+        notice(
+            lang::report::branch_failed(lang())
+                .replace("{session}", session)
+                .replace("{error}", &format!("{error:#}")),
+        );
     }
+}
+
+/// The language these two lines speak.
+///
+/// This module is the one place in the binary that writes a sentence without a
+/// surface to ask, so it reads the choice from the config once — inside the branch
+/// a failed write takes, never on the way through a turn that worked. A reader who
+/// chose Vietnamese should not read an English apology for a count that did not
+/// land, and one line per failed write is not a second source of truth.
+fn lang() -> Lang {
+    lang_of(&aivora_config::AivoraConfig::load().unwrap_or_default())
 }
 
 /// Where the recording of a turn end says what the store refused, on a surface
