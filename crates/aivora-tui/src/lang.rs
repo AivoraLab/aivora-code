@@ -654,6 +654,310 @@ pub mod mcp {
     }
 }
 
+/// The Sessions page: its title and search field, the filter line under them,
+/// the keys at its foot, the help screen it opens, and the words it says back
+/// when it refuses to move a session.
+pub mod sessions {
+    use super::{Lang, Words};
+
+    /// The page's title.
+    pub const TITLE: Words = Words {
+        en: "Sessions",
+        vi: "Phiên",
+    };
+    /// The search field before anything is typed into it, with the space the
+    /// field keeps for the query.
+    pub const SEARCH: Words = Words {
+        en: " Search sessions",
+        vi: " Tìm phiên",
+    };
+    /// The folder column's first row, which stands for every directory.
+    pub const ALL: Words = Words {
+        en: "All",
+        vi: "Tất cả",
+    };
+
+    /// The four filters on the line under the search. Each label begins with
+    /// the space that separates it from the key letter in front of it, so the
+    /// two halves meet without the view counting columns.
+    pub const SORT_ACTIVITY: Words = Words {
+        en: " sorted by activity",
+        vi: " sắp theo hoạt động",
+    };
+    /// The other order the list can be read in.
+    pub const SORT_NAME: Words = Words {
+        en: " sorted by name",
+        vi: " sắp theo tên",
+    };
+    /// The drawer of filed-away sessions.
+    pub const ARCHIVED: Words = Words {
+        en: " archived",
+        vi: " kho lưu trữ",
+    };
+    /// The sessions of the directory this process runs in.
+    pub const THIS_FOLDER: Words = Words {
+        en: " this folder",
+        vi: " thư mục này",
+    };
+    /// The sessions whose directory is not on this disk any more.
+    pub const GONE: Words = Words {
+        en: " gone folders",
+        vi: " thư mục đã mất",
+    };
+
+    /// The keys that work while the list has them, in the order a reader learns
+    /// them. It is longer than a narrow window can hold and is allowed to be
+    /// cut, because the help screen spells every one of them out in full.
+    pub const KEYS: Words = Words {
+        en: "↑↓ move · ← folders · Enter open · n new session · / search · a archive · r rename · u unread · Space fold · s . c g filters · ? help · Esc close",
+        vi: "↑↓ di chuyển · ← thư mục · Enter mở · n phiên mới · / tìm · a lưu trữ · r đổi tên · u chưa đọc · Space gập · s . c g bộ lọc · ? trợ giúp · Esc đóng",
+    };
+    /// And the keys that work while the search field does. Naming the list's
+    /// keys here would be a promise the page cannot keep: they do nothing until
+    /// the field gives them back.
+    pub const KEYS_SEARCH: Words = Words {
+        en: "↑↓ move · →/Enter open · Esc leave the search field",
+        vi: "↑↓ di chuyển · →/Enter mở · Esc rời ô tìm",
+    };
+    /// The rename field's own two keys: one line, saved or dropped.
+    pub const KEYS_RENAME: Words = Words {
+        en: "Enter save · Esc cancel",
+        vi: "Enter lưu · Esc hủy",
+    };
+    /// The help screen's one key, said the same way the help screen itself says
+    /// it.
+    pub const KEYS_HELP: Words = Words {
+        en: "? or Esc close",
+        vi: "? hoặc Esc đóng",
+    };
+
+    /// The help screen's first heading: the keys.
+    pub const HELP_KEYS: Words = Words {
+        en: "Keys",
+        vi: "Phím",
+    };
+    /// Its second: the marks the page draws.
+    pub const HELP_MARKS: Words = Words {
+        en: "Marks",
+        vi: "Ký hiệu",
+    };
+
+    /// Every key the page answers and what it does, in the order the help
+    /// screen prints them.
+    ///
+    /// This is the page's whole keyboard in one place: a key that is not here is
+    /// not answered by the page, so the help screen cannot promise what the key
+    /// handler does not do. `s`, `.`, `c` and `g` share a line because they are
+    /// one idea — the filter line under the search — and a reader learns them
+    /// together. A key's own name is the same word in both languages; only what
+    /// it does is a pair.
+    pub const KEY_HELP: [(&str, Words); 13] = [
+        (
+            "↑ ↓",
+            Words {
+                en: "move the cursor inside the column that has the keys",
+                vi: "di chuyển con trỏ trong cột đang chọn",
+            },
+        ),
+        (
+            "←",
+            Words {
+                en: "to the folder column",
+                vi: "sang cột thư mục",
+            },
+        ),
+        (
+            "→ Enter",
+            Words {
+                en: "open the chosen session, or enter the chosen folder",
+                vi: "mở phiên đang chọn, hoặc vào thư mục đang chọn",
+            },
+        ),
+        (
+            "n",
+            Words {
+                en: "a new session",
+                vi: "phiên mới",
+            },
+        ),
+        (
+            "/",
+            Words {
+                en: "search sessions by name, id and folder",
+                vi: "tìm phiên theo tên, mã và thư mục",
+            },
+        ),
+        (
+            "a",
+            Words {
+                en: "archive the chosen session, or unarchive it",
+                vi: "lưu trữ phiên đang chọn, hoặc bỏ lưu trữ",
+            },
+        ),
+        (
+            "r",
+            Words {
+                en: "rename the chosen session",
+                vi: "đổi tên phiên đang chọn",
+            },
+        ),
+        (
+            "u",
+            Words {
+                en: "switch the chosen session between unread and read",
+                vi: "chuyển phiên đang chọn giữa chưa đọc và đã đọc",
+            },
+        ),
+        (
+            "Space",
+            Words {
+                en: "fold or open the child sessions of the chosen session",
+                vi: "gập hoặc mở nhóm phiên con của phiên đang chọn",
+            },
+        ),
+        (
+            "s . c g",
+            Words {
+                en: "the filters: sort, archive, this folder, gone folders",
+                vi: "bộ lọc: sắp xếp, kho lưu trữ, thư mục này, thư mục đã mất",
+            },
+        ),
+        (
+            "PgUp PgDn",
+            Words {
+                en: "scroll the preview",
+                vi: "cuộn phần xem trước",
+            },
+        ),
+        (
+            "?",
+            Words {
+                en: "open or close this help",
+                vi: "mở hoặc đóng trợ giúp này",
+            },
+        ),
+        (
+            "Esc",
+            Words {
+                en: "close the page",
+                vi: "đóng trang",
+            },
+        ),
+    ];
+
+    /// What the preview says the session is doing. The help screen prints the
+    /// very same words beside the same marks, so the page cannot explain one
+    /// glyph two ways.
+    pub const OPEN_ELSEWHERE: Words = Words {
+        en: "Open in another Aivora process",
+        vi: "Đang mở ở tiến trình Aivora khác",
+    };
+    /// The surface is waiting on the reader for an answer.
+    pub const WAITING: Words = Words {
+        en: "Waiting for your answer",
+        vi: "Chờ bạn trả lời",
+    };
+    /// A turn is running.
+    pub const WORKING: Words = Words {
+        en: "Running",
+        vi: "Đang chạy",
+    };
+    /// The process driving it stopped mid-turn.
+    pub const FAILED: Words = Words {
+        en: "The last turn stopped",
+        vi: "Lượt trước bị dừng",
+    };
+    /// The turn ended and the reader has not looked since.
+    pub const UNREAD: Words = Words {
+        en: "Unread",
+        vi: "Chưa đọc",
+    };
+    /// Nothing to report.
+    pub const NOTHING_NEW: Words = Words {
+        en: "Nothing new",
+        vi: "Không có gì mới",
+    };
+
+    /// Said at the foot of the page when the lease on the session belongs to
+    /// another live process, where a reader looks after a key did nothing.
+    pub const ELSEWHERE_FOOT: Words = Words {
+        en: "This session is open in another Aivora process. Close it there, then open it here again.",
+        vi: "Phiên này đang mở ở tiến trình Aivora khác. Đóng ở đó rồi mở lại ở đây.",
+    };
+
+    /// The summary of a run of steps: the words before the count, and the words
+    /// after it, which change with the fold. The view draws the mark between
+    /// them, so the two halves are two values rather than one template.
+    pub const STEPS_LEAD: Words = Words {
+        en: " Ran ",
+        vi: " Đã chạy ",
+    };
+    /// The tail of an open run: the count is a list the reader can close.
+    pub const STEPS_OPEN: Words = Words {
+        en: " steps · click to fold",
+        vi: " bước · bấm để gập",
+    };
+    /// The tail of a folded run: the count is a list the reader can open.
+    pub const STEPS_CLOSED: Words = Words {
+        en: " steps · click to open",
+        vi: " bước · bấm để mở",
+    };
+
+    /// What the page says when it refuses to archive the session it is driving.
+    /// The sharper wording is for the moment the surface waits on the reader,
+    /// which is when they are least likely to mean it.
+    pub const NO_ARCHIVE_WAITING: Words = Words {
+        en: "The open session is not archived: it is waiting for your answer.",
+        vi: "Không lưu trữ phiên đang mở: phiên này đang chờ bạn trả lời.",
+    };
+    /// The same refusal with nothing waiting on the reader.
+    pub const NO_ARCHIVE_OPEN: Words = Words {
+        en: "The open session is not archived.",
+        vi: "Không lưu trữ phiên đang mở.",
+    };
+    /// The refusal for a session another live process holds, which this page
+    /// cannot move out from under it.
+    pub const NO_ARCHIVE_HELD: Words = Words {
+        en: "This session is open in another Aivora process, so it cannot be archived.",
+        vi: "Phiên đang mở ở tiến trình Aivora khác, không lưu trữ được.",
+    };
+
+    /// How long ago something was written, in one unit: the words around the
+    /// count, because the two languages place it differently — English writes
+    /// the unit against the number and Vietnamese keeps it apart.
+    pub const NOW: Words = Words {
+        en: "just now",
+        vi: "vừa xong",
+    };
+    /// The unit of a time counted in minutes.
+    pub const MINUTES: Words = Words {
+        en: "m",
+        vi: "phút",
+    };
+    /// Hours.
+    pub const HOURS: Words = Words {
+        en: "h", vi: "giờ"
+    };
+    /// Days.
+    pub const DAYS: Words = Words {
+        en: "d",
+        vi: "ngày",
+    };
+    /// Weeks.
+    pub const WEEKS: Words = Words {
+        en: "w",
+        vi: "tuần",
+    };
+
+    /// A count and the unit it is counted in, as the list has room to draw it.
+    pub fn ago(lang: Lang, count: i64, unit: Words) -> String {
+        match lang {
+            Lang::En => format!("{count}{} ago", unit.of(lang)),
+            Lang::Vi => format!("{count} {} trước", unit.of(lang)),
+        }
+    }
+}
+
 /// The `/help` page's key hints, which `/help` prints under the command list.
 pub mod help {
     use super::Words;
@@ -723,6 +1027,88 @@ mod tests {
         );
         assert_eq!(copy::copied(Lang::En, 4), "copied 4 lines");
         assert_eq!(mcp::title(Lang::Vi, 2, 3, 5), "MCP · 2/3 bật · 5 tool");
+    }
+
+    /// The Sessions page's own two tables are both written, and the Vietnamese
+    /// one is Vietnamese: a page that forgot a pair would hand English to a
+    /// reader who chose Vietnamese without failing anything.
+    #[test]
+    fn the_sessions_page_speaks_both_languages() {
+        for line in [
+            sessions::KEYS,
+            sessions::KEYS_SEARCH,
+            sessions::KEYS_RENAME,
+            sessions::KEYS_HELP,
+            sessions::ELSEWHERE_FOOT,
+            sessions::NO_ARCHIVE_WAITING,
+            sessions::NO_ARCHIVE_OPEN,
+            sessions::NO_ARCHIVE_HELD,
+            sessions::TITLE,
+            sessions::SEARCH,
+            sessions::ALL,
+            sessions::SORT_ACTIVITY,
+            sessions::SORT_NAME,
+            sessions::ARCHIVED,
+            sessions::THIS_FOLDER,
+            sessions::GONE,
+            sessions::HELP_KEYS,
+            sessions::HELP_MARKS,
+            sessions::STEPS_LEAD,
+            sessions::STEPS_OPEN,
+            sessions::STEPS_CLOSED,
+            sessions::NOW,
+        ] {
+            assert_ne!(line.of(Lang::En), line.of(Lang::Vi), "{line:?}");
+            assert_ne!(
+                line.of(Lang::Vi),
+                line.of(Lang::En),
+                "the pair is one value, told twice"
+            );
+        }
+        assert_eq!(sessions::KEYS_RENAME.of(Lang::Vi), "Enter lưu · Esc hủy");
+        assert!(
+            sessions::KEYS.of(Lang::Vi).contains("di chuyển"),
+            "the Vietnamese key line is Vietnamese"
+        );
+        assert!(
+            !sessions::KEYS.of(Lang::En).contains("di chuyển"),
+            "and the English one is not"
+        );
+
+        // Every key the help screen prints has a sentence in both languages.
+        for (key, does) in sessions::KEY_HELP {
+            assert_ne!(does.of(Lang::En), does.of(Lang::Vi), "{key}");
+        }
+        assert_eq!(
+            sessions::KEY_HELP[0].1.of(Lang::En),
+            "move the cursor inside the column that has the keys"
+        );
+
+        // A count is composed rather than pasted, and each language places it
+        // its own way.
+        assert_eq!(sessions::ago(Lang::En, 5, sessions::MINUTES), "5m ago");
+        assert_eq!(
+            sessions::ago(Lang::Vi, 5, sessions::MINUTES),
+            "5 phút trước"
+        );
+        assert_eq!(sessions::ago(Lang::Vi, 2, sessions::WEEKS), "2 tuần trước");
+    }
+
+    /// What each mark stands for is a sentence, so the six of them are two
+    /// tables: the preview column and the help screen read the same words.
+    #[test]
+    fn a_mark_is_explained_in_the_language_it_is_drawn_in() {
+        for mark in [
+            sessions::OPEN_ELSEWHERE,
+            sessions::WAITING,
+            sessions::WORKING,
+            sessions::FAILED,
+            sessions::UNREAD,
+            sessions::NOTHING_NEW,
+        ] {
+            assert_ne!(mark.of(Lang::En), mark.of(Lang::Vi), "{mark:?}");
+        }
+        assert_eq!(sessions::WAITING.of(Lang::Vi), "Chờ bạn trả lời");
     }
 
     /// The words that name a key, a protocol state or a number are the same in

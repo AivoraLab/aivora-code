@@ -1141,6 +1141,153 @@ pub(crate) mod report {
     }
 }
 
+/// The Sessions page, as the binary words it: the notices a read, a write or a
+/// switch leaves, the note a long conversation starts with, and the labels of
+/// the facts the preview column prints.
+///
+/// The page itself is the surface's, and so are the words it says back when it
+/// refuses a key; what is here is everything the page cannot know, because it
+/// reads no store and holds no config — the error a store answered with, and the
+/// labels of the data the binary hands over.
+pub(crate) mod page {
+    use super::Lang;
+
+    /// One of the facts the preview column prints about a session.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Fact {
+        First,
+        Folder,
+        Branch,
+        Model,
+        Tokens,
+        Id,
+    }
+
+    /// The label in front of one fact.
+    pub(crate) fn fact(lang: Lang, which: Fact) -> &'static str {
+        let (en, vi) = match which {
+            Fact::First => ("First", "Bắt đầu"),
+            Fact::Folder => ("Folder", "Thư mục"),
+            Fact::Branch => ("Branch", "Nhánh"),
+            Fact::Model => ("Model", "Model"),
+            Fact::Tokens => ("Tokens", "Token"),
+            Fact::Id => ("Id", "Mã"),
+        };
+        match lang {
+            Lang::En => en,
+            Lang::Vi => vi,
+        }
+    }
+
+    /// A session's token counts, in the one line the preview has room for.
+    pub(crate) fn tokens(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{input} in · {output} out",
+            Lang::Vi => "{input} vào · {output} ra",
+        }
+    }
+
+    /// What an open says when it has to wait for the turn in flight.
+    pub(crate) fn wait_for_turn(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "The switch waits for the running turn to finish.",
+            Lang::Vi => "Chờ lượt đang chạy xong rồi mới chuyển phiên được.",
+        }
+    }
+
+    /// What it says when another Aivora process holds the session's lease.
+    pub(crate) fn held_elsewhere(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "This session is open in another Aivora process.",
+            Lang::Vi => "Phiên này đang mở ở tiến trình Aivora khác.",
+        }
+    }
+
+    /// The first line of a conversation the preview could only carry the end of.
+    pub(crate) fn older_messages(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "… {hidden} older messages are not shown here",
+            Lang::Vi => "… {hidden} tin nhắn cũ hơn không hiện ở đây",
+        }
+    }
+
+    /// The conversation of a session the store would not hand over.
+    pub(crate) fn conversation_failed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not read the conversation of session {id}: {error}",
+            Lang::Vi => "Không đọc được hội thoại của phiên {id}: {error}",
+        }
+    }
+
+    /// The list, when the store would not answer at all.
+    pub(crate) fn list_failed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not read the list of sessions: {error}",
+            Lang::Vi => "Không đọc được danh sách phiên: {error}",
+        }
+    }
+
+    /// A preview for a session the store does not hold.
+    pub(crate) fn session_missing(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "there is no session {id}.",
+            Lang::Vi => "Không tìm thấy phiên {id}.",
+        }
+    }
+
+    /// A session the store has but would not read.
+    pub(crate) fn session_failed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not read session {id}: {error}",
+            Lang::Vi => "Không đọc được phiên {id}: {error}",
+        }
+    }
+
+    /// Marking the session the page switched to as read: a line, not a failure.
+    pub(crate) fn mark_read_failed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not mark session {id} read: {error}",
+            Lang::Vi => "Không đánh dấu đã đọc được phiên {id}: {error}",
+        }
+    }
+
+    /// The subject of an archive that the store refused, before its own words.
+    pub(crate) fn archive_refused(lang: Lang, archived: bool) -> &'static str {
+        match (lang, archived) {
+            (Lang::En, true) => "could not archive session {id}",
+            (Lang::En, false) => "could not unarchive session {id}",
+            (Lang::Vi, true) => "Không lưu trữ được phiên {id}",
+            (Lang::Vi, false) => "Không bỏ lưu trữ được phiên {id}",
+        }
+    }
+
+    /// The same for a rename.
+    pub(crate) fn rename_refused(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not rename session {id}",
+            Lang::Vi => "Không đổi tên được phiên {id}",
+        }
+    }
+
+    /// The same for the read bit, in both directions.
+    pub(crate) fn read_refused(lang: Lang, read: bool) -> &'static str {
+        match (lang, read) {
+            (Lang::En, true) => "could not mark session {id} read",
+            (Lang::En, false) => "could not mark session {id} unread",
+            (Lang::Vi, true) => "Không đánh dấu đã đọc được phiên {id}",
+            (Lang::Vi, false) => "Không đánh dấu chưa đọc được phiên {id}",
+        }
+    }
+
+    /// A switch the setup would not make.
+    pub(crate) fn open_failed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not take session {id}: {error}",
+            Lang::Vi => "Chưa nắm được phiên {id}: {error}",
+        }
+    }
+}
+
 /// The lines the two surfaces share: a slash command answered, a posture changed,
 /// a turn that is already running.
 pub(crate) mod slash {

@@ -121,13 +121,13 @@ fn the_preview_says_the_conversation_goes_further_back_in_a_note() {
         .replace_messages("long", &stored)
         .expect("stored messages");
 
-    let body = session_preview(&store, "long")
+    let body = session_preview(&store, "long", Lang::En)
         .expect("a preview")
         .expect("a stored session")
         .lines;
 
     assert_eq!(body[0].kind, aivora_tui::sessions::Kind::Note);
-    assert_eq!(body[0].text, "… 3 tin nhắn cũ hơn không hiện ở đây");
+    assert_eq!(body[0].text, "… 3 older messages are not shown here");
     assert_eq!(body.len(), PREVIEW_MESSAGES + 1, "the note, then the tail");
     assert!(
         body[1..]
@@ -217,7 +217,7 @@ fn the_preview_prints_the_stored_branch_and_token_pair() {
         .expect("reported tokens");
 
     let facts = |id: &str| {
-        session_preview(&store, id)
+        session_preview(&store, id, Lang::En)
             .expect("a preview")
             .expect("a stored session")
             .facts

@@ -92,7 +92,10 @@ async fn a_refused_page_write_says_what_failed_and_sends_no_rows() {
         .unwrap()
         .create_session("one", &cwd)
         .expect("a session");
-    let setup = page_setup(&dir.0);
+    // A run that chose Vietnamese: the refusal is the page's, and it is said in
+    // the language the config holds.
+    let mut setup = page_setup(&dir.0);
+    setup.cfg.language = Some(aivora_config::Language::Vi);
     let (event_tx, event_rx) = mpsc::channel();
     let stats = Arc::new(Mutex::new(TurnStats::default()));
 
@@ -187,7 +190,7 @@ async fn a_switch_replays_the_conversation_the_preview_column_drew() {
         aivora_tui::UiEvent::SessionReplay(lines) => lines,
         _ => panic!("the stored conversation comes right after the header"),
     };
-    let lines = session_preview(&store.lock().unwrap(), "stored")
+    let lines = session_preview(&store.lock().unwrap(), "stored", Lang::En)
         .expect("a preview")
         .expect("a stored session")
         .lines;
@@ -281,7 +284,7 @@ fn an_old_session_shows_a_branch_only_while_its_folder_is_a_repository() {
         .expect("a session whose folder was deleted");
 
     let branch = |id: &str| {
-        session_preview(&store, id)
+        session_preview(&store, id, Lang::En)
             .expect("a preview")
             .expect("a stored session")
             .facts
@@ -518,4 +521,80 @@ async fn a_switch_to_a_session_without_a_plan_sends_no_plan() {
             .any(|event| matches!(event, aivora_tui::UiEvent::Todos(_))),
         "a session with no plan sends none"
     );
+}
+
+/// The page's own sentences are the table's, in the language the config holds:
+/// the run that chose Vietnamese is told what the page could not do in
+/// Vietnamese, the run that chose nothing reads English, and the one thing a
+/// reader must never see is half of each.
+#[test]
+fn the_page_speaks_the_language_the_config_holds() {
+    let dir = TempDir::new("page-language");
+    let store = Arc::new(Mutex::new(
+        SessionStore::open(&dir.0.join("sessions.db")).expect("a store"),
+    ));
+    let cwd = dir.0.to_string_lossy().to_string();
+    store
+        .lock()
+        .unwrap()
+        .create_session("one", &cwd)
+        .expect("a session");
+    let stats = Arc::new(Mutex::new(TurnStats::default()));
+
+    /// The notice a page question leaves, with the config set to `language`.
+    fn notice(
+        language: Option<aivora_config::Language>,
+        dir: &Path,
+        store: &Arc<Mutex<SessionStore>>,
+        stats: &Arc<Mutex<TurnStats>>,
+        request: aivora_tui::UiRequest,
+    ) -> String {
+        let mut setup = page_setup(dir);
+        setup.cfg.language = language;
+        let (event_tx, event_rx) = mpsc::channel();
+        // A turn is running, so the switch is refused rather than made.
+        assert!(
+            serve_page(request, &setup, store, &event_tx, "current", true, stats).is_none(),
+            "nothing switches while a turn is in flight"
+        );
+        match event_rx.try_recv().expect("the page answers") {
+            aivora_tui::UiEvent::PageNotice(text) => text,
+            _ => panic!("a refusal is a notice"),
+        }
+    }
+
+    let open = || aivora_tui::UiRequest::Open("one".into());
+    let vietnamese = notice(
+        Some(aivora_config::Language::Vi),
+        &dir.0,
+        &store,
+        &stats,
+        open(),
+    );
+    let english = notice(None, &dir.0, &store, &stats, open());
+    assert_eq!(
+        vietnamese,
+        "Chờ lượt đang chạy xong rồi mới chuyển phiên được."
+    );
+    assert_eq!(
+        english, "The switch waits for the running turn to finish.",
+        "an installation that chose nothing reads the default language"
+    );
+    assert_ne!(english, vietnamese);
+
+    // And a preview's labels are its own: the same facts, named twice.
+    let labels = |lang: Lang| {
+        session_preview(&store.lock().unwrap(), "one", lang)
+            .expect("a preview")
+            .expect("a stored session")
+            .facts
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect::<Vec<String>>()
+    };
+    let english = labels(Lang::En);
+    let vietnamese = labels(Lang::Vi);
+    assert!(english.contains(&"Id".to_string()), "{english:?}");
+    assert!(vietnamese.contains(&"Mã".to_string()), "{vietnamese:?}");
+    assert_ne!(english, vietnamese, "the facts are labelled in both");
 }

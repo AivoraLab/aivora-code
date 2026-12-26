@@ -7,7 +7,11 @@ impl App {
     /// of the same app, so every event that arrives while it is up still lands
     /// in the transcript underneath, and coming back shows all of it.
     pub(crate) fn open_page(&mut self) {
-        self.page = Some(sessions::Page::new(Vec::new(), &self.header.session));
+        // The page speaks the run's language from its first frame: a page that
+        // opened in the default and waited for `/lang` would be the one surface a
+        // session in Vietnamese opened in English.
+        self.page =
+            Some(sessions::Page::new(Vec::new(), &self.header.session).with_lang(self.lang()));
         self.preview_asked = None;
         self.hovered = None;
         self.ask(UiRequest::List);

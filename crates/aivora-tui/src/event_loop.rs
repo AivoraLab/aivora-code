@@ -425,6 +425,12 @@ fn run_inner(
                     if let Some(panel) = app.mcp.as_mut() {
                         panel.set_lang(lang);
                     }
+                    // The page is up or it is not; if it is, its labels were built
+                    // when it opened and would otherwise keep the old language
+                    // under a frame that changed around them.
+                    if let Some(page) = app.page.as_mut() {
+                        page.set_lang(lang);
+                    }
                 }
                 UiEvent::PageNotice(text) => {
                     if let Some(page) = app.page.as_mut() {

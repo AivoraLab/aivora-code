@@ -13,7 +13,7 @@ fn the_preview_lists_only_the_facts_the_store_holds() {
         .expect("a session with a model");
 
     let labels = |id: &str| {
-        session_preview(&store, id)
+        session_preview(&store, id, Lang::En)
             .expect("a preview")
             .expect("a stored session")
             .facts
@@ -29,7 +29,7 @@ fn the_preview_lists_only_the_facts_the_store_holds() {
     assert_eq!(labels("plain"), vec!["First", "Folder", "Id"]);
     assert_eq!(labels("modelled"), vec!["First", "Folder", "Model", "Id"]);
     assert!(
-        session_preview(&store, "nobody")
+        session_preview(&store, "nobody", Lang::En)
             .expect("no error")
             .is_none(),
         "an unknown id has no preview"

@@ -4,11 +4,16 @@ use super::*;
 // The Sessions page: the data it shows, and the open it asks for.
 // ---------------------------------------------------------------------
 
-/// What the page says when an open has to wait for the turn in flight.
-const WAIT_FOR_TURN: &str = "Chờ lượt đang chạy xong rồi mới chuyển phiên được.";
-
-/// What it says when another Aivora process holds the session's lease.
-const HELD_ELSEWHERE: &str = "Phiên này đang mở ở tiến trình Aivora khác.";
+/// One sentence of the table with the two holes a notice has filled: the
+/// session it is about, and the store's own words for what went wrong.
+///
+/// The words are the table's, in the language it was asked for; only the parts
+/// that are not words come from here.
+fn said(template: &str, id: &str, error: &dyn std::fmt::Display) -> String {
+    template
+        .replace("{id}", id)
+        .replace("{error}", &format!("{error:#}"))
+}
 
 /// How many stored messages a preview carries, and how wide one may be.
 pub(crate) const PREVIEW_MESSAGES: usize = 120;
@@ -267,16 +272,18 @@ fn decimal_digits(value: u128) -> u32 {
 pub(crate) fn session_preview(
     store: &SessionStore,
     id: &str,
+    lang: Lang,
 ) -> Result<Option<aivora_tui::sessions::Preview>> {
     let Some(info) = store.session_info(id)? else {
         return Ok(None);
     };
-    let mut facts = vec![("First".to_string(), stamp(info.created_at))];
+    let fact = |which: lang::page::Fact| lang::page::fact(lang, which).to_string();
+    let mut facts = vec![(fact(lang::page::Fact::First), stamp(info.created_at))];
     if !info.cwd.trim().is_empty() {
-        facts.push(("Folder".to_string(), info.cwd.clone()));
+        facts.push((fact(lang::page::Fact::Folder), info.cwd.clone()));
     }
     if let Some(branch) = preview_branch(&info) {
-        facts.push(("Branch".to_string(), branch));
+        facts.push((fact(lang::page::Fact::Branch), branch));
     }
     // The model is printed only when the session actually ran with one.
     if let Some(model) = info
@@ -285,7 +292,7 @@ pub(crate) fn session_preview(
         .map(str::trim)
         .filter(|model| !model.is_empty())
     {
-        facts.push(("Model".to_string(), model.to_string()));
+        facts.push((fact(lang::page::Fact::Model), model.to_string()));
     }
     // Vibe's compact shape, `12.3k in · 456 out`, and only when the store has
     // numbers: a session whose turns never reported leaves the line out. A
@@ -293,17 +300,15 @@ pub(crate) fn session_preview(
     // printed as it is stored rather than filtered on its total.
     if let Some((input, output)) = info.tokens_in.zip(info.tokens_out) {
         facts.push((
-            "Tokens".to_string(),
-            format!(
-                "{} in · {} out",
-                compact_count(input),
-                compact_count(output)
-            ),
+            fact(lang::page::Fact::Tokens),
+            lang::page::tokens(lang)
+                .replace("{input}", &compact_count(input))
+                .replace("{output}", &compact_count(output)),
         ));
     }
-    facts.push(("Id".to_string(), info.id.clone()));
+    facts.push((fact(lang::page::Fact::Id), info.id.clone()));
 
-    let body = conversation_lines(&store.load_messages(id)?);
+    let body = conversation_lines(&store.load_messages(id)?, lang);
     Ok(Some(aivora_tui::sessions::Preview {
         id: info.id,
         facts,
@@ -323,14 +328,14 @@ pub(crate) fn session_preview(
 /// starts with a note saying how many were left behind, so a reader who is
 /// looking at the end of a long session is told they are not looking at its
 /// beginning. The note is nobody's words, which is why it is a note.
-fn conversation_lines(stored: &[String]) -> Vec<aivora_tui::sessions::PreviewLine> {
+fn conversation_lines(stored: &[String], lang: Lang) -> Vec<aivora_tui::sessions::PreviewLine> {
     let (hidden, mut lines) = preview_lines(stored);
     if hidden > 0 {
         lines.insert(
             0,
             aivora_tui::sessions::PreviewLine {
                 kind: aivora_tui::sessions::Kind::Note,
-                text: format!("… {hidden} tin nhắn cũ hơn không hiện ở đây"),
+                text: lang::page::older_messages(lang).replace("{hidden}", &hidden.to_string()),
             },
         );
     }
@@ -410,17 +415,17 @@ fn restore(
     event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
     store: &Arc<Mutex<SessionStore>>,
     id: &str,
+    lang: Lang,
 ) {
     let stored = match store.lock().unwrap().load_messages(id) {
         Ok(stored) => stored,
         Err(error) => {
-            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
-                "Không đọc được hội thoại của phiên {id}: {error:#}"
-            )));
+            let notice = said(lang::page::conversation_failed(lang), id, &*error);
+            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(notice));
             return;
         }
     };
-    let lines = conversation_lines(&stored);
+    let lines = conversation_lines(&stored, lang);
     if !lines.is_empty() {
         let _ = event_tx.send(aivora_tui::UiEvent::SessionReplay(lines));
     }
@@ -561,10 +566,12 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
-/// Send the page its rows, or say why the store could not be read.
-pub(crate) fn send_rows(
+/// Send the page its rows, in the language the run speaks, or say why the store
+/// could not be read.
+pub(crate) fn send_rows_in(
     event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
     store: &Arc<Mutex<SessionStore>>,
+    lang: Lang,
 ) {
     let read = {
         let store = store.lock().unwrap();
@@ -583,9 +590,10 @@ pub(crate) fn send_rows(
             }
         }
         Err(error) => {
-            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
-                "Không đọc được danh sách phiên: {error:#}"
-            )));
+            // This sentence names no session — the list is everything the store
+            // has — so the id `said` fills goes nowhere.
+            let notice = said(lang::page::list_failed(lang), "", &*error);
+            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(notice));
         }
     }
 }
@@ -595,20 +603,19 @@ fn send_preview(
     event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
     store: &Arc<Mutex<SessionStore>>,
     id: &str,
+    lang: Lang,
 ) {
-    match session_preview(&store.lock().unwrap(), id) {
+    match session_preview(&store.lock().unwrap(), id, lang) {
         Ok(Some(preview)) => {
             let _ = event_tx.send(aivora_tui::UiEvent::SessionPreview(preview));
         }
         Ok(None) => {
-            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
-                "Không tìm thấy phiên {id}."
-            )));
+            let notice = lang::page::session_missing(lang).replace("{id}", id);
+            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(notice));
         }
         Err(error) => {
-            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
-                "Không đọc được phiên {id}: {error:#}"
-            )));
+            let notice = said(lang::page::session_failed(lang), id, &*error);
+            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(notice));
         }
     }
 }
@@ -627,15 +634,18 @@ fn write_and_list(
     store: &Arc<Mutex<SessionStore>>,
     written: Result<SessionInfo>,
     refusal: String,
+    lang: Lang,
 ) {
     match written {
         // The list carries the store's own bits, so re-sending it is what puts
         // the new archive mark, name or `●` on the row the reader is looking at.
-        Ok(_) => send_rows(event_tx, store),
+        Ok(_) => send_rows_in(event_tx, store, lang),
         Err(error) => {
-            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
-                "{refusal}: {error:#}"
-            )));
+            // One sentence, not two clauses bolted together: the refusal names
+            // the session and the store says why, in whichever language the run
+            // speaks.
+            let notice = format!("{refusal}: {error:#}");
+            let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(notice));
         }
     }
 }
@@ -650,11 +660,11 @@ fn mark_read(
     event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
     store: &Arc<Mutex<SessionStore>>,
     id: &str,
+    lang: Lang,
 ) {
     if let Err(error) = store.lock().unwrap().set_read(id, true) {
-        let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
-            "Không đánh dấu đã đọc được phiên {id}: {error:#}"
-        )));
+        let notice = said(lang::page::mark_read_failed(lang), id, &*error);
+        let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(notice));
     }
 }
 
@@ -673,9 +683,14 @@ pub(crate) fn serve_page(
     busy: bool,
     stats: &Arc<Mutex<TurnStats>>,
 ) -> Option<(Arc<InProcessBackend>, String)> {
+    // The language the run speaks, read from the config this setup carries: the
+    // same read the surface's own frames make, so a notice cannot arrive in a
+    // language the page is not drawn in. `/lang` writes it back here, so a
+    // reader who switches mid-session is answered in the language they chose.
+    let lang = lang::lang_of(&setup.cfg);
     match request {
         aivora_tui::UiRequest::List => {
-            send_rows(event_tx, store);
+            send_rows_in(event_tx, store, lang);
             None
         }
         // `/context` is answered before it gets here: the breakdown needs the
@@ -709,7 +724,7 @@ pub(crate) fn serve_page(
         // prompt live with the loop, not with the page's store.
         aivora_tui::UiRequest::SetMode { .. } => None,
         aivora_tui::UiRequest::Preview(id) => {
-            send_preview(event_tx, store, &id);
+            send_preview(event_tx, store, &id, lang);
             None
         }
         // The store's own three: they move nothing on the surface, so the write
@@ -718,38 +733,28 @@ pub(crate) fn serve_page(
         // back to the page is here.
         aivora_tui::UiRequest::Archive { id, archived } => {
             let written = store.lock().unwrap().set_archived(&id, archived);
-            let refusal = match archived {
-                true => format!("Không lưu trữ được phiên {id}"),
-                false => format!("Không bỏ lưu trữ được phiên {id}"),
-            };
-            write_and_list(event_tx, store, written, refusal);
+            let refusal = lang::page::archive_refused(lang, archived).replace("{id}", &id);
+            write_and_list(event_tx, store, written, refusal, lang);
             None
         }
         aivora_tui::UiRequest::Rename { id, name } => {
             let written = store.lock().unwrap().rename_session(&id, &name);
-            write_and_list(
-                event_tx,
-                store,
-                written,
-                format!("Không đổi tên được phiên {id}"),
-            );
+            let refusal = lang::page::rename_refused(lang).replace("{id}", &id);
+            write_and_list(event_tx, store, written, refusal, lang);
             None
         }
         aivora_tui::UiRequest::Read { id, read } => {
             let written = store.lock().unwrap().set_read(&id, read);
-            let refusal = match read {
-                true => format!("Không đánh dấu đã đọc được phiên {id}"),
-                false => format!("Không đánh dấu chưa đọc được phiên {id}"),
-            };
-            write_and_list(event_tx, store, written, refusal);
+            let refusal = lang::page::read_refused(lang, read).replace("{id}", &id);
+            write_and_list(event_tx, store, written, refusal, lang);
             None
         }
         // The row the reader came from is not a switch: the conversation on
         // screen is this session's already, and rebuilding it would clear it.
         // The reader did arrive at it though, so it is read from here on.
         aivora_tui::UiRequest::Open(id) if id.trim() == session => {
-            mark_read(event_tx, store, session);
-            send_rows(event_tx, store);
+            mark_read(event_tx, store, session, lang);
+            send_rows_in(event_tx, store, lang);
             None
         }
         aivora_tui::UiRequest::Open(id) => {
@@ -757,7 +762,8 @@ pub(crate) fn serve_page(
             // the page waits for it instead: the turn is never cancelled or
             // paused to look at another session.
             if busy {
-                let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(WAIT_FOR_TURN.to_string()));
+                let notice = lang::page::wait_for_turn(lang).to_string();
+                let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(notice));
                 return None;
             }
             let wanted = id.trim().to_string();
@@ -768,25 +774,23 @@ pub(crate) fn serve_page(
             let info = match store.lock().unwrap().session_info(&target) {
                 Ok(info) => info,
                 Err(error) => {
-                    let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
-                        "Không đọc được phiên {target}: {error:#}"
-                    )));
+                    let notice = said(lang::page::session_failed(lang), &target, &*error);
+                    let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(notice));
                     return None;
                 }
             };
             if !fresh {
                 let Some(info) = info.as_ref() else {
-                    let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
-                        "Không tìm thấy phiên {target}."
-                    )));
+                    let notice = lang::page::session_missing(lang).replace("{id}", &target);
+                    let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(notice));
                     return None;
                 };
                 // Another process holds it: two drivers of one session is what
                 // the lease exists to prevent.
                 let me = i64::from(std::process::id());
                 if info.lease_is_fresh() && info.lease_pid.is_some_and(|pid| pid != me) {
-                    let _ =
-                        event_tx.send(aivora_tui::UiEvent::PageNotice(HELD_ELSEWHERE.to_string()));
+                    let notice = lang::page::held_elsewhere(lang).to_string();
+                    let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(notice));
                     return None;
                 }
             }
@@ -845,7 +849,7 @@ pub(crate) fn serve_page(
                     *stats.lock().unwrap() = TurnStats::default();
                     // The reader is in this session now, so its finished turn has
                     // been seen: the `●` comes off before the list is re-sent.
-                    mark_read(event_tx, store, &target);
+                    mark_read(event_tx, store, &target, lang);
                     if let Some(header) = header {
                         let _ = event_tx.send(aivora_tui::UiEvent::Session(header));
                     }
@@ -853,14 +857,13 @@ pub(crate) fn serve_page(
                     // cleared the transcript: the stored conversation follows it
                     // into the page the reader is now standing in, and the plan
                     // it ended on follows the conversation.
-                    restore(event_tx, store, &target);
-                    send_rows(event_tx, store);
+                    restore(event_tx, store, &target, lang);
+                    send_rows_in(event_tx, store, lang);
                     Some((next, target))
                 }
                 Err(error) => {
-                    let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(format!(
-                        "Chưa nắm được phiên {target}: {error:#}"
-                    )));
+                    let notice = said(lang::page::open_failed(lang), &target, &*error);
+                    let _ = event_tx.send(aivora_tui::UiEvent::PageNotice(notice));
                     None
                 }
             }

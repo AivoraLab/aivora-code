@@ -9,6 +9,8 @@
 //!
 //! Nothing here reads the store, knows a pid or draws a cell.
 
+use crate::lang::{self, Lang};
+
 /// What a session is doing, as far as the surface can tell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum State {
@@ -251,9 +253,13 @@ pub enum Action {
 /// One line of the left column: a folder and how many sessions it holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
-    /// `None` is the `All` row; `Some("")` would be a session with no
-    /// directory, which the store never writes.
+    /// `None` is the row that stands for every directory; `Some("")` would be a
+    /// session with no directory, which the store never writes.
     pub path: Option<String>,
+    /// The project's own name, which nobody translates. The row that stands for
+    /// every directory carries a placeholder here and is named by the view, in
+    /// the language the page speaks, because a row that means "all of them" is
+    /// the page's word rather than a folder's.
     pub label: String,
     pub count: usize,
     /// The most attention any session inside is asking for, which is what the
@@ -465,6 +471,15 @@ pub struct Page {
     named: std::collections::BTreeMap<String, String>,
     /// Whether the key help is unfolded over the page.
     help: bool,
+    /// The language this page speaks.
+    ///
+    /// The page owns it rather than being handed one per frame because two of
+    /// its surfaces read it at different moments: the view draws the key line
+    /// and the help screen from it, and a refusal a key press leaves behind is
+    /// worded from it long after the frame that drew the key was gone. English
+    /// until a caller says otherwise, which is the language an installation
+    /// that configured nothing reads.
+    lang: Lang,
 }
 
 impl Page {
@@ -481,6 +496,25 @@ impl Page {
             page.fold_families();
         }
         page
+    }
+
+    /// The language this page speaks.
+    pub fn lang(&self) -> Lang {
+        self.lang
+    }
+
+    /// Speak `lang` from now on: the key line, the help screen, the words each
+    /// mark is explained with and the refusals the page says back all follow it
+    /// from the next frame, without the list being read again.
+    pub fn set_lang(&mut self, lang: Lang) {
+        self.lang = lang;
+    }
+
+    /// The same page, speaking `lang`: what a caller that opens it and knows the
+    /// run's language uses, so nothing is drawn in the default language first.
+    pub fn with_lang(mut self, lang: Lang) -> Page {
+        self.lang = lang;
+        self
     }
 
     /// Name a row whose name arrived after the list did. A session the binary
@@ -1142,20 +1176,21 @@ impl Page {
     /// Unarchiving is refused on the same two, so the rule is one rule: a session
     /// this process cannot act on is not acted on. The page does not flip the bit
     /// — [`Page::set_archived`] lands what the store says — so a write that fails
-    /// cannot leave the list showing something the store never agreed to.
+    /// cannot leave the list showing something the store never agreed to. What it
+    /// says back is in the language the page speaks, which is the same one its
+    /// key line is drawn in.
     pub fn toggle_archive(&mut self, waiting: bool) -> Option<(String, bool)> {
         let row = self.selected_row()?;
         if row.id == self.current {
             let notice = match waiting {
-                true => "Không lưu trữ phiên đang mở: phiên này đang chờ bạn trả lời.",
-                false => "Không lưu trữ phiên đang mở.",
+                true => lang::sessions::NO_ARCHIVE_WAITING,
+                false => lang::sessions::NO_ARCHIVE_OPEN,
             };
-            self.notice = Some(notice.to_string());
+            self.notice = Some(notice.of(self.lang).to_string());
             return None;
         }
         if row.open_elsewhere.is_some() {
-            self.notice =
-                Some("Phiên đang mở ở tiến trình Aivora khác, không lưu trữ được.".to_string());
+            self.notice = Some(lang::sessions::NO_ARCHIVE_HELD.of(self.lang).to_string());
             return None;
         }
         Some((row.id.clone(), !row.archived))
@@ -2208,7 +2243,7 @@ mod tests {
     /// says why — more sharply while the surface is waiting on the reader for it.
     #[test]
     fn archiving_the_current_session_is_refused_with_a_notice() {
-        let mut page = Page::new(registry(), "s1");
+        let mut page = Page::new(registry(), "s1").with_lang(Lang::Vi);
         assert_eq!(page.toggle_archive(false), None);
         assert_eq!(page.notice(), Some("Không lưu trữ phiên đang mở."));
 
@@ -2223,6 +2258,19 @@ mod tests {
             Some(false),
             "and nothing was filed"
         );
+
+        // The same refusal in the other language: the rule is the page's, the
+        // words are the reader's.
+        let mut page = Page::new(registry(), "s1");
+        assert_eq!(page.lang(), Lang::En, "English until a caller says so");
+        assert_eq!(page.toggle_archive(false), None);
+        assert_eq!(page.notice(), Some("The open session is not archived."));
+        assert_eq!(page.toggle_archive(true), None);
+        let notice = page.notice().expect("a notice");
+        assert!(
+            notice.contains("waiting for your answer"),
+            "the sharpened notice in English: {notice:?}"
+        );
     }
 
     /// A session another live process holds is not filed away either: this page
@@ -2231,7 +2279,7 @@ mod tests {
     fn archiving_a_session_open_in_another_process_is_refused() {
         let mut rows = registry();
         rows[1].open_elsewhere = Some(4242);
-        let mut page = Page::new(rows, "s1");
+        let mut page = Page::new(rows, "s1").with_lang(Lang::Vi);
         page.step(1);
         assert_eq!(page.selected_row().map(|row| row.id.as_str()), Some("s2"));
 

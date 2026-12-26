@@ -546,7 +546,9 @@ pub(crate) async fn run_tui(
                     // The page lists the sessions itself now, so no line list
                     // goes into the conversation: the rows are the answer, and
                     // they land in the page when it is the one asking.
-                    send_rows(&event_tx, &backend.store());
+                    // The rows carry words: the list a reader is shown was
+                    // built in the default language until now, whatever the run spoke.
+                    send_rows_in(&event_tx, &backend.store(), lang);
                     String::new()
                 }
                 "compact" => match backend.compact_now().await {

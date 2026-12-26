@@ -7,6 +7,10 @@
 //! every cell of its rect instead of writing into what was there. Every
 //! measurement is in display cells rather than characters, because a Vietnamese
 //! title is cut with `…` and must never be split inside a glyph.
+//!
+//! Nothing here chooses a language: the page carries the one the run speaks, and
+//! every word this module paints — the title, the filters, the state of a
+//! session, the keys and the help — is looked up in it.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -14,6 +18,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::lang::{self, Lang};
 use crate::mouse::{self, Hover};
 use crate::sessions::{Attention, Column, Kind, ListLine, Page, Place, PreviewRow, Row, Sort};
 use crate::{
@@ -36,10 +41,6 @@ const WITH_FOLDERS: u16 = 100;
 const MIN_NAME: usize = 8;
 /// Blank cells between two foot messages, so neither reads as one sentence.
 const GAP: u16 = 4;
-/// The title of the page.
-const TITLE: &str = "Sessions";
-/// The search field before anything is typed into it.
-const PLACEHOLDER: &str = " Search sessions";
 /// What stands between two filters on the line under the search.
 const FILTER_SEP: &str = " · ";
 /// The mark on the row of the session this process is driving. It is not one of
@@ -68,44 +69,6 @@ const STEER_MARK: &str = "↳ ";
 /// How far a step or a note is indented. A step is detail of the turn above it
 /// rather than words of its own, so it sits under them and not beside them.
 const STEP_INDENT: &str = "  ";
-/// The keys that work while the list has them, in the order a reader learns
-/// them: move, change column, open, then the keys that act on one session, then
-/// the filters. It is longer than a narrow window can hold and is allowed to be
-/// cut, because the help screen spells every one of them out in full.
-const KEYS: &str = "↑↓ di chuyển · ← thư mục · Enter mở · n phiên mới · / tìm · a lưu trữ · r đổi tên · u chưa đọc · Space gập · s . c g bộ lọc · ? trợ giúp · Esc đóng";
-/// And the keys that work while the search field does. Naming the list's keys
-/// here would be a promise the page cannot keep: they do nothing until the
-/// field gives them back.
-const KEYS_SEARCH: &str = "↑↓ di chuyển · →/Enter mở · Esc rời ô tìm";
-/// The rename field's own two keys: one line, saved or dropped.
-const KEYS_RENAME: &str = "Enter lưu · Esc hủy";
-/// The help screen's one key, said the same way the help screen itself says it.
-const KEYS_HELP: &str = "? hoặc Esc đóng";
-/// Every key the page answers and what it does, in the order the help screen
-/// prints them.
-///
-/// This is the page's whole keyboard in one place: a key that is not here is
-/// not answered by the page, so the help screen cannot promise what the key
-/// handler does not do. `s`, `.`, `c` and `g` share a line because they are one
-/// idea — the filter line under the search — and a reader learns them together.
-const HELP_KEYS: [(&str, &str); 13] = [
-    ("↑ ↓", "di chuyển con trỏ trong cột đang chọn"),
-    ("←", "sang cột thư mục"),
-    ("→ Enter", "mở phiên đang chọn, hoặc vào thư mục đang chọn"),
-    ("n", "phiên mới"),
-    ("/", "tìm phiên theo tên, mã và thư mục"),
-    ("a", "lưu trữ phiên đang chọn, hoặc bỏ lưu trữ"),
-    ("r", "đổi tên phiên đang chọn"),
-    ("u", "chuyển phiên đang chọn giữa chưa đọc và đã đọc"),
-    ("Space", "gập hoặc mở nhóm phiên con của phiên đang chọn"),
-    (
-        "s . c g",
-        "bộ lọc: sắp xếp, kho lưu trữ, thư mục này, thư mục đã mất",
-    ),
-    ("PgUp PgDn", "cuộn phần xem trước"),
-    ("?", "mở hoặc đóng trợ giúp này"),
-    ("Esc", "đóng trang"),
-];
 /// The marks the page draws, in the order it ranks them: one line of the help
 /// screen each, and the drawing order is the ladder the whole page uses, so a
 /// reader who learns the list here reads the list anywhere.
@@ -117,10 +80,6 @@ const HELP_MARKS: [Attention; 6] = [
     Attention::Unread,
     Attention::NothingNew,
 ];
-/// Said at the foot of the page when the lease on the session belongs to
-/// another live process, where a reader looks after a key did nothing.
-const ELSEWHERE_FOOT: &str =
-    "Phiên này đang mở ở tiến trình Aivora khác. Đóng ở đó rồi mở lại ở đây.";
 
 /// What the frame painted, so a click can land on a folder or a session.
 pub(crate) struct Layout {
@@ -175,6 +134,11 @@ pub(crate) struct Here<'a> {
 /// `hover` is what the pointer is over, if it is over something the page answers
 /// a click on: the row it names is painted as the place a press would land, and
 /// a row it does not name is painted exactly as it always was.
+///
+/// Every word of the frame — the title, the search field, the filter line, the
+/// state of a session, the keys at the foot and the help screen — is read from
+/// the language the page carries, so one language is never mixed with the other
+/// in the same frame.
 pub(crate) fn draw(
     frame: &mut Frame,
     area: Rect,
@@ -405,6 +369,7 @@ fn paint(
     now: i64,
     hover: Option<Hover>,
 ) -> Painted {
+    let lang = page.lang();
     // The page sits on top of the transcript, so its whole rect is cleared
     // first, margins included: whatever was there must not read as part of this
     // page.
@@ -421,7 +386,14 @@ fn paint(
 
     if plan.title_y < plan.bottom {
         let style = ink(CYAN).add_modifier(Modifier::BOLD);
-        put(buf, plan.title_y, plan.left, plan.width, TITLE, style);
+        put(
+            buf,
+            plan.title_y,
+            plan.left,
+            plan.width,
+            lang::sessions::TITLE.of(lang),
+            style,
+        );
     }
     if plan.search_y < plan.bottom {
         // The rename field takes the search line while it is open. The two are
@@ -429,18 +401,18 @@ fn paint(
         // what keeps the reader's eye where their keys went.
         match page.rename_input() {
             Some(text) => draw_rename(buf, plan.search_y, plan.left, plan.width, text),
-            None => draw_search(buf, plan.search_y, plan.left, plan.width, page),
+            None => draw_search(buf, plan.search_y, plan.left, plan.width, page, lang),
         }
     }
     if plan.filter_y < plan.bottom {
-        draw_filter(buf, plan.filter_y, plan.left, plan.width, page);
+        draw_filter(buf, plan.filter_y, plan.left, plan.width, page, lang);
     }
 
     // The help screen stands in for the three columns rather than sitting on
     // top of them: it is the same page answering a different question, and a
     // popup over a list nobody can act on would only half hide work.
     if page.help() {
-        draw_help(buf, plan.body);
+        draw_help(buf, plan.body, lang);
         if plan.foot_y >= plan.body.top() && plan.foot_y < plan.bottom {
             draw_foot(buf, plan.foot_y, plan.left, plan.width, page);
         }
@@ -480,11 +452,15 @@ fn paint(
 
 /// The search field: the slash, then either the placeholder, what was typed, or
 /// what was typed plus a caret while the field holds the keys.
-fn draw_search(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page) {
+fn draw_search(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page, lang: Lang) {
     // The space after the slash belongs to the field, so the query starts where
     // the placeholder starts and the caret sits right after the last character.
     let (text, style, caret) = if page.query().is_empty() && !page.searching() {
-        (PLACEHOLDER.to_string(), ink(NOTE), false)
+        (
+            lang::sessions::SEARCH.of(lang).to_string(),
+            ink(NOTE),
+            false,
+        )
     } else {
         (
             format!(" {}", page.query()),
@@ -531,19 +507,23 @@ fn draw_field(buf: &mut Buffer, row: Rect, key: char, text: &str, style: Style, 
 /// The line under the search: the four things this page can be sorted and
 /// filtered by. An enabled filter is bright with its key letter in the accent; a
 /// disabled one is a single muted phrase, because it is not doing anything yet.
-fn draw_filter(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page) {
+fn draw_filter(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page, lang: Lang) {
     let filters = page.filters();
     let sort = match filters.sort {
-        Sort::Activity => " sorted by activity",
-        Sort::Name => " sorted by name",
+        Sort::Activity => lang::sessions::SORT_ACTIVITY,
+        Sort::Name => lang::sessions::SORT_NAME,
     };
     // The sort is always on: the list is always ordered by one thing or the
     // other, so this filter is never drawn as if it were off.
     let pieces = [
-        ('s', sort, true),
-        ('.', " archived", filters.archived),
-        ('c', " this folder", filters.this_folder),
-        ('g', " gone folders", filters.gone),
+        ('s', sort.of(lang), true),
+        ('.', lang::sessions::ARCHIVED.of(lang), filters.archived),
+        (
+            'c',
+            lang::sessions::THIS_FOLDER.of(lang),
+            filters.this_folder,
+        ),
+        ('g', lang::sessions::GONE.of(lang), filters.gone),
     ];
 
     let mut at = x;
@@ -607,6 +587,7 @@ fn draw_folders(
         return painted;
     }
     let width = rect.width as usize;
+    let lang = page.lang();
     // The keys being here is what makes the marker bright; while they are on
     // the list the chosen folder still shows, so the reader can see what the
     // list is filtered to.
@@ -667,7 +648,13 @@ fn draw_folders(
         } else {
             ink(NOTE)
         });
-        let label = fit(&folder.label, label_w);
+        // The row that stands for every directory is the page's own word for
+        // it; the others are the project's name, which is nobody's to translate.
+        let named = match folder.path.is_none() {
+            true => lang::sessions::ALL.of(lang),
+            false => folder.label.as_str(),
+        };
+        let label = fit(named, label_w);
         put(buf, y, label_x, label_w as u16, &label, label_style);
         let mark = folder.attention.glyph().to_string();
         put(
@@ -702,6 +689,7 @@ fn draw_list(
     now: i64,
     hover: Option<Hover>,
 ) -> Vec<(u16, usize)> {
+    let lang = page.lang();
     let mut painted = Vec::new();
     if rect.width == 0 || rect.height == 0 {
         return painted;
@@ -807,7 +795,8 @@ fn draw_list(
                     painted.push((y, *at));
                     continue;
                 }
-                let (tail, tail_w) = pick_tail(&tail_of(row, now), &time_of(row, now), room);
+                let (tail, tail_w) =
+                    pick_tail(&tail_of(row, now, lang), &time_of(row, now, lang), room);
                 let show_tail = tail_w > 0;
                 let name_room = if show_tail { room - tail_w - 1 } else { room };
                 // A folded group says after its name how many rows it is
@@ -906,6 +895,7 @@ fn draw_preview(
     if rect.width == 0 || rect.height == 0 {
         return nothing;
     }
+    let lang = page.lang();
     let row = page.selected_row();
     let mut y = rect.y;
 
@@ -929,7 +919,7 @@ fn draw_preview(
     // session at all has no state to name, so it draws none.
     if let Some(row) = row {
         if y < rect.bottom() {
-            let status = status_of(attention_of(page, row, here));
+            let status = status_of(lang, attention_of(page, row, here));
             put(buf, y, rect.x, rect.width, status, ink(NOTE));
             y = y.saturating_add(1);
         }
@@ -983,7 +973,7 @@ fn draw_preview(
             break;
         }
         let at = text.y.saturating_add(offset);
-        draw_preview_row(buf, at, text.x, text.width, row, hover);
+        draw_preview_row(buf, at, text.x, text.width, row, hover, lang);
     }
     text
 }
@@ -1003,6 +993,7 @@ fn draw_preview_row(
     width: u16,
     row: &PreviewRow,
     hover: Option<Hover>,
+    lang: Lang,
 ) {
     let band = match row {
         // A one-step run is a summary the reader cannot fold, so it is a fact to
@@ -1053,21 +1044,21 @@ fn draw_preview_row(
         },
         PreviewRow::Steps { count, open, .. } => {
             let (mark, hint) = if *open {
-                ('▾', " bước · bấm để gập")
+                ('▾', lang::sessions::STEPS_OPEN)
             } else {
-                ('▸', " bước · bấm để mở")
+                ('▸', lang::sessions::STEPS_CLOSED)
             };
             // The mark spelling out that the row opens is the row's own glyph,
             // so it is the one run the pointer leaves in the accent; the count is
             // the one number worth reading, and the rest is the muted summary.
-            let lead = " Đã chạy ";
+            let lead = lang::sessions::STEPS_LEAD.of(lang);
             let glyph = mark.to_string();
             let number = count.to_string();
             let spans = [
                 (glyph.as_str(), band.accent(ink(GROUP))),
                 (lead, band.tint(ink(GROUP))),
                 (number.as_str(), band.tint(ink(USER_TEXT))),
-                (hint, band.tint(ink(GROUP))),
+                (hint.of(lang), band.tint(ink(GROUP))),
             ];
             put_spans(buf, y, x, width, &spans);
         }
@@ -1081,33 +1072,38 @@ fn draw_preview_row(
 /// own margin, and it stops at the foot of that body instead of scrolling: a
 /// reader opens it to read it whole, and a window too short for the whole of it
 /// still shows the beginning of each block in the order the page teaches them.
-fn draw_help(buf: &mut Buffer, rect: Rect) {
+fn draw_help(buf: &mut Buffer, rect: Rect, lang: Lang) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
     // Both blocks line up on one column, the widest key of the list, so the
     // marks under it start where the keys do and the two read as one page
     // rather than as two lists that happen to be near each other.
-    let column = HELP_KEYS
+    let column = lang::sessions::KEY_HELP
         .iter()
         .map(|(key, _)| key.width())
         .chain(std::iter::once(1))
         .max()
         .unwrap_or(1);
     let mut y = rect.y;
-    y = match help_title(buf, rect, y, "Phím") {
+    y = match help_title(buf, rect, y, lang::sessions::HELP_KEYS.of(lang)) {
         Some(next) => next,
         None => return,
     };
-    for (key, does) in HELP_KEYS {
-        y = match help_row(buf, rect, y, column, key, ink(CYAN), does) {
+    for (key, does) in lang::sessions::KEY_HELP {
+        y = match help_row(buf, rect, y, column, key, ink(CYAN), does.of(lang)) {
             Some(next) => next,
             None => return,
         };
     }
     // One blank row between the blocks: they are two lists of different things,
     // and running them together would make a mark read as a key.
-    y = match help_title(buf, rect, y.saturating_add(1), "Ký hiệu") {
+    y = match help_title(
+        buf,
+        rect,
+        y.saturating_add(1),
+        lang::sessions::HELP_MARKS.of(lang),
+    ) {
         Some(next) => next,
         None => return,
     };
@@ -1119,7 +1115,7 @@ fn draw_help(buf: &mut Buffer, rect: Rect) {
             column,
             &mark.glyph().to_string(),
             glyph_ink(mark),
-            status_of(mark),
+            status_of(lang, mark),
         ) {
             Some(next) => next,
             None => return,
@@ -1171,6 +1167,7 @@ fn help_row(
 /// The last row: what went wrong or what the binary answered, then the keys
 /// that work right now.
 fn draw_foot(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page) {
+    let lang = page.lang();
     let open_elsewhere = page
         .selected_row()
         .is_some_and(|row| row.open_elsewhere.is_some());
@@ -1181,7 +1178,7 @@ fn draw_foot(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page) {
     if open_elsewhere {
         // Repeating the preview's warning here is what the reader sees after
         // pressing Enter on a session another process holds.
-        pieces.push((ELSEWHERE_FOOT, ink(PROMPT)));
+        pieces.push((lang::sessions::ELSEWHERE_FOOT.of(lang), ink(PROMPT)));
     }
     // The foot names the keys that work in the mode the page is in, and only
     // those: the search field, the rename field and the help screen each have
@@ -1189,14 +1186,15 @@ fn draw_foot(buf: &mut Buffer, y: u16, x: u16, width: u16, page: &Page) {
     // order the key handler takes the modes in, so the two cannot disagree
     // about which one is up.
     let keys = if page.searching() {
-        KEYS_SEARCH
+        lang::sessions::KEYS_SEARCH
     } else if page.help() {
-        KEYS_HELP
+        lang::sessions::KEYS_HELP
     } else if page.rename_input().is_some() {
-        KEYS_RENAME
+        lang::sessions::KEYS_RENAME
     } else {
-        KEYS
-    };
+        lang::sessions::KEYS
+    }
+    .of(lang);
     pieces.push((keys, ink(GROUP)));
 
     let mut at = x;
@@ -1235,7 +1233,8 @@ fn attention_of(page: &Page, row: &Row, here: Here<'_>) -> Attention {
     said
 }
 
-/// What the preview says the session is doing.
+/// What the preview says the session is doing, in the language the page
+/// speaks.
 ///
 /// Every session has a line here, including one with nothing to report: the
 /// facts below it say what the session is, and the reader should never have to
@@ -1244,15 +1243,16 @@ fn attention_of(page: &Page, row: &Row, here: Here<'_>) -> Attention {
 /// beside its marks, so the page cannot explain a glyph two ways — a lease in
 /// another live process outranks a turn here, and the two cannot both be true of
 /// a healthy tree anyway, since the process holding the lease is not this one.
-fn status_of(attention: Attention) -> &'static str {
-    match attention {
-        Attention::OpenElsewhere => "Đang mở ở tiến trình Aivora khác",
-        Attention::Waiting => "Chờ bạn trả lời",
-        Attention::Working => "Đang chạy",
-        Attention::Failed => "Lượt trước bị dừng",
-        Attention::Unread => "Chưa đọc",
-        Attention::NothingNew => "Không có gì mới",
-    }
+fn status_of(lang: Lang, attention: Attention) -> &'static str {
+    let words = match attention {
+        Attention::OpenElsewhere => lang::sessions::OPEN_ELSEWHERE,
+        Attention::Waiting => lang::sessions::WAITING,
+        Attention::Working => lang::sessions::WORKING,
+        Attention::Failed => lang::sessions::FAILED,
+        Attention::Unread => lang::sessions::UNREAD,
+        Attention::NothingNew => lang::sessions::NOTHING_NEW,
+    };
+    words.of(lang)
 }
 
 /// The colour of a mark: the state it stands for, in the page's own palette
@@ -1295,8 +1295,8 @@ fn pick_tail(full: &str, time: &str, room: usize) -> (String, usize) {
 /// The muted half of a session row: which project it is in and how long ago it
 /// was last written. A part the store never recorded is left out rather than
 /// printed as a gap or as a made-up number.
-fn tail_of(row: &Row, now: i64) -> String {
-    [row.folder(), time_of(row, now)]
+fn tail_of(row: &Row, now: i64, lang: Lang) -> String {
+    [row.folder(), time_of(row, now, lang)]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<String>>()
@@ -1305,35 +1305,37 @@ fn tail_of(row: &Row, now: i64) -> String {
 
 /// How long ago the session was last written, or nothing when the store never
 /// dated it.
-fn time_of(row: &Row, now: i64) -> String {
+fn time_of(row: &Row, now: i64, lang: Lang) -> String {
     if row.updated > 0 {
-        relative(row.updated, now)
+        relative(row.updated, now, lang)
     } else {
         String::new()
     }
 }
 
-/// How long ago a session was written, in the one unit the list has room for.
-fn relative(updated: i64, now: i64) -> String {
+/// How long ago a session was written, in the one unit the list has room for
+/// and in the language the page speaks: the count is the same number, but the
+/// unit behind it is a word, and each language places it its own way.
+fn relative(updated: i64, now: i64, lang: Lang) -> String {
     // A clock behind ours is not a future session; it is the same second seen
     // from two sides.
     let seconds = now.saturating_sub(updated).max(0);
     if seconds < 60 {
-        return "just now".to_string();
+        return lang::sessions::NOW.of(lang).to_string();
     }
     let minutes = seconds / 60;
     if minutes < 60 {
-        return format!("{minutes}m ago");
+        return lang::sessions::ago(lang, minutes, lang::sessions::MINUTES);
     }
     let hours = minutes / 60;
     if hours < 24 {
-        return format!("{hours}h ago");
+        return lang::sessions::ago(lang, hours, lang::sessions::HOURS);
     }
     let days = hours / 24;
     if days < 7 {
-        return format!("{days}d ago");
+        return lang::sessions::ago(lang, days, lang::sessions::DAYS);
     }
-    format!("{}w ago", days / 7)
+    lang::sessions::ago(lang, days / 7, lang::sessions::WEEKS)
 }
 
 /// `text` cut to `cells` display cells, ending in `…` when anything was lost.
@@ -1739,10 +1741,11 @@ mod tests {
         assert!(rows[2].contains("g gone folders"), "{rows:?}");
         // The keys are the last row, and the browsing line is longer than a
         // 120-column window: it is cut with `…` rather than wrapped, which is
-        // what the help screen is for.
+        // what the help screen is for. A page nobody told a language is drawn
+        // in the default one, which is English.
         assert!(
-            rows[29].starts_with(" ↑↓ di chuyển"),
-            "the keys are the last row: {rows:?}"
+            rows[29].starts_with(" ↑↓ move"),
+            "the keys are the last row, in the default language: {rows:?}"
         );
         assert!(
             rows[29].ends_with('…'),
@@ -1802,6 +1805,171 @@ mod tests {
         // columns of the page are blank, not inherited from the transcript.
         assert_eq!(cells(&terminal, 0, 12, 1), " ");
         assert_eq!(cells(&terminal, 119, 12, 1), " ");
+    }
+
+    /// The whole frame follows the language the page carries, cell by cell:
+    /// the title, the search field, the filter line, the keys and the help
+    /// screen are one table read one way, so the same page drawn twice is two
+    /// pages a reader of one language can read and no mixture of both.
+    #[test]
+    fn the_same_page_drawn_in_the_two_languages_does_not_read_alike() {
+        let mut english = Page::new(registry(), "s1");
+        assert_eq!(
+            english.lang(),
+            Lang::En,
+            "a page nobody told a language speaks the default one"
+        );
+        let (en, _) = render(&mut english, 120, 30, "s1", NOW);
+        let en_rows = screen(&en);
+
+        let mut vietnamese = Page::new(registry(), "s1").with_lang(Lang::Vi);
+        let (vi, _) = render(&mut vietnamese, 120, 30, "s1", NOW);
+        let vi_rows = screen(&vi);
+
+        // The default frame is English: nothing on it is Vietnamese, and the
+        // four lines this page has words on say the English words.
+        assert!(
+            en_rows[0].trim_start().starts_with("Sessions"),
+            "the title: {en_rows:?}"
+        );
+        assert!(
+            en_rows[1].trim_start().starts_with("/ Search sessions"),
+            "the search field: {en_rows:?}"
+        );
+        assert!(
+            en_rows[2].contains("s sorted by activity"),
+            "the filters: {en_rows:?}"
+        );
+        assert!(en_rows[29].starts_with(" ↑↓ move"), "the keys: {en_rows:?}");
+        for unwanted in ["Phiên", "Tìm phiên", "di chuyển", "sắp theo"] {
+            assert!(
+                !en_rows
+                    .join(
+                        "
+"
+                    )
+                    .contains(unwanted),
+                "nothing Vietnamese on the default frame: {unwanted}"
+            );
+        }
+
+        // The same cells in Vietnamese, and the same page underneath: the
+        // sessions, their folders and their times are the reader's data and are
+        // painted whoever is reading.
+        assert!(
+            vi_rows[0].trim_start().starts_with("Phiên"),
+            "the title: {vi_rows:?}"
+        );
+        assert!(
+            vi_rows[1].trim_start().starts_with("/ Tìm phiên"),
+            "the search field: {vi_rows:?}"
+        );
+        assert!(
+            vi_rows[2].contains("s sắp theo hoạt động"),
+            "the filters: {vi_rows:?}"
+        );
+        assert!(
+            vi_rows[29].starts_with(" ↑↓ di chuyển"),
+            "the keys: {vi_rows:?}"
+        );
+        assert_ne!(en_rows, vi_rows, "the frame is not the same in both");
+
+        // What is not the page's to word is identical in both frames: a
+        // session's name and its folder are the reader's data, and the `All`
+        // row that stands for every folder is the page's word.
+        for name in ["quét dự án", "aivora-code"] {
+            assert!(
+                en_rows
+                    .join(
+                        "
+"
+                    )
+                    .contains(name),
+                "{name}: {en_rows:?}"
+            );
+            assert!(
+                vi_rows
+                    .join(
+                        "
+"
+                    )
+                    .contains(name),
+                "{name}: {vi_rows:?}"
+            );
+        }
+        assert!(
+            en_rows.iter().any(|row| row.contains(" All ")),
+            "the folder column in English: {en_rows:?}"
+        );
+        assert!(
+            vi_rows.iter().any(|row| row.contains(" Tất cả ")),
+            "and in Vietnamese: {vi_rows:?}"
+        );
+        assert!(
+            !vi_rows
+                .join(
+                    "
+"
+                )
+                .contains(" All "),
+            "the English word is not left in the Vietnamese frame: {vi_rows:?}"
+        );
+
+        // The time is a count and a word, so the same second reads two ways.
+        assert!(
+            en_rows
+                .join(
+                    "
+"
+                )
+                .contains("just now"),
+            "{en_rows:?}"
+        );
+        assert!(
+            vi_rows
+                .join(
+                    "
+"
+                )
+                .contains("vừa xong"),
+            "{vi_rows:?}"
+        );
+        assert!(
+            en_rows
+                .join(
+                    "
+"
+                )
+                .contains("5m ago"),
+            "{en_rows:?}"
+        );
+        assert!(
+            vi_rows
+                .join(
+                    "
+"
+                )
+                .contains("5 phút trước"),
+            "{vi_rows:?}"
+        );
+
+        // The help screen is the same page answering a different question, and
+        // its two headings are words like any other.
+        for (lang, headings) in [
+            (Lang::En, ("Keys", "Marks")),
+            (Lang::Vi, ("Phím", "Ký hiệu")),
+        ] {
+            let mut page = Page::new(registry(), "s1").with_lang(lang);
+            page.toggle_help();
+            let (terminal, _) = render(&mut page, 200, 40, "s1", NOW);
+            let rows = screen(&terminal);
+            for heading in [headings.0, headings.1] {
+                assert!(
+                    rows.iter().any(|row| row.trim() == heading),
+                    "{heading} is a heading of the {lang:?} help: {rows:?}"
+                );
+            }
+        }
     }
 
     /// Every folder row, `All` included, carries the mark of the session inside
@@ -2197,7 +2365,7 @@ mod tests {
 
         // A turn running here is the truth about the current session, even
         // before the store has written anything about it.
-        let mut page = Page::new(rows.clone(), "s1");
+        let mut page = Page::new(rows.clone(), "s1").with_lang(Lang::Vi);
         page.set_preview(preview(
             "s1",
             "deepseek-v4-flash",
@@ -2239,7 +2407,7 @@ mod tests {
             ("s3", false, "Lượt trước bị dừng"),
             ("s2", false, "Không có gì mới"),
         ] {
-            let mut page = Page::new(rows.clone(), current);
+            let mut page = Page::new(rows.clone(), current).with_lang(Lang::Vi);
             page.set_preview(preview(current, "glm-5", &[(Kind::Agent, "dòng khác")]));
             let (terminal, _) = render_live(&mut page, 120, 30, current, busy, NOW);
             let name = cells(&terminal, right_x, 3, right_w);
@@ -2313,7 +2481,7 @@ mod tests {
     /// the sentence.
     #[test]
     fn a_run_of_three_tool_steps_folds_into_one_drawn_row() {
-        let mut page = Page::new(registry(), "s1");
+        let mut page = Page::new(registry(), "s1").with_lang(Lang::Vi);
         page.set_preview(preview(
             "s1",
             "glm-5",
@@ -2365,7 +2533,7 @@ mod tests {
     /// the colour of detail, and the hint turns from opening to folding.
     #[test]
     fn an_opened_run_draws_its_three_step_lines_under_the_summary() {
-        let mut page = Page::new(registry(), "s1");
+        let mut page = Page::new(registry(), "s1").with_lang(Lang::Vi);
         page.set_preview(preview(
             "s1",
             "glm-5",
@@ -2410,7 +2578,7 @@ mod tests {
     /// steps past the whole run and never into the middle of it.
     #[test]
     fn the_preview_starts_the_conversation_at_the_drawn_row_it_is_scrolled_to() {
-        let mut page = Page::new(registry(), "s1");
+        let mut page = Page::new(registry(), "s1").with_lang(Lang::Vi);
         page.set_preview(preview(
             "s1",
             "glm-5",
@@ -2444,7 +2612,7 @@ mod tests {
     /// fold.
     #[test]
     fn the_layout_reports_where_the_conversation_rows_start() {
-        let mut page = Page::new(registry(), "s1");
+        let mut page = Page::new(registry(), "s1").with_lang(Lang::Vi);
         page.set_preview(preview("s1", "glm-5", &[(Kind::Agent, "dòng đầu")]));
         let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
         let at = layout.preview_text;
@@ -2477,7 +2645,7 @@ mod tests {
     fn the_foot_names_the_keys_of_the_mode_the_page_is_in() {
         // Browsing: every key that works while the list has them, said in full
         // on a window wide enough to hold the whole line.
-        let mut page = Page::new(registry(), "s1");
+        let mut page = Page::new(registry(), "s1").with_lang(Lang::Vi);
         let (terminal, _) = render(&mut page, 200, 30, "s1", NOW);
         let foot = cells(&terminal, 1, 29, 198);
         assert!(
@@ -2531,15 +2699,24 @@ mod tests {
     /// three columns were: nothing on it is a folder or a session to click.
     #[test]
     fn the_help_screen_lists_every_working_key_and_every_mark() {
-        let mut page = Page::new(registry(), "s1");
+        let mut page = Page::new(registry(), "s1").with_lang(Lang::Vi);
         page.toggle_help();
         let (terminal, layout) = render(&mut page, 200, 40, "s1", NOW);
         let rows = screen(&terminal);
         let text = rows.join("\n");
 
         // Every line of the help the page hands over is drawn, key and words.
-        for (key, does) in HELP_KEYS {
+        assert!(
+            text.contains(lang::sessions::HELP_KEYS.of(Lang::Vi)),
+            "the keys are headed in the page's language: {rows:?}"
+        );
+        assert!(
+            text.contains(lang::sessions::HELP_MARKS.of(Lang::Vi)),
+            "and so are the marks: {rows:?}"
+        );
+        for (key, does) in lang::sessions::KEY_HELP {
             assert!(text.contains(key), "{key} is missing from {rows:?}");
+            let does = does.of(Lang::Vi);
             assert!(text.contains(does), "{key}'s line is missing: {rows:?}");
         }
         // And the keys the page answers are all of them: a key that quietly left
@@ -2559,7 +2736,9 @@ mod tests {
             "Esc",
         ] {
             assert!(
-                HELP_KEYS.iter().any(|(listed, _)| *listed == key),
+                lang::sessions::KEY_HELP
+                    .iter()
+                    .any(|(listed, _)| *listed == key),
                 "{key} has no line of its own"
             );
         }
@@ -2576,9 +2755,9 @@ mod tests {
                 .find(|(_, line)| line.trim_start().starts_with(&glyph))
                 .unwrap_or_else(|| panic!("{mark:?} has no line: {rows:?}"));
             assert!(
-                line.contains(status_of(mark)),
+                line.contains(status_of(Lang::Vi, mark)),
                 "{mark:?} should be explained as {:?}: {line:?}",
-                status_of(mark)
+                status_of(Lang::Vi, mark)
             );
             let x = column_of(&terminal, y as u16, (0, 200), &glyph);
             assert_eq!(
@@ -2863,7 +3042,7 @@ mod tests {
         rows[0].state = State::Failed;
         rows[1].state = State::Failed;
         rows[3].open_elsewhere = Some(4242);
-        let mut page = Page::new(rows, "s1");
+        let mut page = Page::new(rows, "s1").with_lang(Lang::Vi);
 
         let (terminal, layout) = render_live(&mut page, 120, 30, "s1", true, NOW);
         let rules = rule_columns(&terminal, 4);
@@ -2904,7 +3083,10 @@ mod tests {
             "the preview leads with it: {right:?}"
         );
         let foot = cells(&terminal, 1, 29, 118);
-        assert!(foot.contains(ELSEWHERE_FOOT), "{foot:?}");
+        assert!(
+            foot.contains(lang::sessions::ELSEWHERE_FOOT.of(Lang::Vi)),
+            "{foot:?}"
+        );
         assert!(
             foot.contains("↑↓ di chuyển"),
             "the keys still follow it: {foot:?}"
@@ -2919,7 +3101,7 @@ mod tests {
     fn an_unread_row_is_a_filled_circle_and_a_waiting_one_names_itself() {
         let mut rows = registry();
         rows[1].unread = true;
-        let mut page = Page::new(rows, "s1");
+        let mut page = Page::new(rows, "s1").with_lang(Lang::Vi);
         page.set_waiting(true);
         let (terminal, layout) = render(&mut page, 120, 30, "s1", NOW);
         let rules = rule_columns(&terminal, 4);
@@ -2984,18 +3166,34 @@ mod tests {
     /// Every scale the list prints, and the same second reading as now.
     #[test]
     fn the_relative_time_covers_every_scale_the_list_prints() {
-        assert_eq!(relative(NOW, NOW), "just now", "the same second is now");
-        assert_eq!(relative(NOW - 59, NOW), "just now", "a minute is not up");
-        assert_eq!(relative(NOW - 30, NOW), "just now");
-        assert_eq!(relative(NOW + 30, NOW), "just now", "a clock behind ours");
-        assert_eq!(relative(NOW - 60, NOW), "1m ago");
-        assert_eq!(relative(NOW - 5 * 60, NOW), "5m ago");
-        assert_eq!(relative(NOW - 3600, NOW), "1h ago");
-        assert_eq!(relative(NOW - 3 * 3600, NOW), "3h ago");
-        assert_eq!(relative(NOW - 86_400, NOW), "1d ago");
-        assert_eq!(relative(NOW - 3 * 86_400, NOW), "3d ago");
-        assert_eq!(relative(NOW - 7 * 86_400, NOW), "1w ago");
-        assert_eq!(relative(NOW - 15 * 86_400, NOW), "2w ago");
+        let en = Lang::En;
+        assert_eq!(relative(NOW, NOW, en), "just now", "the same second is now");
+        assert_eq!(
+            relative(NOW - 59, NOW, en),
+            "just now",
+            "a minute is not up"
+        );
+        assert_eq!(relative(NOW - 30, NOW, en), "just now");
+        assert_eq!(
+            relative(NOW + 30, NOW, en),
+            "just now",
+            "a clock behind ours"
+        );
+        assert_eq!(relative(NOW - 60, NOW, en), "1m ago");
+        assert_eq!(relative(NOW - 5 * 60, NOW, en), "5m ago");
+        assert_eq!(relative(NOW - 3600, NOW, en), "1h ago");
+        assert_eq!(relative(NOW - 3 * 3600, NOW, en), "3h ago");
+        assert_eq!(relative(NOW - 86_400, NOW, en), "1d ago");
+        assert_eq!(relative(NOW - 3 * 86_400, NOW, en), "3d ago");
+        assert_eq!(relative(NOW - 7 * 86_400, NOW, en), "1w ago");
+        assert_eq!(relative(NOW - 15 * 86_400, NOW, en), "2w ago");
+        // The count is the same in both; the unit behind it is a word, and
+        // Vietnamese keeps it apart from the number.
+        assert_eq!(relative(NOW - 5 * 60, NOW, Lang::Vi), "5 phút trước");
+        assert_eq!(relative(NOW - 3 * 3600, NOW, Lang::Vi), "3 giờ trước");
+        assert_eq!(relative(NOW - 3 * 86_400, NOW, Lang::Vi), "3 ngày trước");
+        assert_eq!(relative(NOW - 7 * 86_400, NOW, Lang::Vi), "1 tuần trước");
+        assert_eq!(relative(NOW, NOW, Lang::Vi), "vừa xong");
 
         // And the list paints those words, not a raw count.
         let mut page = Page::new(registry(), "s1");
@@ -3297,13 +3495,13 @@ mod tests {
             )
         }
 
-        let mut page = Page::new(registry(), "s1");
+        let mut page = Page::new(registry(), "s1").with_lang(Lang::Vi);
         page.set_preview(steps());
         let (plain, layout) = render(&mut page, 120, 30, "s1", NOW);
         let at = layout.preview_text;
         let (prompt, summary, answer) = (at.y, at.y + 1, at.y + 2);
 
-        let mut page = Page::new(registry(), "s1");
+        let mut page = Page::new(registry(), "s1").with_lang(Lang::Vi);
         page.set_preview(steps());
         let (terminal, _) =
             render_hover(&mut page, 120, 30, "s1", NOW, Some(Hover::Preview(summary)));
@@ -3329,7 +3527,7 @@ mod tests {
 
         // Prose answers nothing, so a pointer over it changes nothing at all.
         for row in [prompt, answer] {
-            let mut page = Page::new(registry(), "s1");
+            let mut page = Page::new(registry(), "s1").with_lang(Lang::Vi);
             page.set_preview(steps());
             let (terminal, _) =
                 render_hover(&mut page, 120, 30, "s1", NOW, Some(Hover::Preview(row)));
