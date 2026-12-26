@@ -4,8 +4,8 @@
 //! or write the state directory of the account running the suite.
 
 use aivora_config::{
-    set_auto_update, set_co_author, set_language, AivoraConfig, Language, AUTO_UPDATE_KEY,
-    CO_AUTHOR_KEY, LANGUAGE_KEY,
+    set_auto_update, set_co_author, set_language, set_permission_mode, AivoraConfig, Language,
+    AUTO_UPDATE_KEY, CO_AUTHOR_KEY, LANGUAGE_KEY,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -186,4 +186,62 @@ fn a_language_is_parsed_from_what_a_person_types() {
     assert_eq!(Language::En.as_str(), "en");
     assert_eq!(Language::Vi.as_str(), "vi");
     assert_eq!(Language::all(), &[Language::En, Language::Vi]);
+}
+
+/// The default permission mode is written into the table the rules live in,
+/// without disturbing a single rule.
+#[test]
+fn the_permission_mode_is_written_beside_the_rules_it_does_not_touch() {
+    let dir = temp_dir("mode");
+    let path = config_file(
+        &dir,
+        "[permissions]\nmode = \"ask\"\n\n[permissions.rules]\n\"bash(git status*)\" = \"allow\"\n\"write(*)\" = \"deny\"\n",
+    );
+
+    set_permission_mode(&path, "plan").expect("a legal mode");
+
+    let cfg = load(&dir);
+    assert_eq!(cfg.permissions.mode.as_deref(), Some("plan"));
+    assert_eq!(
+        cfg.permissions
+            .rules
+            .get("bash(git status*)")
+            .map(String::as_str),
+        Some("allow"),
+        "the rules survive a change of default"
+    );
+    assert_eq!(
+        cfg.permissions.rules.get("write(*)").map(String::as_str),
+        Some("deny")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file with no `[permissions]` table gets one, and a word that is not a mode
+/// is refused rather than written — a config the loader would refuse is worse
+/// than a keystroke that does nothing.
+#[test]
+fn the_permission_table_is_created_and_a_bad_mode_is_refused() {
+    let dir = temp_dir("mode-new");
+    let path = config_file(&dir, ONE_PROVIDER);
+
+    set_permission_mode(&path, "read-only").expect("a legal mode");
+    assert_eq!(load(&dir).permissions.mode.as_deref(), Some("read-only"));
+
+    let before = std::fs::read_to_string(&path).expect("the file");
+    let refused = set_permission_mode(&path, "yolo");
+    let message = format!("{:#}", refused.expect_err("not a mode"));
+    assert!(message.contains("yolo"), "{message}");
+    assert!(
+        message.contains("read-only"),
+        "the refusal names the ones that exist: {message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("the file"),
+        before,
+        "a refused write changes nothing"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

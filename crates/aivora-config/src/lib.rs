@@ -45,8 +45,8 @@ pub use models::{
     ModelEntry, DEFAULT_PROFILE_ID,
 };
 pub use settings::{
-    set_auto_update, set_co_author, set_language, Language, AUTO_UPDATE_KEY, CO_AUTHOR_KEY,
-    LANGUAGE_KEY,
+    set_auto_update, set_co_author, set_language, set_permission_mode, Language, AUTO_UPDATE_KEY,
+    CO_AUTHOR_KEY, LANGUAGE_KEY, PERMISSIONS_TABLE, PERMISSION_MODES, PERMISSION_MODE_KEY,
 };
 pub use skills::{
     discover_skills, enabled_skills, format_skills_for_prompt, format_skills_for_prompt_for,

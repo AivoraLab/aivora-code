@@ -115,3 +115,50 @@ fn set_scalar(config_path: &Path, key: &str, value: Value) -> Result<()> {
     doc.insert(key, Item::Value(value));
     write_document(config_path, &doc)
 }
+
+/// The permission modes a config may name, in the order a chooser offers them.
+pub const PERMISSION_MODES: [&str; 5] = ["read-only", "ask", "accept-edits", "full-access", "plan"];
+
+/// Key of the default permission mode, under the `[permissions]` table.
+pub const PERMISSION_MODE_KEY: &str = "mode";
+/// The table the mode lives in.
+pub const PERMISSIONS_TABLE: &str = "permissions";
+
+/// Write `mode` as the config's default permission mode.
+///
+/// The word is checked here rather than at the next start: a mode the loader
+/// refuses would leave a file this application cannot open, and the panel that
+/// writes this one is a keystroke away from any of the five. Everything else in
+/// the `[permissions]` table — the allow and deny rules — is left exactly as it
+/// was, because those are the reader's standing instructions and changing a
+/// default is not a reason to lose them.
+pub fn set_permission_mode(config_path: &Path, mode: &str) -> Result<()> {
+    let mode = mode.trim();
+    if !PERMISSION_MODES.contains(&mode) {
+        anyhow::bail!(
+            "{mode:?} is not a permission mode; write one of: {}",
+            PERMISSION_MODES.join(", ")
+        );
+    }
+    let mut doc = read_document(config_path)?;
+    let table = doc.get_mut(PERMISSIONS_TABLE);
+    match table {
+        None => {
+            let mut fresh = toml_edit::Table::new();
+            fresh.insert(PERMISSION_MODE_KEY, Item::Value(Value::from(mode)));
+            doc.insert(PERMISSIONS_TABLE, Item::Table(fresh));
+        }
+        Some(item) => {
+            let Some(table) = item.as_table_mut() else {
+                anyhow::bail!(
+                    "`{PERMISSIONS_TABLE}` in {} is not a table, so the mode cannot be written \
+                     there; write it as `[{PERMISSIONS_TABLE}]` with `{PERMISSION_MODE_KEY} = \
+                     \"...\"`",
+                    config_path.display()
+                );
+            };
+            table.insert(PERMISSION_MODE_KEY, Item::Value(Value::from(mode)));
+        }
+    }
+    write_document(config_path, &doc)
+}
