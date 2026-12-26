@@ -127,9 +127,12 @@ impl RepeatCounter {
     /// What to do with `name`/`arguments`, before it runs.
     ///
     /// Only a call that has already answered the same thing four times in a row
-    /// is ever refused: `streak` counts answers, so a call never executed (denied
-    /// by the gate, malformed, or refused here) cannot pull a model towards the
-    /// block. A poll tool is left alone entirely.
+    /// is ever refused: `streak` counts answers, and an answer given without the
+    /// call running — malformed arguments, a name nothing offers, a refusal —
+    /// counts like any other, because it is text the model received and can be
+    /// stuck on. A poll tool is left alone entirely, and the one answer that is
+    /// not counted here is this counter's own refusal, which counted its attempt
+    /// on the way to making it.
     pub fn before(&mut self, name: &str, arguments: &Value) -> Repeat {
         if is_polling_tool(name) {
             // Polling is the tool doing its job, and it breaks the streak the way
@@ -152,8 +155,13 @@ impl RepeatCounter {
         Repeat::Run
     }
 
-    /// Note one executed call and the answer it gave, and hand back the hint to
-    /// append when the streak has reached it.
+    /// Note one answer and hand back the hint to append when the streak has
+    /// reached it.
+    ///
+    /// An answer, not only a run: a call the preflight answered without running —
+    /// malformed arguments, an unknown name, a refusal — hands the model a text
+    /// too, identical on every attempt, which is the same loop. Counting only
+    /// executions is what let a model resend one schema-invalid call forever.
     ///
     /// "The same call" needs all three: the tool, its arguments as the model sent
     /// them, and the same answer. A different answer is the reason the model

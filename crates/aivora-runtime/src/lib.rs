@@ -28,6 +28,8 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod pid;
+
 /// A lease whose heartbeat is older than this many seconds may be
 /// reclaimed by another process.
 pub const LEASE_STALE_SECS: i64 = 60;
@@ -153,6 +155,20 @@ impl LeaseInfo {
     pub fn is_stale(&self) -> bool {
         self.heartbeat < now_secs() - LEASE_STALE_SECS
     }
+}
+
+/// Whether the process behind a lease has provably ended.
+///
+/// Only a definite answer from the operating system counts as gone. A pid that
+/// cannot be asked about — another user's process, one the platform refuses to
+/// describe, a stored value that is not a pid at all — reads as alive, which keeps
+/// the caller waiting out the stale window instead of taking a lease from a process
+/// that may be in the middle of the work it is holding the session for.
+fn holder_is_gone(holder: &LeaseInfo) -> bool {
+    let Ok(pid) = u32::try_from(holder.pid) else {
+        return false;
+    };
+    pid::is_alive(pid) == Some(false)
 }
 
 /// Outcome of trying to take a session lease.
@@ -888,6 +904,18 @@ impl SessionStore {
     // lock between cooperating processes, not a security boundary:
     // pid reuse after a crash can make a dead holder look alive
     // until its heartbeat goes stale, which is the safe direction.
+    //
+    // Which is now the fallback rather than the only rule. A holder
+    // that is provably gone — [`pid::is_alive`] says so — cannot be
+    // about to refresh anything, and waiting out its stale window
+    // would lock the session for a minute over a process that no
+    // longer exists. So a fresh lease is reclaimed at once when the
+    // pid behind it is not running. Everything else keeps the slow
+    // path: a pid that is alive (this may be pid reuse, and the
+    // reused owner's heartbeat decides), and a pid this process
+    // cannot ask about at all (another user's, an invalid one) is
+    // treated as alive, because being slow is recoverable and taking
+    // a live lease is not.
 
     /// Try to take (or refresh, for the same pid) the session lease.
     pub fn acquire_lease(&self, session: &str, pid: u32) -> Result<LeaseOutcome> {
@@ -908,10 +936,27 @@ impl SessionStore {
             if changed > 0 {
                 return Ok(LeaseOutcome::Acquired);
             }
-            if let Some(holder) = self.lease_info(session)? {
-                if !holder.is_stale() && holder.pid != pid as i64 {
-                    return Ok(LeaseOutcome::HeldBy(holder));
-                }
+            let Some(holder) = self.lease_info(session)? else {
+                continue;
+            };
+            if holder.is_stale() || holder.pid == pid as i64 {
+                continue;
+            }
+            if !holder_is_gone(&holder) {
+                return Ok(LeaseOutcome::HeldBy(holder));
+            }
+            // The holder is dead and its heartbeat is not old enough to prove it:
+            // take the lease over by naming the holder in the condition, so a
+            // holder that released in the meantime — or another process that got
+            // here first — leaves this writing nothing rather than overwriting a
+            // live owner.
+            let changed = self.conn.execute(
+                "UPDATE sessions SET lease_pid = ?2, lease_heartbeat = ?3
+                 WHERE id = ?1 AND lease_pid = ?4",
+                params![session, pid as i64, now, holder.pid],
+            )?;
+            if changed > 0 {
+                return Ok(LeaseOutcome::Acquired);
             }
         }
         match self.lease_info(session)? {

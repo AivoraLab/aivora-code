@@ -244,32 +244,106 @@ fn events_append_seq_and_turn_state_tracking() {
 fn lease_acquire_held_heartbeat_release() {
     let (store, dir) = temp_store("lease");
     store.create_session("s1", "/p").unwrap();
+    // The holder is a process that really is running — this one. A made-up number
+    // would be a lease whose holder is gone, which is reclaimed at once now (see
+    // `a_dead_holder_loses_its_lease_at_once`) and is a different case from this.
+    let holder = std::process::id();
     assert!(matches!(
-        store.acquire_lease("s1", 111).unwrap(),
+        store.acquire_lease("s1", holder).unwrap(),
         LeaseOutcome::Acquired
     ));
     // Same pid re-acquiring is a refresh, not a conflict.
     assert!(matches!(
-        store.acquire_lease("s1", 111).unwrap(),
+        store.acquire_lease("s1", holder).unwrap(),
         LeaseOutcome::Acquired
     ));
     match store.acquire_lease("s1", 222).unwrap() {
-        LeaseOutcome::HeldBy(holder) => assert_eq!(holder.pid, 111),
+        LeaseOutcome::HeldBy(info) => assert_eq!(info.pid, holder as i64),
         other => panic!("expected HeldBy, got {other:?}"),
     }
-    assert!(store.heartbeat_lease("s1", 111).unwrap());
+    assert!(store.heartbeat_lease("s1", holder).unwrap());
     assert!(!store.heartbeat_lease("s1", 222).unwrap());
     assert!(
         !store.release_lease("s1", 222).unwrap(),
         "only the holder releases"
     );
-    assert!(store.release_lease("s1", 111).unwrap());
+    assert!(store.release_lease("s1", holder).unwrap());
     assert!(store.lease_info("s1").unwrap().is_none());
     assert!(matches!(
         store.acquire_lease("s1", 222).unwrap(),
         LeaseOutcome::Acquired
     ));
     assert!(store.acquire_lease("missing", 1).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The pid of a process that has certainly exited: this test binary, run with a
+/// filter that matches no test, and waited for before its id is used. Waiting is
+/// what makes it a process that has ended rather than one that is about to.
+fn exited_pid() -> u32 {
+    let exe = std::env::current_exe().expect("this test binary");
+    let mut child = std::process::Command::new(exe)
+        .args(["--exact", "no_test_is_named_like_this", "--quiet"])
+        .spawn()
+        .expect("a process that runs and exits");
+    let pid = child.id();
+    let status = child.wait().expect("it exits");
+    assert!(
+        status.success(),
+        "the child ran no test and left: {status:?}"
+    );
+    pid
+}
+
+/// The bug: a lease whose holder died without releasing it kept the session locked
+/// for the whole staleness window, so a resume waited a minute on a process that no
+/// longer existed. A pid the operating system says has ended is reclaimed at once.
+#[test]
+fn a_dead_holder_loses_its_lease_at_once() {
+    let (store, dir) = temp_store("dead-holder");
+    store.create_session("s1", "/p").unwrap();
+    assert!(matches!(
+        store.acquire_lease("s1", exited_pid()).unwrap(),
+        LeaseOutcome::Acquired
+    ));
+    let held = store
+        .lease_info("s1")
+        .unwrap()
+        .expect("the lease is recorded");
+    assert!(
+        !held.is_stale(),
+        "the heartbeat is fresh, so this is not the stale path being tested"
+    );
+
+    let mine = std::process::id();
+    assert!(matches!(
+        store.acquire_lease("s1", mine).unwrap(),
+        LeaseOutcome::Acquired
+    ));
+    assert_eq!(
+        store.lease_info("s1").unwrap().unwrap().pid,
+        mine as i64,
+        "the lease moved to the process that is running"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The other half, and the reason the check has to be definite: a holder that is
+/// still running keeps its lease and the caller is refused as before. Both pids are
+/// real processes, so the answer does not depend on what else is running here.
+#[test]
+fn a_live_holder_keeps_its_lease() {
+    let (store, dir) = temp_store("live-holder");
+    store.create_session("s1", "/p").unwrap();
+    let mine = std::process::id();
+    assert!(matches!(
+        store.acquire_lease("s1", mine).unwrap(),
+        LeaseOutcome::Acquired
+    ));
+    match store.acquire_lease("s1", exited_pid()).unwrap() {
+        LeaseOutcome::HeldBy(holder) => assert_eq!(holder.pid, mine as i64),
+        other => panic!("a live holder must keep its lease: {other:?}"),
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

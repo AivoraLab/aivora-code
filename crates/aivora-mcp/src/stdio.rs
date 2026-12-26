@@ -39,6 +39,11 @@ const EXIT_GRACE: Duration = Duration::from_millis(500);
 /// child that is really gone.
 const REAP_GRACE: Duration = Duration::from_secs(2);
 
+/// How long a child that has already closed its pipes is given to be reported as
+/// ended. A process closes its pipes while it is still being torn down, so a read
+/// can reach end-of-file just before the process table agrees that it is gone.
+const CHILD_GRACE: Duration = Duration::from_millis(50);
+
 pub(crate) struct StdioTransport {
     id: String,
     child: Option<Child>,
@@ -131,6 +136,36 @@ impl StdioTransport {
             .flush()
             .await
             .with_context(|| format!("mcp server {:?}: cannot flush a request", self.id))
+    }
+
+    /// Whether the child has ended, so the pipes behind it answer nothing.
+    ///
+    /// The answer comes from the operating system rather than from the last error,
+    /// because a request fails for reasons that have nothing to do with the child —
+    /// a budget that ran out, an `error` object the server sent on purpose — and
+    /// reopening a server that is still working would kill the work in progress.
+    ///
+    /// The wait is what makes it true rather than nearly true: a process closes its
+    /// pipes while it is still being torn down, so a read can reach end-of-file a
+    /// moment before the process table says the process is gone. A short grace
+    /// covers that moment, and a server that is working is never asked at all — this
+    /// only runs after a request has already failed.
+    pub(crate) async fn has_exited(&mut self) -> bool {
+        let Some(child) = self.child.as_mut() else {
+            // Nothing running: `shutdown` has taken the child, so there is no pipe
+            // left to ask anything of.
+            return true;
+        };
+        if !matches!(child.try_wait(), Ok(None)) {
+            return true;
+        }
+        // Ended, and reaped here; a status that could not be read is the same
+        // answer, because a link kept past that point fails every call from then on.
+        // Still there once the grace is over means a server that failed a call
+        // rather than a server that is gone.
+        tokio::time::timeout(CHILD_GRACE, child.wait())
+            .await
+            .is_ok()
     }
 
     /// Ask the child to stop, and answer how it went.

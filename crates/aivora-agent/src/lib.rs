@@ -1563,6 +1563,13 @@ enum Prepared {
         outcome: ToolCallOutcome,
         denied: bool,
         error: bool,
+        /// Whether the repeat guard counts this answer. Every answer given
+        /// without running counts, because a model that keeps resending one
+        /// malformed call gets the same text back every time and is in the same
+        /// loop as one that keeps re-running a tool — except the guard's own
+        /// refusal, which has already counted the attempt it refused, and
+        /// counting it again would reset the streak it is trying to end.
+        counted: bool,
     },
     /// The gate allowed it, so it still has to run.
     Allowed,
@@ -1583,6 +1590,24 @@ fn outcome_of(id: &str, name: &str, ok: bool, output: String) -> ToolCallOutcome
         output,
         terminate: None,
     }
+}
+
+/// A call that failed, carrying every reason the failure has.
+///
+/// `{:#}` and not `{}`: the outermost context a tool or a server leaves is the
+/// shape of the failure — "tools/call failed", "cannot read this file" — and the
+/// reason itself, the HTTP status, the JSON-RPC error code, the broken pipe, the
+/// operating system's own word, is one level below it. A transcript holding only
+/// the wrapping sentence tells the model that something went wrong and nothing
+/// about what, so it calls again the same way; the whole chain is what it can act
+/// on.
+fn outcome_failed(call: &ToolCall, error: &anyhow::Error) -> ToolCallOutcome {
+    outcome_of(
+        &call.id,
+        &call.name,
+        false,
+        format!("tool error: {error:#}"),
+    )
 }
 
 impl Agent {
@@ -1615,7 +1640,7 @@ impl Agent {
             }
             Err(e) => {
                 *tool_errors += 1;
-                outcome_of(&call.id, &call.name, false, format!("tool error: {e}"))
+                outcome_failed(call, &e)
             }
         };
         // The raw answer, before any note is appended: a command's own status is
@@ -1726,12 +1751,19 @@ impl Agent {
                 });
                 match self.preflight_call(turn, call, emit, host).await {
                     Prepared::Answered {
-                        outcome,
+                        mut outcome,
                         denied,
                         error,
+                        counted,
                     } => {
                         tools_denied += usize::from(denied);
                         tool_errors += usize::from(error);
+                        // An answer given without running is still an answer the
+                        // model can be stuck on: five identical refusals are the
+                        // same loop as five identical results.
+                        if counted {
+                            self.note_repeat(call, &mut outcome);
+                        }
                         // Reported in order by the pass at the end of the batch.
                         outcomes[index] = Some(outcome);
                     }
@@ -1787,7 +1819,7 @@ impl Agent {
                     Ok(output) => outcome_of(&call.id, &call.name, true, output),
                     Err(e) => {
                         tool_errors += 1;
-                        outcome_of(&call.id, &call.name, false, format!("tool error: {e}"))
+                        outcome_failed(call, &e)
                     }
                 });
             }
@@ -1821,12 +1853,18 @@ impl Agent {
                 });
                 let mut outcome = match self.preflight_call(turn, call, emit, host).await {
                     Prepared::Answered {
-                        outcome,
+                        mut outcome,
                         denied,
                         error,
+                        counted,
                     } => {
                         tools_denied += usize::from(denied);
                         tool_errors += usize::from(error);
+                        // As in the parallel pass: an answer the model got without
+                        // the call running is one it can be stuck on too.
+                        if counted {
+                            self.note_repeat(call, &mut outcome);
+                        }
                         outcome
                     }
                     Prepared::Stopped {
@@ -1884,14 +1922,16 @@ impl Agent {
         })
     }
 
-    /// Note one executed call and the answer it gave, and append the hint when
-    /// this is the third identical answer in a row.
+    /// Note one call's answer and append the hint when this is the third
+    /// identical one in a row.
     ///
-    /// The note is appended, never substituted and never a refusal: the call
-    /// already ran through the gate, so its real output stays first and the
-    /// hint only follows it. Only calls that actually executed are noted, which
-    /// is also why a call that never runs cannot pull its model towards the hard
-    /// block: a denied or malformed call produced nothing to repeat.
+    /// The note is appended, never substituted and never a refusal: the answer
+    /// stays first and the hint only follows it, whether the call ran for that
+    /// answer or was answered without running. A call that ran through the gate
+    /// notes its real output here; a malformed or refused one notes the text the
+    /// model is about to read, which is the same on every attempt and so the same
+    /// kind of loop. What is never noted twice is the repeat guard's own refusal —
+    /// see [`Self::preflight_call`].
     fn note_repeat(&mut self, call: &ToolCall, outcome: &mut ToolCallOutcome) {
         if let Some(hint) =
             self.repeat
@@ -1955,6 +1995,7 @@ impl Agent {
                 ),
                 denied: false,
                 error: true,
+                counted: true,
             };
         }
         // A call the model has already made four times, with the same answer
@@ -1968,6 +2009,8 @@ impl Agent {
                     outcome: outcome_of(&call.id, &call.name, false, reason),
                     denied: false,
                     error: true,
+                    // `before` counted this attempt on the way to refusing it.
+                    counted: false,
                 };
             }
             repeat::Repeat::Stop(reason) => {
@@ -1987,6 +2030,11 @@ impl Agent {
                     outcome: outcome_of(&call.id, &call.name, false, e),
                     denied: false,
                     error: true,
+                    // Counted: the same malformed call answers the same way every
+                    // time, so a model that keeps sending it is a loop, and this
+                    // is the only place that loop can be seen — the call never
+                    // reaches the run that would otherwise note a result.
+                    counted: true,
                 };
             }
         }
@@ -2097,6 +2145,10 @@ impl Agent {
             ),
             denied: true,
             error: false,
+            // Counted too: a refusal that never changes is an answer the model can
+            // be stuck on, and a gate that keeps saying no is not a turn worth
+            // spending the whole window on.
+            counted: true,
         }
     }
 
@@ -2291,7 +2343,7 @@ async fn execute_guarded_in(
     let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || execute_guarded(&name, &args, &cwd, cancel.as_atomic()))
         .await
-        .map_err(|e| anyhow::anyhow!("tool task failed: {e}"))?
+        .map_err(|e| anyhow::anyhow!("tool task failed: {e:#}"))?
 }
 
 /// Run the pre-tool hook off the runtime worker when the runtime can
@@ -2768,6 +2820,212 @@ mod extra_tools_tests {
         assert!(
             agent.extra_tool_for("read_file").is_none(),
             "and is still not the one it is dispatched to"
+        );
+    }
+}
+
+/// What the model reads back: the answers a call gets without running, and the
+/// reasons a failed call carries. Both are the preflight's own text, so these
+/// tests drive a real batch and read the transcript the next request is built
+/// from.
+#[cfg(test)]
+mod answered_call_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// The host a batch asks when the gate wants an approval. Every test here
+    /// runs the gate in full-access mode, so an ask reaching this host would be a
+    /// test that meant something else.
+    struct Nobody;
+
+    impl Host for Nobody {
+        fn interact<'a>(
+            &'a self,
+            _id: &'a str,
+            _tool: &'a str,
+            _arguments: &'a serde_json::Value,
+        ) -> BackendFuture<'a, ApprovalOutcome> {
+            Box::pin(async { ApprovalOutcome::Deny })
+        }
+    }
+
+    fn agent() -> Agent {
+        let provider = OpenAiCompatibleProvider::new("http://127.0.0.1:1/v1", "sk-test", "m");
+        let mut agent = Agent::new(provider, None);
+        agent.gate = Gate::default().with_mode(aivora_gate::Mode::FullAccess);
+        agent
+    }
+
+    fn call(name: &str, arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: "c1".to_string(),
+            name: name.to_string(),
+            arguments: arguments.clone(),
+            arguments_raw: arguments.to_string(),
+            extra: None,
+        }
+    }
+
+    /// Run one batch and answer what its one call was told.
+    async fn one_answer(agent: &mut Agent, batch: &[ToolCall]) -> (BatchReport, String) {
+        let mut history = Vec::new();
+        let mut emit = |_event: Event| {};
+        let report = agent
+            .run_tool_batch(1, batch, &mut history, &mut emit, &Nobody)
+            .await
+            .expect("a batch answers every call it is given");
+        assert_eq!(report.outcomes.len(), 1, "one call in, one answer out");
+        let answer = history
+            .iter()
+            .find(|message| message.role == "tool")
+            .and_then(|message| message.content.clone())
+            .expect("the call was answered");
+        (report, answer)
+    }
+
+    /// A malformed call is an answer, not a turn: one of them is an error the
+    /// model can correct, and the guard counts repeats, so this is not one.
+    #[tokio::test]
+    async fn one_malformed_call_is_answered_as_an_error_and_the_turn_goes_on() {
+        let mut agent = agent();
+        let batch = vec![call("read_file", serde_json::json!({}))];
+
+        let (report, answer) = one_answer(&mut agent, &batch).await;
+
+        assert!(
+            report.stop.is_none(),
+            "one answer is not a loop, and nothing asked the turn to end"
+        );
+        assert_eq!(report.tools_run, 0, "it never ran");
+        assert_eq!(
+            report.tool_errors, 1,
+            "and it is reported as the error it is"
+        );
+        assert!(answer.starts_with("invalid arguments"), "{answer}");
+        assert_eq!(agent.repeat.streak(), 1, "the answer was noted once");
+    }
+
+    /// The bug: a call refused for its arguments never ran, so the repeat guard
+    /// never saw it, and a model that sent the same malformed call for ever got
+    /// an error for ever. Eight identical attempts now end the turn, in either
+    /// mode, with the block ahead of the stop as before.
+    #[tokio::test]
+    async fn a_repeated_malformed_call_is_stopped_by_the_repeat_guard() {
+        for mode in [ToolExecutionMode::Parallel, ToolExecutionMode::Sequential] {
+            let mut agent = agent();
+            agent.tool_execution = mode;
+            let batch = vec![call("read_file", serde_json::json!({}))];
+
+            let mut answers: Vec<String> = Vec::new();
+            let mut stopped_at = None;
+            for attempt in 1..=repeat::STOP_AT {
+                let (report, answer) = one_answer(&mut agent, &batch).await;
+                assert_eq!(report.tools_run, 0, "{mode:?}: it never runs: {attempt}");
+                assert_eq!(report.tool_errors, 1, "{mode:?}: attempt {attempt}");
+                if report.stop.is_some() {
+                    stopped_at = Some(attempt);
+                    assert_eq!(
+                        report.stop.map(|(reason, _)| reason),
+                        Some(repeat::stop_reason()),
+                        "{mode:?}: the guard's own reason"
+                    );
+                }
+                answers.push(answer);
+            }
+
+            assert_eq!(
+                stopped_at,
+                Some(repeat::STOP_AT),
+                "{mode:?}: the guard ends the turn at the eighth attempt"
+            );
+            let blocked = &answers[repeat::BLOCK_AT - 1];
+            assert!(blocked.contains("repeat block"), "{mode:?}: {blocked}");
+            let stopped = &answers[repeat::STOP_AT - 1];
+            assert!(stopped.contains("repeat loop"), "{mode:?}: {stopped}");
+        }
+    }
+
+    /// A surface whose tool fails, with the reason under the sentence that
+    /// describes it: the shape a server's own error arrives in.
+    struct Chained;
+
+    impl tools::ExtraTools for Chained {
+        fn definitions(&self) -> Vec<serde_json::Value> {
+            vec![serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "mcp__srv__chained",
+                    "description": "fails underneath a sentence",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            })]
+        }
+
+        fn names(&self) -> Vec<String> {
+            vec!["mcp__srv__chained".to_string()]
+        }
+
+        fn call<'a>(
+            &'a self,
+            _name: &'a str,
+            _args: &'a serde_json::Value,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>
+        {
+            Box::pin(async {
+                Err(anyhow::anyhow!("connection reset by peer")
+                    .context("mcp server \"srv\": tools/call \"chained\" failed"))
+            })
+        }
+    }
+
+    /// A failure keeps every reason it has. The transcript is what the model
+    /// reads on its next turn, so the cause has to be in it: the wrapping
+    /// sentence alone says that something went wrong and nothing about what, and
+    /// a model told only that calls again the same way.
+    #[tokio::test]
+    async fn a_failed_tool_keeps_its_cause_in_the_transcript() {
+        let mut agent = agent();
+        agent.extra_tools = Some(Arc::new(Chained));
+        let batch = vec![call("mcp__srv__chained", serde_json::json!({}))];
+
+        let (report, answer) = one_answer(&mut agent, &batch).await;
+
+        assert_eq!(report.tool_errors, 1);
+        assert!(answer.starts_with("tool error: "), "{answer}");
+        assert!(
+            answer.contains("connection reset by peer"),
+            "the cause is in the transcript: {answer}"
+        );
+        assert!(
+            answer.contains("tools/call \"chained\" failed"),
+            "and so is the sentence around it: {answer}"
+        );
+    }
+
+    /// The same through the built-in surface, where the reason is the operating
+    /// system's own: a tool error that loses its source loses the only part of it
+    /// that says what to change.
+    #[tokio::test]
+    async fn a_builtin_tool_failure_keeps_its_cause_too() {
+        let path = std::env::temp_dir().join("aivora-agent-a-file-that-is-not-there.txt");
+        let _ = std::fs::remove_file(&path);
+        let mut agent = agent();
+        let batch = vec![call(
+            "edit_file",
+            serde_json::json!({
+                "path": path.display().to_string(),
+                "oldText": "a",
+                "newText": "b",
+            }),
+        )];
+
+        let (report, answer) = one_answer(&mut agent, &batch).await;
+
+        assert_eq!(report.tool_errors, 1);
+        assert!(answer.contains("edit_file: cannot read"), "{answer}");
+        assert!(
+            answer.contains("os error 2"),
+            "the operating system's word is under the tool's: {answer}"
         );
     }
 }

@@ -170,11 +170,16 @@ impl HttpTransport {
         let response = match tokio::time::timeout(budget, request.send()).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
+                // The chain and not the outer sentence: the HTTP client's own
+                // message is "error sending request for url (...)", and the reason
+                // — a refused connection, a name that does not resolve, a
+                // certificate nobody signed — is the line below it. Scrubbed whole,
+                // because the client quotes the request it tried.
                 return Err(anyhow!(
                     "mcp server {:?} is unreachable: {}",
                     self.id,
-                    self.scrub(&format!("{error}"))
-                ))
+                    self.scrub(&format!("{error:#}"))
+                ));
             }
             Err(_) => bail!("mcp server {:?} did not answer within {budget:?}", self.id),
         };
@@ -201,11 +206,13 @@ impl HttpTransport {
         let body = match tokio::time::timeout(budget, response.text()).await {
             Ok(Ok(body)) => body,
             Ok(Err(error)) => {
+                // Whole chain, for the reason the send above gives: the outer
+                // sentence is that the body stopped, the cause is why.
                 return Err(anyhow!(
                     "mcp server {:?} broke off its answer: {}",
                     self.id,
-                    self.scrub(&format!("{error}"))
-                ))
+                    self.scrub(&format!("{error:#}"))
+                ));
             }
             Err(_) => bail!(
                 "mcp server {:?} sent its answer too slowly to be read within {budget:?}",

@@ -29,6 +29,16 @@ const FAKE_SILENT: &str = "AIVORA_MCP_FAKE_SILENT";
 const FAKE_STUBBORN: &str = "AIVORA_MCP_FAKE_STUBBORN";
 /// Write far more than a pipe holds on stderr before answering anything.
 const FAKE_NOISY: &str = "AIVORA_MCP_FAKE_NOISY";
+/// The first `tools/call` kills this process; the ones after it answer normally.
+/// The value is the marker file that tells the first process from those after it,
+/// so the client's reconnect meets a server that works.
+const FAKE_DIE_ONCE: &str = "AIVORA_MCP_FAKE_DIE_ONCE";
+/// The same first death, and every process after it exits before the handshake:
+/// the reconnect the client tries is meant to fail too.
+const FAKE_NEVER_RECOVER: &str = "AIVORA_MCP_FAKE_NEVER_RECOVER";
+/// Every process appends one line here as it starts, so the parent can count the
+/// children the client spawned rather than assume it.
+const FAKE_SPAWN_LOG: &str = "AIVORA_MCP_FAKE_SPAWN_LOG";
 
 /// How long a fake server that is not being spoken to keeps itself alive. A child
 /// that nobody kills is an orphan holding a pipe, so none of them outlive this.
@@ -71,6 +81,30 @@ fn fake_server() {
     let noisy = std::env::var(FAKE_NOISY).is_ok();
     let marker = std::env::var(FAKE_MARKER).ok();
     let deadline = Instant::now() + SELF_DESTRUCT;
+    // The marker of a process that is meant to die on its first call, and whether
+    // the ones after it are meant to die too.
+    let die_once = std::env::var(FAKE_DIE_ONCE).ok();
+    let never_recover = std::env::var(FAKE_NEVER_RECOVER).ok();
+    let dying = die_once.as_deref().or(never_recover.as_deref());
+
+    // Written before anything else can fail: this is how the parent counts the
+    // processes the client spawned, including the one that dies at once.
+    if let Ok(log) = std::env::var(FAKE_SPAWN_LOG) {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+        {
+            let _ = writeln!(file, "started");
+        }
+    }
+    if let Some(marker) = &never_recover {
+        if Path::new(marker).exists() {
+            // This is the reconnect, and it is meant to fail: no handshake answer,
+            // and no process left to answer one later.
+            return;
+        }
+    }
 
     if noisy {
         // Far more than a pipe buffer holds. A client that piped stderr and never
@@ -140,6 +174,15 @@ fn fake_server() {
                 Some(_) => json!({"tools": []}),
             },
             "tools/call" => {
+                if let Some(marker) = dying {
+                    if !Path::new(marker).exists() {
+                        // The crash the client has to notice: the marker is written
+                        // first, so the process that comes after this one knows it is
+                        // the reconnect and answers the call it is given.
+                        let _ = std::fs::write(marker, "this process died on its first call");
+                        std::process::exit(0);
+                    }
+                }
                 let name = params
                     .get("name")
                     .and_then(Value::as_str)
@@ -449,5 +492,98 @@ async fn several_calls_in_a_row_are_all_answered() {
         );
     }
     manager.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How many processes appended a line to the spawn log: the count of children the
+/// client really started, which is what tells one reconnect from a loop.
+fn starts(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+/// A config with the extra variables that make the stand-in server crash once.
+fn dying_config(marker: &Path, spawns: &Path, variable: &str) -> McpServerConfig {
+    let mut config = fake_config(None, None);
+    config
+        .env
+        .insert(variable.to_string(), marker.display().to_string());
+    config
+        .env
+        .insert(FAKE_SPAWN_LOG.to_string(), spawns.display().to_string());
+    config
+}
+
+/// A child that died mid-session is replaced once and the call goes through. Before
+/// this, the three pipes of a dead child went on being written to, so every call
+/// after a crash failed for the rest of the session while the manager went on
+/// offering the tools.
+#[tokio::test]
+async fn a_child_that_died_is_reconnected_once_and_the_call_goes_through() {
+    let dir = temp_dir("reconnect");
+    let marker = dir.join("died.once");
+    let spawns = dir.join("spawns.txt");
+    let mut manager = manager_with(&[("fake", dying_config(&marker, &spawns, FAKE_DIE_ONCE))]);
+    assert_eq!(
+        manager.connect_all().await,
+        1,
+        "state: {:?}",
+        manager.state("fake")
+    );
+
+    // The process behind this call exits instead of answering it.
+    let answer = manager
+        .call("mcp__fake__first_tool", &json!({"path": "."}))
+        .await;
+    match answer {
+        Ok(text) => assert_eq!(text, "first_tool ran", "answered by the reconnected child"),
+        Err(error) => panic!("the call after the crash was not repaired: {error:#}"),
+    }
+    assert_eq!(
+        starts(&spawns),
+        2,
+        "the crashed child and one reconnect, not a third"
+    );
+
+    // A repair leaves a working link behind, not a one-shot: the server answers
+    // again and nothing is spawned for it.
+    assert_eq!(
+        manager
+            .call("mcp__fake__second_tool", &json!({}))
+            .await
+            .unwrap(),
+        "second_tool ran"
+    );
+    assert_eq!(starts(&spawns), 2, "no further reconnect was needed");
+    manager.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reconnect that does not help is reported and not tried again: the error names
+/// both failures, because the second one alone does not say what happened first, and
+/// the child count says exactly one reconnect was attempted.
+#[tokio::test]
+async fn a_reconnect_that_fails_names_both_failures_and_is_tried_once() {
+    let dir = temp_dir("no-recovery");
+    let marker = dir.join("died.once");
+    let spawns = dir.join("spawns.txt");
+    let mut manager = manager_with(&[("fake", dying_config(&marker, &spawns, FAKE_NEVER_RECOVER))]);
+    assert_eq!(manager.connect_all().await, 1);
+
+    let refused = manager
+        .call("mcp__fake__first_tool", &json!({}))
+        .await
+        .unwrap_err();
+    let message = format!("{refused:#}");
+    assert!(
+        message.contains("tools/call \"first_tool\" failed"),
+        "the call that died is named: {message}"
+    );
+    assert!(
+        message.contains("initialize failed"),
+        "and so is the reconnect that failed after it: {message}"
+    );
+    assert_eq!(starts(&spawns), 2, "one reconnect, then no third attempt");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -177,6 +177,19 @@ impl Link {
             Link::Http(transport) => transport.shutdown().await,
         }
     }
+
+    /// Whether this link is gone for good, so that only a new connection could
+    /// answer again.
+    ///
+    /// Only a child process can be gone: an endpoint has no process behind it, and
+    /// a request it refused, timed out on or answered with an error is the
+    /// server's own answer, which a second session would ask again to no purpose.
+    async fn is_gone(&mut self) -> bool {
+        match self {
+            Link::Stdio(transport) => transport.has_exited().await,
+            Link::Http(_) => false,
+        }
+    }
 }
 
 impl McpManager {
@@ -329,31 +342,7 @@ impl McpManager {
             slot.state = ServerState::Idle;
         }
 
-        let mut link = open_link(id, &transport).await?;
-        // The revision and the capabilities the server answers with are read and not
-        // acted on: this client speaks the one revision it implements and calls tools,
-        // and a server that has others simply never advertises the tools. Reading them
-        // would only be to log a disagreement nobody can act on.
-        link.request(
-            "initialize",
-            json!({
-                "protocolVersion": protocol::PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
-                "clientInfo": {
-                    "name": protocol::CLIENT_NAME,
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-            }),
-            budget,
-        )
-        .await
-        .with_context(|| format!("mcp server {id:?}: initialize failed"))?;
-        link.notify("notifications/initialized", json!({}), budget)
-            .await
-            .with_context(|| format!("mcp server {id:?}: notifications/initialized failed"))?;
-        let tools = list_tools(&mut link, id, budget).await?;
-        check_clashes(self, id, &tools)?;
-
+        let (link, tools) = handshake(self, id, &transport, budget).await?;
         let slot = self.slots.get_mut(id).expect("the server was found above");
         slot.tools = tools;
         slot.state = ServerState::Connected;
@@ -459,10 +448,32 @@ impl McpManager {
     /// model that guessed a name has to be able to pick a real one from the same
     /// answer.
     ///
-    /// A failure here changes no state. The server may be perfectly well and the
-    /// call wrong, which is a distinction only this caller can make; the two places
-    /// that know a connection is broken — [`Self::connect`] and [`Self::refresh`] —
-    /// are the ones that say so.
+    /// A failure here changes no state, with one exception: a stdio child that has
+    /// ended is replaced, once, and the call is made again on the new child.
+    ///
+    /// The exception is the difference between a server that died and a server that
+    /// said no. A child that exited leaves three pipes that nobody reads, so every
+    /// call after it fails for the rest of the session while the manager goes on
+    /// offering its tools; one reconnect is what a caller cannot do for itself,
+    /// because it has no id and no config to connect with. A child that is still
+    /// running is never replaced: its failure is the server's answer — a refused
+    /// call, a budget that ran out — and a second child would kill the work in
+    /// progress. The retry is one attempt and no more, so a server that dies on
+    /// every call cannot become a loop here; a retry that fails too reports both
+    /// failures, because the second one alone does not say what happened first.
+    ///
+    /// Two calls that failed on the same dead child may each open a connection
+    /// before either takes the lock again. The later one keeps the link it opened and
+    /// stops the one it replaced, so the cost of that race is a spare child that
+    /// someone else's request would have used anyway — not two children left
+    /// running.
+    ///
+    /// The advertised tool table is not rewritten by a repair: this method holds
+    /// the manager by a shared reference, so a batch of calls can run beside other
+    /// readers, and the table is what says which servers are available. A server
+    /// that comes back offering a different set is [`Self::refresh`]'s problem, and
+    /// a tool that the new connection no longer lists is refused here rather than
+    /// sent to a server that would answer with its own confusion.
     pub async fn call(&self, qualified_name: &str, args: &Value) -> Result<String> {
         let Some((id, tool)) = self.lookup(qualified_name) else {
             bail!(
@@ -471,18 +482,70 @@ impl McpManager {
             );
         };
         let slot = self.slots.get(id).expect("the server was found by its id");
-        let mut guard = slot.link.lock().await;
-        let Some(link) = guard.as_mut() else {
-            bail!("mcp server {id:?} is not connected");
+        let params = json!({"name": tool, "arguments": args});
+        let budget = call_budget_of(&slot.config);
+
+        // The first attempt, on the link the slot holds. What it failed with is
+        // kept: the retry below has to be able to report both reasons.
+        let first = {
+            let mut guard = slot.link.lock().await;
+            let Some(link) = guard.as_mut() else {
+                bail!("mcp server {id:?} is not connected");
+            };
+            match link.request("tools/call", params.clone(), budget).await {
+                Ok(answer) => return answer_text(id, tool, answer),
+                Err(error) => {
+                    // The context is added before the decision, so the failure this
+                    // keeps can be quoted in full whichever way the call ends.
+                    let error =
+                        error.context(format!("mcp server {id:?}: tools/call {tool:?} failed"));
+                    if !link.is_gone().await {
+                        return Err(error);
+                    }
+                    error
+                }
+            }
         };
+
+        let transport = slot
+            .config
+            .transport(id)
+            .with_context(|| format!("mcp server {id:?}: cannot reconnect"))?;
+        let (fresh, tools) =
+            match handshake(self, id, &transport, handshake_budget_of(&slot.config)).await {
+                Ok(opened) => opened,
+                Err(rewire) => {
+                    return Err(rewire.context(format!(
+                        "mcp server {id:?}: could not reconnect after its process died; the \
+                         call that failed reported: {first:#}"
+                    )))
+                }
+            };
+        if !tools
+            .iter()
+            .any(|offered| offered.qualified_name == qualified_name)
+        {
+            bail!(
+                "mcp server {id:?} reconnected after its process died and no longer offers \
+                 {qualified_name:?}; the call that failed reported: {first:#}"
+            );
+        }
+
+        let mut guard = slot.link.lock().await;
+        if let Some(mut dead) = guard.take() {
+            dead.shutdown().await;
+        }
+        *guard = Some(fresh);
+        let link = guard.as_mut().expect("the link was just put there");
         let answer = link
-            .request(
-                "tools/call",
-                json!({"name": tool, "arguments": args}),
-                call_budget_of(&slot.config),
-            )
+            .request("tools/call", params, budget)
             .await
-            .with_context(|| format!("mcp server {id:?}: tools/call {tool:?} failed"))?;
+            .with_context(|| {
+                format!(
+                    "mcp server {id:?}: tools/call {tool:?} failed again after one reconnect; \
+                     the call that failed first reported: {first:#}"
+                )
+            })?;
         answer_text(id, tool, answer)
     }
 
@@ -557,6 +620,47 @@ async fn open_link(id: &str, transport: &McpTransport) -> Result<Link> {
             bearer_token_env,
         )?))),
     }
+}
+
+/// A fresh connection: open the transport, `initialize`,
+/// `notifications/initialized`, then `tools/list`.
+///
+/// One function because there are two callers and one sequence between them —
+/// [`McpManager::connect`], for a server being started, and [`McpManager::call`],
+/// for a child process that died mid-session — and a reconnect that skipped a step
+/// would be a server that answered the handshake and then refused every call. What
+/// neither caller gets is a say in the order.
+async fn handshake(
+    manager: &McpManager,
+    id: &str,
+    transport: &McpTransport,
+    budget: Duration,
+) -> Result<(Link, Vec<McpTool>)> {
+    let mut link = open_link(id, transport).await?;
+    // The revision and the capabilities the server answers with are read and not
+    // acted on: this client speaks the one revision it implements and calls tools,
+    // and a server that has others simply never advertises the tools. Reading them
+    // would only be to log a disagreement nobody can act on.
+    link.request(
+        "initialize",
+        json!({
+            "protocolVersion": protocol::PROTOCOL_VERSION,
+            "capabilities": {"tools": {}},
+            "clientInfo": {
+                "name": protocol::CLIENT_NAME,
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+        }),
+        budget,
+    )
+    .await
+    .with_context(|| format!("mcp server {id:?}: initialize failed"))?;
+    link.notify("notifications/initialized", json!({}), budget)
+        .await
+        .with_context(|| format!("mcp server {id:?}: notifications/initialized failed"))?;
+    let tools = list_tools(&mut link, id, budget).await?;
+    check_clashes(manager, id, &tools)?;
+    Ok((link, tools))
 }
 
 /// `tools/list`, following `nextCursor` while the server hands one out.
