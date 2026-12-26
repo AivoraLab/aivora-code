@@ -544,16 +544,16 @@ pub(crate) mod update {
         }
     }
 
+    /// The one hint an installation that waits to be asked is worth: the release,
+    /// and the command that installs it.
+    ///
+    /// Short enough for the box beside the banner — two rows of it — because a
+    /// sentence that has to wrap four times is a paragraph in a frame, and the
+    /// reader learns what to type from the first row they read.
     pub(crate) fn newer_ready(lang: Lang) -> &'static str {
         match lang {
-            Lang::En => {
-                "release {} is out — run `aivora update` to upgrade (or `aivora update --check` to \
-                 look first)"
-            }
-            Lang::Vi => {
-                "bản mới {} đã có — chạy `aivora update` để cập nhật (hoặc `aivora update --check` \
-                 để xem trước)"
-            }
+            Lang::En => "{} is out. Install it with aivora update.",
+            Lang::Vi => "Đã có bản mới {}. Cài bằng aivora update.",
         }
     }
 
@@ -562,20 +562,22 @@ pub(crate) mod update {
     /// Short, and about the reader's two ways out rather than about the mechanism:
     /// the last paragraph of the wizard hands them the choice, and this is the
     /// sentence for the readers who never saw the wizard — an installation configured
-    /// by hand, or one configured before the question existed. Both ways out are
-    /// named, because they answer different machines: the file key is the choice, and
-    /// the variable is what a machine that may not reach the network at all sets.
+    /// by hand, or one configured before the question existed. The row in `/settings`
+    /// is the whole answer for a reader in the interface, and the variable is what a
+    /// machine that may not reach the network at all sets; both are named because
+    /// they answer different machines.
+    ///
+    /// It has to fit the box beside the banner — three rows of it — so it names the
+    /// two ways out and nothing else: what the check does and where it installs is
+    /// the manual's business, and a sentence long enough to need a fourth row is the
+    /// paragraph this notice used to be.
     pub(crate) fn auto_update_enabled(lang: Lang) -> &'static str {
         match lang {
             Lang::En => {
-                "aivora updates itself in the background: a new release is checked for once a day \
-                 and installed beside the app, and the next start runs it. Turn it off with \
-                 `auto_update = false` in the config file, or with AIVORA_NO_UPDATE_CHECK=1"
+                "Auto-update is on. Turn it off in /settings, or with AIVORA_NO_UPDATE_CHECK=1."
             }
             Lang::Vi => {
-                "aivora tự cập nhật trong nền: mỗi ngày một lần nó kiểm tra bản mới, tự cài ngay \
-                 cạnh app và lần chạy sau dùng bản mới. Muốn tắt, đặt `auto_update = false` trong \
-                 file cấu hình, hoặc đặt AIVORA_NO_UPDATE_CHECK=1"
+                "Tự cập nhật đang bật. Muốn tắt, mở /settings, hoặc đặt AIVORA_NO_UPDATE_CHECK=1."
             }
         }
     }

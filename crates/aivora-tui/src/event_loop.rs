@@ -217,6 +217,7 @@ fn run_inner(
         palette_link: None,
         last_usage: None,
         turn_opened: false,
+        notice: None,
         sticky: None,
         prompt_rows: Vec::new(),
         sessions_link: None,
@@ -336,6 +337,11 @@ fn run_inner(
                     app.scroll_to_end();
                 }
                 UiEvent::Line(text) => app.push_entry(Entry::Note(text)),
+                // The banner's own line, not the page's: it is drawn in a box
+                // beside the banner, so nothing is scrolled or folded here — the
+                // next frame reads the field, and the box scrolls off the top with
+                // the banner it rides beside.
+                UiEvent::Notice(text) => app.notice = Some(text),
                 UiEvent::Thought(text) => app.push_streamed(OpenBlock::Thought, &text),
                 UiEvent::Assistant(text) => app.push_streamed(OpenBlock::Assistant, &text),
                 UiEvent::Tool { name, detail, ok } => match ok {

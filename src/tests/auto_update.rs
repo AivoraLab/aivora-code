@@ -44,8 +44,8 @@ fn a_self_updating_build_announces_itself_once_and_then_installs_in_silence() {
     assert_eq!(notice, Notice::Enabled, "and says it about itself");
     let line = notice.line(Lang::En);
     assert!(
-        line.contains("auto_update = false"),
-        "the file key that turns it off: {line}"
+        line.contains("/settings"),
+        "the panel that turns it off: {line}"
     );
     assert!(
         line.contains("AIVORA_NO_UPDATE_CHECK"),
@@ -216,8 +216,7 @@ fn the_two_notices_read_in_both_languages() {
     for lang in [Lang::En, Lang::Vi] {
         let announcement = Notice::Enabled.line(lang);
         assert!(
-            announcement.contains("auto_update = false")
-                && announcement.contains("AIVORA_NO_UPDATE_CHECK"),
+            announcement.contains("/settings") && announcement.contains("AIVORA_NO_UPDATE_CHECK"),
             "both ways to turn it off, in every language: {announcement}"
         );
         let hint = newer.line(lang);
@@ -250,6 +249,68 @@ fn the_two_notices_read_in_both_languages() {
         "and so is the hint: {}",
         newer.line(Lang::Vi)
     );
+}
+
+/// The columns of words a notice box holds once its frame and its padding are
+/// taken off the width the surface asks for.
+const BOX_WORDS: usize = 32;
+
+/// How many rows `text` takes at `width`, counted the way the surface counts
+/// them: greedily, on spaces.
+fn rows_at(text: &str, width: usize) -> usize {
+    let mut rows = 1;
+    let mut used = 0;
+    for word in text.split_whitespace() {
+        let len = word.chars().count();
+        if used == 0 {
+            used = len;
+        } else if used + 1 + len <= width {
+            used += 1 + len;
+        } else {
+            rows += 1;
+            used = len;
+        }
+    }
+    rows
+}
+
+/// Both sentences are short enough for the box beside the banner, and still say
+/// what a reader has to do about them.
+///
+/// The box is three rows of words and no more: a sentence that needed four is a
+/// paragraph in a frame, and a paragraph in a frame is what the notice used to be
+/// — a wall of text in the conversation, three rows of it saying where the check
+/// writes and how often it runs. The panel is the way out a reader in the
+/// interface has, and the variable is the way out for a machine that may not reach
+/// the network; both survive being said in one clause, which is what happened to
+/// the paragraph that used to hold them.
+#[test]
+fn the_notices_fit_the_box_beside_the_banner() {
+    for lang in [Lang::En, Lang::Vi] {
+        let announcement = Notice::Enabled.line(lang);
+        assert!(
+            rows_at(&announcement, BOX_WORDS) <= 3,
+            "the announcement fits three rows of the box: {announcement}"
+        );
+        assert!(
+            announcement.chars().count() <= 3 * BOX_WORDS,
+            "and is no longer than the box is wide three times over: {announcement}"
+        );
+        assert!(
+            announcement.contains("/settings"),
+            "the row that turns it off, in every language: {announcement}"
+        );
+
+        let hint = Notice::Newer(version("v0.4.0")).line(lang);
+        assert!(
+            rows_at(&hint, BOX_WORDS) <= 2,
+            "the hint fits two rows of the box: {hint}"
+        );
+        assert!(
+            hint.contains("v0.4.0") && hint.contains("aivora update"),
+            "and still names the release and the command that installs it: {hint}"
+        );
+    }
 }
 
 /// The environment can stop the request, and only an explicit `0` says not to.

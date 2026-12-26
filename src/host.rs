@@ -174,8 +174,11 @@ pub(crate) async fn run_tui(
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
     // The release check runs beside the app, never in front of it: the frame
     // opens on the first draw either way, and the one line this may produce
-    // arrives as one line when it lands. Every failure is silence — a start that
-    // printed a network error would be worse than one that said nothing.
+    // arrives when it lands. That line is the banner's rather than the page's —
+    // the surface draws it in a box beside the banner — so a start with nothing to
+    // say costs the conversation no row at all, and one with something to say
+    // does not push the first answer down the screen. Every failure is silence: a
+    // start that printed a network error would be worse than one that said nothing.
     //
     // Which line that is, and whether the release it finds is installed or only
     // named, is the config's answer rather than this function's: an installation
@@ -189,7 +192,7 @@ pub(crate) async fn run_tui(
         let auto_update = setup.cfg.auto_update();
         tokio::spawn(async move {
             if let Some(note) = background_update(&cache, current, auto_update, lang).await {
-                let _ = note_tx.send(aivora_tui::UiEvent::Line(note));
+                let _ = note_tx.send(aivora_tui::UiEvent::Notice(note));
             }
         });
     }

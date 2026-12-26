@@ -137,6 +137,13 @@ pub enum UiEvent {
     /// turn, or one steered in while it ran.
     User(String),
     Line(String),
+    /// One line about the run itself, such as what the update check found.
+    ///
+    /// It is the banner's, not the conversation's: the surface draws it in a box
+    /// beside the banner, so it says what it has to say without pushing the first
+    /// answer down the page and without reading as something the agent wrote.
+    /// A start with nothing to say sends nothing, and the box is not drawn at all.
+    Notice(String),
     Thought(String),
     Assistant(String),
     /// A tool call (`ok: None`, `detail` is the raw arguments object) or its

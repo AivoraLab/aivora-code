@@ -33,6 +33,7 @@ fn app() -> App {
         palette_link: None,
         last_usage: None,
         turn_opened: false,
+        notice: None,
         sticky: None,
         prompt_rows: Vec::new(),
         sessions_link: None,
@@ -6090,4 +6091,291 @@ fn a_refused_write_lands_in_the_dock_or_in_the_transcript() {
     a.take_settings_applied(Some("could not write co_author".to_string()));
     let rows = drawn(&mut a, 100, 30).join("\n");
     assert!(rows.contains("could not write co_author"), "{rows}");
+}
+/// The announcement a build that updates itself sends, in the two languages the
+/// binary words it in.
+///
+/// The words are repeated here rather than imported: the surface is handed a
+/// finished sentence and knows nothing about what it says, so what a reader sees
+/// is the binary's wording — and these are the two halves of it that a box beside
+/// the banner has to hold.
+const ANNOUNCED_EN: &str =
+    "Auto-update is on. Turn it off in /settings, or with AIVORA_NO_UPDATE_CHECK=1.";
+const ANNOUNCED_VI: &str =
+    "Tự cập nhật đang bật. Muốn tắt, mở /settings, hoặc đặt AIVORA_NO_UPDATE_CHECK=1.";
+
+/// The columns a notice box takes on a page with room for the whole of it: two of
+/// border and two of padding, as the banner counts them.
+const NOTICE_FRAME: usize = 36;
+
+/// The row a notice box starts on, and the column its top-left corner stands in.
+fn notice_corner(rows: &[String]) -> (usize, usize) {
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(column) = row.chars().position(|ch| ch == '┌') {
+            return (index, column);
+        }
+    }
+    panic!("no notice box on the frame: {rows:#?}");
+}
+
+/// A page with room to spare puts the notice beside the banner, on the rows the
+/// banner already spends.
+///
+/// The claim is geometric rather than a matter of taste, which is why it is read
+/// off the drawn frame: the box's first column is past the last column the
+/// banner's words reach, and its first row is the row carrying `AIVORA CODE`. A
+/// notice drawn under the banner — which is where the conversation would put it,
+/// rows further down the page — fails both, and one that pushed the conversation
+/// down by its own height would fail the second.
+#[test]
+fn the_notice_rides_beside_the_banner_on_a_wide_page() {
+    let mut a = app();
+    a.notice = Some(ANNOUNCED_EN.to_string());
+    let shown = drawn(&mut a, 120, 16);
+
+    let mut quiet = app();
+    let plain = drawn(&mut quiet, 120, 16);
+    // How wide the banner's own half is: its widest row above the composer, which
+    // is the words it writes beside the shark.
+    let composer = plain
+        .iter()
+        .position(|row| !row.is_empty() && row.chars().all(|ch| ch == '─'))
+        .expect("the composer's border");
+    let cluster = plain[..composer]
+        .iter()
+        .map(|row| row.chars().count())
+        .max()
+        .expect("a banner");
+
+    let title = shown
+        .iter()
+        .position(|row| row.contains("AIVORA CODE"))
+        .expect("the build's name");
+    let (top, column) = notice_corner(&shown);
+    assert_eq!(
+        top, title,
+        "the box's first row is the banner's own: {shown:#?}"
+    );
+    assert!(
+        column > cluster,
+        "the box starts past the banner's words: column {column} of a {cluster}-column banner"
+    );
+
+    // A frame, and the words inside it: the binary's sentence folds into three
+    // rows, and the frame closes on the far side of them.
+    let cells = |row: &String, at: usize| row.chars().nth(at);
+    assert_eq!(cells(&shown[top], column), Some('┌'));
+    assert_eq!(cells(&shown[top], column + NOTICE_FRAME - 1), Some('┐'));
+    let body: Vec<&String> = shown[top + 1..]
+        .iter()
+        .take_while(|row| cells(row, column) == Some('│'))
+        .collect();
+    assert_eq!(body.len(), 3, "two or three rows of words: {shown:#?}");
+    assert_eq!(cells(&shown[top + 4], column), Some('└'));
+    assert!(
+        body[0].contains("Auto-update is on."),
+        "the words are the binary's: {:?}",
+        body[0]
+    );
+    // The rows under the banner are the ones it had: the box cost the page none.
+    assert_eq!(
+        shown[top + 5..]
+            .iter()
+            .filter(|row| !row.is_empty())
+            .count(),
+        plain[top + 5..]
+            .iter()
+            .filter(|row| !row.is_empty())
+            .count(),
+        "nothing was pushed down: {shown:#?}"
+    );
+}
+
+/// A page with no column to spare puts the box under the banner, and never over
+/// the art or the words it stands below.
+///
+/// The widths walk down from one that is only too narrow for a box beside the
+/// banner to one too narrow for a box at all, which is the state a window being
+/// dragged narrower passes through: the frame either squeezes or leaves the
+/// notice out, and never panics on the way down.
+#[test]
+fn the_notice_goes_under_the_banner_when_there_is_no_column_for_it() {
+    for (width, height) in [(60u16, 16u16), (44, 18), (30, 20), (20, 22), (14, 24)] {
+        let mut a = app();
+        a.notice = Some(ANNOUNCED_EN.to_string());
+        let shown = drawn(&mut a, width, height);
+        assert_eq!(shown.len(), height as usize, "{width} rows");
+
+        let mut quiet = app();
+        let plain = drawn(&mut quiet, width, height);
+        let (top, column) = notice_corner(&shown);
+        let title = shown
+            .iter()
+            .position(|row| row.contains("AIVORA CODE"))
+            .expect("the build's name");
+        assert!(top > title, "under the banner at {width}: {top} > {title}");
+        assert_eq!(column, 0, "the box starts at the page's edge at {width}");
+        // The banner above the box is the frame it always was: the art and the
+        // words are painted first, so the box can never cover them.
+        assert_eq!(shown[..top], plain[..top], "the banner moved at {width}");
+
+        // Every row of the box is as wide as the box asked for, and its far
+        // border was painted rather than cut by the edge of the page.
+        let asked = NOTICE_FRAME.min(width as usize);
+        let rows: Vec<&String> = shown[top..]
+            .iter()
+            .take_while(|row| matches!(row.chars().next(), Some('┌' | '│' | '└')))
+            .collect();
+        assert!(
+            rows.len() >= 3,
+            "a frame and its words at {width}: {shown:#?}"
+        );
+        for row in &rows {
+            assert_eq!(
+                row.chars().count(),
+                asked,
+                "row {row:?} is not the box's width at {width}"
+            );
+        }
+        assert_eq!(shown[top].chars().last(), Some('┐'), "at {width}");
+        assert_eq!(
+            rows.last().and_then(|row| row.chars().last()),
+            Some('┘'),
+            "at {width}"
+        );
+    }
+
+    // Narrower than a frame worth drawing: the notice is left out rather than
+    // painted as a column of border, and the page is still the page.
+    for (width, height) in [(12u16, 16u16), (8, 12), (4, 10), (1, 8)] {
+        let mut a = app();
+        a.notice = Some(ANNOUNCED_EN.to_string());
+        let shown = drawn(&mut a, width, height);
+        assert_eq!(shown.len(), height as usize, "{width} rows");
+        assert!(
+            !shown.iter().any(|row| row.contains('┌')),
+            "no box at {width}: {shown:#?}"
+        );
+    }
+}
+
+/// With nothing to say the notice takes no room at all: the frame is the one this
+/// build drew before the notice had a box of its own, row for row.
+///
+/// The three frames are the recorded answer of the start before this change — an
+/// empty run at two widths, and a page too narrow for the art at all — so a row
+/// that moves here is a row the change moved without meaning to. It is the common
+/// case by far: most starts have nothing to announce.
+#[test]
+fn a_start_with_nothing_to_say_draws_the_frame_it_always_did() {
+    let expected: [&[&str]; 3] = [
+        // 100x14
+        &[
+            "",
+            "         ▄▀▀          AIVORA CODE",
+            "     ▄▄▀▀▀▀▀▄▄   ▄▀   Hello · Kaiyo Shark on watch",
+            "   ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  Type /help to list the commands",
+            "    ▀▀▀▀▀▀▀▀▀▀▀▀   ▀",
+            "      ▀▀▀▀▀▀▀",
+            "",
+            "",
+            "",
+            "",
+            "────────────────────────────────────────────────────────────────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────────────────────────────────────────────────────────────────",
+            "",
+        ],
+        // 60x12
+        &[
+            "",
+            "         ▄▀▀          AIVORA CODE",
+            "     ▄▄▀▀▀▀▀▄▄   ▄▀   Hello · Kaiyo Shark on watch",
+            "   ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  Type /help to list the commands",
+            "    ▀▀▀▀▀▀▀▀▀▀▀▀   ▀",
+            "      ▀▀▀▀▀▀▀",
+            "",
+            "",
+            "────────────────────────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────────────────────────",
+            "",
+        ],
+        // 44x16
+        &[
+            "",
+            "AIVORA CODE",
+            "Hello · Kaiyo Shark on watch",
+            "Type /help to list the commands",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "────────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────────",
+            "",
+        ],
+    ];
+    for ((width, height), want) in [(100u16, 14u16), (60u16, 12u16), (44u16, 16u16)]
+        .into_iter()
+        .zip(expected)
+    {
+        let mut a = app();
+        assert_eq!(a.notice, None, "nothing to say");
+        let shown = drawn(&mut a, width, height);
+        assert_eq!(shown.len(), want.len(), "{width}x{height} rows");
+        for (row, want) in shown.iter().zip(want) {
+            assert_eq!(row, want, "{width}x{height} moved");
+        }
+    }
+}
+
+/// The same announcement in the two languages is two different boxes of the same
+/// shape.
+///
+/// The words travel through the binary's table, so the surface cannot prove what
+/// they say — but it can prove that what it was handed is what it drew, that the
+/// Vietnamese box is not the English one, and that neither grew a row the banner
+/// beside it would have to answer for.
+#[test]
+fn the_notice_is_drawn_in_the_language_the_run_speaks() {
+    let mut en = app_in(Lang::En);
+    en.notice = Some(ANNOUNCED_EN.to_string());
+    let english = drawn(&mut en, 120, 16);
+    let mut vi = app_in(Lang::Vi);
+    vi.notice = Some(ANNOUNCED_VI.to_string());
+    let vietnamese = drawn(&mut vi, 120, 16);
+
+    let (top, column) = notice_corner(&english);
+    let (other, other_column) = notice_corner(&vietnamese);
+    assert_eq!(top, other, "the same row in both languages");
+    let boxed = |rows: &[String], top: usize, column: usize| -> Vec<String> {
+        rows[top..top + 5]
+            .iter()
+            .map(|row| row.chars().skip(column).take(NOTICE_FRAME).collect())
+            .collect()
+    };
+    let en_box = boxed(&english, top, column);
+    let vi_box = boxed(&vietnamese, other, other_column);
+    assert_ne!(en_box, vi_box, "the two languages read differently");
+    assert!(
+        en_box[1].contains("Auto-update is on."),
+        "the English box: {en_box:?}"
+    );
+    assert!(
+        vi_box[1].contains("Tự cập nhật đang bật."),
+        "the Vietnamese box: {vi_box:?}"
+    );
+    for row in en_box.iter().chain(vi_box.iter()) {
+        assert_eq!(
+            row.chars().count(),
+            NOTICE_FRAME,
+            "the same shape in either language: {row:?}"
+        );
+    }
 }

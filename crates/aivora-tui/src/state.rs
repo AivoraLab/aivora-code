@@ -210,6 +210,14 @@ pub(crate) struct App {
     /// it. A user message after that was steered into the turn, not asked
     /// before it.
     pub(crate) turn_opened: bool,
+    /// What this start has to say about itself rather than about the turn: the
+    /// update check's one line, in the words the binary chose for it.
+    ///
+    /// It is the banner's, not the conversation's: it rides in a box beside the
+    /// banner while the page is wide enough for one, so it never pushes the first
+    /// answer down the page, and it is absent on almost every run, where it costs
+    /// the frame no row at all.
+    pub(crate) notice: Option<String>,
     /// The pin drawn over the last frame: the entry it stands for and where it
     /// landed, so a click can act on what the reader pointed at.
     pub(crate) sticky: Option<(usize, Rect)>,
