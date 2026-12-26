@@ -333,13 +333,13 @@ pub mod context {
 
     /// The title when nobody resolved a window to measure against.
     pub const UNKNOWN_WINDOW: Words = Words {
-        en: "Context ({} tokens · window unknown)",
-        vi: "Context ({} tokens · chưa rõ context window)",
+        en: "Context ({} {unit} · window unknown)",
+        vi: "Context ({} {unit} · chưa rõ context window)",
     };
     /// The title when one was resolved: the share, then both counts.
     pub const TITLE: Words = Words {
-        en: "Context  {} ({} of {} tokens)",
-        vi: "Context  {} ({} trên {} token)",
+        en: "Context  {} ({} of {} {unit})",
+        vi: "Context  {} ({} trên {} {unit})",
     };
     /// The mark above the bar, at the share the agent compacts at.
     pub const MARK: Words = Words {
@@ -348,19 +348,90 @@ pub mod context {
     };
     /// The line the plain form prints once the conversation is over that share.
     pub const OVERFLOW: Words = Words {
-        en: "over the auto-compact threshold: {} of {} tokens",
-        vi: "quá ngưỡng auto-compact: {} trên {} tokens",
+        en: "over the auto-compact threshold: {} of {} {unit}",
+        vi: "quá ngưỡng auto-compact: {} trên {} {unit}",
+    };
+
+    /// The six parts of the window, in the order the bar paints them: the
+    /// legend's own names for them. `system prompt`, `skill` and `tool` are the
+    /// words the documents use, so they are kept as they are; the rest are said
+    /// in the language the dock was started in.
+    pub const SYSTEM_PROMPT: Words = Words::same("System prompt");
+    pub const TOOL_DEFINITIONS: Words = Words {
+        en: "Tool definitions",
+        vi: "Định nghĩa tool",
+    };
+    pub const SKILLS: Words = Words {
+        en: "Skills",
+        vi: "Skill",
+    };
+    pub const CONVERSATION: Words = Words {
+        en: "Conversation",
+        vi: "Hội thoại",
+    };
+    pub const FREE_SPACE: Words = Words {
+        en: "Free space",
+        vi: "Chỗ trống",
+    };
+    pub const COMPACTION_BUFFER: Words = Words {
+        en: "Compaction buffer",
+        vi: "Đệm compaction",
+    };
+
+    /// The unit a count is measured in, for a count of exactly one and for every
+    /// other count: English inflects the plural, Vietnamese does not inflect it
+    /// at all, so the two pairs share the Vietnamese word.
+    pub const ONE_TOKEN: Words = Words {
+        en: "token",
+        vi: "token",
+    };
+    pub const MANY_TOKENS: Words = Words {
+        en: "tokens",
+        vi: "token",
+    };
+
+    /// The unit a count is measured in: the one place the singular is decided, so
+    /// a row that says `1 token` and a row that says `9k tokens` agree.
+    pub fn unit(lang: Lang, count: u64) -> &'static str {
+        if count == 1 {
+            ONE_TOKEN.of(lang)
+        } else {
+            MANY_TOKENS.of(lang)
+        }
+    }
+
+    /// A count and the unit it is measured in, the way a legend row writes it:
+    /// `9k tokens`.
+    pub fn counted(lang: Lang, count: u64, text: &str) -> String {
+        format!("{text} {}", unit(lang, count))
+    }
+
+    /// The one button of the dock's foot: the key's own name is a key's name in
+    /// both languages, and what it does is not, so the pair carries the space
+    /// that separates the two.
+    pub const CLOSE: Words = Words {
+        en: " close",
+        vi: " đóng",
     };
 
     /// The title row for a breakdown, with or without a window.
-    pub fn title(lang: Lang, used: &str, window: Option<(&str, &str)>) -> String {
+    ///
+    /// `used` is the way the count spent is written and the count itself, and
+    /// `window` is the share, the count the window holds as it is written, and
+    /// that count as a number — because the unit the sentence ends in follows the
+    /// number and not the abbreviation of it.
+    pub fn title(lang: Lang, used: (&str, u64), window: Option<(&str, &str, u64)>) -> String {
         match window {
-            Some((percent, limit)) => TITLE
+            Some((percent, limit_text, limit)) => TITLE
                 .of(lang)
                 .replacen("{}", percent, 1)
-                .replacen("{}", used, 1)
-                .replacen("{}", limit, 1),
-            None => UNKNOWN_WINDOW.of(lang).replacen("{}", used, 1),
+                .replacen("{}", used.0, 1)
+                .replacen("{}", limit_text, 1)
+                .replace("{unit}", unit(lang, limit)),
+            None => UNKNOWN_WINDOW
+                .of(lang)
+                .replacen("{}", used.0, 1)
+                .replace("{unit}", unit(lang, used.1)),
         }
     }
 
@@ -370,11 +441,12 @@ pub mod context {
     }
 
     /// The overflow line, for a count and the window it is a share of.
-    pub fn overflow(lang: Lang, used: &str, limit: &str) -> String {
+    pub fn overflow(lang: Lang, used: &str, limit: &str, limit_count: u64) -> String {
         OVERFLOW
             .of(lang)
             .replacen("{}", used, 1)
             .replacen("{}", limit, 1)
+            .replace("{unit}", unit(lang, limit_count))
     }
 }
 
@@ -399,6 +471,33 @@ pub mod queue {
 /// The `/model` dock.
 pub mod model {
     use super::Words;
+
+    /// What the dock calls itself, in the accent at the top of the panel.
+    pub const TITLE: Words = Words {
+        en: "Select Model",
+        vi: "Chọn model",
+    };
+    /// The form's own name, under the title: one that adds a profile and one that
+    /// writes over the profile it was opened from.
+    pub const FORM_ADD: Words = Words {
+        en: "Add model",
+        vi: "Thêm model",
+    };
+    pub const FORM_EDIT: Words = Words {
+        en: "Edit model",
+        vi: "Sửa model",
+    };
+    /// The search field before anything is typed into it, with the space the
+    /// field keeps for the query.
+    pub const SEARCH_FIELD: Words = Words {
+        en: " Search models",
+        vi: " Tìm model",
+    };
+    /// The prompt that asks for a window, while `ctx` is being typed into it.
+    pub const CTX_PROMPT: Words = Words {
+        en: "ctx window ",
+        vi: "cửa sổ ctx ",
+    };
 
     /// The one line the list says when nothing matches.
     pub const NO_MATCH: Words = Words {
@@ -527,17 +626,21 @@ pub mod model {
     };
 
     /// The three shapes a key cell can be in, as the form labels it.
+    ///
+    /// Each one begins with the space that separates it from the caret in front
+    /// of it and carries no separator of its own: the label column already stands
+    /// before the cell, so a `·` here would be a second one.
     pub const KEY_NONE: Words = Words {
-        en: " · no key needed",
-        vi: " · không cần key",
+        en: " no key needed",
+        vi: " không cần key",
     };
     pub const KEY_ENV: Words = Words {
-        en: " · env name",
-        vi: " · dạng env",
+        en: " env name",
+        vi: " dạng env",
     };
     pub const KEY_INLINE: Words = Words {
-        en: " · key inline",
-        vi: " · dạng key",
+        en: " key inline",
+        vi: " dạng key",
     };
 }
 

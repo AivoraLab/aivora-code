@@ -41,15 +41,15 @@ impl Part {
         Part::CompactionBuffer,
     ];
 
-    /// The legend's name for it.
-    pub fn label(self) -> &'static str {
+    /// The legend's name for it, in `lang`.
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            Part::SystemPrompt => "System prompt",
-            Part::ToolDefinitions => "Tool definitions",
-            Part::Skills => "Skills",
-            Part::Conversation => "Conversation",
-            Part::Free => "Free space",
-            Part::CompactionBuffer => "Compaction buffer",
+            Part::SystemPrompt => lang::context::SYSTEM_PROMPT.of(lang),
+            Part::ToolDefinitions => lang::context::TOOL_DEFINITIONS.of(lang),
+            Part::Skills => lang::context::SKILLS.of(lang),
+            Part::Conversation => lang::context::CONVERSATION.of(lang),
+            Part::Free => lang::context::FREE_SPACE.of(lang),
+            Part::CompactionBuffer => lang::context::COMPACTION_BUFFER.of(lang),
         }
     }
 
@@ -253,10 +253,10 @@ pub fn title(breakdown: &ContextBreakdown, lang: Lang) -> String {
     match breakdown.window.filter(|window| *window > 0) {
         Some(window) => lang::context::title(
             lang,
-            &used_text,
-            Some((&percent_text(used, window), &tokens_text(window))),
+            (&used_text, used),
+            Some((&percent_text(used, window), &tokens_text(window), window)),
         ),
-        None => lang::context::title(lang, &used_text, None),
+        None => lang::context::title(lang, (&used_text, used), None),
     }
 }
 
@@ -354,11 +354,11 @@ pub fn bar(breakdown: &ContextBreakdown, width: u16) -> Line<'static> {
 ///
 /// Percentages need a window; without one the row still names the part and says
 /// how many tokens it holds, and leaves the share out rather than inventing one.
-pub fn legend_row(slot: &Slot, breakdown: &ContextBreakdown) -> Line<'static> {
+pub fn legend_row(slot: &Slot, breakdown: &ContextBreakdown, lang: Lang) -> Line<'static> {
     let mut spans = vec![
         Span::styled("■ ", Style::default().fg(slot.part.color())),
         Span::styled(
-            format!("{:<17}", slot.part.label()),
+            format!("{:<17}", slot.part.label(lang)),
             Style::default()
                 .fg(Color::Rgb(240, 249, 255))
                 .add_modifier(Modifier::BOLD),
@@ -372,7 +372,10 @@ pub fn legend_row(slot: &Slot, breakdown: &ContextBreakdown) -> Line<'static> {
         ));
     }
     spans.push(Span::styled(
-        format!(" ({} tokens)", tokens_text(slot.tokens)),
+        format!(
+            " ({})",
+            lang::context::counted(lang, slot.tokens, &tokens_text(slot.tokens))
+        ),
         Style::default().fg(Color::Rgb(148, 163, 184)),
     ));
     Line::from(spans)
@@ -380,12 +383,18 @@ pub fn legend_row(slot: &Slot, breakdown: &ContextBreakdown) -> Line<'static> {
 
 /// The dock's foot: the one button it draws, and the one thing in the panel a
 /// click can answer.
-pub const FOOTER: &str = "Esc close";
+///
+/// The key's own name is the protocol's and is the same word in both languages;
+/// what it does comes from [`lang::context::CLOSE`], so the target the pointer
+/// lands on is always the words the frame drew.
+pub fn footer(lang: Lang) -> String {
+    format!("Esc{}", lang::context::CLOSE.of(lang))
+}
 
 /// What a press on the panel asks for. One button, so one answer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
-    /// [`FOOTER`]: the panel goes away.
+    /// [`footer`]: the panel goes away.
     Close,
 }
 
@@ -407,15 +416,17 @@ pub struct Hit {
 ///
 /// Nothing else in the panel answers a press — the bar and the legend are a
 /// reading, not a control — so this is the whole of the panel's hit list, and an
-/// empty answer means the frame had no foot to point at.
-pub fn footer_hits(breakdown: &ContextBreakdown, width: u16, height: u16) -> Vec<Hit> {
-    let (_, footer) = draw(breakdown, width, height, false, Lang::En);
-    let Some(row) = footer else {
+/// empty answer means the frame had no foot to point at. The target is measured
+/// against [`footer`] in the language the frame is drawn in, so a dock in
+/// Vietnamese answers over its own words rather than over the English ones.
+pub fn footer_hits(breakdown: &ContextBreakdown, width: u16, height: u16, lang: Lang) -> Vec<Hit> {
+    let (_, foot) = draw(breakdown, width, height, false, lang);
+    let Some(row) = foot else {
         return Vec::new();
     };
     // A panel narrower than the words cuts them, so the target is what was
-    // drawn and not what the constants say.
-    let wide = (width as usize).min(FOOTER.chars().count()) as u16;
+    // drawn and not what the words say.
+    let wide = (width as usize).min(footer(lang).chars().count()) as u16;
     if wide == 0 {
         return Vec::new();
     }
@@ -493,20 +504,21 @@ fn draw(
         if rows.len() + 2 > height {
             break;
         }
-        rows.push(fill(fit(legend_row(&slot, breakdown), width), width));
+        rows.push(fill(fit(legend_row(&slot, breakdown, lang), width), width));
     }
-    let footer = (rows.len() < height).then(|| {
+    let foot = (rows.len() < height).then(|| {
         let at = rows.len() as u16;
-        rows.push(fill(fit(footer_row(hovered), width), width));
+        rows.push(fill(fit(footer_row(hovered, lang), width), width));
         at
     });
     rows.truncate(height);
-    (rows, footer)
+    (rows, foot)
 }
 
-/// The foot's button: `Esc close`, in the accent and the quiet grey or, under
-/// the pointer, in the tint every click target takes.
-fn footer_row(hovered: bool) -> Line<'static> {
+/// The foot's button — `Esc close`, or the same in the language the dock speaks —
+/// in the accent and the quiet grey or, under the pointer, in the tint every click
+/// target takes.
+fn footer_row(hovered: bool, lang: Lang) -> Line<'static> {
     let (key, rest) = if hovered {
         (crate::mouse::hover_accent(), crate::mouse::hover_style())
     } else {
@@ -517,7 +529,10 @@ fn footer_row(hovered: bool) -> Line<'static> {
             Style::default().fg(Color::Rgb(148, 163, 184)),
         )
     };
-    Line::from(vec![Span::styled("Esc", key), Span::styled(" close", rest)])
+    Line::from(vec![
+        Span::styled("Esc", key),
+        Span::styled(lang::context::CLOSE.of(lang), rest),
+    ])
 }
 
 /// Pad a row out to `width` columns.
@@ -595,18 +610,23 @@ pub fn plain(breakdown: &ContextBreakdown, width: usize, lang: Lang) -> Vec<Stri
         rows.push(plain_bar(breakdown, width));
     }
     for slot in breakdown.slots() {
-        let mut row = format!("■ {:<17}", slot.part.label());
+        let mut row = format!("■ {:<17}", slot.part.label(lang));
         if breakdown.window.is_some_and(|window| window > 0) {
             row.push_str(&format!("{:>5}", breakdown.percent_text(slot.tokens)));
         }
-        row.push_str(&format!(" ({} tokens)", tokens_text(slot.tokens)));
+        row.push_str(&format!(
+            " ({})",
+            lang::context::counted(lang, slot.tokens, &tokens_text(slot.tokens))
+        ));
         rows.push(row);
     }
     if breakdown.overflow() {
+        let limit = breakdown.limit().unwrap_or(0);
         rows.push(lang::context::overflow(
             lang,
             &tokens_text(breakdown.used()),
-            &tokens_text(breakdown.limit().unwrap_or(0)),
+            &tokens_text(limit),
+            limit,
         ));
     }
     rows
@@ -723,18 +743,18 @@ mod tests {
             assert!(
                 !seen.contains(&part.color()),
                 "{:?} reuses a colour",
-                part.label()
+                part.label(Lang::En)
             );
             seen.push(part.color());
         }
         let cells = bar_cells(&b, 40);
         for slot in b.slots() {
-            let row = legend_row(&slot, &b);
+            let row = legend_row(&slot, &b, Lang::En);
             assert_eq!(
                 row.spans[0].style.fg,
                 Some(slot.part.color()),
                 "the swatch of {} is not its bar colour",
-                slot.part.label()
+                slot.part.label(Lang::En)
             );
         }
         // Every part that holds something is on the bar it fits in.
@@ -747,7 +767,7 @@ mod tests {
             assert!(
                 cells.iter().any(|cell| cell.part == part),
                 "{:?} never reaches a 40-cell bar",
-                part.label()
+                part.label(Lang::En)
             );
         }
     }
@@ -762,13 +782,14 @@ mod tests {
         assert_eq!(threshold(&b, Lang::En), None);
         assert!(bar_cells(&b, 40).is_empty());
         assert_eq!(title(&b, Lang::En), "Context (57k tokens · window unknown)");
-        // The same panel in Vietnamese: the words a reader who chose it reads.
+        // The same panel in Vietnamese: the words a reader who chose it reads,
+        // and the unit that language does not inflect.
         assert_eq!(
             title(&b, Lang::Vi),
-            "Context (57k tokens · chưa rõ context window)"
+            "Context (57k token · chưa rõ context window)"
         );
         // And the legend still names the parts and their counts.
-        let row = legend_row(&b.slots()[0], &b);
+        let row = legend_row(&b.slots()[0], &b, Lang::En);
         let text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("System prompt"), "{text}");
         assert!(text.contains("(9k tokens)"), "{text}");
@@ -892,7 +913,7 @@ mod tests {
                         "width {width}, height {height}: {text:?}"
                     );
                 }
-                for hit in footer_hits(&measured(), width, height) {
+                for hit in footer_hits(&measured(), width, height, Lang::En) {
                     assert!(
                         hit.row < rows.len() as u16,
                         "width {width}: row {}",
@@ -911,11 +932,11 @@ mod tests {
     /// left for it, says what it does, and a press there is `Close`.
     #[test]
     fn the_foot_is_the_one_click_target_and_it_closes() {
-        let hits = footer_hits(&measured(), 40, 12);
+        let hits = footer_hits(&measured(), 40, 12, Lang::En);
         assert_eq!(hits.len(), 1, "one button, one target");
         assert_eq!(hits[0].act, Act::Close);
         assert_eq!(hits[0].column, 0);
-        assert_eq!(hits[0].width, FOOTER.chars().count() as u16);
+        assert_eq!(hits[0].width, footer(Lang::En).chars().count() as u16);
         let rows = panel(&measured(), 40, 12, Lang::En);
         assert_eq!(
             hits[0].row as usize,
@@ -927,18 +948,18 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect();
-        assert!(text.starts_with(FOOTER), "{text:?}");
+        assert!(text.starts_with(&footer(Lang::En)), "{text:?}");
 
         // A panel too short to hold a foot has no target, and neither has a
         // panel with no room at all.
         assert!(
-            footer_hits(&measured(), 40, 3).is_empty(),
+            footer_hits(&measured(), 40, 3, Lang::En).is_empty(),
             "the bar took it"
         );
-        assert!(footer_hits(&measured(), 0, 12).is_empty());
-        assert!(footer_hits(&measured(), 40, 0).is_empty());
+        assert!(footer_hits(&measured(), 0, 12, Lang::En).is_empty());
+        assert!(footer_hits(&measured(), 40, 0, Lang::En).is_empty());
         // A sliver still names its button, cut to what the frame can hold.
-        let narrow = footer_hits(&measured(), 4, 12);
+        let narrow = footer_hits(&measured(), 4, 12, Lang::En);
         assert_eq!(narrow.len(), 1, "a narrow dock still answers `Esc`");
         assert!(narrow[0].width <= 4);
     }
@@ -957,7 +978,7 @@ mod tests {
         }
 
         let lit = panel_hovered(&measured(), 40, 12, true, Lang::En);
-        let hint = footer_hits(&measured(), 40, 12)[0];
+        let hint = footer_hits(&measured(), 40, 12, Lang::En)[0];
         for (at, row) in lit.iter().enumerate() {
             let painted: usize = row
                 .spans
@@ -1002,5 +1023,145 @@ mod tests {
         // is: it keeps the quiet white and the smaller voice.
         assert_ne!(rows[1].spans[0].style.fg, Some(Color::Rgb(56, 214, 238)));
         assert!(!rows[1].spans[0].style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    /// The six parts, and the one key the foot prints, are the language's: a
+    /// reader who chose Vietnamese reads Vietnamese beside the bar, and the target
+    /// the pointer lands on is the words the frame drew rather than the English
+    /// ones behind them.
+    #[test]
+    fn the_six_parts_and_the_foot_are_named_in_the_language_the_dock_speaks() {
+        let english: Vec<&str> = Part::ALL.iter().map(|part| part.label(Lang::En)).collect();
+        assert_eq!(
+            english,
+            vec![
+                "System prompt",
+                "Tool definitions",
+                "Skills",
+                "Conversation",
+                "Free space",
+                "Compaction buffer",
+            ]
+        );
+        let vietnamese: Vec<&str> = Part::ALL.iter().map(|part| part.label(Lang::Vi)).collect();
+        assert_eq!(
+            vietnamese,
+            vec![
+                "System prompt",
+                "Định nghĩa tool",
+                "Skill",
+                "Hội thoại",
+                "Chỗ trống",
+                "Đệm compaction",
+            ],
+            "the terms the documents keep stay as they are; the rest are said in Vietnamese"
+        );
+
+        // The legend is drawn from the same names: six rows in paint order, each
+        // naming its own part in the language asked for.
+        let b = measured();
+        let slots = b.slots();
+        let rows: Vec<String> = slots
+            .iter()
+            .map(|slot| {
+                legend_row(slot, &b, Lang::Vi)
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+        for (row, name) in rows.iter().zip(&vietnamese) {
+            assert!(row.contains(name), "the row for {name:?} says {row:?}");
+        }
+
+        // The foot follows the same language, and so does its target.
+        assert_eq!(footer(Lang::En), "Esc close");
+        assert_eq!(footer(Lang::Vi), "Esc đóng");
+        let panel = panel(&b, 40, 12, Lang::Vi);
+        let last: String = panel[panel.len() - 1]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(last.starts_with("Esc đóng"), "{last:?}");
+        let hits = footer_hits(&b, 40, 12, Lang::Vi);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].width,
+            footer(Lang::Vi).chars().count() as u16,
+            "the button is the words the frame drew"
+        );
+        assert_eq!(
+            last.chars()
+                .take(hits[0].width as usize)
+                .collect::<String>(),
+            "Esc đóng"
+        );
+    }
+
+    /// A count is written with the unit that agrees with it: English inflects the
+    /// singular, Vietnamese does not inflect at all, so one token reads `1 token`
+    /// in both while nine thousand read `9k tokens` in one and `9k token` in the
+    /// other.
+    #[test]
+    fn a_count_of_one_takes_the_singular_unit_and_every_other_count_the_plural() {
+        assert_eq!(lang::context::unit(Lang::En, 0), "tokens");
+        assert_eq!(lang::context::unit(Lang::En, 1), "token");
+        assert_eq!(lang::context::unit(Lang::En, 2), "tokens");
+        assert_eq!(lang::context::unit(Lang::Vi, 0), "token");
+        assert_eq!(lang::context::unit(Lang::Vi, 1), "token");
+        assert_eq!(lang::context::unit(Lang::Vi, 57_000), "token");
+        assert_eq!(lang::context::counted(Lang::En, 1, "1"), "1 token");
+        assert_eq!(lang::context::counted(Lang::En, 9_000, "9k"), "9k tokens");
+
+        // A legend row says it: one token of skills.
+        let one = ContextBreakdown {
+            skills: 1,
+            ..measured()
+        };
+        let skills = 2;
+        let text: String = legend_row(&one.slots()[skills], &one, Lang::En)
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(text.contains("(1 token)"), "{text:?}");
+        let text: String = legend_row(&one.slots()[skills], &one, Lang::Vi)
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(text.contains("(1 token)"), "{text:?}");
+
+        // And the title's own count: a window of one token is one token.
+        let window_of_one = ContextBreakdown {
+            window: Some(1),
+            system_prompt: 1,
+            tool_definitions: 0,
+            skills: 0,
+            conversation: 0,
+            reserve: 16_384,
+            measured: None,
+        };
+        assert_eq!(
+            title(&window_of_one, Lang::En),
+            "Context  100% (1 of 1 token)"
+        );
+        assert_eq!(
+            title(&window_of_one, Lang::Vi),
+            "Context  100% (1 trên 1 token)"
+        );
+        // A tiny count is still counted: two tokens is not one.
+        let two = ContextBreakdown {
+            window: Some(1_000),
+            system_prompt: 2,
+            tool_definitions: 0,
+            skills: 0,
+            conversation: 0,
+            reserve: 16_384,
+            measured: None,
+        };
+        assert_eq!(title(&two, Lang::En), "Context  <1% (2 of 1k tokens)");
     }
 }

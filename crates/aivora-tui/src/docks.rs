@@ -86,7 +86,7 @@ pub(crate) fn draw_context_dock(
         .style(Style::default().bg(Color::Reset)),
         body,
     );
-    app.context_hits = context_panel::footer_hits(breakdown, body.width, body.height)
+    app.context_hits = context_panel::footer_hits(breakdown, body.width, body.height, app.lang())
         .into_iter()
         .filter(|hit| hit.act == context_panel::Act::Close)
         .map(|hit| {

@@ -2813,7 +2813,7 @@ fn the_model_panel_opens_from_the_composer_and_esc_closes_it() {
 
     let rows = drawn(&mut a, 80, 24);
     let joined = rows.join("\n");
-    assert!(joined.contains(model_panel::TITLE), "{joined}");
+    assert!(joined.contains(model_panel::title(Lang::En)), "{joined}");
     // The dock stands where the composer would have: one slot, one thing.
     assert!(!rows.iter().any(|row| row.contains("❯")), "{joined}");
 
@@ -2822,7 +2822,7 @@ fn the_model_panel_opens_from_the_composer_and_esc_closes_it() {
     assert!(a.models.is_none(), "Esc closes it");
     let rows = drawn(&mut a, 80, 24);
     let joined = rows.join("\n");
-    assert!(!joined.contains(model_panel::TITLE), "{joined}");
+    assert!(!joined.contains(model_panel::title(Lang::En)), "{joined}");
     // The composer is back in its own slot, rule and all.
     let (top, bottom) = composer_rules(&rows);
     assert!(top < bottom, "the composer came back");
@@ -3429,6 +3429,73 @@ fn the_model_docks_foot_answers_the_pointer() {
     );
 }
 
+/// The form's rows are read off the frame the terminal actually painted: the id,
+/// the endpoint it talks to, the key it asks for, the model it lists, and the row
+/// of limits under them. That is the order a profile is filled in, and the order
+/// the cells and their targets come out in.
+#[test]
+fn the_model_forms_cells_stand_in_the_order_a_profile_is_filled_in() {
+    let mut a = app();
+    a.open_models();
+    a.take_models(
+        vec![model("gpt", "gpt-5", None, model_panel::Thinking::Off)],
+        "gpt",
+    );
+    assert!(a.panel_key(KeyCode::Char('a'), false), "`a` opens the form");
+    let rows = drawn(&mut a, 100, 30);
+    let row_of = |label: &str| -> usize {
+        rows.iter()
+            .position(|row| {
+                let rest = row.trim_matches('│').trim_start();
+                let rest = rest.strip_prefix('›').unwrap_or(rest).trim_start();
+                rest.starts_with(label)
+            })
+            .unwrap_or_else(|| panic!("no row says {label:?}: {rows:#?}"))
+    };
+    let order: Vec<usize> = ["id", "base url", "api key", "model", "limits"]
+        .iter()
+        .map(|label| row_of(label))
+        .collect();
+    assert!(
+        order.windows(2).all(|pair| pair[0] < pair[1]),
+        "the rows run down the frame in this order: {order:?} in {rows:#?}"
+    );
+    // The label a reader reads down the left column is the cell beside it: the
+    // endpoint stands second, where the model used to be.
+    for label in ["id", "base url", "api key", "model", "limits"] {
+        assert!(rows[row_of(label)].contains(label), "{label}: {rows:#?}");
+    }
+
+    // The targets come out of the same frame, in the same order.
+    let focused: Vec<model_panel::Field> = a
+        .model_hits
+        .iter()
+        .filter_map(|(_, act)| match act {
+            model_panel::Act::Focus(field) => Some(*field),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        focused,
+        vec![
+            model_panel::Field::Id,
+            model_panel::Field::BaseUrl,
+            model_panel::Field::ApiKeyEnv,
+            model_panel::Field::Model,
+            model_panel::Field::Context,
+            model_panel::Field::Output,
+            model_panel::Field::Thinking,
+        ],
+        "every cell, in the order the rows are drawn"
+    );
+
+    // The empty key cell says what it is, and says it without the separator the
+    // rows of three cells use to divide themselves.
+    let key = &rows[row_of("api key")];
+    assert!(key.contains("no key needed"), "{key:?}");
+    assert!(!key.contains('·'), "no separator in front of it: {key:?}");
+}
+
 /// The form asks the binary for its endpoint's list without being told to: the
 /// deadline is the dock's and the loop hands it the clock, so a request leaves the
 /// surface as the same question `Ctrl+F` asks — and none leaves before the wait is
@@ -3631,7 +3698,7 @@ fn the_two_docks_wear_one_frame() {
         // The border says nothing: the panel says its own name inside.
         assert!(!rows[top].contains("/context"), "{dock}: {:?}", rows[top]);
         assert!(
-            !rows[top].contains(model_panel::TITLE),
+            !rows[top].contains(model_panel::title(Lang::En)),
             "{dock}: {:?}",
             rows[top]
         );
@@ -3639,7 +3706,7 @@ fn the_two_docks_wear_one_frame() {
         let title = if dock == "context" {
             "Context  "
         } else {
-            model_panel::TITLE
+            model_panel::title(Lang::En)
         };
         assert!(
             inside.contains(title),

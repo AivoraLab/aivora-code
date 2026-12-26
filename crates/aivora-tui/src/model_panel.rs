@@ -99,9 +99,12 @@ use ratatui::text::{Line, Span};
 use std::time::Instant;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// What the dock calls itself. It is said once, at the top of the panel, in the
-/// accent colour; the frame around the dock says nothing of its own.
-pub const TITLE: &str = "Select Model";
+/// What the dock calls itself, in `lang`. It is said once, at the top of the
+/// panel, in the accent colour; the frame around the dock says nothing of its
+/// own.
+pub fn title(lang: Lang) -> &'static str {
+    lang::model::TITLE.of(lang)
+}
 
 /// The one line the panel says when the list it would draw is empty.
 pub fn no_match(lang: Lang) -> &'static str {
@@ -582,11 +585,17 @@ pub enum Field {
 /// [`Field::ALL`] is the tab ring and this is the page: every cell in a row is a
 /// cell of the same line, so a press on one of the three cells of the last row
 /// lands on that cell and not on its neighbour.
+///
+/// The order is the order a profile is filled in, not the order its values are
+/// read back in: the endpoint comes first, because the ids the model cell offers
+/// are the ones that endpoint lists, then the key that endpoint asks for, and the
+/// model last. `Tab`, the arrows, the caret, the scroll and the press targets are
+/// all read off this page and off [`Field::ALL`], so the two have to agree.
 const ROWS: [&[Field]; 5] = [
     &[Field::Id],
-    &[Field::Model],
     &[Field::BaseUrl],
     &[Field::ApiKeyEnv],
+    &[Field::Model],
     &[Field::Context, Field::Output, Field::Thinking],
 ];
 
@@ -594,9 +603,9 @@ impl Field {
     /// Every field, in the order `Tab` walks them.
     const ALL: [Field; 7] = [
         Field::Id,
-        Field::Model,
         Field::BaseUrl,
         Field::ApiKeyEnv,
+        Field::Model,
         Field::Context,
         Field::Output,
         Field::Thinking,
@@ -634,9 +643,9 @@ impl Field {
     fn index(self) -> usize {
         match self {
             Field::Id => 0,
-            Field::Model => 1,
-            Field::BaseUrl => 2,
-            Field::ApiKeyEnv => 3,
+            Field::BaseUrl => 1,
+            Field::ApiKeyEnv => 2,
+            Field::Model => 3,
             Field::Context => 4,
             Field::Output => 5,
             Field::Thinking => 6,
@@ -648,9 +657,9 @@ impl Field {
     fn row(self) -> usize {
         match self {
             Field::Id => 0,
-            Field::Model => 1,
-            Field::BaseUrl => 2,
-            Field::ApiKeyEnv => 3,
+            Field::BaseUrl => 1,
+            Field::ApiKeyEnv => 2,
+            Field::Model => 3,
             Field::Context | Field::Output | Field::Thinking => 4,
         }
     }
@@ -2256,9 +2265,9 @@ fn blank_line(width: usize) -> Line<'static> {
 }
 
 /// The title row, as the dock states itself: once, at the top, in the accent.
-fn title_line() -> Line<'static> {
+fn title_line(lang: Lang) -> Line<'static> {
     Line::from(Span::styled(
-        TITLE,
+        title(lang),
         Style::default()
             .fg(crate::CYAN.color())
             .add_modifier(Modifier::BOLD),
@@ -2274,7 +2283,7 @@ fn second_line(view: &View) -> Line<'static> {
     if view.inserting_context {
         return Line::from(vec![
             Span::styled(
-                "ctx window ",
+                lang::model::CTX_PROMPT.of(view.lang),
                 Style::default()
                     .fg(crate::PROMPT.color())
                     .add_modifier(Modifier::BOLD),
@@ -2295,9 +2304,10 @@ fn second_line(view: &View) -> Line<'static> {
     if view.mode.is_form() {
         let mut spans = vec![Span::styled(
             match view.mode {
-                Mode::Edit => "Edit model",
-                _ => "Add model",
-            },
+                Mode::Edit => lang::model::FORM_EDIT,
+                _ => lang::model::FORM_ADD,
+            }
+            .of(view.lang),
             Style::default()
                 .fg(crate::PROMPT.color())
                 .add_modifier(Modifier::BOLD),
@@ -2332,7 +2342,7 @@ fn filter_line(view: &View) -> Line<'static> {
         }
     } else {
         spans.push(Span::styled(
-            " Search models",
+            lang::model::SEARCH_FIELD.of(view.lang),
             Style::default()
                 .fg(crate::NOTE.color())
                 .add_modifier(Modifier::DIM),
@@ -2810,7 +2820,7 @@ fn draw(
     let mut out: Vec<Line<'static>> = Vec::with_capacity(height);
     let mut presses: Vec<Press> = Vec::new();
     if plan.head >= 1 {
-        out.push(gutter(title_line(), width, None));
+        out.push(gutter(title_line(view.lang), width, None));
     }
     if plan.head >= 2 {
         out.push(gutter(second_line(view), width, None));
@@ -3422,7 +3432,7 @@ mod tests {
         );
 
         panel.key(KeyCode::Tab);
-        assert_eq!(panel.view().form.field, Field::Model);
+        assert_eq!(panel.view().form.field, Field::BaseUrl);
         panel.key(KeyCode::BackTab);
         assert_eq!(panel.view().form.field, Field::Id, "Shift+Tab walks back");
         panel.key(KeyCode::BackTab);
@@ -3454,7 +3464,7 @@ mod tests {
         let mut panel = sample();
         panel.key(KeyCode::Char('a'));
         typed(&mut panel, "gpt");
-        panel.key(KeyCode::Tab);
+        walk_to(&mut panel, Field::Model);
         typed(&mut panel, "gpt-5");
         assert_eq!(submit(&mut panel), None);
         assert!(panel.view().note.is_some_and(|note| note.contains("đã có")));
@@ -3463,7 +3473,7 @@ mod tests {
         let mut panel = sample();
         panel.key(KeyCode::Char('a'));
         typed(&mut panel, "GPT 5");
-        panel.key(KeyCode::Tab);
+        walk_to(&mut panel, Field::Model);
         typed(&mut panel, "gpt-5");
         assert_eq!(submit(&mut panel), None);
         assert_eq!(panel.view().mode, Mode::Add);
@@ -3474,11 +3484,11 @@ mod tests {
         panel.key(KeyCode::Char('a'));
         typed(&mut panel, "glm");
         panel.key(KeyCode::Tab);
-        typed(&mut panel, "glm-4.6");
-        panel.key(KeyCode::Tab);
         typed(&mut panel, "https://api.example.com/v1");
         panel.key(KeyCode::Tab);
         typed(&mut panel, "GLM_API_KEY");
+        panel.key(KeyCode::Tab);
+        typed(&mut panel, "glm-4.6");
         panel.key(KeyCode::Tab);
         typed(&mut panel, "200k");
         panel.key(KeyCode::Tab);
@@ -3516,7 +3526,7 @@ mod tests {
         let mut panel = sample();
         panel.key(KeyCode::Char('a'));
         typed(&mut panel, "local");
-        panel.key(KeyCode::Tab);
+        walk_to(&mut panel, Field::Model);
         typed(&mut panel, "qwen3");
         assert_eq!(
             submit(&mut panel),
@@ -3558,7 +3568,6 @@ mod tests {
             "one entry per endpoint, in config order, without the repeat"
         );
         panel.key(KeyCode::Tab);
-        panel.key(KeyCode::Tab);
         assert_eq!(panel.view().form.field, Field::BaseUrl);
 
         // From an empty cell the picker starts at the first URL, wraps, and
@@ -3592,16 +3601,16 @@ mod tests {
         panel.key(KeyCode::Tab);
         assert_eq!(panel.view().form.field, Field::ApiKeyEnv);
         panel.key(KeyCode::Down);
-        assert_eq!(panel.view().form.field, Field::Context);
+        assert_eq!(panel.view().form.field, Field::Model);
 
         // The picked URL is what the form submits and what the row keeps.
         let mut panel = sample();
         panel.key(KeyCode::Char('a'));
         typed(&mut panel, "local");
         panel.key(KeyCode::Tab);
-        typed(&mut panel, "qwen3");
-        panel.key(KeyCode::Tab);
         panel.key(KeyCode::Down);
+        walk_to(&mut panel, Field::Model);
+        typed(&mut panel, "qwen3");
         while panel.view().form.field != Field::Thinking {
             panel.key(KeyCode::Tab);
         }
@@ -3673,10 +3682,10 @@ mod tests {
                     );
                     // The title survives every size with room for one row, and is
                     // said once.
-                    assert_eq!(shown(&drawn[0]), TITLE);
+                    assert_eq!(shown(&drawn[0]), title(Lang::Vi));
                     assert_eq!(
                         shown(&drawn[0]),
-                        TITLE,
+                        title(Lang::Vi),
                         "the frame says it now, not the panel twice"
                     );
                     // And its own targets agree with what it drew.
@@ -3778,7 +3787,6 @@ mod tests {
         // foot says so — and goes back to saying "chuyển ô" everywhere else.
         let mut picking = sample();
         picking.key(KeyCode::Char('a'));
-        picking.key(KeyCode::Tab);
         picking.key(KeyCode::Tab);
         assert_eq!(picking.view().form.field, Field::BaseUrl);
         let form = lines(&picking.view(), 80, 24);
@@ -3929,7 +3937,7 @@ mod tests {
         let mut panel = sample();
         panel.key(KeyCode::Char('a'));
         typed(&mut panel, "glm");
-        panel.key(KeyCode::Tab);
+        walk_to(&mut panel, Field::Model);
         typed(&mut panel, "glm-5");
         let view = panel.view();
         assert_eq!(
@@ -4452,7 +4460,10 @@ mod tests {
         let view = panel.view();
         let drawn = lines(&view, width, 12);
         assert!(rows_at(&view, width, 12, top).is_empty());
-        assert!(drawn.iter().map(shown).any(|text| text == "Add model"));
+        assert!(drawn
+            .iter()
+            .map(shown)
+            .any(|text| text == lang::model::FORM_ADD.of(Lang::Vi)));
 
         // A dock with no room for the list answers with nothing rather than a row
         // it did not draw.
@@ -4596,7 +4607,9 @@ mod tests {
         );
         let drawn = lines(&view, 80, 12).iter().map(shown).collect::<Vec<_>>();
         assert!(
-            drawn.iter().any(|line| line.contains("Edit model")),
+            drawn
+                .iter()
+                .any(|line| line.contains(lang::model::FORM_EDIT.of(Lang::Vi))),
             "the form says which one it is: {drawn:?}"
         );
 
@@ -4615,7 +4628,7 @@ mod tests {
         // writes over and what the row looks like afterwards.
         let mut panel = sample();
         panel.key(KeyCode::Char('e'));
-        panel.key(KeyCode::Tab);
+        walk_to(&mut panel, Field::Model);
         for _ in 0.."gpt-5".len() {
             panel.key(KeyCode::Backspace);
         }
@@ -4824,7 +4837,7 @@ mod tests {
         // in, and it types it like every other letter.
         let mut panel = sample();
         panel.key(KeyCode::Char('a'));
-        panel.key(KeyCode::Tab);
+        walk_to(&mut panel, Field::Model);
         assert_eq!(panel.view().form.field, Field::Model);
         typed(&mut panel, "fireworks");
         let view = panel.view();
@@ -4843,12 +4856,12 @@ mod tests {
         let mut panel = sample();
         panel.key(KeyCode::Char('a'));
         typed(&mut panel, "glm");
-        panel.key(KeyCode::Tab);
-        typed(&mut panel, "glm-5");
-        panel.key(KeyCode::Tab);
+        walk_to(&mut panel, Field::BaseUrl);
         typed(&mut panel, "  https://api.example.test/v1 ");
-        panel.key(KeyCode::Tab);
+        walk_to(&mut panel, Field::ApiKeyEnv);
         typed(&mut panel, " EXAMPLE_KEY ");
+        walk_to(&mut panel, Field::Model);
+        typed(&mut panel, "glm-5");
         assert_eq!(
             panel.fetch(),
             Some(Action::FetchModels {
@@ -5109,20 +5122,22 @@ mod tests {
     }
 
     /// A form filled in the way a reader fills one: every cell holds something, so
-    /// every row of the layout has a value to place.
+    /// every row of the layout has a value to place. The cells are reached by name
+    /// rather than by a count of tabs, so the helper follows the rows wherever the
+    /// form puts them.
     fn filled_form() -> Panel {
         let mut panel = sample();
         panel.key(KeyCode::Char('a'));
         typed(&mut panel, "glm");
-        panel.key(KeyCode::Tab);
-        typed(&mut panel, "glm-4.6");
-        panel.key(KeyCode::Tab);
+        walk_to(&mut panel, Field::BaseUrl);
         typed(&mut panel, "https://api.example.com/v1");
-        panel.key(KeyCode::Tab);
+        walk_to(&mut panel, Field::ApiKeyEnv);
         typed(&mut panel, "GLM_API_KEY");
-        panel.key(KeyCode::Tab);
+        walk_to(&mut panel, Field::Model);
+        typed(&mut panel, "glm-4.6");
+        walk_to(&mut panel, Field::Context);
         typed(&mut panel, "200k");
-        panel.key(KeyCode::Tab);
+        walk_to(&mut panel, Field::Output);
         typed(&mut panel, "20k");
         panel
     }
@@ -5260,7 +5275,7 @@ mod tests {
         let mut panel = sample();
         panel.key(KeyCode::Char('a'));
         typed(&mut panel, "glm");
-        panel.key(KeyCode::Tab);
+        walk_to(&mut panel, Field::Model);
         typed(&mut panel, "glm-4.6");
         walk_to(&mut panel, Field::Context);
         typed(&mut panel, "300k");
@@ -5370,11 +5385,7 @@ mod tests {
         let mut panel = sample();
         panel.key(KeyCode::Char('a'));
         typed(&mut panel, "glm");
-        panel.key(KeyCode::Tab);
-        typed(&mut panel, "glm-4.6");
-        panel.key(KeyCode::Tab);
-        typed(&mut panel, "https://api.example.com/v1");
-        panel.key(KeyCode::Tab);
+        walk_to(&mut panel, Field::ApiKeyEnv);
         typed(&mut panel, "sk-abc123");
         let view = panel.view();
         assert_eq!(
@@ -5400,6 +5411,8 @@ mod tests {
         );
 
         // And what leaves the form is the key itself: the stars were drawing.
+        walk_to(&mut panel, Field::Model);
+        typed(&mut panel, "glm-4.6");
         walk_to(&mut panel, Field::Thinking);
         match panel.key(KeyCode::Enter) {
             Some(Action::Add { api_key_env, .. }) => assert_eq!(
@@ -5636,5 +5649,177 @@ mod tests {
         // And `Esc` is still the way out of the form.
         panel.key(KeyCode::Esc);
         assert_eq!(panel.view().mode, Mode::List);
+    }
+
+    /// The row of the form a label stands on, as drawn: the marker first, then the
+    /// row's own name in the column every row shares.
+    fn row_of(drawn: &[String], label: &str) -> usize {
+        drawn
+            .iter()
+            .position(|line| {
+                let rest = line.trim_start();
+                let rest = rest.strip_prefix('›').unwrap_or(rest).trim_start();
+                rest.starts_with(label)
+            })
+            .unwrap_or_else(|| panic!("no row says {label:?}: {drawn:?}"))
+    }
+
+    /// The dock's own name, and the two names of its form, are the language's: the
+    /// list, the form that adds a profile and the form that writes over one all say
+    /// what they are in the words the reader chose.
+    #[test]
+    fn the_docks_name_and_the_forms_two_names_follow_the_language() {
+        // The words themselves.
+        assert_eq!(title(Lang::En), "Select Model");
+        assert_eq!(title(Lang::Vi), "Chọn model");
+        assert_eq!(lang::model::FORM_ADD.of(Lang::En), "Add model");
+        assert_eq!(lang::model::FORM_ADD.of(Lang::Vi), "Thêm model");
+        assert_eq!(lang::model::FORM_EDIT.of(Lang::En), "Edit model");
+        assert_eq!(lang::model::FORM_EDIT.of(Lang::Vi), "Sửa model");
+
+        // The list says the first of them on its own first row, in either
+        // language: `/lang` changes a dock that is already open.
+        let mut panel = sample();
+        assert_eq!(shown(&lines(&panel.view(), 80, 24)[0]), title(Lang::Vi));
+        panel.set_lang(Lang::En);
+        assert_eq!(shown(&lines(&panel.view(), 80, 24)[0]), "Select Model");
+
+        // The form says the other two, one for adding and one for editing.
+        panel.key(KeyCode::Char('a'));
+        let drawn: Vec<String> = lines(&panel.view(), 80, 24).iter().map(shown).collect();
+        assert!(drawn.iter().any(|line| line == "Add model"), "{drawn:?}");
+        panel.key(KeyCode::Esc);
+        panel.key(KeyCode::Char('e'));
+        let drawn: Vec<String> = lines(&panel.view(), 80, 24).iter().map(shown).collect();
+        assert!(drawn.iter().any(|line| line == "Edit model"), "{drawn:?}");
+
+        // And the same two forms in Vietnamese.
+        panel.set_lang(Lang::Vi);
+        let drawn: Vec<String> = lines(&panel.view(), 80, 24).iter().map(shown).collect();
+        assert!(drawn.iter().any(|line| line == "Sửa model"), "{drawn:?}");
+        panel.key(KeyCode::Esc);
+        panel.key(KeyCode::Char('a'));
+        let drawn: Vec<String> = lines(&panel.view(), 80, 24).iter().map(shown).collect();
+        assert!(drawn.iter().any(|line| line == "Thêm model"), "{drawn:?}");
+    }
+
+    /// The form is filled in the order a profile is: the id, the endpoint it talks
+    /// to, the key that endpoint asks for, the model it lists, and the row of three
+    /// limits under them. The page, the ring `Tab` walks, the arrows and the press
+    /// targets are one order, so what a reader reads down the left column is what
+    /// the keyboard walks down.
+    #[test]
+    fn the_form_lists_its_cells_in_the_order_a_profile_is_filled_in() {
+        // The page and the ring.
+        let page: Vec<Vec<Field>> = ROWS.iter().map(|row| row.to_vec()).collect();
+        assert_eq!(
+            page,
+            vec![
+                vec![Field::Id],
+                vec![Field::BaseUrl],
+                vec![Field::ApiKeyEnv],
+                vec![Field::Model],
+                vec![Field::Context, Field::Output, Field::Thinking],
+            ]
+        );
+        assert_eq!(Field::ALL.to_vec(), page.concat(), "the page is the ring");
+
+        // Drawn: five rows, and the left column names them in that order.
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        let drawn: Vec<String> = lines(&panel.view(), 80, 24).iter().map(shown).collect();
+        let order: Vec<usize> = ["id", "base url", "api key", "model", "limits"]
+            .iter()
+            .map(|label| row_of(&drawn, label))
+            .collect();
+        assert!(
+            order.windows(2).all(|pair| pair[0] < pair[1]),
+            "the rows run down the frame in this order: {order:?} in {drawn:?}"
+        );
+
+        // `Tab` walks the same order, and round: seven cells, five rows.
+        let mut walked = vec![panel.view().form.field];
+        for _ in 1..Field::ALL.len() {
+            panel.key(KeyCode::Tab);
+            walked.push(panel.view().form.field);
+        }
+        assert_eq!(walked, Field::ALL.to_vec(), "one ring, in this order");
+
+        // The arrows walk it too. The endpoint cell keeps them for its own list of
+        // saved URLs, so it is stepped past by name and the rest are counted.
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        panel.key(KeyCode::Down);
+        assert_eq!(
+            panel.view().form.field,
+            Field::BaseUrl,
+            "down from the id is the endpoint, not the model"
+        );
+        // The endpoint keeps both arrows for its own list of saved URLs, which is
+        // the one cell where an arrow is not a step.
+        panel.key(KeyCode::Down);
+        assert_eq!(
+            panel.view().form.field,
+            Field::BaseUrl,
+            "the endpoint holds the arrows it was given"
+        );
+        walk_to(&mut panel, Field::ApiKeyEnv);
+        panel.key(KeyCode::Down);
+        assert_eq!(
+            panel.view().form.field,
+            Field::Model,
+            "past the key comes the model it lists"
+        );
+        panel.key(KeyCode::Down);
+        assert_eq!(panel.view().form.field, Field::Context, "then the limits");
+
+        // A press lands on the cell the frame drew there: the targets come out of
+        // the same page, in the same order.
+        let pressed: Vec<Field> = hits(&panel.view(), 80, 24)
+            .iter()
+            .filter_map(|press| match press.act {
+                Act::Focus(field) => Some(field),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pressed, Field::ALL.to_vec(), "every cell, in order");
+    }
+
+    /// The key cell says which of the three shapes it holds, and says it with the
+    /// space that separates it from the caret and nothing else: the `·` the rows of
+    /// three cells use to divide themselves has no place behind a label column that
+    /// has already said what the cell is.
+    #[test]
+    fn an_empty_key_cell_says_what_it_is_without_a_separator() {
+        let mut panel = sample();
+        panel.key(KeyCode::Char('a'));
+        walk_to(&mut panel, Field::ApiKeyEnv);
+        let text = row_text(&row_chars(&lines(&panel.view(), 80, 24), "api key"));
+        assert!(text.contains(" không cần key"), "{text:?}");
+        assert!(!text.contains('·'), "no separator in front of it: {text:?}");
+
+        // The same two facts in English, and the two other shapes on the same
+        // terms: a name, then a key pasted into the same cell.
+        let mut panel = sample();
+        panel.set_lang(Lang::En);
+        panel.key(KeyCode::Char('a'));
+        walk_to(&mut panel, Field::ApiKeyEnv);
+        let text = row_text(&row_chars(&lines(&panel.view(), 80, 24), "api key"));
+        assert!(text.contains(" no key needed"), "{text:?}");
+        assert!(!text.contains('·'), "{text:?}");
+
+        typed(&mut panel, "MY_KEY");
+        let text = row_text(&row_chars(&lines(&panel.view(), 80, 24), "api key"));
+        assert!(text.contains(" env name"), "{text:?}");
+        assert!(!text.contains('·'), "{text:?}");
+
+        let mut panel = sample();
+        panel.set_lang(Lang::En);
+        panel.key(KeyCode::Char('a'));
+        walk_to(&mut panel, Field::ApiKeyEnv);
+        typed(&mut panel, "sk-abc123");
+        let text = row_text(&row_chars(&lines(&panel.view(), 80, 24), "api key"));
+        assert!(text.contains(" key inline"), "{text:?}");
+        assert!(!text.contains('·'), "{text:?}");
     }
 }
