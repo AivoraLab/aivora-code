@@ -42,6 +42,15 @@ survived it, a lease nobody held that still refused to be taken — are put righ
   after the typing stops, once per endpoint rather than once per keystroke. The
   answer lands under the cells so an arrow can pick from it while typing still goes
   where it was going; `Ctrl+F` stays as the manual reload.
+- One screen for the four choices that are the tool's rather than a provider's:
+  `/settings` lists the language, self-updating, the commit co-author and the
+  permission mode, changes any of them from the keyboard or the pointer, applies it
+  to the session in front of you and writes it down. The language row changes the
+  frame under itself, because the panel is drawn from the same table as the frame.
+- The startup notice — self-updating is on, or a newer release exists — is a small
+  framed box beside the `AIVORA CODE` cluster instead of a paragraph at the top of
+  the conversation, taking the column a wide terminal already had. Too narrow for
+  that column and it goes underneath; narrower still and it is not drawn at all.
 
 ### Changed
 
@@ -68,6 +77,13 @@ survived it, a lease nobody held that still refused to be taken — are put righ
   next request went to the old base URL with the old key. The whole endpoint moves
   now — URL, key, attribution headers — and a header the previous profile set is
   cleared.
+- The bracket on the composer wrote the reasoning level into the profile the session
+  had already left, because the surface was never told which row moved in. The
+  binary now reports the running profile and its level whenever a switch actually
+  moves the session, and a rename reports the new name.
+- Closing a server's job object was written as `drop(…take())`, which drops a value
+  with nothing to drop: the build that compiles everywhere failed on the one platform
+  whose lint says so.
 - A key pasted into the form's variable-name cell was written through and the file
   then failed to parse on the next start. The rule the loader applies is applied
   before writing, at the layer every writer goes through, and the form reads the
@@ -164,6 +180,15 @@ list, and the pieces that had grown too large to read are broken up.
   is answered from the last answer, invalidated by anything that could have changed
   it.
 - The one-line install is served at `https://aivoralab.tech/install.ps1`.
+- The add/edit form lists its cells in the order a profile is filled in — id, base
+  URL, key, model, then the limits row — so reading down the form is reading the
+  sequence that fills it. An empty key cell no longer starts with a separator the
+  label had already accounted for.
+- `/context` and `/model` say their parts in the run's language: the six token
+  regions, the unit that follows a count, the `Esc` foot, and the two form titles.
+- The `/` list takes the mouse: a press on a row lands on that row and the release
+  does exactly what `Enter` does there, and the wheel walks the list without moving
+  the conversation behind it.
 
 ### Fixed
 
