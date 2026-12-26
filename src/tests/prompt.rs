@@ -102,6 +102,46 @@ fn only_a_deaf_run_is_headless() {
     );
 }
 
+/// The run's own flag says what the prompt's rules say: a REPL reading a pipe is
+/// not interactive, `--print` never is, and a REPL on a terminal is.
+///
+/// One function answers both, which is the point of the test: the prompt used to be
+/// told a piped REPL was deaf while the flag told the gate and the agent it was
+/// interactive, so the model was told not to ask a question that the surface would
+/// then put to nobody.
+#[test]
+fn the_interactive_flag_says_what_the_headless_rules_say() {
+    let print = Args::parse_from(["aivora", "--print", "go"]);
+    let repl = Args::parse_from(["aivora"]);
+    let cases = [
+        (print.print.clone(), true),
+        (print.print.clone(), false),
+        (repl.print.clone(), true),
+        (repl.print.clone(), false),
+    ];
+    for (print, stdin_is_terminal) in cases {
+        let headless = is_headless(print.as_deref(), stdin_is_terminal);
+        assert_eq!(
+            interactive_run(print.as_deref(), stdin_is_terminal),
+            !headless,
+            "print {print:?}, terminal {stdin_is_terminal}: the two answers are one answer"
+        );
+    }
+
+    assert!(
+        !interactive_run(print.print.as_deref(), true),
+        "--print has nobody to answer it, terminal or not"
+    );
+    assert!(
+        !interactive_run(repl.print.as_deref(), false),
+        "a REPL reading a pipe is as deaf as --print"
+    );
+    assert!(
+        interactive_run(repl.print.as_deref(), true),
+        "a REPL on a terminal is interactive"
+    );
+}
+
 /// The rules reach a `--print` run's system prompt and leave the interactive
 /// prompt exactly as it was — byte for byte, not just in spirit.
 #[test]

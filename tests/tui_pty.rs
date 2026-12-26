@@ -79,6 +79,11 @@ impl App {
             .env("HOME", &root)
             .env("APPDATA", &root)
             .env("LOCALAPPDATA", &root)
+            // The one the binary reads first: its own variable beats every
+            // home-directory lookup above, so redirecting the homes alone left a
+            // real `~/.aivora` taking part — a workspace and a session row per
+            // test, in the state directory of whoever ran the suite.
+            .env("AIVORA_HOME", &root)
             .current_dir(&root)
             // An endpoint that is never called. The flags also win over any
             // `AIVORA_*` variable inherited from the shell.

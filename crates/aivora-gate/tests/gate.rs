@@ -741,7 +741,7 @@ fn grant_set_serializes_for_session_storage() {
     let mut set = GrantSet::default();
     set.grant(GrantGroup::FileEdits);
     set.grant(GrantGroup::Web);
-    assert!(set.contains(GrantGroup::FileEdits));
+    assert!(set.contains(&GrantGroup::FileEdits));
     assert_eq!(
         set.granted_groups(),
         vec![GrantGroup::FileEdits, GrantGroup::Web]
@@ -753,7 +753,7 @@ fn grant_set_serializes_for_session_storage() {
     let old: GrantSet = serde_json::from_str(r#"{"bash":true}"#).unwrap();
     assert!(old.bash && !old.web);
     let g = Gate::default().with_grants(set);
-    assert!(g.has_grant(GrantGroup::Web));
+    assert!(g.has_grant(&GrantGroup::Web));
 }
 
 // -------------------------------------------------------------- approver
@@ -1569,10 +1569,11 @@ fn a_deny_rule_outranks_an_allow_rule_for_mcp() {
 fn an_mcp_grant_covers_mcp_and_nothing_else() {
     assert_eq!(
         GrantGroup::for_tool("mcp__srv__tool"),
-        Some(GrantGroup::Mcp)
+        Some(GrantGroup::McpFor("srv".to_string()))
     );
     assert_eq!("mcp".parse::<GrantGroup>().unwrap(), GrantGroup::Mcp);
     assert_eq!(GrantGroup::Mcp.as_str(), "mcp");
+    assert_eq!(GrantGroup::McpFor("srv".into()).as_str(), "mcp(srv)");
 
     let mut g = Gate::default();
     assert_eq!(
@@ -1609,12 +1610,203 @@ fn an_mcp_grant_covers_mcp_and_nothing_else() {
     // still loads with it switched off.
     let mut set = GrantSet::default();
     set.grant(GrantGroup::Mcp);
-    assert!(set.contains(GrantGroup::Mcp));
+    assert!(set.contains(&GrantGroup::Mcp));
     assert_eq!(set.granted_groups(), vec![GrantGroup::Mcp]);
     let back: GrantSet = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
     assert_eq!(back, set);
     let old: GrantSet = serde_json::from_str(r#"{"bash":true}"#).unwrap();
-    assert!(!old.mcp, "a stored set from before MCP opens no server");
+    assert!(
+        !old.contains(&GrantGroup::Mcp) && !old.contains(&GrantGroup::McpFor("git".into())),
+        "a stored set from before MCP opens no server"
+    );
+}
+
+/// "Always" on one tool is a statement about one server: the answer the reader
+/// gave on `mcp__git__status` opens `git`'s table and leaves every other server
+/// asking, because the other server was never on the screen they answered on.
+#[test]
+fn always_on_one_servers_tool_opens_that_server_only() {
+    let mut g = Gate::default();
+    g.grant(GrantGroup::McpFor("git".into()));
+
+    let allowed = g.decide(&mcp_call("mcp__git__status"));
+    assert_eq!(allowed.decision, Decision::Allow);
+    assert_eq!(allowed.layer, Layer::Grant);
+    assert_eq!(
+        allowed.reason, "session grant: accept all mcp(git)",
+        "the reason names the server the grant was given for"
+    );
+    // A sibling tool of the same server is the same answer.
+    assert_eq!(
+        g.decide(&mcp_call("mcp__git__log")).decision,
+        Decision::Allow
+    );
+
+    // Another server is not covered, and neither is another group.
+    for name in ["mcp__fs__read", "mcp__srv__tool"] {
+        let verdict = g.decide(&mcp_call(name));
+        assert_eq!(verdict.decision, Decision::Ask, "{name}");
+        assert_eq!(verdict.layer, Layer::Mode, "{name}");
+    }
+    assert_eq!(decide(&mut g, "shell", "ls").decision, Decision::Ask);
+    assert_eq!(decide(&mut g, "write_file", "x.rs").decision, Decision::Ask);
+    assert_eq!(
+        decide(&mut g, "web_fetch", "http://x").decision,
+        Decision::Ask
+    );
+
+    // The whole set holds the server by name and nothing else.
+    assert!(g.has_grant(&GrantGroup::McpFor("git".into())));
+    assert!(!g.has_grant(&GrantGroup::McpFor("fs".into())));
+    assert!(
+        !g.has_grant(&GrantGroup::Mcp),
+        "one server's table is not the whole surface"
+    );
+    assert_eq!(
+        g.grants().granted_groups(),
+        vec![GrantGroup::McpFor("git".into())]
+    );
+
+    // Two servers are two answers, and revoking one leaves the other.
+    g.grant(GrantGroup::McpFor("fs".into()));
+    assert_eq!(
+        g.decide(&mcp_call("mcp__fs__read")).decision,
+        Decision::Allow
+    );
+    g.revoke_grant(GrantGroup::McpFor("fs".into()));
+    assert_eq!(g.decide(&mcp_call("mcp__fs__read")).decision, Decision::Ask);
+    assert_eq!(
+        g.decide(&mcp_call("mcp__git__status")).decision,
+        Decision::Allow,
+        "revoking one server's grant does not take the other back"
+    );
+}
+
+/// A rule naming a server keeps deciding exactly as it did: the per-server grant
+/// is a second way to open the same table, not a replacement for the rule, and
+/// the rule does not become wider because the grant can be narrower.
+#[test]
+fn a_rule_for_one_server_still_opens_that_server_only() {
+    let mut g = gate_with(Mode::ReadOnly, vec![rule("mcp(git/*)", Decision::Allow)]);
+    assert_eq!(
+        g.decide(&mcp_call("mcp__git__status")).decision,
+        Decision::Allow
+    );
+    assert_eq!(
+        g.decide(&mcp_call("mcp__fs__read")).decision,
+        Decision::Deny
+    );
+
+    // And a grant given in the same session still cannot widen it.
+    g.grant(GrantGroup::McpFor("git".into()));
+    let v = g.decide(&mcp_call("mcp__git__status"));
+    assert_eq!(v.decision, Decision::Allow);
+    assert_eq!(
+        v.layer,
+        Layer::Rule,
+        "the rule decides first, whatever the grant says"
+    );
+    assert_eq!(
+        g.decide(&mcp_call("mcp__fs__read")).decision,
+        Decision::Deny
+    );
+}
+
+/// The field held one boolean before it held names, and a session saved by that
+/// build still loads: `true` is read as every server, because that is the surface
+/// the flag covered, `false` as none.
+#[test]
+fn a_stored_mcp_flag_is_read_as_every_server() {
+    let open: GrantSet = serde_json::from_str(r#"{"mcp":true}"#).unwrap();
+    assert!(open.contains(&GrantGroup::Mcp));
+    for server in ["git", "fs", "srv"] {
+        assert!(
+            open.contains(&GrantGroup::McpFor(server.into())),
+            "a flag that meant every server covers {server}"
+        );
+    }
+    assert_eq!(open.granted_groups(), vec![GrantGroup::Mcp]);
+    let mut g = Gate::default().with_grants(open);
+    assert_eq!(
+        g.decide(&mcp_call("mcp__srv__tool")).decision,
+        Decision::Allow,
+        "a resumed session keeps the answer it was given"
+    );
+
+    let closed: GrantSet = serde_json::from_str(r#"{"mcp":false}"#).unwrap();
+    assert!(!closed.contains(&GrantGroup::Mcp));
+    assert!(!closed.contains(&GrantGroup::McpFor("git".into())));
+
+    // A name this build has never seen is still a server, and covers only itself.
+    let named: GrantSet = serde_json::from_str(r#"{"mcp":["git"]}"#).unwrap();
+    assert!(named.contains(&GrantGroup::McpFor("git".into())));
+    assert!(!named.contains(&GrantGroup::McpFor("fs".into())));
+    assert!(!named.contains(&GrantGroup::Mcp));
+}
+
+/// What is stored comes back as what was stored, for both shapes the field has:
+/// a list of servers round-trips as that list, and the whole surface round-trips
+/// as the boolean an older build would write.
+#[test]
+fn the_grant_set_round_trips_every_shape_of_its_mcp_field() {
+    let mut set = GrantSet::default();
+    set.grant(GrantGroup::FileEdits);
+    set.grant(GrantGroup::McpFor("git".into()));
+    set.grant(GrantGroup::McpFor("fs".into()));
+    let json = serde_json::to_string(&set).unwrap();
+    assert!(
+        json.contains(r#""mcp":["fs","git"]"#),
+        "the servers are written by name, in one order: {json}"
+    );
+    let back: GrantSet = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, set);
+    assert_eq!(
+        back.granted_groups(),
+        vec![
+            GrantGroup::FileEdits,
+            GrantGroup::McpFor("fs".into()),
+            GrantGroup::McpFor("git".into())
+        ]
+    );
+
+    let mut every = GrantSet::default();
+    every.grant(GrantGroup::Mcp);
+    assert_eq!(
+        serde_json::to_string(&every).unwrap(),
+        r#"{"file_edits":false,"bash":false,"web":false,"mcp":true}"#,
+        "the whole surface is the flag an older build knew how to read"
+    );
+    assert_eq!(
+        serde_json::from_str::<GrantSet>(&serde_json::to_string(&every).unwrap()).unwrap(),
+        every
+    );
+
+    // Nothing granted is an empty list, not a flag: "no server" is not a
+    // statement about every server.
+    assert_eq!(
+        serde_json::to_string(&GrantSet::default()).unwrap(),
+        r#"{"file_edits":false,"bash":false,"web":false,"mcp":[]}"#
+    );
+}
+
+/// A session that revoked the whole surface has revoked it: the named servers go
+/// with the flag, so `mcp(*)` taken back cannot keep one server open.
+#[test]
+fn revoking_every_server_takes_the_names_with_it() {
+    let mut set = GrantSet::default();
+    set.grant(GrantGroup::McpFor("git".into()));
+    set.grant(GrantGroup::Mcp);
+    assert!(set.contains(&GrantGroup::Mcp));
+    assert!(set.contains(&GrantGroup::McpFor("git".into())));
+
+    set.revoke(GrantGroup::Mcp);
+    assert!(!set.contains(&GrantGroup::Mcp));
+    assert!(
+        !set.contains(&GrantGroup::McpFor("git".into())),
+        "the whole surface was revoked, and the names were part of it"
+    );
+    assert!(set.granted_groups().is_empty());
+    assert!(serde_json::from_str::<GrantSet>(&serde_json::to_string(&set).unwrap()).is_ok());
 }
 
 /// The record says whose tool it was, and never what was passed to it: the

@@ -28,6 +28,7 @@
 
 use super::*;
 
+use aivora_tools::ShellKind;
 use std::process::Stdio;
 
 /// The setup executable's own uninstaller, left in the install directory by that
@@ -45,8 +46,34 @@ const PATH_VALUE: &str = "Path";
 /// which is a different answer from "it is set to nothing".
 const VALUE_MISSING: i32 = 3;
 
-/// The shell that carries the two registry reads and writes.
-const SHELL: &str = "powershell.exe";
+/// The shell that carries the two registry reads and writes, and the sentence that
+/// waits for this process to exit.
+///
+/// PowerShell 7 when the machine has it, the 5.1 that ships with Windows otherwise:
+/// the same choice, made by the same search, as the one the `shell` tool makes for a
+/// command line ([`aivora_tools::shell_kind`]). A second search here would be a
+/// second answer to one question, and the kind of machine that has both is exactly
+/// the one where two answers would disagree.
+pub(crate) fn shell_program() -> &'static str {
+    program_for(aivora_tools::shell_kind())
+}
+
+/// [`shell_program`] with the kind passed in, so the preference can be read on a
+/// machine that has neither.
+///
+/// Both versions run these scripts: they are .NET types and the registry, which the
+/// two agree on, and nothing in them is a construct only the 7 reads. That is why
+/// the choice can be made on availability alone.
+pub(crate) fn program_for(kind: ShellKind) -> &'static str {
+    match kind {
+        ShellKind::PowerShell7 => "pwsh",
+        // The one every Windows install has, and the fallback by construction.
+        ShellKind::WindowsPowerShell51 => "powershell.exe",
+        // Not Windows: none of this runs, and the name stays the one that was
+        // always written here rather than inventing a third.
+        ShellKind::PosixSh => "powershell.exe",
+    }
+}
 
 /// The script that reads the user `Path`, as stored.
 ///
@@ -209,13 +236,13 @@ fn ps_script(body: &str) -> String {
 /// stdin is closed after the write, because the writing script reads to end of file
 /// and would otherwise wait for ever for a line that is not coming.
 fn shell(script: &str, fed: &str) -> Result<std::process::Output> {
-    let mut child = std::process::Command::new(SHELL)
+    let mut child = std::process::Command::new(shell_program())
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("start {SHELL}"))?;
+        .with_context(|| format!("start {}", shell_program()))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(fed.as_bytes())
@@ -349,7 +376,7 @@ pub(crate) fn removal_command(exe: &Path, pid: u32) -> Vec<String> {
         quote(&old)
     );
     vec![
-        SHELL.to_string(),
+        shell_program().to_string(),
         "-NoProfile".to_string(),
         "-NonInteractive".to_string(),
         "-WindowStyle".to_string(),

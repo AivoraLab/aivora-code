@@ -2,11 +2,13 @@ use super::*;
 
 /// Run `body` with the state directory pointed at `dir`.
 ///
-/// `AIVORA_HOME` is one variable in one process, so the tests that need it take
-/// the lock below and put the previous value back afterwards. Nothing else in
-/// this binary's tests reads it, and the window is one `assert` wide in any case.
+/// `AIVORA_HOME` is one variable in one process, so the tests that need it take the
+/// lock [`super::HOME_LOCK`] and put the previous value back afterwards. The guard
+/// runs first and outside the lock, which is where it has to run: it takes that same
+/// lock the one time it has anything to do, so calling it under the lock here would
+/// wait for a lock this thread is holding.
 fn with_home<T>(dir: &Path, body: impl FnOnce() -> T) -> T {
-    static HOME_LOCK: Mutex<()> = Mutex::new(());
+    isolate_state();
     let _guard = HOME_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -145,6 +147,34 @@ fn without_dir_ignores_case_and_a_trailing_separator() {
     );
 }
 
+/// The shell this module runs is the one the `shell` tool would run: PowerShell 7
+/// when it is installed, the 5.1 that ships with Windows otherwise, and the same
+/// name in the sentence that waits for the process to exit as in the one that edits
+/// the registry.
+#[test]
+fn pwsh_is_preferred_over_the_5_1_that_ships_with_windows() {
+    assert_eq!(
+        program_for(aivora_tools::ShellKind::PowerShell7),
+        "pwsh",
+        "a machine with both runs the 7, whatever order its PATH lists them in"
+    );
+    assert_eq!(
+        program_for(aivora_tools::ShellKind::WindowsPowerShell51),
+        "powershell.exe",
+        "the fallback is the one every Windows install has"
+    );
+
+    // One answer for the whole module: the program the registry scripts start and
+    // the program named in the removal sentence cannot be two different ones.
+    let exe = install_dir().join("aivora.exe");
+    assert_eq!(removal_command(&exe, 7)[0], shell_program());
+    assert!(
+        matches!(shell_program(), "pwsh" | "powershell.exe"),
+        "the choice is one of the two PowerShelves: {}",
+        shell_program()
+    );
+}
+
 /// The `Path` value crosses the process boundary as hex, because the pipe it
 /// crosses is written in the console's code page — and a profile directory is
 /// allowed to hold letters that code page lacks.
@@ -276,7 +306,11 @@ fn the_removal_command_names_both_files_quoted() {
     let argv = removal_command(&exe, 4242);
     let sentence = argv.join(" ");
 
-    assert_eq!(argv[0], "powershell.exe", "a program, then its arguments");
+    assert_eq!(
+        argv[0],
+        shell_program(),
+        "a program, then its arguments — the one this machine's shell is"
+    );
     assert!(
         sentence.contains(&format!("'{name}'")),
         "the binary is named and quoted: `{sentence}`"

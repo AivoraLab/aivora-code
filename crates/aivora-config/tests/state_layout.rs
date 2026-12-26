@@ -14,6 +14,27 @@ use aivora_config::{
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+/// The state directory this test binary names, made once and never put back.
+///
+/// The tests here move `AIVORA_HOME` themselves, which is why the default is not
+/// simply left alone: a test that reads a global path outside a [`with_home`] would
+/// name the state directory of the account that ran it, and one day it would be a
+/// file it reads rather than a path it compares. A temporary directory for the
+/// process answers that, and it is set before the lock is taken — see [`with_home`] —
+/// so nothing else can move the variable in the middle of a test.
+fn isolate_state() -> PathBuf {
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    HOME.get_or_init(|| {
+        let dir =
+            std::env::temp_dir().join(format!("aivora-config-test-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a state directory for the tests");
+        std::env::set_var("AIVORA_HOME", &dir);
+        dir
+    })
+    .clone()
+}
+
 /// Serialises the tests that move `AIVORA_HOME`, which every thread of this
 /// process can see.
 fn env_lock() -> MutexGuard<'static, ()> {
@@ -25,7 +46,12 @@ fn env_lock() -> MutexGuard<'static, ()> {
 
 /// Run `body` with `AIVORA_HOME` pointed at `dir`, restoring whatever was there
 /// before even when the body panics.
+///
+/// [`isolate_state`] is called first and outside the lock: it writes the variable the
+/// one time it does anything, and doing that while holding the lock this test is about
+/// to take would be a wait on itself.
 fn with_home<T>(dir: &Path, body: impl FnOnce() -> T) -> T {
+    isolate_state();
     let _guard = env_lock();
     let before = std::env::var_os("AIVORA_HOME");
     std::env::set_var("AIVORA_HOME", dir);
@@ -41,6 +67,7 @@ fn with_home<T>(dir: &Path, body: impl FnOnce() -> T) -> T {
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
+    isolate_state();
     let dir = std::env::temp_dir().join(format!("aivora-state-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -67,6 +94,7 @@ fn the_state_directory_follows_the_override() {
 /// turns out to be.
 #[test]
 fn the_state_directory_is_not_the_workspace() {
+    isolate_state();
     let _guard = env_lock();
     let before = std::env::var_os("AIVORA_HOME");
     std::env::remove_var("AIVORA_HOME");

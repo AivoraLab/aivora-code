@@ -39,6 +39,11 @@ const FAKE_NEVER_RECOVER: &str = "AIVORA_MCP_FAKE_NEVER_RECOVER";
 /// Every process appends one line here as it starts, so the parent can count the
 /// children the client spawned rather than assume it.
 const FAKE_SPAWN_LOG: &str = "AIVORA_MCP_FAKE_SPAWN_LOG";
+/// The file the stand-in server writes its grandchild's pid into: a launcher that
+/// starts a second process is what a job object is for.
+const FAKE_GRANDCHILD: &str = "AIVORA_MCP_FAKE_GRANDCHILD";
+/// Set on the grandchild itself, which then does nothing but stay alive.
+const GRANDCHILD: &str = "AIVORA_MCP_GRANDCHILD";
 
 /// How long a fake server that is not being spoken to keeps itself alive. A child
 /// that nobody kills is an orphan holding a pipe, so none of them outlive this.
@@ -119,6 +124,9 @@ fn fake_server() {
         }
         let _ = stderr.flush();
     }
+    // Read before the loop: this is the launcher half of a server, and the process
+    // it starts is meant to outlive it unless something takes the tree down.
+    let grandchild = std::env::var(FAKE_GRANDCHILD).ok();
     println!("fake mcp server starting up");
     std::io::stdout().flush().ok();
 
@@ -139,6 +147,30 @@ fn fake_server() {
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        // After the handshake request arrives, so the client has had its chance to
+        // put this process in its job: a grandchild started before that would be in
+        // no job and prove nothing. All three streams are null so the second process
+        // cannot write into the protocol this one is answering on.
+        if method == "initialize" {
+            if let Some(pid_file) = &grandchild {
+                if let Ok(second) =
+                    std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                        .args([
+                            "--exact",
+                            "grandchild_helper",
+                            "--nocapture",
+                            "--test-threads=1",
+                        ])
+                        .env(GRANDCHILD, "1")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                {
+                    let _ = std::fs::write(pid_file, format!("{}", second.id()));
+                }
+            }
+        }
         let params = request.get("params").cloned().unwrap_or(Value::Null);
         let result = match method {
             "initialize" => json!({
@@ -220,6 +252,66 @@ fn fake_server() {
     }
 }
 
+/// The grandchild the stand-in server starts, and the reason this file needs a
+/// second role: a process that only a job object can end.
+///
+/// Under `cargo test` this is an ordinary test that returns at once. Started by the
+/// stand-in server with [`GRANDCHILD`] set, it writes nothing and answers nothing —
+/// it stays alive, which is all the parent needs to ask whether it is still there.
+#[test]
+fn grandchild_helper() {
+    if std::env::var(GRANDCHILD).is_err() {
+        return;
+    }
+    // Long enough that the server that started it is stopped first, and short enough
+    // that a machine where nothing reaped it is not left with a process for ever.
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// Whether `pid` is a process that is still running.
+///
+/// The same two calls the runtime's lease check makes: `OpenProcess` for the least
+/// right that answers it, and the exit code, where the documented "has not ended"
+/// value is the answer to the question.
+#[cfg(windows)]
+fn is_running(pid: u32) -> bool {
+    use std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(object: *mut c_void) -> i32;
+    }
+    // SAFETY: the arguments are the ones both calls document, and the handle, when
+    // one comes back, is closed exactly once before this returns.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let read = GetExitCodeProcess(process, &mut code) != 0;
+        CloseHandle(process);
+        read && code == STILL_ACTIVE
+    }
+}
+
+/// The pid the stand-in server wrote, once it has written it.
+#[cfg(windows)]
+fn grandchild_pid(pid_file: &Path) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(pid_file) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the stand-in server never named its grandchild: {pid_file:?}");
+}
+
 /// A config that starts this test binary as the stand-in server.
 fn fake_config(marker: Option<&Path>, variable: Option<&str>) -> McpServerConfig {
     let exe = std::env::current_exe().expect("this test binary");
@@ -244,6 +336,16 @@ fn fake_config(marker: Option<&Path>, variable: Option<&str>) -> McpServerConfig
         env,
         ..McpServerConfig::default()
     }
+}
+
+/// The same stand-in server, in its launcher role: it starts a second process of
+/// its own and writes that process's pid where the test can read it.
+fn launching_config(pid_file: &Path) -> McpServerConfig {
+    let mut config = fake_config(None, None);
+    config
+        .env
+        .insert(FAKE_GRANDCHILD.to_string(), pid_file.display().to_string());
+    config
 }
 
 fn manager_with(servers: &[(&str, McpServerConfig)]) -> McpManager {
@@ -337,6 +439,52 @@ async fn a_child_that_ignores_end_of_file_is_killed() {
     );
     let refused = manager.call("mcp__stubborn__first_tool", &json!({})).await;
     assert!(refused.is_err(), "{refused:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A launcher's grandchild goes with the server that started it.
+///
+/// The stand-in server in its launcher role starts a second process of its own —
+/// the shape a wrapper script, a package runner or a Node entry point has — and that
+/// process holds nothing this crate has a handle to: no pipe of its own, no child
+/// record. Ending only the child would leave it running, which on a real server
+/// means a port or a file still held by a run that is over.
+///
+/// Windows only, because the job object is: on Unix the child is already in this
+/// process's process group and nothing here is compiled.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_grandchild_goes_with_the_server_that_started_it() {
+    let dir = temp_dir("grandchild");
+    let pid_file = dir.join("grandchild.pid");
+    let mut manager = manager_with(&[("family", launching_config(&pid_file))]);
+    assert_eq!(
+        manager.connect_all().await,
+        1,
+        "state: {:?}",
+        manager.state("family")
+    );
+
+    let pid = grandchild_pid(&pid_file);
+    assert!(
+        is_running(pid),
+        "the grandchild is running while the server that started it is"
+    );
+
+    // The child takes the end-of-file it is given, so this is the polite path and
+    // not the kill one: the tree still has to go.
+    assert_eq!(manager.disable("family").await, Shutdown::ExitedOnEof);
+
+    // A job is closed by the kernel, so the process it ends may take a moment to be
+    // gone; what must not happen is the grandchild being there afterwards.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while is_running(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !is_running(pid),
+        "the grandchild went with the server that started it"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

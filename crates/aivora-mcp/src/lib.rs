@@ -26,6 +26,7 @@
 //!   returns an error that means "the whole MCP surface is gone".
 
 mod http;
+mod job;
 mod manager;
 mod naming;
 mod protocol;

@@ -138,7 +138,14 @@ pub(crate) async fn run(args: Args, trace: &mut StartupTrace, mcp: &McpRuntime) 
     } else {
         PermissionMode::Ask
     });
-    let interactive = args.print.is_none();
+    // Whether anyone can answer this run, which is the same question the system
+    // prompt asks before it tells the model not to: a REPL driven from a pipe is as
+    // deaf as `--print`, and one flag answers for the surface, the approver and the
+    // agent instead of three readings of `--print`.
+    let interactive = interactive_prompt(&args);
+    // Which surface, which is a different question: `--print` is a one-shot run and
+    // everything else drives the line editor or the full screen.
+    let repl = args.print.is_none();
     if args.print.as_deref().is_some_and(|p| p.trim().is_empty()) {
         return Err(exit_error(2, "--print needs a non-empty prompt"));
     }
@@ -305,8 +312,10 @@ pub(crate) async fn run(args: Args, trace: &mut StartupTrace, mcp: &McpRuntime) 
         // Wall clock for the whole turn, tools and approvals included.
         run_budget: cfg.run_budget_ms.map(std::time::Duration::from_millis),
         // Live chunks where a surface renders them (REPL, stream-json); print
-        // text/json keep the assembled-final-text contract.
-        streaming: interactive || args.output_format == Some(OutputFormat::StreamJson),
+        // text/json keep the assembled-final-text contract. Keyed on the surface
+        // rather than on `interactive`: a REPL reading a pipe still renders what it
+        // receives, it simply has nobody to ask about it.
+        streaming: repl || args.output_format == Some(OutputFormat::StreamJson),
         base_url,
         api_key,
         model: model.clone(),

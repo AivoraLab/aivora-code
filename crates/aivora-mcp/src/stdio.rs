@@ -17,6 +17,7 @@
 //!   that ignores that is killed, after a short grace, so a well-behaved one is
 //!   never terminated mid-write.
 
+use crate::job::Job;
 use crate::manager::Shutdown;
 use crate::protocol::{self, with_timeout};
 use anyhow::{anyhow, Context, Result};
@@ -47,6 +48,13 @@ const CHILD_GRACE: Duration = Duration::from_millis(50);
 pub(crate) struct StdioTransport {
     id: String,
     child: Option<Child>,
+    /// The job the child's process tree lives in, on a platform that has one.
+    ///
+    /// Held for as long as the server is meant to run, because closing the last
+    /// handle to a kill-on-close job is what ends the grandchildren a launcher
+    /// started. Taken and dropped on every path that stops the server, after the
+    /// child has been asked to stop and had its grace.
+    job: Option<Job>,
     /// Taken and dropped to ask the child to stop; `None` once it has been asked.
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
@@ -84,9 +92,15 @@ impl StdioTransport {
         let stdout = child.stdout.take().ok_or_else(|| {
             anyhow!("mcp server {id:?}: {command} did not give this process its stdout")
         })?;
+        // After the spawn, because a job is joined by a process that exists: the
+        // pid is the only handle this process has to the child. Failing to get one
+        // is not failing to start a server — it is a tree that may not be reaped
+        // whole, the way every build before this one left it.
+        let job = child.id().and_then(Job::adopt);
         Ok(Self {
             id: id.to_string(),
             child: Some(child),
+            job,
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
             next_id: 0,
@@ -177,6 +191,7 @@ impl StdioTransport {
     pub(crate) async fn shutdown(&mut self) -> Shutdown {
         drop(self.stdin.take());
         let Some(mut child) = self.child.take() else {
+            self.close_tree();
             return Shutdown::Nothing;
         };
         let exited = matches!(
@@ -184,13 +199,26 @@ impl StdioTransport {
             Ok(Ok(_))
         );
         if exited {
+            self.close_tree();
             return Shutdown::ExitedOnEof;
         }
         let _ = child.start_kill();
         // The wait is bounded too: a killed process that the operating system has
         // not reaped yet must not hold the session open.
         let _ = tokio::time::timeout(REAP_GRACE, child.wait()).await;
+        self.close_tree();
         Shutdown::Killed
+    }
+
+    /// Close the job the tree lives in, if there is one.
+    ///
+    /// Last, and after the child has been given its grace and, if need be, killed:
+    /// the polite path has to be tried on the process this can talk to before the
+    /// blunt one takes the rest. Closing the job also ends anything the child
+    /// started, which is the point — those processes have no stdin to close and no
+    /// handle of their own to kill.
+    fn close_tree(&mut self) {
+        drop(self.job.take());
     }
 }
 
@@ -210,5 +238,6 @@ impl Drop for StdioTransport {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
         }
+        self.close_tree();
     }
 }

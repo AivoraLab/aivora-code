@@ -1,13 +1,38 @@
 //! Independent behavior tests for config loading, context files,
-//! skills discovery/frontmatter, and hooks. Global roots (the real
-//! agent dir) are also scanned by these APIs, so fixtures use unique
-//! marker content/names and assertions filter to the temp tree.
+//! skills discovery/frontmatter, and hooks. Global roots are scanned by these
+//! APIs, so the state directory is a temporary one — see [`isolate_state`] — and
+//! fixtures use unique marker content/names and assertions filter to the temp tree.
 
 use aivora_config::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+/// The state directory this test binary searches, made once and never put back.
+///
+/// `config_path`, `skill_dirs` and `hook_dirs` all name the real state directory when
+/// nothing overrides it, and these tests go through all three: discovery scans the
+/// global skill roots, so a run that left the variable alone would read whatever the
+/// account that ran the tests keeps there — and would find one set of skills on a
+/// developer's machine and another one here. A temporary directory for the process
+/// answers all of it at once and keeps every test independent of the machine.
+fn isolate_state() -> PathBuf {
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    HOME.get_or_init(|| {
+        let dir =
+            std::env::temp_dir().join(format!("aivora-config-test-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a state directory for the tests");
+        std::env::set_var("AIVORA_HOME", &dir);
+        dir
+    })
+    .clone()
+}
 
 fn temp_dir(tag: &str) -> PathBuf {
+    // Before the directory is used for anything: nothing this file scans may be the
+    // state directory of the account that ran it.
+    isolate_state();
     static N: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "aivora-config-test-{}-{}-{}",
@@ -375,6 +400,13 @@ fn paths_layout() {
     assert_eq!(candidates[2], config_path());
     assert_eq!(agent_dir(), aivora_home());
     assert!(sessions_path().ends_with("sessions.db"));
+    // The third candidate is a file this test never reads, and it is inside the
+    // temporary state directory rather than beside the config of a real account.
+    assert!(
+        config_path().starts_with(isolate_state()),
+        "the global config path is the tests' own: {}",
+        config_path().display()
+    );
     assert_eq!(skill_dirs(&dir).len(), 4);
     assert_eq!(hook_dirs(&dir).len(), 2);
     assert_eq!(

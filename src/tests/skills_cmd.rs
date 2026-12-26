@@ -30,6 +30,7 @@ fn note_sent(event_rx: &std::sync::mpsc::Receiver<aivora_tui::UiEvent>) -> Optio
 /// crate hands over says `repo`: one place, one name.
 #[test]
 fn a_discovered_skill_becomes_the_row_the_panel_draws() {
+    isolate_state();
     let cwd = Path::new("/tmp/aivora-project");
     let roots = aivora_config::skill_dirs(cwd);
     let personal = roots.len().saturating_sub(2);
@@ -209,6 +210,7 @@ fn a_saved_switch_writes_the_file_and_a_session_switch_does_not() {
 /// skills line shrinks by the row's own tokens.
 #[test]
 fn switching_a_skill_off_shortens_the_prompt_and_the_context_reading() {
+    isolate_state();
     let cwd = Path::new("/tmp/aivora-project");
     let roots = aivora_config::skill_dirs(cwd);
     let skills = vec![
@@ -274,6 +276,7 @@ fn switching_a_skill_off_shortens_the_prompt_and_the_context_reading() {
 /// one line each.
 #[test]
 fn the_plain_listing_carries_the_mark_the_name_and_the_cost() {
+    isolate_state();
     let cwd = Path::new("/tmp/aivora-project");
     let roots = aivora_config::skill_dirs(cwd);
     let skills = vec![

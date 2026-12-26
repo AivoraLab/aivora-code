@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock};
 
 mod mcp_cmd;
 mod model_cmd;
@@ -19,11 +20,94 @@ mod window_and_tool_set;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
+/// Serialises the tests that move `AIVORA_HOME`, which is one cell in one process and
+/// so visible to every thread of it.
+///
+/// The value is written once by [`isolate_state`] and, in the uninstall tests, moved
+/// to a directory of their own and put back. Those two cannot run at once, or one
+/// would put the other's directory back and a later test would assert against a
+/// directory it did not make.
+pub(crate) static HOME_LOCK: Mutex<()> = Mutex::new(());
+
+/// The state directory this test binary writes to: a temporary one, made once.
+///
+/// `AIVORA_HOME` decides where the config, the session store, the audit log, the
+/// workspace state and the global skills live. A test that left it at its default
+/// would read the config of whoever ran the tests and write beside it — opening a
+/// session makes the store and `<state>/workspaces/<key>`, and the session lease
+/// writes a pid into it — so the variable is pointed at one directory under the
+/// system temp dir before any of that happens, and never put back: the process ends
+/// with the tests and every later test wants the same answer.
+///
+/// The directory is deliberately not removed. It cannot be, at a moment no other test
+/// depends on, and taking the state directory out from under a session that is still
+/// open would fail the test that owns it for a reason that has nothing to do with what
+/// it asserts. It sits under the system temp dir and carries this process id, so the
+/// operating system collects it and the next run starts clean.
+///
+/// Call this before taking [`HOME_LOCK`] and never inside it: the one time it does
+/// anything, it takes that lock itself.
+pub(crate) fn isolate_state() -> &'static Path {
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    HOME.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("aivora-test-state-{}", std::process::id()));
+        // A directory left by a run whose pid this process has been given back is not
+        // state: it is rubbish from a run that did not get to clean up.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a state directory for the tests");
+        {
+            let _guard = HOME_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::env::set_var("AIVORA_HOME", &dir);
+        }
+        dir
+    })
+}
+
+/// After the guard, the state directory is a temporary one: the config, the session
+/// store and the workspace state are all under it, and none of them is the one of the
+/// account that ran the tests.
+#[test]
+fn the_state_directory_of_a_test_is_a_temporary_one() {
+    let home = isolate_state();
+    assert_eq!(
+        std::env::var_os("AIVORA_HOME")
+            .map(PathBuf::from)
+            .as_deref(),
+        Some(home),
+        "the variable names the directory the guard made"
+    );
+    assert!(
+        home.starts_with(std::env::temp_dir()),
+        "the directory is under the system temp dir: {}",
+        home.display()
+    );
+    assert!(
+        !home.ends_with(".aivora"),
+        "and it is not the state directory of a user: {}",
+        home.display()
+    );
+    assert!(
+        aivora_config::config_path().starts_with(home),
+        "the config the tests name is inside it: {}",
+        aivora_config::config_path().display()
+    );
+    assert!(aivora_config::sessions_path().starts_with(home));
+    assert!(aivora_config::aivora_home() == home);
+    // A second ask answers the same directory, whatever else ran in between: one
+    // process, one state directory.
+    assert_eq!(isolate_state(), home);
+}
+
 /// A throwaway directory under the system temp dir, removed on drop.
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
+        // Before the directory is used for anything: whatever a test opens, it opens
+        // against the state directory this process was given and not the reader's.
+        isolate_state();
         let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("aivora-prompt-{tag}-{}-{n}", std::process::id()));

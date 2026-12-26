@@ -100,9 +100,10 @@ pub(crate) fn select_session(
 }
 
 /// Bare `--resume`: list recent sessions (this directory first, else
-/// everywhere) and let the user pick by number or id/prefix. In
-/// print mode there is nobody to ask, so the list goes to stderr
-/// and we exit 2.
+/// everywhere) and let the user pick by number or id/prefix. With nobody
+/// to ask — print mode, or a REPL reading a pipe — the list goes to
+/// stderr and we exit 2, because a question written to a pipe is a wait
+/// that never ends.
 fn pick_session(cwd: &Path, interactive: bool, store: &SessionStore) -> Result<SessionInfo> {
     let mut rows = list_sessions(store, Some(cwd), 20)?;
     if rows.is_empty() {
@@ -125,7 +126,7 @@ fn pick_session(cwd: &Path, interactive: bool, store: &SessionStore) -> Result<S
     if !interactive {
         return Err(exit_error(
             2,
-            "--resume needs a session id in print mode (see list above)",
+            "--resume needs a session id when nothing can answer a prompt (see list above)",
         ));
     }
     eprint!(
@@ -193,6 +194,23 @@ pub(crate) fn headless_prompt(args: &Args) -> bool {
 /// a test can exercise both sides without a real terminal.
 pub(crate) fn is_headless(print: Option<&str>, stdin_is_terminal: bool) -> bool {
     print.is_some() || !stdin_is_terminal
+}
+
+/// Whether this run has someone who can answer it, which is the one fact the
+/// surface, the approver and the agent all act on.
+///
+/// The complement of [`is_headless`] and not a second rule beside it: before this,
+/// the flag was `--print` alone, so a REPL driven from a pipe was told it was
+/// interactive while the prompt handed to the model said the opposite — the model
+/// was told not to ask a question the gate would then put to a reader who is not
+/// there. Both answers now come from one function, so they cannot disagree.
+pub(crate) fn interactive_run(print: Option<&str>, stdin_is_terminal: bool) -> bool {
+    !is_headless(print, stdin_is_terminal)
+}
+
+/// [`interactive_run`] for the run this process was given.
+pub(crate) fn interactive_prompt(args: &Args) -> bool {
+    interactive_run(args.print.as_deref(), std::io::stdin().is_terminal())
 }
 
 /// What every session this process drives is built from, resolved once.

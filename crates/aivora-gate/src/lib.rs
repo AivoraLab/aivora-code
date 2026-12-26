@@ -28,9 +28,10 @@
 //!    glob over `*`; ties keep config order), so a `*` rule cannot
 //!    shadow a tool-specific one regardless of map ordering.
 //! 4. **Session grants** — "accept all <group> for this session"
-//!    (groups: file edits, bash, web). A grant satisfies the ask that
-//!    the mode would otherwise raise; it does not override an
-//!    explicit rule, the blocklist, or a read-only/plan mode.
+//!    (groups: file edits, bash, web, and one MCP server's table at a
+//!    time). A grant satisfies the ask that the mode would otherwise
+//!    raise; it does not override an explicit rule, the blocklist, or a
+//!    read-only/plan mode.
 //! 5. **Mode** — the session posture: `read-only`, `ask` (default),
 //!    `accept-edits`, `full-access`, `plan` (read-only behaviour;
 //!    plan approval itself lives outside the gate). See [`Mode`].
@@ -76,8 +77,8 @@ mod glob;
 mod sha256;
 mod shell;
 
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -244,7 +245,7 @@ impl Layer {
 
 /// A group of tools the user can accept wholesale for the session
 /// ("accept all file edits / bash / web / mcp for this session").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GrantGroup {
     FileEdits,
@@ -252,23 +253,34 @@ pub enum GrantGroup {
     Web,
     /// Every MCP tool this session, whichever server offers it.
     ///
-    /// One group rather than one per server, because a grant is remembered as a
-    /// handful of flags in the stored session and a per-server set would change
-    /// that shape — and every reader of it — for a refinement a user who wants
-    /// it can already write down exactly: `mcp(<server>/*)`. What the group
-    /// must not do is stand for more than it says: it opens MCP tools and
-    /// nothing else, so accepting one server's tools never turns a shell
-    /// command or a file edit into a silent pass.
+    /// Written by a grant that named no server — the shape a stored session has
+    /// when the answer covers the whole surface — so it is what a bare `mcp` rule
+    /// means applied to grants, and `mcp(*)` is the config spelling of the same
+    /// thing.
     Mcp,
+    /// One MCP server's whole table, by the id its qualified names carry.
+    ///
+    /// The server is part of the group because "always" is answered about one
+    /// tool on one screen: accepting `mcp__git__status` says the reader trusts
+    /// `git`, and says nothing about the server beside it in the list. One flag
+    /// for the whole prefix would hand every other server's tools over on the
+    /// strength of that answer, which is more than the question asked.
+    /// What the group must not do is stand for more than it says: it opens MCP
+    /// tools and nothing else, so accepting one server's tools never turns a
+    /// shell command or a file edit into a silent pass.
+    McpFor(String),
 }
 
 impl GrantGroup {
-    pub fn as_str(&self) -> &'static str {
+    /// The group in the spelling a config and a log use: `file-edits`, `bash`,
+    /// `web`, `mcp`, and `mcp(<server>)` for one server's table.
+    pub fn as_str(&self) -> String {
         match self {
-            GrantGroup::FileEdits => "file-edits",
-            GrantGroup::Bash => "bash",
-            GrantGroup::Web => "web",
-            GrantGroup::Mcp => "mcp",
+            GrantGroup::FileEdits => "file-edits".to_string(),
+            GrantGroup::Bash => "bash".to_string(),
+            GrantGroup::Web => "web".to_string(),
+            GrantGroup::Mcp => "mcp".to_string(),
+            GrantGroup::McpFor(server) => format!("mcp({server})"),
         }
     }
 
@@ -279,12 +291,18 @@ impl GrantGroup {
     /// "this session may change the workspace", so one group keeps the config
     /// surface a caller already knows. A separate delete group would need its own
     /// key, parsing and docs for an approval nobody asked to give apart.
+    ///
+    /// An MCP tool is grouped under the server its qualified name carries, which
+    /// every name of that kind has: `classify_tool` reports [`ToolKind::Mcp`] only
+    /// for a name with a server and a tool in it, so the group always names one.
     pub fn for_tool(tool: &str) -> Option<GrantGroup> {
         match classify_tool(tool) {
             ToolKind::Write | ToolKind::Delete | ToolKind::Move => Some(GrantGroup::FileEdits),
             ToolKind::Bash => Some(GrantGroup::Bash),
             ToolKind::Web => Some(GrantGroup::Web),
-            ToolKind::Mcp => Some(GrantGroup::Mcp),
+            ToolKind::Mcp => {
+                mcp_parts(tool).map(|(server, _)| GrantGroup::McpFor(server.to_string()))
+            }
             _ => None,
         }
     }
@@ -298,9 +316,10 @@ impl FromStr for GrantGroup {
             "file-edits" | "edits" | "files" => Ok(GrantGroup::FileEdits),
             "bash" | "shell" => Ok(GrantGroup::Bash),
             "web" => Ok(GrantGroup::Web),
-            // An MCP tool is grouped under the name of the prefix its qualified
-            // name carries, so "accept all mcp for this session" says exactly
-            // which tools it covers.
+            // A bare `mcp` is the whole surface, since a config that names no
+            // server has not been told which server to leave alone. A group for
+            // one server comes from [`GrantGroup::for_tool`], where the name it
+            // was asked about is in hand.
             "mcp" => Ok(GrantGroup::Mcp),
             other => Err(RuleError(format!(
                 "unknown grant group `{other}` (expected file-edits|bash|web|mcp)"
@@ -309,10 +328,109 @@ impl FromStr for GrantGroup {
     }
 }
 
+/// Which MCP servers a session's "always" answers cover.
+///
+/// Named servers rather than one flag, because a grant recorded from
+/// `mcp__git__status` must open `git`'s table and no other server's. `all` is the
+/// part that is not a name: it is what the whole surface means, and it is also
+/// what the field meant before it held names — a stored `"mcp": true` — so a
+/// session saved by an earlier build keeps the grant it was given. Keeping
+/// "every server" apart from the names, rather than spelling it as a wildcard
+/// entry, is what lets a server called `*` (or anything else) stay one server.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpGrant {
+    all: bool,
+    servers: BTreeSet<String>,
+}
+
+impl McpGrant {
+    /// Whether the grant covers every server, including ones a config adds later.
+    pub fn covers_all(&self) -> bool {
+        self.all
+    }
+
+    /// The servers granted by name, in the order a `BTreeSet` keeps.
+    pub fn servers(&self) -> impl Iterator<Item = &str> {
+        self.servers.iter().map(String::as_str)
+    }
+
+    /// Grants nothing: no server, and not the whole surface either.
+    pub fn is_empty(&self) -> bool {
+        !self.all && self.servers.is_empty()
+    }
+
+    /// Grant one server's table.
+    pub fn grant(&mut self, server: &str) {
+        self.servers.insert(server.to_string());
+    }
+
+    /// Grant every server's table.
+    pub fn grant_all(&mut self) {
+        self.all = true;
+    }
+
+    /// Take one server's table back.
+    pub fn revoke(&mut self, server: &str) {
+        self.servers.remove(server);
+    }
+
+    /// Take the whole surface back: the names go with the flag, because a
+    /// `mcp(*)` that has been revoked opening `git` would be the revoke failing.
+    pub fn revoke_all(&mut self) {
+        self.all = false;
+        self.servers.clear();
+    }
+
+    /// Whether `server`'s tools are granted, by name or through the flag.
+    pub fn covers(&self, server: &str) -> bool {
+        self.all || self.servers.contains(server)
+    }
+}
+
+/// The stored form, and the reason it is not derived: the field was one boolean
+/// before it held names, so a blob that says `"mcp": true` has to load as "every
+/// server" and one that says `"mcp": ["git"]` as that one server. Written back as
+/// `true` when it covers everything, so a reader of the record sees the same
+/// shape whichever build wrote it, and as the list of names otherwise.
+impl Serialize for McpGrant {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.all {
+            serializer.serialize_bool(true)
+        } else {
+            self.servers.serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for McpGrant {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// The two shapes the field has ever had. `untagged`, so each is read by
+        /// what it is rather than by a tag that the boolean never carried.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            /// A blob from the build that had one `mcp` flag.
+            All(bool),
+            /// The servers granted by name.
+            Named(BTreeSet<String>),
+        }
+        Ok(match Stored::deserialize(deserializer)? {
+            Stored::All(all) => McpGrant {
+                all,
+                servers: BTreeSet::new(),
+            },
+            Stored::Named(servers) => McpGrant {
+                all: false,
+                servers,
+            },
+        })
+    }
+}
+
 /// Serializable session-grant state. The gate holds one of these;
 /// persisting/restoring it across processes is the runtime's concern
 /// (serialize with serde, restore via [`Gate::set_grants`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantSet {
     #[serde(default)]
     pub file_edits: bool,
@@ -320,10 +438,11 @@ pub struct GrantSet {
     pub bash: bool,
     #[serde(default)]
     pub web: bool,
-    /// Every MCP tool, whichever server offers it. A new field, and `default`,
-    /// so the blobs a previous build wrote still load with it switched off.
+    /// Which MCP servers this session may call. A field that held a single flag
+    /// before it held names, and `default`, so the blobs a previous build wrote
+    /// still load — the boolean ones as every server.
     #[serde(default)]
-    pub mcp: bool,
+    pub mcp: McpGrant,
 }
 
 impl GrantSet {
@@ -332,7 +451,8 @@ impl GrantSet {
             GrantGroup::FileEdits => self.file_edits = true,
             GrantGroup::Bash => self.bash = true,
             GrantGroup::Web => self.web = true,
-            GrantGroup::Mcp => self.mcp = true,
+            GrantGroup::Mcp => self.mcp.grant_all(),
+            GrantGroup::McpFor(server) => self.mcp.grant(&server),
         }
     }
 
@@ -341,29 +461,40 @@ impl GrantSet {
             GrantGroup::FileEdits => self.file_edits = false,
             GrantGroup::Bash => self.bash = false,
             GrantGroup::Web => self.web = false,
-            GrantGroup::Mcp => self.mcp = false,
+            GrantGroup::Mcp => self.mcp.revoke_all(),
+            GrantGroup::McpFor(server) => self.mcp.revoke(&server),
         }
     }
 
-    pub fn contains(&self, group: GrantGroup) -> bool {
+    pub fn contains(&self, group: &GrantGroup) -> bool {
         match group {
             GrantGroup::FileEdits => self.file_edits,
             GrantGroup::Bash => self.bash,
             GrantGroup::Web => self.web,
-            GrantGroup::Mcp => self.mcp,
+            GrantGroup::Mcp => self.mcp.covers_all(),
+            GrantGroup::McpFor(server) => self.mcp.covers(server),
         }
     }
 
+    /// Everything granted, the named servers included, one entry each.
     pub fn granted_groups(&self) -> Vec<GrantGroup> {
-        [
-            GrantGroup::FileEdits,
-            GrantGroup::Bash,
-            GrantGroup::Web,
-            GrantGroup::Mcp,
-        ]
-        .into_iter()
-        .filter(|g| self.contains(*g))
-        .collect()
+        let mut groups: Vec<GrantGroup> =
+            [GrantGroup::FileEdits, GrantGroup::Bash, GrantGroup::Web]
+                .into_iter()
+                .filter(|group| self.contains(group))
+                .collect();
+        if self.mcp.covers_all() {
+            // The flag says every server, named ones included, so it is the one
+            // entry that describes the surface rather than the names it covers.
+            groups.push(GrantGroup::Mcp);
+        } else {
+            groups.extend(
+                self.mcp
+                    .servers()
+                    .map(|server| GrantGroup::McpFor(server.to_string())),
+            );
+        }
+        groups
     }
 }
 
@@ -1147,12 +1278,16 @@ impl Gate {
         self.grants.revoke(group);
     }
 
-    pub fn has_grant(&self, group: GrantGroup) -> bool {
+    /// Whether `group` is granted for this session.
+    ///
+    /// By reference because an MCP group names its server: a caller that has the
+    /// group and asks about it should not have to hand the name over to find out.
+    pub fn has_grant(&self, group: &GrantGroup) -> bool {
         self.grants.contains(group)
     }
 
     pub fn grants(&self) -> GrantSet {
-        self.grants
+        self.grants.clone()
     }
 
     pub fn set_grants(&mut self, grants: GrantSet) {
@@ -1533,7 +1668,7 @@ impl Gate {
         // 4. Session grants satisfy a mode ask, but never override a
         // rule (above), the blocklist (above), or read-only/plan.
         let grant_group = GrantGroup::for_tool(&req.tool).filter(|group| {
-            matches!(self.mode, Mode::Ask | Mode::AcceptEdits) && self.grants.contains(*group)
+            matches!(self.mode, Mode::Ask | Mode::AcceptEdits) && self.grants.contains(group)
         });
         if let Some(group) = grant_group {
             return make(
