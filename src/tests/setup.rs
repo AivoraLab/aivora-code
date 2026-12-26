@@ -488,3 +488,71 @@ fn a_profile_written_under_a_shadowing_file_names_both_files() {
     assert!(unread.contains("no config file"));
     assert!(unread.contains(&written.display().to_string()));
 }
+
+/// The seventh question writes the key it asks about, and only the two words that
+/// are answers do.
+///
+/// Enter has to mean what an absent key means in the file, because the wizard and the
+/// loader would otherwise disagree about the default and the question would write the
+/// opposite of what it says. A word that is neither answer writes nothing and asks
+/// again, which is why it is asserted on the file: the step must not pick a setting
+/// for a reader who typed something else.
+///
+/// The resolver is not asserted on here — [`AivoraConfig::auto_update`] folds in
+/// `AIVORA_NO_UPDATE_CHECK`, and that variable belongs to the process the tests share.
+/// The file's own answer is what the wizard is responsible for, and it is the field.
+#[test]
+fn the_self_update_question_writes_the_answer_it_was_given() {
+    let dir = TempDir::new("setup-auto-update");
+    // The name the loader reads in a project directory, so the file the step wrote
+    // is the file the next start loads — asserted through both, because a key
+    // written into a name nothing reads is not a setting.
+    let path = dir.0.join("aivora.toml");
+    std::fs::write(&path, "").expect("an empty config");
+
+    assert_eq!(
+        auto_update_from(&path, "").expect("write the answer"),
+        Some(true),
+        "Enter is yes, because an absent key means yes"
+    );
+    assert_eq!(
+        AivoraConfig::load_from(&dir.0)
+            .expect("the config parses")
+            .auto_update,
+        Some(true),
+        "and the file says so"
+    );
+
+    assert_eq!(
+        auto_update_from(&path, " n ").expect("write the answer"),
+        Some(false)
+    );
+    assert_eq!(
+        AivoraConfig::load_from(&dir.0)
+            .expect("the config parses")
+            .auto_update,
+        Some(false),
+        "the file says no"
+    );
+
+    // Every spelling the wizard accepts, including the Vietnamese ones, and the
+    // empty answer as the default.
+    assert_eq!(auto_update_from(&path, "có").expect("write"), Some(true));
+    assert_eq!(
+        auto_update_from(&path, "không").expect("write"),
+        Some(false)
+    );
+    assert_eq!(auto_update_from(&path, "y").expect("write"), Some(true));
+    assert_eq!(
+        auto_update_from(&path, "maybe").expect("no answer, so no write"),
+        None,
+        "a word that is neither answer asks again"
+    );
+    assert_eq!(
+        AivoraConfig::load_from(&dir.0)
+            .expect("the config parses")
+            .auto_update,
+        Some(true),
+        "and the file is as the last answer left it"
+    );
+}

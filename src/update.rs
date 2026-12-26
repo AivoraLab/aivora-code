@@ -607,23 +607,56 @@ pub(crate) fn sibling(exe: &Path, suffix: &str) -> PathBuf {
 // The 24-hour record
 // ---------------------------------------------------------------------------
 
-/// The 24-hour record of the last check.
+/// The 24-hour record of the last check, and of the one-time lines a start may
+/// already have shown.
 ///
 /// The file is one line of plain text, `<unix seconds> <tag>`, and not JSON or
 /// TOML. It is read at every start of the program, before anything else has been
 /// loaded, and written once per check; a document format would mean a parser,
-/// a dependency and an error type, for two fields that have no nesting, no
-/// optional members and no strings that need quoting. Two tokens separated by
-/// whitespace is a format a person can read and fix in an editor, which is also
-/// the reason a file that does not parse is treated as no file at all rather
-/// than as an error.
+/// a dependency and an error type, for four fields that have no nesting and no
+/// strings that need quoting. Whitespace-separated tokens is a format a person
+/// can read and fix in an editor, which is also the reason a file that does not
+/// parse is treated as no file at all rather than as an error.
+///
+/// Everything past the tag is a `key=value` field, and that is what keeps a file
+/// written by a build that knew only the first two tokens readable here: a line
+/// that ends after the tag is a record that has said nothing yet, which is the
+/// truth about it. A field this build does not know is skipped for the same
+/// reason: it belongs to a build that will read this file better than this one
+/// does, and re-asking because of it would spend a request on nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CheckCache {
     pub checked_at: u64,
     pub latest: Version,
+    /// The release a start has already named, when this installation does not
+    /// update itself: one hint per release, not one per start.
+    pub notified_version: Option<Version>,
+    /// Whether the single line that says auto-update is on has been shown. Never
+    /// shown twice, because a notice a reader cannot stop being shown is one they
+    /// stop reading.
+    pub announced: bool,
 }
 
 impl CheckCache {
+    /// The record of a start that has never checked: nothing known, nothing said.
+    ///
+    /// What a missing file behaves like, so that the code that reads the record
+    /// answers the same way whether the file is absent or empty-handed. `0` as the
+    /// timestamp is what makes such a record stale by definition, which is the one
+    /// thing it has to say: ask.
+    pub(crate) fn unchecked() -> CheckCache {
+        CheckCache {
+            checked_at: 0,
+            latest: Version {
+                major: 0,
+                minor: 0,
+                patch: 0,
+            },
+            notified_version: None,
+            announced: false,
+        }
+    }
+
     /// The record at `path`, or `None` for anything that is not one.
     ///
     /// Every failure answers the same way: a missing file, a file written by an
@@ -633,16 +666,38 @@ impl CheckCache {
     /// to be converted back into silence at every call site. A tag that does not
     /// parse counts as no record too: a record whose version cannot be compared
     /// answers no question.
+    ///
+    /// The fields after the tag are read one token at a time, and a token that is
+    /// not `key=value` refuses the whole record: that is the shape of a file
+    /// something else has written into — a second line, a note beside the tag — and
+    /// a record nobody meant to be there should cost one request rather than be
+    /// half believed. A `notified` tag that does not parse is the one soft failure:
+    /// it means "not told yet", which can cost a repeated hint and cannot cost a
+    /// wrong one.
     pub(crate) fn read(path: &Path) -> Option<CheckCache> {
         let text = std::fs::read_to_string(path).ok()?;
-        // `trim` takes the newline the writer leaves with the file. Anything on
-        // a second line ends up inside the tag and makes it unparseable, which
-        // reads as no record — the safe direction, since a record nobody meant
-        // to be there should cost one request rather than be half believed.
-        let (checked_at, tag) = text.trim().split_once(char::is_whitespace)?;
+        // `split_whitespace` takes the newline the writer leaves with the file,
+        // wherever it falls.
+        let mut tokens = text.split_whitespace();
+        let checked_at = tokens.next()?.parse().ok()?;
+        let latest = Version::parse(tokens.next()?)?;
+        let mut notified_version = None;
+        let mut announced = false;
+        for token in tokens {
+            let (key, value) = token.split_once('=')?;
+            match key {
+                "notified" => notified_version = Version::parse(value),
+                // Anything but an explicit `0`: a build that wrote this field had a
+                // line to show, and there is no second spelling of "not yet".
+                "announced" => announced = value != "0",
+                _ => {}
+            }
+        }
         Some(CheckCache {
-            checked_at: checked_at.parse().ok()?,
-            latest: Version::parse(tag.trim())?,
+            checked_at,
+            latest,
+            notified_version,
+            announced,
         })
     }
 
@@ -662,7 +717,12 @@ impl CheckCache {
         now.saturating_sub(self.checked_at) < ttl
     }
 
-    /// Write the record: `<unix seconds> <tag>` and a newline.
+    /// Write the record: `<unix seconds> <tag>`, then a field for each notice that
+    /// has been shown, then a newline.
+    ///
+    /// A field is written only when it says something, so a record with nothing to
+    /// report is still the two tokens the previous build wrote — the shortest form
+    /// of the file is the form an older build already reads.
     ///
     /// The parent directory is created if it is missing, because the first run
     /// of a fresh installation has none, and a write that failed for that reason
@@ -677,7 +737,14 @@ impl CheckCache {
                     .with_context(|| format!("create {}", dir.display()))?;
             }
         }
-        let line = format!("{} {}\n", self.checked_at, self.latest.tag());
+        let mut line = format!("{} {}", self.checked_at, self.latest.tag());
+        if let Some(notified) = self.notified_version {
+            line.push_str(&format!(" notified={}", notified.tag()));
+        }
+        if self.announced {
+            line.push_str(" announced=1");
+        }
+        line.push('\n');
         std::fs::write(path, line).with_context(|| format!("write {}", path.display()))
     }
 }
@@ -1311,6 +1378,8 @@ mod tests {
         let entry = CheckCache {
             checked_at: 1_700_000_000,
             latest: Version::parse("v0.4.0").expect("a version"),
+            notified_version: None,
+            announced: false,
         };
 
         entry.write(&path).expect("write the record");
@@ -1348,11 +1417,86 @@ mod tests {
         );
     }
 
+    /// The two notice fields round-trip, and the line they leave is the documented
+    /// shape: the tag and the notices, in that order, so a reader can see what was
+    /// said and delete one field to hear it again.
+    #[test]
+    fn check_cache_keeps_what_has_been_said() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("update-check");
+        let entry = CheckCache {
+            checked_at: 1_700_000_000,
+            latest: Version::parse("v0.5.0").expect("a version"),
+            notified_version: Some(Version::parse("v0.5.0").expect("a version")),
+            announced: true,
+        };
+
+        entry.write(&path).expect("write the record");
+        assert_eq!(
+            CheckCache::read(&path),
+            Some(entry.clone()),
+            "what was written is read back"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read the file"),
+            "1700000000 v0.5.0 notified=v0.5.0 announced=1\n",
+            "one line of plain text, with a field per notice that was shown"
+        );
+
+        // Each field on its own, because each is written only when it says
+        // something: the shortest line is the one the previous build wrote.
+        let only_hint = CheckCache {
+            notified_version: Some(Version::parse("v0.5.0").expect("a version")),
+            announced: false,
+            ..entry.clone()
+        };
+        only_hint.write(&path).expect("write the record");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read the file"),
+            "1700000000 v0.5.0 notified=v0.5.0\n"
+        );
+    }
+
+    /// A file written before the notice fields existed still reads, and reads as
+    /// "nothing said yet".
+    ///
+    /// This is the file an upgrading installation already has on disk, and the
+    /// answer is what keeps the upgrade from breaking a start: the two tokens are
+    /// the whole record, and the fields it never stored are the defaults rather
+    /// than an error. A build that read this as no record would ask the endpoint
+    /// again at the first start after an upgrade, which is the request the file
+    /// exists to save.
+    #[test]
+    fn a_record_from_before_the_notice_fields_still_reads() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("update-check");
+        std::fs::write(&path, "1700000000 v0.3.2\n").expect("a record from the previous build");
+
+        let entry = CheckCache::read(&path).expect("the old file is still a record");
+        assert_eq!(entry.checked_at, 1_700_000_000);
+        assert_eq!(entry.latest, Version::parse("v0.3.2").expect("a version"));
+        assert_eq!(entry.notified_version, None, "nothing was hinted");
+        assert!(!entry.announced, "nothing was announced");
+        assert!(
+            entry.is_fresh(1_700_000_001, 24 * 60 * 60),
+            "and it is fresh"
+        );
+
+        // A field a later build adds is skipped rather than refused, and the two
+        // fields this build reads are still read from the same line.
+        std::fs::write(&path, "1700000000 v0.3.2 milestone=24\n")
+            .expect("a record with a new field");
+        let entry =
+            CheckCache::read(&path).expect("a field this build does not know is not a refusal");
+        assert_eq!(entry.latest, Version::parse("v0.3.2").expect("a version"));
+        assert!(!entry.announced);
+    }
+
     /// A file that is not a record is no record, and never an error.
     ///
     /// Every one of these is a file the program could find on a real machine: a
     /// half-written line, an empty file, a document from another version of the
-    /// format, a line whose version is missing.
+    /// format, a line whose version is missing, a tag with a note typed beside it.
     #[test]
     fn check_cache_reads_nonsense_as_no_cache() {
         let dir = tempfile::tempdir().expect("a temporary directory");
@@ -1364,6 +1508,7 @@ mod tests {
             "1700000000 ",
             "yesterday v0.4.0",
             "1700000000 nightly",
+            "1700000000 v0.4.0 and then some",
             "{\"checked_at\": 1700000000, \"latest\": \"v0.4.0\"}",
         ] {
             std::fs::write(&path, nonsense).expect("write the nonsense");

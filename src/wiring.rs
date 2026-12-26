@@ -94,7 +94,7 @@ pub(crate) async fn run(args: Args, trace: &mut StartupTrace, mcp: &McpRuntime) 
                 format!(
                     "missing provider endpoint: pass --base-url, set \
                      AIVORA_BASE_URL, or configure a provider profile in {} — \
-                     `aivora setup` writes one from five questions",
+                     `aivora setup` writes one from its questions",
                     config_path().display()
                 ),
             )

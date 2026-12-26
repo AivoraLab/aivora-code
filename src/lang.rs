@@ -81,12 +81,12 @@ pub(crate) mod setup {
 
     /// The one question that has to be readable before any language is chosen,
     /// so it asks in both at once.
-    pub(crate) const LANGUAGE: &str = "1/6 Language / Ngôn ngữ — [en/vi, Enter = en]: ";
+    pub(crate) const LANGUAGE: &str = "1/7 Language / Ngôn ngữ — [en/vi, Enter = en]: ";
 
     pub(crate) const INTRO: &str =
-        "Six steps; where a question shows a value in brackets, Enter takes it.";
+        "Seven steps; where a question shows a value in brackets, Enter takes it.";
     pub(crate) const INTRO_VI: &str =
-        "Sáu bước; câu hỏi nào có giá trị trong ngoặc thì Enter là dùng giá trị đó.";
+        "Bảy bước; câu hỏi nào có giá trị trong ngoặc thì Enter là dùng giá trị đó.";
 
     pub(crate) mod preset {
         use super::Lang;
@@ -139,8 +139,8 @@ pub(crate) mod setup {
 
     pub(crate) fn ask_providers(lang: Lang) -> &'static str {
         match lang {
-            Lang::En => "2/6 which provider:",
-            Lang::Vi => "2/6 chọn nhà cung cấp:",
+            Lang::En => "2/7 which provider:",
+            Lang::Vi => "2/7 chọn nhà cung cấp:",
         }
     }
 
@@ -167,15 +167,15 @@ pub(crate) mod setup {
 
     pub(crate) fn base_url(lang: Lang) -> &'static str {
         match lang {
-            Lang::En => "3/6 base url (OpenAI-compatible, e.g. https://api.example.com/v1): ",
-            Lang::Vi => "3/6 base url (OpenAI-compatible, ví dụ https://api.example.com/v1): ",
+            Lang::En => "3/7 base url (OpenAI-compatible, e.g. https://api.example.com/v1): ",
+            Lang::Vi => "3/7 base url (OpenAI-compatible, ví dụ https://api.example.com/v1): ",
         }
     }
 
     pub(crate) fn base_url_default(lang: Lang) -> &'static str {
         match lang {
-            Lang::En => "3/6 base url [Enter = {default}]: ",
-            Lang::Vi => "3/6 base url [Enter = {default}]: ",
+            Lang::En => "3/7 base url [Enter = {default}]: ",
+            Lang::Vi => "3/7 base url [Enter = {default}]: ",
         }
     }
 
@@ -197,8 +197,8 @@ pub(crate) mod setup {
 
     pub(crate) fn key_heading(lang: Lang) -> &'static str {
         match lang {
-            Lang::En => "\n4/6 API key",
-            Lang::Vi => "\n4/6 API key",
+            Lang::En => "\n4/7 API key",
+            Lang::Vi => "\n4/7 API key",
         }
     }
 
@@ -277,8 +277,8 @@ pub(crate) mod setup {
 
     pub(crate) fn ask_models(lang: Lang) -> &'static str {
         match lang {
-            Lang::En => "5/6 ask /models for the list of models? [Y/n]: ",
-            Lang::Vi => "5/6 hỏi /models để lấy danh sách model? [Y/n]: ",
+            Lang::En => "5/7 ask /models for the list of models? [Y/n]: ",
+            Lang::Vi => "5/7 hỏi /models để lấy danh sách model? [Y/n]: ",
         }
     }
 
@@ -333,19 +333,19 @@ pub(crate) mod setup {
 
     pub(crate) fn context_prompt(lang: Lang) -> &'static str {
         match lang {
-            Lang::En => "6/6 context window, e.g. 128k (Enter = the system default): ",
-            Lang::Vi => "6/6 context window, ví dụ 128k (Enter = mặc định của hệ thống): ",
+            Lang::En => "6/7 context window, e.g. 128k (Enter = the system default): ",
+            Lang::Vi => "6/7 context window, ví dụ 128k (Enter = mặc định của hệ thống): ",
         }
     }
 
     pub(crate) fn context_prompt_stated(lang: Lang) -> &'static str {
         match lang {
             Lang::En => {
-                "6/6 context window, e.g. 128k (Enter = the system default; the endpoint states \
+                "6/7 context window, e.g. 128k (Enter = the system default; the endpoint states \
                  {window}): "
             }
             Lang::Vi => {
-                "6/6 context window, ví dụ 128k (Enter = mặc định của hệ thống; endpoint báo \
+                "6/7 context window, ví dụ 128k (Enter = mặc định của hệ thống; endpoint báo \
                  {window}): "
             }
         }
@@ -354,9 +354,40 @@ pub(crate) mod setup {
     pub(crate) fn output_prompt(lang: Lang) -> &'static str {
         match lang {
             Lang::En => {
-                "6/6 most tokens one answer may hold, e.g. 8k (Enter = the endpoint decides): "
+                "6/7 most tokens one answer may hold, e.g. 8k (Enter = the endpoint decides): "
             }
-            Lang::Vi => "6/6 số token trả ra tối đa, ví dụ 8k (Enter = để endpoint tự quyết): ",
+            Lang::Vi => "6/7 số token trả ra tối đa, ví dụ 8k (Enter = để endpoint tự quyết): ",
+        }
+    }
+
+    /// Step 7, which is the one question here about the program rather than about
+    /// the endpoint: whether it keeps itself current.
+    ///
+    /// The default is `Y`, because that is what a file with no key means and the
+    /// two have to agree — an Enter that wrote the opposite of the default would be
+    /// the wizard changing a setting the reader never saw.
+    pub(crate) fn auto_update_prompt(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "7/7 keep aivora up to date in the background? [Y/n]: ",
+            Lang::Vi => "7/7 để aivora tự cập nhật trong nền? [Y/n]: ",
+        }
+    }
+
+    /// What saying no means, said before the question rather than after it: the
+    /// two answers are both reasonable, and the difference between them is the work
+    /// one of them leaves with the reader.
+    pub(crate) fn auto_update_note(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "  yes: a new release is installed in the background, and the next start runs it.\n  \
+                 no: nothing is downloaded; a start tells you a release is out and you run \
+                 `aivora update` yourself."
+            }
+            Lang::Vi => {
+                "  có: bản mới được tự cài trong nền, lần chạy sau dùng bản mới.\n  \
+                 không: không tải gì cả; khi có bản mới, lúc mở app sẽ báo và bạn tự chạy \
+                 `aivora update`."
+            }
         }
     }
 
@@ -522,6 +553,29 @@ pub(crate) mod update {
             Lang::Vi => {
                 "bản mới {} đã có — chạy `aivora update` để cập nhật (hoặc `aivora update --check` \
                  để xem trước)"
+            }
+        }
+    }
+
+    /// The one line an installation that keeps itself current says about it, ever.
+    ///
+    /// Short, and about the reader's two ways out rather than about the mechanism:
+    /// the last paragraph of the wizard hands them the choice, and this is the
+    /// sentence for the readers who never saw the wizard — an installation configured
+    /// by hand, or one configured before the question existed. Both ways out are
+    /// named, because they answer different machines: the file key is the choice, and
+    /// the variable is what a machine that may not reach the network at all sets.
+    pub(crate) fn auto_update_enabled(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "aivora updates itself in the background: a new release is checked for once a day \
+                 and installed beside the app, and the next start runs it. Turn it off with \
+                 `auto_update = false` in the config file, or with AIVORA_NO_UPDATE_CHECK=1"
+            }
+            Lang::Vi => {
+                "aivora tự cập nhật trong nền: mỗi ngày một lần nó kiểm tra bản mới, tự cài ngay \
+                 cạnh app và lần chạy sau dùng bản mới. Muốn tắt, đặt `auto_update = false` trong \
+                 file cấu hình, hoặc đặt AIVORA_NO_UPDATE_CHECK=1"
             }
         }
     }

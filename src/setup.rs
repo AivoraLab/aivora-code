@@ -77,7 +77,7 @@ fn preset_label(lang: Lang, preset: &Preset) -> &'static str {
 /// would otherwise have no name at all.
 const DEFAULT_API_KEY_ENV: &str = "AIVORA_API_KEY";
 
-/// What the five steps collected, before any of it is a profile.
+/// What the steps collected, before any of it is a profile.
 ///
 /// The answers and nothing else: turning them into a profile is a function a
 /// test can call, which is why the questions live at the bottom of this file and
@@ -349,7 +349,8 @@ pub(crate) fn model_choices(
     }
 }
 
-/// Run the five steps, write the profile they describe, and say where it went.
+/// Run the seven steps, write the profile and the settings they describe, and say
+/// where the profile went.
 ///
 /// Returns the key this process should run with, when step 3 named a variable
 /// that is not set here and the reader pasted one for the run: that key is not in
@@ -390,6 +391,11 @@ pub(crate) async fn run_wizard(
     // the file.
     answers.context = ask_context(stated, lang)?;
     answers.output = ask_output_tokens(lang)?;
+    // 7. Whether this installation keeps itself current. Asked last because it is
+    // the only question here that is about the program rather than about the
+    // endpoint, and written at once: it decides what every later start does, and a
+    // wizard abandoned on the next line has still answered it.
+    ask_auto_update(&path, lang)?;
 
     let (id, profile) = profile_from(&answers);
     save(&path, &id, &profile)?;
@@ -438,6 +444,23 @@ pub(crate) fn language_from(path: &Path, typed: &str) -> Result<Option<Lang>> {
     aivora_config::set_language(path, config_language(lang))
         .with_context(|| format!("write language into {}", path.display()))?;
     Ok(Some(lang))
+}
+
+/// The decision behind step 7, apart from the keyboard: the answer that was typed,
+/// or `None` for one that is neither and asks again.
+///
+/// Written at once, like the language and for the same reason: the key decides what
+/// every later start does, and a wizard abandoned right after this answer has still
+/// answered it. Enter is `true` because an absent key in the file means the same
+/// thing — a wizard whose default disagreed with the loader's would be writing the
+/// opposite of what its own question says.
+pub(crate) fn auto_update_from(path: &Path, typed: &str) -> Result<Option<bool>> {
+    let Some(on) = yes_answer(typed) else {
+        return Ok(None);
+    };
+    aivora_config::set_auto_update(path, on)
+        .with_context(|| format!("write auto_update into {}", path.display()))?;
+    Ok(Some(on))
 }
 
 /// The key step 4's fetch goes out with.
@@ -716,11 +739,42 @@ fn ask_output_tokens(lang: Lang) -> Result<Option<u32>> {
 fn ask_yes(prompt: &str, lang: Lang) -> Result<bool> {
     loop {
         let typed = read_line(prompt)?;
-        match typed.trim().to_ascii_lowercase().as_str() {
-            "" | "y" | "yes" | "c" | "có" => return Ok(true),
-            "n" | "no" | "không" => return Ok(false),
-            _ => println!("{}", lang::setup::yes_or_no(lang)),
+        match yes_answer(&typed) {
+            Some(answer) => return Ok(answer),
+            None => println!("{}", lang::setup::yes_or_no(lang)),
         }
+    }
+}
+
+/// The answer a yes/no question was given, or `None` for a word that is neither.
+///
+/// One set of words for both yes/no questions in the wizard — the model listing and
+/// auto-update — so the words a reader learned at one of them are accepted at the
+/// other. Empty is the default, and the default of both questions is `true`, which is
+/// why the empty answer is in the first arm rather than beside the caller that shows
+/// the prompt.
+pub(crate) fn yes_answer(typed: &str) -> Option<bool> {
+    match typed.trim().to_ascii_lowercase().as_str() {
+        "" | "y" | "yes" | "c" | "có" => Some(true),
+        "n" | "no" | "không" => Some(false),
+        _ => None,
+    }
+}
+
+/// Step 7: whether this installation keeps itself current.
+///
+/// The question repeats rather than picking an answer for a word it does not know:
+/// the key it writes decides what every later start does, and a guess here would be
+/// a setting nobody chose. The decision itself is [`auto_update_from`], so what is
+/// written is testable without a keyboard.
+fn ask_auto_update(path: &Path, lang: Lang) -> Result<()> {
+    println!("{}", lang::setup::auto_update_note(lang));
+    loop {
+        let typed = read_line(lang::setup::auto_update_prompt(lang))?;
+        if auto_update_from(path, &typed)?.is_some() {
+            return Ok(());
+        }
+        println!("{}", lang::setup::yes_or_no(lang));
     }
 }
 

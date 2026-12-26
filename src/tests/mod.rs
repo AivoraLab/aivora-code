@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 
+mod auto_update;
 mod language;
 mod mcp_cmd;
 mod model_cmd;

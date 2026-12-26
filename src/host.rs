@@ -173,14 +173,22 @@ pub(crate) async fn run_tui(
     let (event_tx, event_rx) = std::sync::mpsc::channel::<aivora_tui::UiEvent>();
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
     // The release check runs beside the app, never in front of it: the frame
-    // opens on the first draw either way, and a note about a newer version
+    // opens on the first draw either way, and the one line this may produce
     // arrives as one line when it lands. Every failure is silence — a start that
     // printed a network error would be worse than one that said nothing.
+    //
+    // Which line that is, and whether the release it finds is installed or only
+    // named, is the config's answer rather than this function's: an installation
+    // that keeps itself current downloads and swaps the new build in the same
+    // spawned task, and one that does not is told about a release once. The
+    // decision is in `release`, where it can be tested without a network; the
+    // spawn is here because this is where the run has an event channel to say it on.
     if let Some(current) = update::Version::parse(VERSION) {
         let note_tx = event_tx.clone();
         let cache = update_cache_path();
+        let auto_update = setup.cfg.auto_update();
         tokio::spawn(async move {
-            if let Some(note) = newer_release_note(&cache, current, lang).await {
+            if let Some(note) = background_update(&cache, current, auto_update, lang).await {
                 let _ = note_tx.send(aivora_tui::UiEvent::Line(note));
             }
         });
