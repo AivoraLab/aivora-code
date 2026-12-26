@@ -582,6 +582,147 @@ impl App {
         }
     }
 
+    /// Open the "Settings" dock over the composer.
+    ///
+    /// The panel starts from the defaults and asks for the four values: whether a
+    /// commit carries a trailer, whether a run looks for a newer release and what
+    /// posture the gate is in are all the config file's and the binary's, and this
+    /// surface reads neither. A panel that fills in when the answer lands is better
+    /// than a panel of guesses — the same bargain `/mcp` makes — and the rows it
+    /// draws meanwhile are the documented defaults rather than yesterday's frame.
+    pub(crate) fn open_settings(&mut self) {
+        self.settings = Some(settings_panel::Panel::new(
+            settings_panel::Settings::default(),
+            self.lang(),
+        ));
+        self.settings_rows.clear();
+        self.settings_hits.clear();
+        self.hovered = None;
+        self.ask(UiRequest::Settings);
+    }
+
+    /// Close the dock. Every change it made is already the session's and already
+    /// written down, so there is nothing here to commit or take back.
+    fn close_settings(&mut self) {
+        self.settings = None;
+        self.settings_rows.clear();
+        self.settings_hits.clear();
+        self.hovered = None;
+    }
+
+    /// Take the four values the binary answered with.
+    ///
+    /// The panel keeps the chosen row and clears the note it was showing, because
+    /// both described the state this answer just replaced. Every change ends here,
+    /// so a row can only ever show a value the file really holds.
+    pub(crate) fn take_settings(&mut self, values: settings_panel::Settings) {
+        if let Some(panel) = self.settings.as_mut() {
+            panel.set_settings(values);
+        }
+    }
+
+    /// The one line the binary said back about a change that did not land.
+    ///
+    /// A dock that has already closed has nowhere to put it, and the transcript is
+    /// the only place left: a write that was refused must not disappear with the
+    /// frame.
+    pub(crate) fn take_settings_applied(&mut self, note: Option<String>) {
+        match self.settings.as_mut() {
+            Some(panel) => panel.set_note(note),
+            None => {
+                if let Some(note) = note {
+                    self.push_entry(Entry::Note(note));
+                }
+            }
+        }
+    }
+
+    /// One key for the "Settings" dock.
+    ///
+    /// The panel turns a key into the one thing it wants done — move, change the
+    /// chosen value, or go away — and this carries it out as a question for the
+    /// binary, which owns the config file and the gate.
+    pub(crate) fn settings_key(&mut self, code: KeyCode) {
+        let Some(action) = self.settings.as_mut().and_then(|panel| panel.key(code)) else {
+            return;
+        };
+        self.settings_action(action);
+    }
+
+    /// One turn of the wheel over the dock: the next row down, or the one above it.
+    ///
+    /// The wheel walks the list the way `j` and `k` do rather than scrolling the
+    /// dock's rows on their own, for the reason the other docks' wheels do: the list
+    /// already keeps the chosen row on screen, so a wheel that moved the rows instead
+    /// of the choice would be a second scroll with its own idea of where the reader
+    /// is.
+    pub(crate) fn settings_wheel(&mut self, up: bool) {
+        let code = if up { KeyCode::Up } else { KeyCode::Down };
+        self.settings_key(code);
+    }
+
+    /// The one thing the dock asked for, carried out. A key and a press are two ways
+    /// to say the same thing, so they leave by one door.
+    fn settings_action(&mut self, action: settings_panel::Action) {
+        match action {
+            // Every row is written down as it moves, which is what makes the value on
+            // the row the file's own a frame later rather than at the end of the run.
+            settings_panel::Action::Language(lang) => {
+                self.set_setting(settings_panel::Item::Language, lang.as_str().to_string())
+            }
+            settings_panel::Action::AutoUpdate(on) => self.set_setting(
+                settings_panel::Item::AutoUpdate,
+                settings_panel::switch_word(on).to_string(),
+            ),
+            settings_panel::Action::CoAuthor(on) => self.set_setting(
+                settings_panel::Item::CoAuthor,
+                settings_panel::switch_word(on).to_string(),
+            ),
+            settings_panel::Action::Mode(mode) => {
+                self.set_setting(settings_panel::Item::Mode, mode)
+            }
+            settings_panel::Action::Close => self.close_settings(),
+        }
+    }
+
+    /// One row's value, as a question for the binary: the key the row is named by and
+    /// the word the config file spells the choice with.
+    fn set_setting(&mut self, item: settings_panel::Item, value: String) {
+        self.ask(UiRequest::SetSetting {
+            key: item.key().to_string(),
+            value,
+        });
+    }
+
+    /// A click inside the dock.
+    ///
+    /// The foot answers first, because its buttons are their own cells: a press on one
+    /// runs the key it names. Any other cell of a row only chooses it, and a second
+    /// click on the row it chose changes the value, which is the pair the other two
+    /// docks make.
+    pub(crate) fn settings_click(&mut self, x: u16, y: u16) {
+        let pushed = self
+            .settings_hits
+            .iter()
+            .find(|(rect, _)| mouse::contains(*rect, x, y))
+            .map(|(_, act)| *act);
+        if let Some(act) = pushed {
+            let action = self.settings.as_mut().and_then(|panel| panel.press(act));
+            if let Some(action) = action {
+                self.settings_action(action);
+            }
+            return;
+        }
+        let rows = self.settings_rows.clone();
+        let clicked = self
+            .settings
+            .as_mut()
+            .and_then(|panel| panel.click(y, &rows));
+        if let Some(action) = clicked {
+            self.settings_action(action);
+        }
+    }
+
     /// Close the page and put the reader back at the tail of the conversation.
     pub(crate) fn close_page(&mut self) {
         self.page = None;

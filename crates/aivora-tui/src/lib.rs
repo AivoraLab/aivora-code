@@ -71,6 +71,10 @@ mod queue;
 mod selection;
 pub mod sessions;
 mod sessions_view;
+// The "Settings" dock: the panel the composer opens with `/settings`, where the
+// language, the two switches a run keeps in its config file and the gate's posture
+// are each one row away from their next value.
+pub mod settings_panel;
 // The "Skills" dock: the panel the composer opens with `/skills`, where each
 // discovered pack is switched on or off and what the ones that are on cost.
 pub mod skills_panel;

@@ -298,6 +298,14 @@ pub(crate) struct App {
     /// mark is a button of its own, so a press there toggles at once instead of
     /// taking the choosing press the rest of the row needs.
     pub(crate) mcp_mark: Option<u16>,
+    /// The "Settings" dock, while it is open over the composer.
+    pub(crate) settings: Option<settings_panel::Panel>,
+    /// The dock's setting rows and foot buttons on the last frame, so a click lands
+    /// where the frame drew: the row under the pointer, and the button whose cells
+    /// it fell in.
+    pub(crate) settings_rows: Vec<(u16, settings_panel::Hit)>,
+    /// Each button of the dock's foot on screen and what a press there asks for.
+    pub(crate) settings_hits: Vec<(Rect, settings_panel::Act)>,
     /// Where the model's window went, while the panel is open. The numbers are
     /// the binary's: the surface draws them and asks nothing else.
     pub(crate) context: Option<ContextBreakdown>,

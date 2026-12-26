@@ -384,6 +384,21 @@ pub(crate) async fn run_tui(
                         answer_mcp(&event_tx, setup, &backend, busy, request).await;
                         continue;
                     }
+                    // The settings panel's questions are answered here too: they
+                    // write the config file, rebuild the prompt the commit trailer
+                    // rides in, and hand the gate a posture — none of which the page's
+                    // store owns. A posture the gate could not take because a turn owns
+                    // it is kept for the end of that turn, which is where the word
+                    // `Shift+Tab` leaves behind waits as well.
+                    request @ (aivora_tui::UiRequest::Settings
+                    | aivora_tui::UiRequest::SetSetting { .. }) => {
+                        if let Some(word) =
+                            answer_settings(&event_tx, setup, &backend, skills, args, request)
+                        {
+                            pending_mode = Some(word);
+                        }
+                        continue;
+                    }
                     // A posture is the agent's, not the page's: the word goes to
                     // the gate here, and the prompt that carries plan mode's
                     // instruction is rebuilt here. A turn that owns the gate
@@ -542,6 +557,9 @@ pub(crate) async fn run_tui(
                 // answers the name if it ever reaches the match: the same rows,
                 // printed instead of drawn.
                 "mcp" => mcp_listing(&setup.cfg, &setup.mcp.statuses().await),
+                // And the same for `/settings`, whose four rows print as the four
+                // lines the REPL prints.
+                "settings" => settings_listing(&setup.cfg, setup.mode, lang),
                 "sessions" => {
                     // The page lists the sessions itself now, so no line list
                     // goes into the conversation: the rows are the answer, and

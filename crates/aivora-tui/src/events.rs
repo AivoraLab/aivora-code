@@ -111,6 +111,17 @@ pub enum UiRequest {
     /// List server `id`'s tools again, connecting it first if it is not connected:
     /// the dock's `r`.
     ReloadMcp { id: String },
+    /// Send the four settings the `/settings` dock draws, as the config file and the
+    /// gate hold them.
+    Settings,
+    /// Set one of them. `key` names the row — `language`, `auto_update`, `co_author`,
+    /// `mode`, which is [`settings_panel::Item::key`] — and `value` is the word the
+    /// config file spells the choice with.
+    ///
+    /// One request for the four rather than a variant each: the panel, the listing
+    /// and the file name a setting the same way, so a row that moved and a key that
+    /// was written cannot be two different rows.
+    SetSetting { key: String, value: String },
     /// Set the gate's posture to `mode`, spelled the way the config file spells
     /// it: `ask`, `plan`, `accept-edits`, `full-access`, `read-only`.
     ///
@@ -212,6 +223,19 @@ pub enum UiEvent {
     /// the panel prints back — what was written, or why it was refused — and the
     /// [`UiEvent::Mcp`] before it carries the states it left behind.
     McpApplied {
+        note: Option<String>,
+    },
+    /// The four settings the `/settings` dock draws, as the config file and the gate
+    /// hold them: every change the dock makes is answered with this, so a row can only
+    /// show a value the file really holds.
+    Settings {
+        values: settings_panel::Settings,
+    },
+    /// What the binary did with the `/settings` dock's last ask: `note` is the one
+    /// line that says a change did not land — a write that failed, or a posture the
+    /// gate kept for the turn in hand — and a change that landed says nothing, because
+    /// the value on its row has already moved.
+    SettingsApplied {
         note: Option<String>,
     },
     /// What the run is doing that deserves a number: the todo list and the

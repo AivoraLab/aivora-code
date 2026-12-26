@@ -60,6 +60,9 @@ fn app() -> App {
         mcp_rows: Vec::new(),
         mcp_hits: Vec::new(),
         mcp_mark: None,
+        settings: None,
+        settings_rows: Vec::new(),
+        settings_hits: Vec::new(),
         context: None,
         activity: Activity::default(),
         plan: todo_bar::Plan::default(),
@@ -5867,4 +5870,224 @@ fn a_restored_plan_names_its_count_and_the_step_in_hand() {
         !bar.contains("dọn build"),
         "and a step already done is not: {bar:?}"
     );
+}
+
+/// The next question the surface asked about a setting, skipping the one that
+/// opened the dock: opening it asks for the four values first.
+fn next_settings_request(rx: &std::sync::mpsc::Receiver<UiRequest>) -> (String, String) {
+    loop {
+        match rx.try_recv() {
+            Ok(UiRequest::Settings) => continue,
+            Ok(UiRequest::SetSetting { key, value }) => return (key, value),
+            Ok(_) => continue,
+            Err(_) => panic!("no setting was asked about"),
+        }
+    }
+}
+
+/// The four values a test's answer carries, drawn in `lang`.
+fn four_values(lang: Lang) -> settings_panel::Settings {
+    settings_panel::Settings {
+        language: lang,
+        auto_update: false,
+        co_author: true,
+        mode: "plan".to_string(),
+    }
+}
+
+/// `/settings` on the composer opens the dock and asks the binary for the four
+/// values: the frame before the answer is the four documented defaults, the answer
+/// replaces them, and `Esc` is the way out.
+#[test]
+fn the_settings_dock_opens_with_a_question_and_draws_its_four_rows() {
+    let mut a = app_in(Lang::Vi);
+    let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+    a.requests = Some(tx);
+    a.input = "/settings".into();
+    assert_eq!(a.press_enter(), Submission::Handled);
+    assert!(a.settings.is_some(), "the dock is open");
+    assert!(a.input.is_empty(), "and the composer was cleared");
+    assert!(
+        matches!(rx.try_recv(), Ok(UiRequest::Settings)),
+        "the four values are asked for"
+    );
+
+    // The answer is the four values, and the frame says them in the language the
+    // dock speaks.
+    a.take_settings(four_values(Lang::Vi));
+    let rows = drawn(&mut a, 100, 30).join("\n");
+    assert!(rows.contains("Cài đặt"), "the title: {rows}");
+    for name in [
+        lang::settings::LANGUAGE.of(Lang::Vi),
+        lang::settings::AUTO_UPDATE.of(Lang::Vi),
+        lang::settings::CO_AUTHOR.of(Lang::Vi),
+        lang::settings::MODE.of(Lang::Vi),
+    ] {
+        assert!(rows.contains(name), "{name} is on screen: {rows}");
+    }
+    assert!(rows.contains("vi"), "the language row: {rows}");
+    assert!(rows.contains("tắt"), "auto-update is off: {rows}");
+    assert!(rows.contains("plan"), "the posture: {rows}");
+    assert!(
+        rows.contains("Space/Enter"),
+        "the foot names its keys: {rows}"
+    );
+    assert!(!a.settings_hits.is_empty(), "and its buttons are targets");
+
+    // A terminal too small for the dock still draws it rather than half of it: the
+    // frame is exactly as tall as the terminal, whatever the dock was given.
+    for (width, height) in [(40u16, 12u16), (24, 9), (16, 6), (10, 4)] {
+        let frame = drawn(&mut a, width, height);
+        assert_eq!(
+            frame.len(),
+            height as usize,
+            "{width}x{height} drew {} rows",
+            frame.len()
+        );
+    }
+
+    // `Esc` closes it, and the conversation behind it is still there.
+    a.settings_key(KeyCode::Esc);
+    assert!(a.settings.is_none(), "the dock is gone");
+    assert!(a.settings_hits.is_empty(), "and its targets with it");
+}
+
+/// `Space` on a row asks the binary to write that setting, and the value it asks for
+/// is the one the row was moved to: the language, the two switches, and a posture
+/// that steps rather than turning over.
+#[test]
+fn a_change_on_a_settings_row_asks_the_binary_to_write_it() {
+    let mut a = app();
+    let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+    a.requests = Some(tx);
+    a.open_settings();
+    a.take_settings(four_values(Lang::En));
+
+    // The language first: `en` steps to `vi`, and the request names the row by the
+    // key the config file keeps it under.
+    a.settings_key(KeyCode::Char(' '));
+    assert_eq!(
+        next_settings_request(&rx),
+        ("language".to_string(), "vi".to_string())
+    );
+    // Auto-update, which opened off, so `Enter` turns it on.
+    a.settings_key(KeyCode::Down);
+    a.settings_key(KeyCode::Enter);
+    assert_eq!(
+        next_settings_request(&rx),
+        ("auto_update".to_string(), "on".to_string())
+    );
+    // Co-author, which opened on.
+    a.settings_key(KeyCode::Down);
+    a.settings_key(KeyCode::Char(' '));
+    assert_eq!(
+        next_settings_request(&rx),
+        ("co_author".to_string(), "off".to_string())
+    );
+    // The posture steps to the next word in the ring, and `right` is the same press.
+    a.settings_key(KeyCode::Down);
+    a.settings_key(KeyCode::Right);
+    assert_eq!(
+        next_settings_request(&rx),
+        ("mode".to_string(), "read-only".to_string())
+    );
+    a.settings_key(KeyCode::Left);
+    assert_eq!(
+        next_settings_request(&rx),
+        ("mode".to_string(), "plan".to_string()),
+        "and back the way it came"
+    );
+    assert!(a.settings.is_some(), "a change leaves the dock open");
+}
+
+/// A press on a row chooses it and a second press changes it, the foot's buttons run
+/// the keys they name, and the pointer over one of them is a hover the frame tints.
+#[test]
+fn a_press_on_a_settings_row_chooses_and_then_changes_it() {
+    let mut a = app();
+    let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+    a.requests = Some(tx);
+    a.open_settings();
+    a.take_settings(four_values(Lang::En));
+    let _ = rx.try_recv();
+    drawn(&mut a, 100, 30);
+
+    let row = a
+        .settings_rows
+        .iter()
+        .find(|(_, hit)| *hit == settings_panel::Hit::Row(2))
+        .map(|(row, _)| *row)
+        .expect("the third row is on screen");
+    // The first press only chooses: the pointer is where the eye already is.
+    a.press(10, row);
+    a.release(10, row);
+    assert_eq!(
+        a.settings.as_ref().expect("open").view().selected,
+        2,
+        "the row under the pointer is chosen"
+    );
+    assert!(rx.try_recv().is_err(), "and nothing left the surface yet");
+    // The second press on the same row changes it.
+    a.press(10, row);
+    a.release(10, row);
+    assert_eq!(
+        next_settings_request(&rx),
+        ("co_author".to_string(), "off".to_string())
+    );
+
+    // A foot button is its own cells: the press there runs the key it names, and the
+    // pointer over it is what the frame tints.
+    drawn(&mut a, 100, 30);
+    let escape = a
+        .settings_hits
+        .iter()
+        .find(|(_, act)| *act == settings_panel::Act::Key(KeyCode::Esc))
+        .map(|(rect, _)| *rect)
+        .expect("the foot's way out");
+    assert_eq!(
+        a.hover_target(escape.x + 1, escape.y),
+        Some(mouse::Hover::SettingsKey(3)),
+        "the fourth button is the one under the pointer"
+    );
+    a.press(escape.x + 1, escape.y);
+    a.release(escape.x + 1, escape.y);
+    assert!(a.settings.is_none(), "`Esc` on the foot closes the dock");
+
+    // A press on the title chooses nothing and changes nothing.
+    let mut b = app();
+    let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
+    b.requests = Some(tx);
+    b.open_settings();
+    b.take_settings(four_values(Lang::En));
+    let _ = rx.try_recv();
+    drawn(&mut b, 100, 30);
+    b.press(10, 0);
+    b.release(10, 0);
+    assert!(rx.try_recv().is_err(), "the title is a reading, not a row");
+}
+
+/// The one line the binary says back about a change that did not land is drawn in the
+/// dock while it is open, and reaches the transcript when it has already closed: a
+/// write that was refused must not disappear with the frame.
+#[test]
+fn a_refused_write_lands_in_the_dock_or_in_the_transcript() {
+    let mut a = app();
+    let (tx, _rx) = std::sync::mpsc::channel::<UiRequest>();
+    a.requests = Some(tx);
+    a.open_settings();
+    a.take_settings(four_values(Lang::En));
+    a.take_settings_applied(Some("could not write language".to_string()));
+    let rows = drawn(&mut a, 100, 30).join("\n");
+    assert!(rows.contains("could not write language"), "{rows}");
+
+    // A change moves the row, which is the answer to whatever the last write said.
+    a.settings_key(KeyCode::Char(' '));
+    let rows = drawn(&mut a, 100, 30).join("\n");
+    assert!(!rows.contains("could not write language"), "{rows}");
+
+    // With the dock closed there is nowhere to draw it, so it goes to the page.
+    a.settings_key(KeyCode::Esc);
+    a.take_settings_applied(Some("could not write co_author".to_string()));
+    let rows = drawn(&mut a, 100, 30).join("\n");
+    assert!(rows.contains("could not write co_author"), "{rows}");
 }

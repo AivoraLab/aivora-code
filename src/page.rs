@@ -720,6 +720,11 @@ pub(crate) fn serve_page(
         | aivora_tui::UiRequest::SetMcp { .. }
         | aivora_tui::UiRequest::SaveMcp { .. }
         | aivora_tui::UiRequest::ReloadMcp { .. } => None,
+        // The settings panel's questions are answered before they get here as
+        // well: they write the config file, rebuild the prompt a commit trailer
+        // rides in and move the gate, and a page question is handed none of the
+        // three.
+        aivora_tui::UiRequest::Settings | aivora_tui::UiRequest::SetSetting { .. } => None,
         // A posture is answered before it gets here too: the gate and the
         // prompt live with the loop, not with the page's store.
         aivora_tui::UiRequest::SetMode { .. } => None,

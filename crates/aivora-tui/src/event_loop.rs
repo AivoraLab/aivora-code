@@ -244,6 +244,9 @@ fn run_inner(
         mcp_rows: Vec::new(),
         mcp_hits: Vec::new(),
         mcp_mark: None,
+        settings: None,
+        settings_rows: Vec::new(),
+        settings_hits: Vec::new(),
         context: None,
         activity: Activity::default(),
         plan: todo_bar::Plan::default(),
@@ -407,6 +410,8 @@ fn run_inner(
                 UiEvent::SkillsApplied { note } => app.take_skills_applied(note),
                 UiEvent::Mcp { servers } => app.take_mcp(servers),
                 UiEvent::McpApplied { note } => app.take_mcp_applied(note),
+                UiEvent::Settings { values } => app.take_settings(values),
+                UiEvent::SettingsApplied { note } => app.take_settings_applied(note),
                 UiEvent::Activity(activity) => app.activity = activity,
                 // The list itself, not its count: the bar above the composer
                 // names the step in hand, and the checklist it opens prints
@@ -435,6 +440,12 @@ fn run_inner(
                         panel.set_lang(lang);
                     }
                     if let Some(panel) = app.mcp.as_mut() {
+                        panel.set_lang(lang);
+                    }
+                    // The settings dock draws the values it was last sent, and
+                    // the words it draws them with: a language changed on its own
+                    // first row reads back on the next frame.
+                    if let Some(panel) = app.settings.as_mut() {
                         panel.set_lang(lang);
                     }
                     // The page is up or it is not; if it is, its labels were built
@@ -593,6 +604,8 @@ fn run_inner(
                             app.skills_wheel(true);
                         } else if app.mcp.is_some() {
                             app.mcp_wheel(true);
+                        } else if app.settings.is_some() {
+                            app.settings_wheel(true);
                         } else if app.palette.is_some() {
                             app.palette_wheel(true);
                         } else {
@@ -604,6 +617,8 @@ fn run_inner(
                             app.skills_wheel(false);
                         } else if app.mcp.is_some() {
                             app.mcp_wheel(false);
+                        } else if app.settings.is_some() {
+                            app.settings_wheel(false);
                         } else if app.palette.is_some() {
                             app.palette_wheel(false);
                         } else {
@@ -702,6 +717,14 @@ fn run_inner(
                     app.page_key(key);
                     continue;
                 }
+                // The settings dock owns the keyboard while it is up, and every
+                // key it answers — Space, Enter, `left` and `right` — changes the
+                // chosen row, so none of them may reach the composer underneath.
+                // `Esc` is the way out.
+                if app.settings.is_some() {
+                    app.settings_key(key.code);
+                    continue;
+                }
                 // The panel owns the keyboard while it is up, and the turn
                 // behind it keeps streaming: it is a reading of the window, not
                 // a place to type into.
@@ -792,6 +815,7 @@ pub(crate) fn composer_takes(app: &App, intro_done: bool) -> bool {
         && app.models.is_none()
         && app.skills.is_none()
         && app.mcp.is_none()
+        && app.settings.is_none()
 }
 
 /// Put a pasted block into the composer, as the reader's own text.

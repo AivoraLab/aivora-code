@@ -757,6 +757,92 @@ pub mod mcp {
     }
 }
 
+/// The `/settings` dock.
+pub mod settings {
+    use super::{Lang, Words};
+
+    /// The panel's title, said once at the top of the dock in the accent colour.
+    pub const TITLE: Words = Words {
+        en: "Settings",
+        vi: "Cài đặt",
+    };
+    /// The four rows, by the name of the setting each one holds.
+    pub const LANGUAGE: Words = Words {
+        en: "Language",
+        vi: "Ngôn ngữ",
+    };
+    pub const AUTO_UPDATE: Words = Words {
+        en: "Auto-update",
+        vi: "Tự cập nhật",
+    };
+    pub const CO_AUTHOR: Words = Words {
+        en: "Commit co-author",
+        vi: "Co-author commit",
+    };
+    pub const MODE: Words = Words {
+        en: "Permission mode",
+        vi: "Chế độ quyền",
+    };
+    /// The sentence under the list, about what the chosen setting decides.
+    pub const LANGUAGE_HINT: Words = Words {
+        en: "the words every frame and every line is drawn in",
+        vi: "ngôn ngữ của mọi khung hình và mọi dòng chữ",
+    };
+    pub const AUTO_UPDATE_HINT: Words = Words {
+        en: "look for a newer release when a run starts",
+        vi: "tìm bản phát hành mới khi bắt đầu chạy",
+    };
+    pub const CO_AUTHOR_HINT: Words = Words {
+        en: "the commits a run writes carry the co-author trailer",
+        vi: "commit do phiên này viết mang dòng co-author",
+    };
+    pub const MODE_HINT: Words = Words {
+        en: "what the gate lets through without asking",
+        vi: "cổng cho qua mà không hỏi lại",
+    };
+    /// The two values a switch holds.
+    pub const ON: Words = Words {
+        en: "on",
+        vi: "bật",
+    };
+    pub const OFF: Words = Words {
+        en: "off",
+        vi: "tắt",
+    };
+    /// The foot, by key.
+    pub const MOVE: Words = Words {
+        en: "move",
+        vi: "chọn",
+    };
+    pub const VALUE: Words = Words {
+        en: "value",
+        vi: "giá trị",
+    };
+    pub const CHANGE: Words = Words {
+        en: "change",
+        vi: "đổi",
+    };
+    pub const CLOSE: Words = Words {
+        en: "close",
+        vi: "đóng",
+    };
+
+    /// The word a switch holds, in `lang`: the row and the request that writes it
+    /// are the same two answers.
+    pub fn on_off(lang: Lang, on: bool) -> &'static str {
+        if on {
+            ON.of(lang)
+        } else {
+            OFF.of(lang)
+        }
+    }
+
+    /// The title row.
+    pub fn title(lang: Lang) -> &'static str {
+        TITLE.of(lang)
+    }
+}
+
 /// The Sessions page: its title and search field, the filter line under them,
 /// the keys at its foot, the help screen it opens, and the words it says back
 /// when it refuses to move a session.
@@ -1130,6 +1216,13 @@ mod tests {
         );
         assert_eq!(copy::copied(Lang::En, 4), "copied 4 lines");
         assert_eq!(mcp::title(Lang::Vi, 2, 3, 5), "MCP · 2/3 bật · 5 tool");
+        // The settings dock's own words: the title, and the two a switch is drawn
+        // with — the row and the request that writes it are the same two answers.
+        assert_eq!(settings::title(Lang::Vi), "Cài đặt");
+        assert_eq!(settings::on_off(Lang::Vi, true), "bật");
+        assert_eq!(settings::on_off(Lang::Vi, false), "tắt");
+        assert_eq!(settings::on_off(Lang::En, true), "on");
+        assert_eq!(settings::on_off(Lang::En, false), "off");
     }
 
     /// The Sessions page's own two tables are both written, and the Vietnamese

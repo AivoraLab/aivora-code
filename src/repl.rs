@@ -145,6 +145,9 @@ pub(crate) async fn run_repl(
                 // The plain listing is the REPL's version of the dock: one row per
                 // server, the same mark and the same three columns, without the frame.
                 "mcp" => println!("{}", mcp_listing(cfg, &mcp.statuses().await)),
+                // The plain listing is the REPL's version of the dock: the four
+                // settings, the name each row is called by and the value it holds.
+                "settings" => println!("{}", settings_listing(cfg, mode, lang)),
                 // `/plan` toggles: into the posture that investigates read-only
                 // and proposes, and the same word brings back the default one. A
                 // toggle rather than a step round the ring because it is typed

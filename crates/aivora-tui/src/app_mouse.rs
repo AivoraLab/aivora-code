@@ -50,6 +50,13 @@ impl App {
             self.selection = None;
             return;
         }
+        // The settings dock is four rows and a foot: the release says which row the
+        // pointer landed on, or which button of the foot it fell in.
+        if self.settings.is_some() {
+            self.pressed = Some((x, y));
+            self.selection = None;
+            return;
+        }
         if self.palette.is_some() {
             // The popup sits over the page and covers the composer's rows, so
             // only its own box answers: a press on one of its rows is a click
@@ -123,6 +130,16 @@ impl App {
             if !moved {
                 if let Some((px, py)) = pressed {
                     self.mcp_click(px, py);
+                }
+            }
+            return;
+        }
+        if self.settings.is_some() {
+            // The dock covers the composer: a click there is a setting row or a button
+            // of the foot, and a drag over it selects nothing.
+            if !moved {
+                if let Some((px, py)) = pressed {
+                    self.settings_click(px, py);
                 }
             }
             return;
@@ -296,6 +313,13 @@ impl App {
             .position(|(rect, _)| mouse::contains(*rect, x, y))
         {
             return Some(Hover::McpKey(u8::try_from(at).unwrap_or(u8::MAX)));
+        }
+        if let Some(at) = self
+            .settings_hits
+            .iter()
+            .position(|(rect, _)| mouse::contains(*rect, x, y))
+        {
+            return Some(Hover::SettingsKey(u8::try_from(at).unwrap_or(u8::MAX)));
         }
         if self
             .context_hits

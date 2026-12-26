@@ -68,6 +68,17 @@ impl App {
             self.leave_requested = true;
             return Submission::Handled;
         }
+        // `/settings` opens the dock the surface owns rather than a line the binary
+        // answers, so it is intercepted here beside `/quit`: both are words that end
+        // in something this side of the channel does, and a line that reached the
+        // binary would only be handed back. A bare `/settings` and nothing else: with
+        // an argument behind it the reader is typing, and the composer keeps it.
+        if self.input.trim() == "/settings" {
+            self.input.clear();
+            self.refresh_palette();
+            self.open_settings();
+            return Submission::Handled;
+        }
         self.submit_composer()
     }
 

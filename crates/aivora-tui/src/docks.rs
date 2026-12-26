@@ -144,6 +144,13 @@ pub(crate) fn mcp_dock_rows(panel: &mcp_panel::Panel, width: u16, height: u16) -
     })
 }
 
+/// How many rows the `/settings` dock asks for, on the same terms as the other three.
+pub(crate) fn settings_dock_rows(panel: &settings_panel::Panel, width: u16, height: u16) -> u16 {
+    dock_rows(width, height, |inside, content| {
+        settings_panel::lines(&panel.view(), inside, content).len()
+    })
+}
+
 /// The model dock: the row above the footer, the full width of the terminal,
 /// where the composer would otherwise be.
 ///
@@ -410,4 +417,97 @@ pub(crate) fn draw_mcp_dock(frame: &mut Frame, area: Rect, app: &mut App) {
     app.mcp_rows = rows;
     app.mcp_hits = hits;
     app.mcp_mark = mark;
+}
+
+/// The settings dock: the row above the footer, the full width of the terminal,
+/// where the composer would otherwise be.
+///
+/// The panel owns what is inside — its title, the four rows with their values, the
+/// sentence about the chosen one, the note and the keys — and this gives it the same
+/// thin frame the other three docks wear and nothing else, because the panel says its
+/// own name once, at the top.
+///
+/// The foot is the one part a click target cannot carry on its own: its four buttons
+/// share a row, and a [`settings_panel::Hit::Foot`] carries only its index. So the row
+/// comes from [`settings_panel::hits`] and the columns from
+/// [`settings_panel::foot_columns`], read together into one rectangle per button.
+pub(crate) fn draw_settings_dock(frame: &mut Frame, area: Rect, app: &mut App) {
+    if area.height < 3 || area.width < 8 {
+        app.settings_rows.clear();
+        app.settings_hits.clear();
+        return;
+    }
+    let body = dock_frame(frame, area);
+    if body.width == 0 || body.height == 0 {
+        app.settings_rows.clear();
+        app.settings_hits.clear();
+        return;
+    }
+    let hovered = match app.hovered {
+        Some(Hover::SettingsKey(at)) => Some(at as usize),
+        _ => None,
+    };
+    let mut rows: Vec<(u16, settings_panel::Hit)> = Vec::new();
+    let mut hits: Vec<(Rect, settings_panel::Act)> = Vec::new();
+    if let Some(panel) = app.settings.as_ref() {
+        let view = panel.view();
+        rows = settings_panel::hits(&view, body.width, body.height, body.y);
+        let acts = settings_panel::footer_acts(&view);
+        let columns = settings_panel::foot_columns(&view, body.width, body.height);
+        hits = rows
+            .iter()
+            .filter_map(|(row, hit)| match hit {
+                settings_panel::Hit::Foot(index) => {
+                    let at = *index as usize;
+                    // The button was drawn, so it has cells; one the frame cut off
+                    // whole is not here at all.
+                    let (column, width) = *columns.get(at)?;
+                    Some((
+                        Rect::new(body.x.saturating_add(column), *row, width, 1),
+                        *acts.get(at)?,
+                    ))
+                }
+                settings_panel::Hit::Row(_) => None,
+            })
+            .collect();
+        frame.render_widget(
+            Paragraph::new(settings_panel::lines_hovered(
+                &view,
+                body.width,
+                body.height,
+                hovered,
+            ))
+            .style(Style::default().bg(Color::Reset)),
+            body,
+        );
+        // The bar goes over the paragraph rather than inside it, so the rows can be one
+        // rectangle wide and still leave the reader a column that says how much of the
+        // list is off screen. Four rows usually fit, and a list that fits draws no bar
+        // at all; a terminal too short for them gets the same thin dim bar the other
+        // docks draw.
+        if let Some(scroll) = settings_panel::scroll(&view, body.width, body.height) {
+            let track = Rect::new(
+                body.x.saturating_add(scroll.column),
+                body.y.saturating_add(scroll.row),
+                1,
+                scroll.height,
+            );
+            let mut bar = ScrollbarState::new(scroll.content)
+                .viewport_content_length(scroll.viewport)
+                .position(scroll.position);
+            frame.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .thumb_symbol("▐")
+                    .track_symbol(Some("│"))
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .thumb_style(Style::default().fg(CYAN.color()))
+                    .track_style(Style::default().fg(RULE.color())),
+                track,
+                &mut bar,
+            );
+        }
+    }
+    app.settings_rows = rows;
+    app.settings_hits = hits;
 }

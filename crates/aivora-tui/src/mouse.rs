@@ -59,6 +59,11 @@ pub(crate) enum Hover {
     /// the mark answers a press by its own column rather than taking a tint the way a
     /// button does — the same bargain the skills dock makes.
     McpKey(u8),
+    /// One button of the `/settings` dock's foot, by index into that panel's
+    /// `footer_acts`. A setting row is a reading with a value on its right, and it
+    /// answers a press by choosing and then by changing rather than by taking a tint
+    /// the way a button does — the same bargain the other two docks make.
+    SettingsKey(u8),
     /// A folder row of the Sessions page.
     Folder(u16),
     /// A session row of it.

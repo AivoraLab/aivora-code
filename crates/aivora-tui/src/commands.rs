@@ -101,6 +101,14 @@ pub const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "settings",
+        args: "",
+        summary: Words {
+            en: "language, update, co-author and permission mode",
+            vi: "ngôn ngữ, cập nhật, co-author và chế độ quyền",
+        },
+    },
+    Command {
         name: "compact",
         args: "",
         summary: Words {
