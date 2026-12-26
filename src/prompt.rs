@@ -54,11 +54,62 @@ after you have seen it work. The list is the plan the user reads beside your ans
 say where the run really is. A question one answer settles, a single read, a single edit: answer \
 it without a list.";
 
+/// The trailer a commit this run writes must carry, when the config asks for a
+/// co-author. Data rather than prose: the address is what a hosting service
+/// matches on, so the model is handed the exact line instead of a rule it could
+/// spell three ways.
+pub(crate) const CO_AUTHOR_TRAILER: &str =
+    "Co-authored-by: aivoracode-bot <371320359+aivoracode-bot@users.noreply.github.com>";
+
+/// The commit rule, built around [`CO_AUTHOR_TRAILER`] so the line the model is
+/// told to write and the line the tests compare against cannot drift.
+///
+/// A trailer is a claim about who wrote a commit and nothing else, so the section
+/// names commits and only commits — a file being edited, a pull request or issue
+/// body, an answer — because the same line in a source file would claim a
+/// co-author for work nobody co-wrote. The shapes are as explicit as the "last
+/// paragraph" for one reason: a body written as several `-m` flags, or read from
+/// a heredoc, is written in a single call, and a rule that only said "the commit
+/// message" would be obeyed for the first shape and quietly missed for the rest.
+/// The user's own word to leave it out comes last and wins: a trailer the reader
+/// asked not to have is the same false claim in the other direction.
+pub(crate) fn co_author_section() -> String {
+    format!(
+        "Every commit you write carries this trailer as the last paragraph of its message, \
+         exactly these characters and no other spelling:\n\n\
+         {CO_AUTHOR_TRAILER}\n\n\
+         It holds for every shape a commit takes — a single -m, several -m in a row, a message \
+         read from a heredoc — because the trailer is written with the message and not added to \
+         it afterwards. Commits are the only place for it: not a file you edit, not a pull \
+         request or issue body, not an answer. If the user asks for a commit without it, that \
+         commit leaves it out."
+    )
+}
+
+/// Whether the commits this run writes carry a co-author trailer: the config's
+/// answer for `cwd`, and the documented default (yes) when the file does not
+/// parse.
+///
+/// The prompt reads the config itself rather than taking the flag as an argument
+/// because it is rebuilt from three places — start-up, a posture change, a skill
+/// switch — that all stand in the same directory and all already hold that same
+/// config: threading one boolean through the three callers would cost more than
+/// the one small file read this does, which happens a handful of times a session.
+/// A file that does not parse is not a reason to withhold a prompt — start-up
+/// reports that error in words the reader can act on — so the default stands.
+fn co_author_enabled(cwd: &Path) -> bool {
+    match AivoraConfig::load_from(cwd) {
+        Ok(cfg) => cfg.co_author(),
+        Err(_) => true,
+    }
+}
+
 /// Replace channel first (`--system-prompt` > SYSTEM.md > built-in),
-/// then the headless rules (batch and piped runs only), where the session
-/// stands, context files (unless `-c`), the skill index, APPEND_SYSTEM.md
-/// files, `--append-system-prompt`, and last the plan rule with the plan-mode
-/// note under it.
+/// then the headless rules (batch and piped runs only), the commit trailer
+/// (when the config asks for a co-author), where the session stands, context
+/// files (unless `-c`), the skill index, APPEND_SYSTEM.md files,
+/// `--append-system-prompt`, and last the plan rule with the plan-mode note
+/// under it.
 /// Returns the prompt plus the context paths used (for `--debug`).
 pub(crate) fn build_system_prompt(
     args: &Args,
@@ -85,6 +136,14 @@ pub(crate) fn build_system_prompt(
     // appended to the project's own instructions.
     if headless {
         parts.push(HEADLESS_SYSTEM_PROMPT.to_string());
+    }
+    // A rule of the run like the block above, and it sits before the directory
+    // and the project's own instructions for the same reason that block does:
+    // what the agent must do belongs with the rules, not after the project.
+    // Absent when the config says a commit carries no co-author, so a run that
+    // asked for none is never told the line exists.
+    if co_author_enabled(cwd) {
+        parts.push(co_author_section());
     }
     parts.push(working_directory_section(cwd));
 

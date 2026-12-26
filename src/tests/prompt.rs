@@ -373,3 +373,146 @@ fn the_prompt_says_where_a_plan_goes_and_when_not_to_write_one() {
     let headless = headless_prompt_at(&dir.0, &print);
     assert!(headless.contains(PLAN_SYSTEM_PROMPT), "{headless}");
 }
+
+// -----------------------------------------------------------------
+// The co-author trailer (co_author)
+// -----------------------------------------------------------------
+
+/// The line a commit must carry, spelled out here instead of borrowed from the
+/// constant: comparing the prompt with the constant proves only that the two
+/// agree, and what has to hold is that the characters are the right ones.
+const TRAILER: &str =
+    "Co-authored-by: aivoracode-bot <371320359+aivoracode-bot@users.noreply.github.com>";
+
+/// A directory whose own config answers `co_author` with `on`, written through
+/// the same setter the settings panel uses: the key the prompt reads is then the
+/// key a reader's choice goes to, and the project file shadows whatever the state
+/// directory of the machine running the tests would say.
+///
+/// `tag` must not spell what the test forbids: the directory is named in the
+/// prompt, so a tag reading `co-author-off` would put the words back.
+fn dir_with_co_author(tag: &str, on: bool) -> TempDir {
+    let dir = TempDir::new(tag);
+    aivora_config::set_co_author(&dir.0.join("aivora.toml"), on).expect("write co_author");
+    dir
+}
+
+/// The line the request names is the line the prompt asks for, character for
+/// character, and it is there once — in the rule that asks for it. A `--print`
+/// run writes commits too, so the rule is not the interactive prompt's alone.
+#[test]
+fn a_config_that_asks_for_a_co_author_puts_the_trailer_in_the_prompt() {
+    assert_eq!(
+        CO_AUTHOR_TRAILER, TRAILER,
+        "the constant and the line every commit must carry are one line"
+    );
+    let dir = dir_with_co_author("commitline-on", true);
+
+    let interactive = prompt_at(&dir.0);
+    assert!(
+        interactive.contains(TRAILER),
+        "the trailer is in the prompt: {interactive}"
+    );
+    assert_eq!(
+        interactive.matches(TRAILER).count(),
+        1,
+        "one trailer, in the rule that asks for it: {interactive}"
+    );
+
+    let print = Args::parse_from(["aivora", "--no-context-files", "--print", "go"]);
+    let headless = headless_prompt_at(&dir.0, &print);
+    assert!(
+        headless.contains(TRAILER),
+        "a run nobody can answer still writes commits: {headless}"
+    );
+    assert_eq!(headless.matches(TRAILER).count(), 1, "{headless}");
+}
+
+/// A key nobody wrote is the default, and the default is the trailer: a config
+/// that speaks about something else entirely leaves the line in place.
+#[test]
+fn an_absent_co_author_key_still_means_the_trailer() {
+    let dir = TempDir::new("commitline-default");
+    std::fs::write(dir.0.join("aivora.toml"), "language = \"vi\"\n").expect("a config");
+
+    let prompt = prompt_at(&dir.0);
+    assert!(
+        prompt.contains(TRAILER),
+        "the documented default is on, so the line is asked for: {prompt}"
+    );
+}
+
+/// Told no, the prompt carries neither the line nor any mention of a co-author:
+/// a run that asked for none is never told the line exists, in either mode, and
+/// nothing is left that reads as an instruction to add one.
+#[test]
+fn a_config_that_says_no_never_mentions_a_co_author() {
+    let dir = dir_with_co_author("commitline-off", false);
+    let print = Args::parse_from(["aivora", "--no-context-files", "--print", "go"]);
+
+    for (what, prompt) in [
+        ("interactive", prompt_at(&dir.0)),
+        ("headless", headless_prompt_at(&dir.0, &print)),
+    ] {
+        let lowered = prompt.to_lowercase();
+        for absent in [
+            TRAILER,
+            "Co-authored-by",
+            "co-author",
+            "co_author",
+            "trailer",
+        ] {
+            assert!(
+                !lowered.contains(&absent.to_lowercase()),
+                "the {what} prompt must not mention {absent:?}: {prompt}"
+            );
+        }
+    }
+}
+
+/// The paragraph is a rule about commits and about nothing else: it names the two
+/// ways a message is written in one call (`-m` repeated, a heredoc), says the
+/// line belongs nowhere but a commit, and gives way to the user's own word to
+/// leave it out. It is the same paragraph in the prompt both surfaces build.
+#[test]
+fn the_commit_rule_is_about_commits_and_rides_in_both_modes() {
+    let section = co_author_section();
+
+    assert!(section.contains("-m"), "the flags are named: {section}");
+    assert!(
+        section.contains("heredoc"),
+        "and so is the body read from one: {section}"
+    );
+    assert!(
+        section.contains("Commits are the only place for it"),
+        "a commit is the only place for the line: {section}"
+    );
+    assert!(
+        section.contains("not a file you edit") && section.contains("not an answer"),
+        "and the places it is not are named, so it cannot leak into an edit: {section}"
+    );
+    assert!(
+        section.contains("If the user asks for a commit without it"),
+        "the reader's word to leave it out wins: {section}"
+    );
+    assert_eq!(
+        section.matches(TRAILER).count(),
+        1,
+        "the paragraph carries the line once, as the message's last paragraph: {section}"
+    );
+
+    // The same paragraph reaches both surfaces, so a batch run's commits are the
+    // ones an interactive run's are.
+    let dir = dir_with_co_author("commitline-modes", true);
+    let interactive = prompt_at(&dir.0);
+    assert!(
+        interactive.contains(&section),
+        "the rule rides in the interactive prompt as written: {interactive}"
+    );
+    let print = Args::parse_from(["aivora", "--no-context-files", "--print", "go"]);
+    let headless = headless_prompt_at(&dir.0, &print);
+    assert!(
+        headless.contains(&section),
+        "and in the headless one, unchanged: {headless}"
+    );
+}
