@@ -146,6 +146,19 @@ fn is_env_var_name(name: &str) -> bool {
 /// types, and anything much longer is a value that found the wrong key.
 const MAX_ENV_NAME_LEN: usize = 64;
 
+/// Whether `name` may stand as a profile's `api_key_env`: the empty string — an
+/// endpoint that needs no key — or a name an environment variable can have.
+///
+/// This is the rule the loader reads a file with, stated as a function so the
+/// writers can ask it *before* the file is written. A pasted key in that field is
+/// refused at load, whole-file, which is the right answer for a file being read
+/// and the wrong one for a form that never said so: the panel and the first-run
+/// wizard ask here first, and [`models::add_profile`] refuses on the same rule so
+/// no caller can write a config the next start-up could not read.
+pub fn is_api_key_env_name(name: &str) -> bool {
+    name.is_empty() || (is_env_var_name(name) && name.len() <= MAX_ENV_NAME_LEN)
+}
+
 /// The one refusal for an `api_key_env` holding a key instead of a name.
 ///
 /// It describes the shape it wanted and the shape it found, and never the value:
@@ -170,8 +183,7 @@ fn api_key_env_shape_error(label: &str) -> anyhow::Error {
 /// refused at load, before anything tries to read it, so the run cannot echo it
 /// back in a "missing API key: set …" line.
 fn check_api_key_env(path: &Path, label: &str, profile: &ProviderProfile) -> Result<()> {
-    let name = &profile.api_key_env;
-    if name.is_empty() || (is_env_var_name(name) && name.len() <= MAX_ENV_NAME_LEN) {
+    if is_api_key_env_name(&profile.api_key_env) {
         return Ok(());
     }
     Err(api_key_env_shape_error(&format!(
@@ -397,22 +409,39 @@ impl AivoraConfig {
     /// value: it must match a `[providers.<id>]` table or the legacy
     /// `[provider]` id. Without a selector the legacy profile wins,
     /// else the first named profile (sorted by id, so deterministic).
+    ///
+    /// The legacy `[provider]` table answers to two names: the `id` its own body
+    /// gives it, and [`DEFAULT_PROFILE_ID`], which is the name
+    /// [`AivoraConfig::models`] lists it under because a table with no key of its
+    /// own still has to be called something. Both are accepted here, so the id a
+    /// reader copies out of the model panel and types after `--provider` selects
+    /// what the panel showed them.
+    ///
+    /// Whatever the selector, the profile a run picks with no selector at all is
+    /// always one [`AivoraConfig::models`] lists: a panel that omitted it would be
+    /// showing every model except the one answering.
     pub fn profile(&self, selector: Option<&str>) -> Result<Option<&ProviderProfile>> {
         match selector {
             Some(id) => {
                 if let Some(p) = self.providers.get(id) {
                     return Ok(Some(p));
                 }
-                if let Some(p) = self.provider.as_ref().filter(|p| p.id == id) {
-                    return Ok(Some(p));
-                }
-                let mut known: Vec<&str> = self.providers.keys().map(|k| k.as_str()).collect();
                 if let Some(p) = self
                     .provider
                     .as_ref()
-                    .filter(|p| !p.id.is_empty() && !known.contains(&p.id.as_str()))
+                    .filter(|p| p.id == id || id == DEFAULT_PROFILE_ID)
                 {
-                    known.push(p.id.as_str());
+                    return Ok(Some(p));
+                }
+                let mut known: Vec<&str> = self.providers.keys().map(|k| k.as_str()).collect();
+                if let Some(p) = self.provider.as_ref() {
+                    // The legacy table's own id and the one the panel gives it:
+                    // a reader who mistyped a name is choosing between these.
+                    for name in [p.id.as_str(), DEFAULT_PROFILE_ID] {
+                        if !name.is_empty() && !known.contains(&name) {
+                            known.push(name);
+                        }
+                    }
                 }
                 anyhow::bail!(
                     "unknown provider profile {:?} (known: {})",
@@ -451,7 +480,7 @@ impl AivoraConfig {
         // field: reading the environment for it would always miss, and the
         // error for that miss would print the value back. The loader refuses
         // this already; a profile built in code reaches it here.
-        if !is_env_var_name(&env_name) || env_name.len() > MAX_ENV_NAME_LEN {
+        if !is_api_key_env_name(&env_name) {
             let which = profile
                 .map(|p| p.id.clone())
                 .filter(|id| !id.is_empty())

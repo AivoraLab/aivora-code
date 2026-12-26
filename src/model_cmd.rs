@@ -1,4 +1,5 @@
 use super::*;
+use aivora_provider::Endpoint;
 
 /// Answer one of the model panel's questions.
 ///
@@ -27,66 +28,14 @@ pub(crate) fn answer_models(
             save,
         } => {
             id = chosen.clone();
-            match setup
-                .cfg
-                .models()
-                .into_iter()
-                .find(|entry| entry.id == chosen)
-            {
-                Some(entry) => {
-                    // The session moves first: a config the panel cannot write
-                    // must not leave the reader with neither the write nor the
-                    // model they asked to run.
-                    let applied = backend.set_model(&entry.model);
-                    backend.set_reasoning_effort(thinking.as_config());
-                    let sized = session_window(args, &setup.cfg, entry.context, &entry.model);
-                    backend.set_context_window(Some(sized));
-                    window = Some(sized);
-                    setup.profile = chosen.clone();
-                    setup.model = entry.model.clone();
-                    setup.reasoning_effort = thinking.as_config().to_string();
-                    setup.context_window = Some(sized);
-                    if applied {
-                        // The name on the composer's border follows the change,
-                        // and it is the binary that says which model the next
-                        // turn will send.
-                        let _ = event_tx.send(aivora_tui::UiEvent::Model(entry.model.clone()));
-                    }
-                    note = Some(
-                        match (
-                            applied,
-                            save_applied(&path, &chosen, &entry.model, thinking, save),
-                        ) {
-                            (true, Ok(())) if save => format!(
-                                "{chosen}: {} · thinking {} · đã lưu vào {}",
-                                shown_model(&entry.model),
-                                thinking_word(thinking),
-                                path.display()
-                            ),
-                            (true, Ok(())) => format!(
-                                "{chosen}: {} · thinking {} · chỉ phiên này",
-                                shown_model(&entry.model),
-                                thinking_word(thinking)
-                            ),
-                            // A turn owns the agent, so the next one is the first
-                            // this can reach; saying so is better than a panel that
-                            // looks like it took.
-                            (false, Ok(())) if save => format!(
-                                "{chosen}: đã lưu vào {} · lượt đang chạy giữ model cũ",
-                                path.display()
-                            ),
-                            (false, Ok(())) => {
-                                format!("{chosen}: lượt đang chạy nên chưa đổi được model")
-                            }
-                            (true, Err(error)) => {
-                                format!("đang chạy {chosen}, nhưng chưa ghi được config: {error:#}")
-                            }
-                            (false, Err(error)) => format!("chưa đổi được: {error:#}"),
-                        },
-                    );
-                }
-                None => note = Some(format!("không có profile {chosen:?} trong config")),
+            let answer = apply_model(setup, backend, args, &path, &chosen, thinking, save);
+            if answer.moved {
+                // The name on the composer's border follows the change, and it is
+                // the binary that says which model the next turn will send.
+                let _ = event_tx.send(aivora_tui::UiEvent::Model(setup.model.clone()));
             }
+            window = answer.window;
+            note = Some(answer.note);
         }
         aivora_tui::UiRequest::SetContext {
             id: chosen,
@@ -158,26 +107,29 @@ pub(crate) fn answer_models(
         } => {
             id = wanted.clone();
             note = Some(match window_size(context) {
-                Ok(context_limit) => {
-                    let profile = ProviderProfile {
-                        id: wanted.clone(),
-                        base_url,
-                        api_key_env,
-                        // The form asks for the name of the variable holding the
-                        // key, never for the key: it is not typed into a screen.
-                        api_key: String::new(),
-                        model: model.clone(),
-                        context_limit,
-                        referer: String::new(),
-                        title: String::new(),
-                        reasoning_effort: thinking.as_config().to_string(),
-                    };
-                    match add_profile(&path, &wanted, &profile) {
-                        Ok(()) => format!("đã thêm {wanted}: {model}"),
-                        Err(error) => format!("{error:#}"),
-                    }
-                }
                 Err(why) => why,
+                Ok(context_limit) => match read_key_field(&api_key_env) {
+                    Err(why) => why,
+                    Ok(key) => {
+                        let key_note = key.note();
+                        let (api_key_env, api_key) = key.into_fields();
+                        let profile = ProviderProfile {
+                            id: wanted.clone(),
+                            base_url,
+                            api_key_env,
+                            api_key,
+                            model: model.clone(),
+                            context_limit,
+                            referer: String::new(),
+                            title: String::new(),
+                            reasoning_effort: thinking.as_config().to_string(),
+                        };
+                        match add_profile(&path, &wanted, &profile) {
+                            Ok(()) => format!("đã thêm {wanted}: {model}{key_note}"),
+                            Err(error) => format!("{error:#}"),
+                        }
+                    }
+                },
             });
         }
         aivora_tui::UiRequest::UpdateModel {
@@ -190,59 +142,21 @@ pub(crate) fn answer_models(
             thinking,
         } => {
             id = wanted.clone();
-            let existing = profile_of(&setup.cfg, &original);
-            note = Some(match window_size(context) {
-                Ok(context_limit) => {
-                    let profile = edited_profile(
-                        existing.as_ref(),
-                        &wanted,
-                        &model,
-                        &base_url,
-                        &api_key_env,
-                        context_limit,
-                        thinking,
-                    );
-                    match update_profile(&path, &original, &profile) {
-                        Ok(()) => {
-                            // The row that was running is still running: the
-                            // session's model, window and effort move with the
-                            // write, because a panel that saved one thing and
-                            // ran another would be describing two runs.
-                            if original == setup.profile {
-                                let applied = backend.set_model(&model);
-                                backend.set_reasoning_effort(thinking.as_config());
-                                let sized = session_window(args, &setup.cfg, context_limit, &model);
-                                backend.set_context_window(Some(sized));
-                                window = Some(sized);
-                                setup.profile = wanted.clone();
-                                setup.model = model.clone();
-                                setup.reasoning_effort = thinking.as_config().to_string();
-                                setup.context_window = Some(sized);
-                                if applied {
-                                    let _ =
-                                        event_tx.send(aivora_tui::UiEvent::Model(model.clone()));
-                                }
-                            }
-                            match original == wanted {
-                                true => format!(
-                                    "đã sửa {wanted}: {} · thinking {}",
-                                    shown_model(&model),
-                                    thinking_word(thinking)
-                                ),
-                                // The table moved, so the note says both names:
-                                // the one the reader was looking at and the one
-                                // the next list will show.
-                                false => format!(
-                                    "đã đổi tên {original} thành {wanted}: {}",
-                                    shown_model(&model)
-                                ),
-                            }
-                        }
-                        Err(error) => format!("{error:#}"),
-                    }
-                }
-                Err(why) => why,
-            });
+            let form = Edit {
+                id: wanted,
+                original,
+                model,
+                base_url,
+                api_key_env,
+                context,
+                thinking,
+            };
+            let answer = update_model(setup, backend, args, &path, &form);
+            if answer.moved {
+                let _ = event_tx.send(aivora_tui::UiEvent::Model(setup.model.clone()));
+            }
+            window = answer.window;
+            note = Some(answer.note);
         }
         aivora_tui::UiRequest::DeleteModel { id: wanted } => {
             id = wanted.clone();
@@ -285,6 +199,360 @@ pub(crate) fn answer_models(
     let _ = event_tx.send(aivora_tui::UiEvent::ModelsApplied { id, note });
     if let Some(window) = window {
         let _ = event_tx.send(aivora_tui::UiEvent::ContextWindow(u64::from(window)));
+    }
+}
+
+/// What one answered question leaves behind: the line the panel shows, the window
+/// the footer now measures against when the session moved, and whether it moved at
+/// all — the model on the composer's border follows a session that moved, and only
+/// that.
+struct Answer {
+    note: String,
+    window: Option<u32>,
+    moved: bool,
+}
+
+impl Answer {
+    /// An answer that changed neither the session nor the file: the refusal the
+    /// reader gets to read instead.
+    fn said(note: String) -> Self {
+        Self {
+            note,
+            window: None,
+            moved: false,
+        }
+    }
+}
+
+/// What the panel chose, in one value: the profile it names, the model that
+/// profile sends, how much it thinks, the window it states, and the endpoint all
+/// of them belong to.
+///
+/// One value rather than five arguments because the endpoint is resolved before
+/// the session may move, and the two answers that reach this — an applied profile,
+/// an edited one — must not be able to order the steps differently.
+struct Choice {
+    id: String,
+    model: String,
+    context: Option<u32>,
+    thinking: model_panel::Thinking,
+    endpoint: Endpoint,
+}
+
+/// The six cells of the edit form, plus the profile it was filled from.
+struct Edit {
+    id: String,
+    original: String,
+    model: String,
+    base_url: String,
+    api_key_env: String,
+    context: Option<u64>,
+    thinking: model_panel::Thinking,
+}
+
+/// Answer an `ApplyModel`: point the session at profile `chosen` — endpoint, key,
+/// model, effort and window — and write what was asked for.
+///
+/// The endpoint is resolved first, and a profile this run cannot reach is refused
+/// before the session moves and before the file is written. A request sent to the
+/// new model over the old endpoint, with the old key and none of the new profile's
+/// headers, is exactly the bug this path exists to stop: it comes back from the
+/// wrong vendor and reads as a model that would not run.
+fn apply_model(
+    setup: &mut SessionSetup,
+    backend: &InProcessBackend,
+    args: &Args,
+    path: &std::path::Path,
+    chosen: &str,
+    thinking: model_panel::Thinking,
+    save: bool,
+) -> Answer {
+    let Some(entry) = setup
+        .cfg
+        .models()
+        .into_iter()
+        .find(|entry| entry.id == chosen)
+    else {
+        return Answer::said(format!("không có profile {chosen:?} trong config"));
+    };
+    // The row and the profile are two readings of one table, and a row no profile
+    // answers for is a row nothing here can send a request with.
+    let Some(profile) = profile_of(&setup.cfg, chosen) else {
+        return Answer::said(format!("không đọc được profile {chosen:?} trong config"));
+    };
+    let endpoint = match endpoint_of(&setup.cfg, &profile) {
+        Ok(endpoint) => endpoint,
+        Err(why) => return Answer::said(why),
+    };
+    let choice = Choice {
+        id: chosen.to_string(),
+        model: entry.model.clone(),
+        context: entry.context,
+        thinking,
+        endpoint,
+    };
+    let (applied, sized) = apply_to_session(setup, backend, args, &choice);
+    let note = match (
+        applied,
+        save_applied(path, chosen, &entry.model, thinking, save),
+    ) {
+        (true, Ok(())) if save => format!(
+            "{chosen}: {} · thinking {} · đã lưu vào {}",
+            shown_model(&entry.model),
+            thinking_word(thinking),
+            path.display()
+        ),
+        (true, Ok(())) => format!(
+            "{chosen}: {} · thinking {} · chỉ phiên này",
+            shown_model(&entry.model),
+            thinking_word(thinking)
+        ),
+        // A turn owns the agent, so the next one is the first this can reach;
+        // saying so is better than a panel that looks like it took.
+        (false, Ok(())) if save => format!(
+            "{chosen}: đã lưu vào {} · lượt đang chạy giữ model cũ",
+            path.display()
+        ),
+        (false, Ok(())) => format!("{chosen}: lượt đang chạy nên chưa đổi được model"),
+        (true, Err(error)) => {
+            format!("đang chạy {chosen}, nhưng chưa ghi được config: {error:#}")
+        }
+        (false, Err(error)) => format!("chưa đổi được: {error:#}"),
+    };
+    Answer {
+        note,
+        window: Some(sized),
+        moved: applied,
+    }
+}
+
+/// Answer an `UpdateModel`: write the form's six cells over the profile it was
+/// filled from, and move the session with it when that profile is the one running.
+///
+/// The endpoint is resolved only for the running row. Another row's key may live in
+/// an environment this machine does not have, and a write that describes a run
+/// nobody started must not be refused over it — but the row the session is running
+/// is one a request is about to be sent to, so an unreachable key there is refused
+/// before the file is touched rather than after.
+fn update_model(
+    setup: &mut SessionSetup,
+    backend: &InProcessBackend,
+    args: &Args,
+    path: &std::path::Path,
+    form: &Edit,
+) -> Answer {
+    let existing = profile_of(&setup.cfg, &form.original);
+    let running = form.original == setup.profile;
+    let context_limit = match window_size(form.context) {
+        Ok(context_limit) => context_limit,
+        Err(why) => return Answer::said(why),
+    };
+    let key = match read_key_field(&form.api_key_env) {
+        Ok(key) => key,
+        Err(why) => return Answer::said(why),
+    };
+    let key_note = key.note();
+    let profile = edited_profile(
+        existing.as_ref(),
+        &form.id,
+        &form.model,
+        &form.base_url,
+        key,
+        context_limit,
+        form.thinking,
+    );
+    let endpoint = match running {
+        true => match endpoint_of(&setup.cfg, &profile) {
+            Ok(endpoint) => Some(endpoint),
+            Err(why) => return Answer::said(why),
+        },
+        false => None,
+    };
+    if let Err(error) = update_profile(path, &form.original, &profile) {
+        return Answer::said(format!("{error:#}"));
+    }
+    // The row that was running is still running: the session's endpoint, model,
+    // window and effort move with the write, because a panel that saved one thing
+    // and ran another would be describing two runs.
+    let window = endpoint.and_then(|endpoint| {
+        let choice = Choice {
+            id: form.id.clone(),
+            model: form.model.clone(),
+            context: context_limit,
+            thinking: form.thinking,
+            endpoint,
+        };
+        let (applied, sized) = apply_to_session(setup, backend, args, &choice);
+        // A session a running turn kept has not moved, and the footer must not
+        // claim a window the next request will not be measured against.
+        applied.then_some(sized)
+    });
+    let wrote = match form.original == form.id {
+        true => format!(
+            "đã sửa {}: {} · thinking {}{key_note}",
+            form.id,
+            shown_model(&form.model),
+            thinking_word(form.thinking)
+        ),
+        // The table moved, so the note says both names: the one the reader was
+        // looking at and the one the next list will show.
+        false => format!(
+            "đã đổi tên {} thành {}: {}{key_note}",
+            form.original,
+            form.id,
+            shown_model(&form.model)
+        ),
+    };
+    Answer {
+        note: wrote,
+        window,
+        moved: window.is_some(),
+    }
+}
+
+/// Point the running session at what the panel chose: the endpoint, the model, how
+/// much it thinks, and the window it measures against.
+///
+/// One call rather than four so the two answers that reach it cannot order the
+/// steps differently. Returns whether the runtime took the change — it refuses
+/// while a turn is running — and the window the footer now measures against. The
+/// endpoint goes first: a request built from the new model and the old endpoint is
+/// the request this whole path exists to stop sending.
+fn apply_to_session(
+    setup: &mut SessionSetup,
+    backend: &InProcessBackend,
+    args: &Args,
+    choice: &Choice,
+) -> (bool, u32) {
+    let sized = session_window(args, &setup.cfg, choice.context, &choice.model);
+    let reached = backend.set_endpoint(&choice.endpoint);
+    let applied = backend.set_model(&choice.model) && reached;
+    // Empty means "send nothing", which is how a profile that reasons on request is
+    // switched off: the level is dropped from the request rather than sent as a
+    // word some endpoints reject.
+    backend.set_reasoning_effort(choice.thinking.as_config());
+    backend.set_context_window(Some(sized));
+    // The values a session the page switches to is built from, so a reader who
+    // applies a profile and then opens another session gets the same endpoint
+    // without restarting the process.
+    setup.base_url = choice.endpoint.base_url.clone();
+    setup.api_key = choice.endpoint.api_key.clone();
+    setup.referer = choice.endpoint.referer.clone().unwrap_or_default();
+    setup.title = choice.endpoint.title.clone().unwrap_or_default();
+    setup.profile = choice.id.clone();
+    setup.model = choice.model.clone();
+    setup.reasoning_effort = choice.thinking.as_config().to_string();
+    setup.context_window = Some(sized);
+    (applied, sized)
+}
+
+/// The endpoint `profile` sends to, resolved: the base URL, the key the next
+/// request carries, and the attribution headers a proxy may ask for.
+///
+/// The key is resolved the way a run start resolves it — the variable the profile
+/// names when it is set and non-empty, else the key the profile holds — so the
+/// request that follows goes out with the credential the profile describes rather
+/// than with the one the session is still carrying. A profile that names a key
+/// nobody can supply is an error here, not an empty string there: a request sent
+/// without the key comes back 401 and says nothing about why.
+pub(crate) fn endpoint_of(
+    cfg: &AivoraConfig,
+    profile: &ProviderProfile,
+) -> Result<Endpoint, String> {
+    let name = profile.id.trim();
+    let which = if name.is_empty() {
+        "profile này".to_string()
+    } else {
+        format!("profile {name}")
+    };
+    let base_url = profile.base_url.trim().to_string();
+    if base_url.is_empty() {
+        return Err(format!(
+            "{which} chưa có base url: điền ô base url rồi áp dụng lại"
+        ));
+    }
+    let api_key = cfg
+        .api_key_for(Some(profile))
+        .map_err(|error| format!("chưa dùng được {which}: {error:#}"))?;
+    Ok(Endpoint {
+        base_url,
+        api_key,
+        referer: header_of(&profile.referer),
+        title: header_of(&profile.title),
+    })
+}
+
+/// One of the two attribution headers as the provider takes it: `None` for a
+/// profile that leaves it empty, which is also how a switch to such a profile takes
+/// the previous one's header away.
+fn header_of(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// What the form's key cell held: the name of a variable, or a key somebody pasted
+/// into it.
+///
+/// The cell is labelled for a variable's name, and a reader who has just been handed
+/// a key pastes it there anyway — refusing that because the label said "name" would
+/// be answering a question nobody asked. So the two shapes are told apart here and
+/// written where each belongs: a name goes to `api_key_env`, a key goes to
+/// `api_key` with the name left empty. Neither is written as the other, because a
+/// key in `api_key_env` makes the whole config unreadable at the next start-up.
+pub(crate) enum KeyField {
+    /// The name of the variable the key is read from, or empty for an endpoint that
+    /// needs no key at all.
+    Env(String),
+    /// A key typed where the variable's name belongs.
+    Inline(String),
+}
+
+/// The shortest value still taken for a pasted key: a key is one long token, and a
+/// three-character one is a typo.
+const MIN_KEY_LEN: usize = 8;
+
+/// Read the panel's key cell.
+///
+/// Three shapes are accepted and everything else is refused before a file is
+/// written: empty (an endpoint that needs no key), a name an environment variable
+/// can have — [`aivora_config::is_api_key_env_name`], the loader's own rule, asked
+/// here so the two cannot drift — and a pasted key, which is one token of printable
+/// ASCII at least [`MIN_KEY_LEN`] characters long. Anything else is neither a name
+/// nor a key, and storing it would produce a config the next start-up refuses.
+pub(crate) fn read_key_field(typed: &str) -> Result<KeyField, String> {
+    let value = typed.trim();
+    if aivora_config::is_api_key_env_name(value) {
+        return Ok(KeyField::Env(value.to_string()));
+    }
+    let pasted_key = value.len() >= MIN_KEY_LEN && value.chars().all(|ch| ch.is_ascii_graphic());
+    if pasted_key {
+        return Ok(KeyField::Inline(value.to_string()));
+    }
+    Err(format!(
+        "{value:?} không dùng được: ô này nhận tên biến môi trường — chữ, số và dấu gạch dưới, \
+         không bắt đầu bằng số — hoặc một API key dán thẳng vào; bỏ trống nếu endpoint không cần \
+         key"
+    ))
+}
+
+impl KeyField {
+    /// The two profile fields the cell fills: the variable's name, and the key that
+    /// stood in its place.
+    fn into_fields(self) -> (String, String) {
+        match self {
+            KeyField::Env(name) => (name, String::new()),
+            KeyField::Inline(key) => (String::new(), key),
+        }
+    }
+
+    /// What the note adds when the cell held a key: the reader typed it into the
+    /// field the panel labels for a variable, and the file records it under another
+    /// name — worth saying, because the panel's own row will show that field empty.
+    fn note(&self) -> &'static str {
+        match self {
+            KeyField::Inline(_) => " · key đã lưu vào api_key",
+            KeyField::Env(_) => "",
+        }
     }
 }
 
@@ -368,15 +636,23 @@ fn edited_profile(
     id: &str,
     model: &str,
     base_url: &str,
-    api_key_env: &str,
+    key: KeyField,
     context_limit: Option<u32>,
     thinking: model_panel::Thinking,
 ) -> ProviderProfile {
+    let (api_key_env, pasted) = key.into_fields();
+    // A name the form typed leaves the key the file already holds alone: the reader
+    // edited where the key comes from, not which key it is. A pasted key replaces
+    // it, because that is the one the reader just handed over.
+    let api_key = match pasted.is_empty() {
+        true => existing.map(|p| p.api_key.clone()).unwrap_or_default(),
+        false => pasted,
+    };
     ProviderProfile {
         id: id.to_string(),
         base_url: base_url.to_string(),
-        api_key_env: api_key_env.to_string(),
-        api_key: existing.map(|p| p.api_key.clone()).unwrap_or_default(),
+        api_key_env,
+        api_key,
         model: model.to_string(),
         context_limit,
         referer: existing.map(|p| p.referer.clone()).unwrap_or_default(),

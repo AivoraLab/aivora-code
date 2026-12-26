@@ -20,7 +20,7 @@ use aivora_backend::{
 };
 use aivora_config::{run_hooks_cancellable, Hook, HookEventKind};
 use aivora_protocol::{ApprovalOutcome, Envelope, Event, Origin, PromptRequest};
-use aivora_provider::Message;
+use aivora_provider::{Endpoint, Message};
 use aivora_telemetry::TelemetrySink;
 use tokio::sync::{broadcast, oneshot};
 
@@ -412,6 +412,39 @@ impl InProcessBackend {
         let store = self.shared.store.lock().unwrap();
         let _ = store.set_model(&self.shared.session, Some(model));
         true
+    }
+
+    /// Point the next request at another endpoint: the base URL it goes to, the
+    /// key it carries, and the attribution headers the profile sets.
+    ///
+    /// This is the other half of [`Self::set_model`]. A profile is an endpoint, a
+    /// key and a model, and a panel that moved only the model left the request
+    /// going to the previous vendor with the previous credential — a switch that
+    /// looked like it took and answered from somewhere else. The provider keeps
+    /// its client, its timeouts and its reasoning switch: what moved is where the
+    /// request goes, not how the session was told to think.
+    ///
+    /// Returns false while a turn is running, for the reason [`Self::set_model`]
+    /// does: the agent belongs to the turn then, and the request it already sent
+    /// cannot be recalled.
+    pub fn set_endpoint(&self, endpoint: &Endpoint) -> bool {
+        let mut guard = self.shared.state.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        state.agent.provider.set_endpoint(endpoint);
+        true
+    }
+
+    /// The endpoint the next request will use. `None` while a turn runs, like
+    /// [`Self::model`]: the agent is out of the lock with it.
+    pub fn endpoint(&self) -> Option<Endpoint> {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|state| state.agent.provider.endpoint())
     }
 
     /// The context window the next turn will compact against, in tokens.
@@ -1084,6 +1117,91 @@ mod tests {
         assert_eq!(backend.interactive(), None);
         *backend.shared.state.lock().unwrap() = running;
         assert_eq!(backend.interactive(), Some(false));
+    }
+
+    /// What points a session at one endpoint: the base URL of a profile that ends
+    /// in a slash, the key it carries, and the two attribution headers.
+    fn endpoint_of_router() -> Endpoint {
+        Endpoint {
+            base_url: "https://router.example/v1/".to_string(),
+            api_key: "sk-router".to_string(),
+            referer: Some("https://aivora.example".to_string()),
+            title: Some("Aivora".to_string()),
+        }
+    }
+
+    /// The endpoint is four things that move together, and the rest of the
+    /// provider is not one of them: a switch that also reset the reasoning switch
+    /// would send the next request to the right vendor with the wrong effort.
+    #[test]
+    fn another_endpoint_reaches_the_provider_and_keeps_the_rest() {
+        let backend = backend_with(vec![Message::system("one")]);
+        assert!(backend.set_reasoning_effort("high"));
+
+        assert!(backend.set_endpoint(&endpoint_of_router()));
+
+        let endpoint = backend.endpoint().expect("no turn is running");
+        assert_eq!(
+            endpoint.base_url, "https://router.example/v1",
+            "the URL is trimmed the way a configured one is, so both spell one endpoint"
+        );
+        assert_eq!(endpoint.api_key, "sk-router");
+        assert_eq!(endpoint.referer.as_deref(), Some("https://aivora.example"));
+        assert_eq!(endpoint.title.as_deref(), Some("Aivora"));
+        // Read from the agent itself, not only from the reader: the provider is
+        // what a request is built from.
+        let shown = {
+            let guard = backend.shared.state.lock().unwrap();
+            let state = guard.as_ref().expect("no turn is running");
+            format!("{:?}", state.agent.provider)
+        };
+        assert!(
+            shown.contains("reasoning_effort: Some(\"high\")"),
+            "the movement reset how the session thinks: {shown}"
+        );
+        assert!(
+            shown.contains("base_url: \"https://router.example/v1\""),
+            "{shown}"
+        );
+    }
+
+    /// A switch to a profile that sets no attribution header takes the previous
+    /// one's away: an `X-Title` left over from the last vendor is attribution for
+    /// a request that is no longer theirs.
+    #[test]
+    fn an_endpoint_without_headers_clears_the_ones_it_replaced() {
+        let backend = backend_with(vec![Message::system("one")]);
+        assert!(backend.set_endpoint(&endpoint_of_router()));
+        assert!(backend.set_endpoint(&Endpoint {
+            base_url: "http://localhost:1234/v1".to_string(),
+            api_key: String::new(),
+            referer: None,
+            title: None,
+        }));
+
+        let endpoint = backend.endpoint().expect("no turn is running");
+        assert_eq!(endpoint.base_url, "http://localhost:1234/v1");
+        assert_eq!(endpoint.api_key, "", "an endpoint that needs no key");
+        assert_eq!(endpoint.referer, None);
+        assert_eq!(endpoint.title, None);
+    }
+
+    /// And a turn owns the provider, so there is no endpoint under the lock to
+    /// move: the call refuses and the request that is already out stays where it
+    /// was sent.
+    #[test]
+    fn a_running_turn_keeps_the_endpoint_it_started_with() {
+        let backend = backend_with(vec![Message::system("one")]);
+        let running = backend.shared.state.lock().unwrap().take();
+        assert!(running.is_some(), "the state is the turn's now");
+        assert!(!backend.set_endpoint(&endpoint_of_router()));
+        assert_eq!(backend.endpoint(), None);
+        *backend.shared.state.lock().unwrap() = running;
+        let endpoint = backend.endpoint().expect("no turn is running");
+        assert_eq!(
+            endpoint.base_url, "http://127.0.0.1:1/v1",
+            "the endpoint the session opened with"
+        );
     }
 
     /// A tool surface that is not part of this build: one tool, and nothing that

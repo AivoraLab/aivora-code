@@ -256,6 +256,107 @@ model = "local-model"
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file that holds both shapes. The profile a run with no `--provider` picks has
+/// to be one the model panel lists, or `/model` offers every model except the one
+/// answering and the reader's own model looks like a second choice beside it.
+///
+/// The listing is where the fix went, not the order of preference: which profile a
+/// plain run uses is a decision the file already made, and flipping it would send
+/// every such config's requests to a different vendor the next time it started.
+#[test]
+fn the_profile_a_plain_run_picks_is_one_the_panel_lists() {
+    let dir = temp_dir("both-shapes");
+    std::fs::write(
+        dir.join("aivora.toml"),
+        r#"
+[provider]
+id = "router"
+base_url = "https://router.example/v1"
+model = "model-a"
+
+[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key_env = ""
+model = "deepseek-chat"
+"#,
+    )
+    .unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+
+    // The run without a selector keeps the legacy table, as it always did.
+    let running = cfg.profile(None).unwrap().expect("a profile to run");
+    assert_eq!(running.id, "router");
+    assert_eq!(running.base_url, "https://router.example/v1");
+    // And that table is a row of the panel's list, under the id the panel gives it.
+    let rows = cfg.models();
+    let legacy = rows
+        .iter()
+        .find(|row| row.id == DEFAULT_PROFILE_ID)
+        .unwrap_or_else(|| panic!("the running profile is not listed: {rows:?}"));
+    assert_eq!(
+        legacy.model, running.model,
+        "the row and the run have to be the same profile"
+    );
+    assert_eq!(legacy.id, DEFAULT_PROFILE_ID);
+
+    // `--provider` still selects what it selected before: a named table by its key,
+    // and the legacy table by the id its own body gives it.
+    assert_eq!(
+        cfg.profile(Some("deepseek")).unwrap().unwrap().model,
+        "deepseek-chat"
+    );
+    assert_eq!(
+        cfg.profile(Some("router")).unwrap().unwrap().model,
+        "model-a"
+    );
+    // And by the name the panel lists it under, so a reader can copy the id out of
+    // `/model` and type it after `--provider`.
+    assert_eq!(
+        cfg.profile(Some(DEFAULT_PROFILE_ID))
+            .unwrap()
+            .unwrap()
+            .model,
+        "model-a"
+    );
+    // A mistyped name still names everything there is to choose between, the legacy
+    // table's two names included.
+    let err = cfg.profile(Some("nope")).unwrap_err().to_string();
+    assert!(err.contains("deepseek") && err.contains("router"), "{err}");
+    assert!(err.contains(DEFAULT_PROFILE_ID), "{err}");
+
+    // A file that also holds `[providers.default]` lists that name once: the named
+    // table is what the id answers to, so a legacy row carrying it as well would be
+    // a row no edit and no `--provider` could reach.
+    std::fs::write(
+        dir.join("aivora.toml"),
+        r#"
+[provider]
+base_url = "https://router.example/v1"
+model = "model-a"
+
+[providers.default]
+base_url = "https://api.deepseek.com/v1"
+api_key_env = ""
+model = "deepseek-chat"
+"#,
+    )
+    .unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    let ids: Vec<String> = cfg.models().into_iter().map(|row| row.id).collect();
+    assert_eq!(ids, vec![DEFAULT_PROFILE_ID], "{ids:?}");
+    assert_eq!(cfg.models()[0].model, "deepseek-chat", "the named table");
+    assert_eq!(
+        cfg.profile(Some(DEFAULT_PROFILE_ID))
+            .unwrap()
+            .unwrap()
+            .model,
+        "deepseek-chat",
+        "the id selects the table the panel lists under it"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn config_parse_error_is_reported_with_path() {
     let dir = temp_dir("bad-toml");

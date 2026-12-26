@@ -151,6 +151,473 @@ fn off_leaves_the_request_without_a_reasoning_effort() {
 }
 
 // -----------------------------------------------------------------
+// What a choice in `/model` sends: the endpoint, the key and the
+// headers, not only the model's name.
+// -----------------------------------------------------------------
+
+/// Two profiles on two endpoints, the second one carrying the attribution headers a
+/// proxy asks for. Both name their key inline, so what these tests read back does
+/// not depend on the environment the machine running them happens to have.
+const PANEL_TWO_ENDPOINTS: &str = r#"[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key_env = ""
+api_key = "sk-deepseek"
+model = "deepseek-chat"
+
+[providers.router]
+base_url = "https://router.example/v1"
+api_key_env = ""
+api_key = "sk-router"
+referer = "https://aivora.example"
+title = "Aivora"
+model = "router-model"
+"#;
+
+/// Choosing another profile in the list moves the whole request: the endpoint, the
+/// key it carries and the headers that go with it. A panel that moved only the model
+/// name left the next turn going to the previous vendor with the previous
+/// credential — a switch that looked like it took and was answered by something
+/// else.
+#[test]
+fn applying_another_profile_points_the_next_request_at_it() {
+    let dir = TempDir::new("panel-apply-endpoint");
+    let path = dir.0.join("aivora.toml");
+    std::fs::write(&path, PANEL_TWO_ENDPOINTS).expect("a config");
+    let before = std::fs::read_to_string(&path).expect("read");
+    let mut setup = page_setup(&dir.0);
+    setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+    setup.profile = "deepseek".to_string();
+    setup.model = "deepseek-chat".to_string();
+    setup.base_url = "https://api.deepseek.com/v1".to_string();
+    setup.api_key = "sk-deepseek".to_string();
+    let backend = prompt_backend(&dir.0, "skills: none");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let args = Args::parse_from(["aivora"]);
+
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::ApplyModel {
+            id: "router".to_string(),
+            thinking: model_panel::Thinking::High,
+            save: false,
+        },
+    );
+
+    let endpoint = backend.endpoint().expect("no turn is running");
+    assert_eq!(endpoint.base_url, "https://router.example/v1");
+    assert_eq!(endpoint.api_key, "sk-router");
+    assert_eq!(endpoint.referer.as_deref(), Some("https://aivora.example"));
+    assert_eq!(endpoint.title.as_deref(), Some("Aivora"));
+    assert_eq!(backend.model().as_deref(), Some("router-model"));
+    // The values a session the page switches to is built from moved with it, so the
+    // next session opened in this process sends to the same place.
+    assert_eq!(setup.base_url, "https://router.example/v1");
+    assert_eq!(setup.api_key, "sk-router");
+    assert_eq!(setup.referer, "https://aivora.example");
+    assert_eq!(setup.title, "Aivora");
+    assert_eq!(setup.profile, "router");
+    assert_eq!(setup.model, "router-model");
+    assert_eq!(setup.reasoning_effort, "high");
+    let sent = events_sent(&rx);
+    assert!(
+        sent.contains(&"model router-model".to_string()),
+        "the border follows the model the next turn sends: {sent:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        before,
+        "a session-only apply wrote the file"
+    );
+
+    // And back again: the headers belong to the profile that set them, so the
+    // request that is now DeepSeek's carries none of them.
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::ApplyModel {
+            id: "deepseek".to_string(),
+            thinking: model_panel::Thinking::Off,
+            save: false,
+        },
+    );
+    let endpoint = backend.endpoint().expect("no turn is running");
+    assert_eq!(endpoint.base_url, "https://api.deepseek.com/v1");
+    assert_eq!(endpoint.api_key, "sk-deepseek");
+    assert_eq!(endpoint.referer, None, "the other vendor's header is gone");
+    assert_eq!(endpoint.title, None);
+    assert_eq!(setup.referer, "");
+    assert_eq!(setup.title, "");
+}
+
+/// A profile the run cannot reach is refused with the reason, and nothing moves and
+/// nothing is written: a request sent to the new endpoint without its key comes back
+/// 401 and says nothing about why.
+#[test]
+fn applying_a_profile_with_no_reachable_key_is_refused() {
+    let dir = TempDir::new("panel-apply-keyless");
+    let path = dir.0.join("aivora.toml");
+    std::fs::write(
+        &path,
+        r#"[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key_env = ""
+api_key = "sk-deepseek"
+model = "deepseek-chat"
+
+[providers.unkeyed]
+base_url = "https://api.example.com/v1"
+api_key_env = "AIVORA_TEST_NO_SUCH_KEY"
+model = "gpt-5"
+"#,
+    )
+    .expect("a config");
+    std::env::remove_var("AIVORA_TEST_NO_SUCH_KEY");
+    let before = std::fs::read_to_string(&path).expect("read");
+    let mut setup = page_setup(&dir.0);
+    setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+    setup.profile = "deepseek".to_string();
+    setup.model = "deepseek-chat".to_string();
+    setup.base_url = "https://api.deepseek.com/v1".to_string();
+    setup.api_key = "sk-deepseek".to_string();
+    let backend = prompt_backend(&dir.0, "skills: none");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let args = Args::parse_from(["aivora"]);
+
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::ApplyModel {
+            id: "unkeyed".to_string(),
+            thinking: model_panel::Thinking::High,
+            save: true,
+        },
+    );
+
+    // The endpoint, the key and the model are the ones the session opened with.
+    let endpoint = backend.endpoint().expect("no turn is running");
+    assert_eq!(endpoint.base_url, "http://127.0.0.1:1/v1");
+    assert_eq!(endpoint.api_key, "sk-test");
+    assert_eq!(backend.model().as_deref(), Some("m1"));
+    assert_eq!(setup.profile, "deepseek");
+    // A save that could not run is not a save: the file is as it was.
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        before,
+        "a refused apply wrote the file"
+    );
+    let sent = events_sent(&rx);
+    assert!(
+        sent.iter().any(|event| event.contains("missing API key")),
+        "the note names the missing key: {sent:?}"
+    );
+}
+
+/// The profile the session is running, on one endpoint, carrying both the key the
+/// form has no cell for and the two attribution headers.
+const PANEL_RUNNING: &str = r#"[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key_env = ""
+api_key = "sk-inline"
+referer = "https://aivora.example"
+title = "Aivora"
+model = "deepseek-chat"
+
+[providers.other]
+base_url = "https://api.example.com/v1"
+api_key_env = ""
+api_key = "sk-other"
+model = "gpt-5"
+"#;
+
+/// An edit of the row the session is running is an edit of what the next request
+/// does: the new endpoint, the model, and the key the form cannot show — which is
+/// the one that has to be sent to it.
+#[test]
+fn editing_the_running_profile_moves_the_endpoint_with_it() {
+    let dir = TempDir::new("panel-edit-endpoint");
+    let path = dir.0.join("aivora.toml");
+    std::fs::write(&path, PANEL_RUNNING).expect("a config");
+    let mut setup = page_setup(&dir.0);
+    setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+    setup.profile = "deepseek".to_string();
+    setup.model = "deepseek-chat".to_string();
+    setup.base_url = "https://api.deepseek.com/v1".to_string();
+    setup.api_key = "sk-inline".to_string();
+    let backend = prompt_backend(&dir.0, "skills: none");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let args = Args::parse_from(["aivora"]);
+
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::UpdateModel {
+            id: "deepseek".to_string(),
+            original: "deepseek".to_string(),
+            model: "deepseek-reasoner".to_string(),
+            base_url: "https://api.deepseek.com/beta".to_string(),
+            api_key_env: String::new(),
+            context: Some(200_000),
+            thinking: model_panel::Thinking::Medium,
+        },
+    );
+
+    let text = std::fs::read_to_string(&path).expect("read");
+    assert!(
+        text.contains("base_url = \"https://api.deepseek.com/beta\""),
+        "{text}"
+    );
+    let endpoint = backend.endpoint().expect("no turn is running");
+    assert_eq!(
+        endpoint.base_url, "https://api.deepseek.com/beta",
+        "the next request goes to the endpoint the form holds"
+    );
+    assert_eq!(
+        endpoint.api_key, "sk-inline",
+        "the key the form has no cell for is the one that is sent"
+    );
+    assert_eq!(
+        endpoint.referer.as_deref(),
+        Some("https://aivora.example"),
+        "an edit that changes the URL must not drop the headers"
+    );
+    assert_eq!(endpoint.title.as_deref(), Some("Aivora"));
+    assert_eq!(backend.model().as_deref(), Some("deepseek-reasoner"));
+    assert_eq!(setup.base_url, "https://api.deepseek.com/beta");
+    assert_eq!(setup.context_window, Some(200_000));
+}
+
+/// An edit of a row this session is not running moves nothing: that row describes a
+/// run that has not started, and its key may live in an environment this machine
+/// does not have — so the write is not refused over it and the session is not
+/// pointed at it.
+#[test]
+fn editing_another_profile_leaves_the_endpoint_alone() {
+    let dir = TempDir::new("panel-edit-endpoint-other");
+    let path = dir.0.join("aivora.toml");
+    std::fs::write(&path, PANEL_RUNNING).expect("a config");
+    let mut setup = page_setup(&dir.0);
+    setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+    setup.profile = "deepseek".to_string();
+    setup.model = "deepseek-chat".to_string();
+    let backend = prompt_backend(&dir.0, "skills: none");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let args = Args::parse_from(["aivora"]);
+    std::env::remove_var("AIVORA_TEST_NOT_SET_FOR_OTHER");
+
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::UpdateModel {
+            id: "other".to_string(),
+            original: "other".to_string(),
+            model: "gpt-5-mini".to_string(),
+            base_url: "https://api.example.com/v1".to_string(),
+            // A name this machine does not have: the row is not running, so nothing
+            // here needs the key it points at.
+            api_key_env: "AIVORA_TEST_NOT_SET_FOR_OTHER".to_string(),
+            context: None,
+            thinking: model_panel::Thinking::Off,
+        },
+    );
+
+    let text = std::fs::read_to_string(&path).expect("read");
+    assert!(text.contains("model = \"gpt-5-mini\""), "{text}");
+    let endpoint = backend.endpoint().expect("no turn is running");
+    assert_eq!(
+        endpoint.base_url, "http://127.0.0.1:1/v1",
+        "the session was not pointed at the row it is not running"
+    );
+    assert_eq!(setup.profile, "deepseek");
+}
+
+// -----------------------------------------------------------------
+// The key cell: a variable's name, or a key pasted into it.
+// -----------------------------------------------------------------
+
+/// The form labels its cell for the name of the variable a key is read from, and a
+/// reader who has just been handed a key pastes it there anyway. Below the panel, in
+/// the file, the two are different fields: a key in `api_key_env` is a config the
+/// next start-up refuses, whole-file.
+#[test]
+fn a_key_pasted_into_the_form_is_written_as_the_key() {
+    let dir = TempDir::new("panel-key-pasted");
+    let path = dir.0.join("aivora.toml");
+    std::fs::write(
+        &path,
+        "max_rounds = 2
+",
+    )
+    .expect("a config");
+    let mut setup = page_setup(&dir.0);
+    setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+    let backend = prompt_backend(&dir.0, "skills: none");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let args = Args::parse_from(["aivora"]);
+
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::AddModel {
+            id: "openrouter".to_string(),
+            model: "some-model".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            api_key_env: "sk-abc123".to_string(),
+            context: None,
+            thinking: model_panel::Thinking::Off,
+        },
+    );
+
+    // The file the panel wrote is one the loader can read, which is the point.
+    let cfg = AivoraConfig::load_from(&dir.0).expect("the file the panel wrote still parses");
+    let saved = cfg
+        .providers
+        .get("openrouter")
+        .expect("the profile is there");
+    assert_eq!(saved.api_key, "sk-abc123");
+    assert_eq!(
+        saved.api_key_env, "",
+        "a key is written where a key belongs: {}",
+        saved.api_key_env
+    );
+    let text = std::fs::read_to_string(&path).expect("read");
+    assert!(
+        !text.contains("api_key_env = \"sk-abc123\""),
+        "the key landed in the field the loader refuses: {text}"
+    );
+    let sent = events_sent(&rx);
+    assert!(
+        sent.iter()
+            .any(|event| event.contains("key đã lưu vào api_key")),
+        "the note says where the key went: {sent:?}"
+    );
+}
+
+/// A name a shell could set is stored as a name: the key it points at stays out of
+/// the file entirely.
+#[test]
+fn a_variable_name_typed_into_the_form_stays_a_variable_name() {
+    let dir = TempDir::new("panel-key-named");
+    let path = dir.0.join("aivora.toml");
+    std::fs::write(
+        &path,
+        "max_rounds = 2
+",
+    )
+    .expect("a config");
+    let mut setup = page_setup(&dir.0);
+    setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+    let backend = prompt_backend(&dir.0, "skills: none");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let args = Args::parse_from(["aivora"]);
+
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::AddModel {
+            id: "deepseek".to_string(),
+            model: "deepseek-chat".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key_env: "MY_KEY".to_string(),
+            context: Some(128_000),
+            thinking: model_panel::Thinking::Off,
+        },
+    );
+
+    let cfg = AivoraConfig::load_from(&dir.0).expect("the file the panel wrote still parses");
+    let saved = cfg.providers.get("deepseek").expect("the profile is there");
+    assert_eq!(saved.api_key_env, "MY_KEY");
+    assert_eq!(saved.api_key, "", "no key in the file: {saved:?}");
+    let text = std::fs::read_to_string(&path).expect("read");
+    assert!(text.contains("api_key_env = \"MY_KEY\""), "{text}");
+}
+
+/// What is neither a name nor a key is refused before a file is written, and the
+/// refusal says what the cell takes instead.
+#[test]
+fn a_key_cell_that_is_neither_a_name_nor_a_key_is_refused() {
+    // The rule on its own, in the shapes the cell can hold.
+    assert!(matches!(
+        read_key_field("MY_KEY"),
+        Ok(KeyField::Env(name)) if name == "MY_KEY"
+    ));
+    assert!(matches!(
+        read_key_field("  "),
+        Ok(KeyField::Env(name)) if name.is_empty()
+    ));
+    assert!(matches!(
+        read_key_field("sk-abc123"),
+        Ok(KeyField::Inline(key)) if key == "sk-abc123"
+    ));
+    // A space is not something a key or a name has in it, and a six-character token
+    // that cannot be a name is a typo rather than a key.
+    for bad in ["sk-abc 123", "??", "9lives"] {
+        // Matched rather than unwrapped: the accepted shapes carry a key, and a
+        // failure message is no place to print one.
+        let Err(why) = read_key_field(bad) else {
+            panic!("{bad:?} must be refused");
+        };
+        assert!(why.contains("tên biến môi trường"), "{bad:?}: {why}");
+    }
+
+    // And through the panel: nothing is added, and the note says why.
+    let dir = TempDir::new("panel-key-garbled");
+    let path = dir.0.join("aivora.toml");
+    std::fs::write(
+        &path,
+        "max_rounds = 2
+",
+    )
+    .expect("a config");
+    let before = std::fs::read_to_string(&path).expect("read");
+    let mut setup = page_setup(&dir.0);
+    setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+    let backend = prompt_backend(&dir.0, "skills: none");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let args = Args::parse_from(["aivora"]);
+
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::AddModel {
+            id: "broken".to_string(),
+            model: "some-model".to_string(),
+            base_url: "https://api.example.com/v1".to_string(),
+            api_key_env: "sk-abc 123".to_string(),
+            context: None,
+            thinking: model_panel::Thinking::Off,
+        },
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        before,
+        "a refused form wrote a config"
+    );
+    let sent = events_sent(&rx);
+    assert!(
+        sent.iter().any(|event| event.contains("không dùng được")),
+        "{sent:?}"
+    );
+}
+
+// -----------------------------------------------------------------
 // The model panel's three new answers: an edit, a delete and the
 // endpoint's own listing.
 // -----------------------------------------------------------------

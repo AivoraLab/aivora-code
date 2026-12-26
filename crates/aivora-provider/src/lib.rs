@@ -566,6 +566,37 @@ impl fmt::Debug for ProviderConfig {
     }
 }
 
+/// The four things that point a provider at one place: the base URL a request is
+/// built from, the key it carries, and the attribution headers a proxy may ask
+/// for.
+///
+/// One value rather than four arguments because the model panel resolves all four
+/// from a profile at once — its key may come from the environment rather than
+/// from the file — and hands them over together. A setter taking them one by one
+/// would let a caller move the endpoint and leave half of it behind.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Endpoint {
+    pub base_url: String,
+    pub api_key: String,
+    pub referer: Option<String>,
+    pub title: Option<String>,
+}
+
+/// Written by hand so the key is masked the way
+/// [`OpenAiCompatibleProvider`]'s own debug output masks it: this value is held
+/// by panels and printed by failing tests, and a secret is not something either
+/// should show.
+impl fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"***")
+            .field("referer", &self.referer)
+            .field("title", &self.title)
+            .finish()
+    }
+}
+
 /// One provider for everything, OpenAI-compatible.
 /// Aivora Router, DeepSeek, OpenRouter all speak this shape.
 /// Do NOT add a second provider yet. One works, then add more.
@@ -665,6 +696,50 @@ impl OpenAiCompatibleProvider {
     pub fn with_reasoning_effort(mut self, effort: &str) -> Self {
         self.reasoning_effort = non_empty(effort.trim().to_ascii_lowercase());
         self
+    }
+
+    /// Point the next request somewhere else: another base URL, another key, and
+    /// the attribution headers that go with them.
+    ///
+    /// The client, the two timeouts, the retry policy and the reasoning switch
+    /// stay as they are. A panel that moved the endpoint must not also forget how
+    /// this session was told to think — a request that reached the right vendor
+    /// with the wrong effort would be the other half of the same bug. The URL is
+    /// trimmed the way [`Self::with_config`] trims it, so a configured base URL
+    /// and an applied one spell the same endpoint; an empty header means "send
+    /// none", which is how a switch to a profile that sets no `referer` takes the
+    /// previous profile's away.
+    pub fn set_endpoint(&mut self, endpoint: &Endpoint) {
+        self.base_url = endpoint.base_url.trim_end_matches('/').to_string();
+        self.api_key = endpoint.api_key.clone();
+        self.referer = non_empty(
+            endpoint
+                .referer
+                .clone()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        );
+        self.title = non_empty(
+            endpoint
+                .title
+                .clone()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        );
+    }
+
+    /// The endpoint the next request goes to, as one value: what
+    /// [`Self::set_endpoint`] most recently put there, or what the provider was
+    /// built with when nothing has moved it.
+    pub fn endpoint(&self) -> Endpoint {
+        Endpoint {
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            referer: self.referer.clone(),
+            title: self.title.clone(),
+        }
     }
 
     /// One model call, deltas discarded. Runs on the streaming

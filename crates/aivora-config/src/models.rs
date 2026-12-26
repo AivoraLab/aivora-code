@@ -9,7 +9,7 @@
 //! `toml_edit`, changes the one item it was asked to change, and writes the
 //! rest back as it found it.
 
-use crate::{AivoraConfig, ProviderProfile, MIN_CONTEXT_LIMIT};
+use crate::{is_api_key_env_name, AivoraConfig, ProviderProfile, MIN_CONTEXT_LIMIT};
 use anyhow::{anyhow, Context, Result};
 use std::path::Path;
 use toml_edit::{Decor, DocumentMut, InlineTable, Item, Key, Table, Value};
@@ -50,24 +50,36 @@ impl ModelEntry {
 impl AivoraConfig {
     /// Every configured model, in the order the panel lists them.
     ///
-    /// A named profile is listed under its `[providers.<id>]` key. The legacy
-    /// `[provider]` table has no key of its own, so while it is the only profile
-    /// configured it is listed as [`DEFAULT_PROFILE_ID`]; once `[providers.*]`
-    /// tables exist they are what `--provider` selects from, and those are the
-    /// rows. The order is the id order of the map, so two runs of the panel over
-    /// one file always list the same rows in the same places.
+    /// The legacy `[provider]` table comes first, as [`DEFAULT_PROFILE_ID`],
+    /// whenever the file holds it: that table is what a run with no `--provider`
+    /// selects — see [`AivoraConfig::profile`] — so a file carrying both shapes
+    /// has a running profile which only this row can name. Leaving it out while
+    /// `[providers.*]` tables existed made `/model` show every model except the
+    /// one answering, and the reader's own model look like a second choice.
+    ///
+    /// The named tables follow in id order, so two runs of the panel over one file
+    /// always list the same rows in the same places. Both the writing layer
+    /// ([`set_model`] and the three whole-profile writes) and `--provider` accept
+    /// [`DEFAULT_PROFILE_ID`] for the legacy table, so the row is one the panel can
+    /// edit as well as draw.
+    ///
+    /// A file that also holds `[providers.default]` gets no legacy row: that name is
+    /// the named table's by the rule every other reader follows — `providers` is
+    /// asked first — so a second row carrying it would be a row nothing could
+    /// select, with the id printed twice and a model that is not the one an edit of
+    /// it would reach.
     pub fn models(&self) -> Vec<ModelEntry> {
-        if self.providers.is_empty() {
-            return self
-                .provider
-                .as_ref()
-                .map(|profile| vec![ModelEntry::of(DEFAULT_PROFILE_ID, profile)])
-                .unwrap_or_default();
+        let mut rows: Vec<ModelEntry> = Vec::new();
+        let shadowed = self.providers.contains_key(DEFAULT_PROFILE_ID);
+        if let Some(profile) = self.provider.as_ref().filter(|_| !shadowed) {
+            rows.push(ModelEntry::of(DEFAULT_PROFILE_ID, profile));
         }
-        self.providers
-            .iter()
-            .map(|(id, profile)| ModelEntry::of(id.as_str(), profile))
-            .collect()
+        rows.extend(
+            self.providers
+                .iter()
+                .map(|(id, profile)| ModelEntry::of(id.as_str(), profile)),
+        );
+        rows
     }
 }
 
@@ -183,9 +195,14 @@ pub fn set_reasoning_effort(config_path: &Path, id: &str, effort: &str) -> Resul
 /// "new profile" field is filled in by hand, and silently replacing a profile
 /// with the same name would lose whatever was in it. The file is created when
 /// it does not exist yet, and nothing else in it is touched.
+///
+/// An `api_key_env` that cannot name an environment variable is refused before
+/// anything is written: the loader refuses that value, so writing it would produce
+/// a file no run can read — every profile in it lost to one field.
 pub fn add_profile(config_path: &Path, id: &str, profile: &ProviderProfile) -> Result<()> {
     let id = checked_profile_id(id)?;
     check_profile_window(id, profile)?;
+    check_profile_api_key_env(id, profile)?;
 
     let mut doc = read_document(config_path)?;
     let known = known_profile_ids(&doc);
@@ -220,9 +237,13 @@ pub fn add_profile(config_path: &Path, id: &str, profile: &ProviderProfile) -> R
 /// refused: a rename that merged two profiles would silently lose one. Naming
 /// [`DEFAULT_PROFILE_ID`] writes into the legacy `[provider]` table, which is
 /// what that id means everywhere else in this module.
+///
+/// An `api_key_env` the loader would refuse is refused here too, for the reason
+/// [`add_profile`] gives: the write must not be the thing that breaks the file.
 pub fn update_profile(config_path: &Path, id: &str, profile: &ProviderProfile) -> Result<()> {
     let id = checked_profile_id(id)?;
     check_profile_window(id, profile)?;
+    check_profile_api_key_env(id, profile)?;
 
     let mut doc = read_document(config_path)?;
     let known = known_profile_ids(&doc);
@@ -529,6 +550,32 @@ fn check_profile_window(id: &str, profile: &ProviderProfile) -> Result<()> {
         ),
         _ => Ok(()),
     }
+}
+
+/// Refuse an `api_key_env` the loader would refuse anyway, before the file is
+/// written.
+///
+/// The field names the environment variable a key is read from, and a value that
+/// cannot be such a name — a key somebody pasted into the wrong field, most
+/// often — makes the whole config unreadable at the next start-up: the loader
+/// refuses it, and every profile in the file goes with it. So the rule is asked
+/// here, on the way out, which guards every writer at once — the panel's form, the
+/// first-run wizard, and anything that calls this crate directly. An empty value
+/// is legal and means "this endpoint needs no key".
+///
+/// The refusal names the field and the profile and never repeats the value: a
+/// pasted key is a secret, and this is the second place it would be written.
+fn check_profile_api_key_env(id: &str, profile: &ProviderProfile) -> Result<()> {
+    if is_api_key_env_name(&profile.api_key_env) {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "profile {id:?} cannot be written with the api_key_env it carries: that field names the \
+         environment variable the key is read from — letters, digits and underscores, not starting \
+         with a digit, or empty for an endpoint that needs no key — and the value there cannot be \
+         such a name, so a config written with it could not be read back. Put the key in \
+         `api_key` instead; the value is not repeated here because a pasted key is a secret."
+    ))
 }
 
 /// One profile's table, in whichever of the two shapes the user wrote it: a

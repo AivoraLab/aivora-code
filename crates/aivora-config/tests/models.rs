@@ -29,6 +29,15 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
+/// The row the panel draws for `id`: a listing is a set of rows, and a test that
+/// means one of them says which.
+fn row_of(cfg: &AivoraConfig, id: &str) -> ModelEntry {
+    cfg.models()
+        .into_iter()
+        .find(|row| row.id == id)
+        .unwrap_or_else(|| panic!("{id} is not listed: {:?}", cfg.models()))
+}
+
 /// A config with comments, several tables, a legacy profile and a named one,
 /// and a table this crate has never heard of — everything an in-place edit has
 /// to leave alone.
@@ -343,7 +352,9 @@ fn set_reasoning_effort_writes_then_removes_the_key() {
     assert!(text.contains("reasoning_effort = \"high\""), "{text}");
     let cfg = AivoraConfig::load_from(&dir).unwrap();
     assert_eq!(cfg.providers["deepseek"].reasoning_effort, "high");
-    assert_eq!(cfg.models()[0].thinking, "high");
+    // The row by its id: `FULL` also holds the legacy table, which now lists
+    // first because it is what a run with no `--provider` selects.
+    assert_eq!(row_of(&cfg, "deepseek").thinking, "high");
 
     // "" removes the key, so the request sends no thinking field at all.
     set_reasoning_effort(&path, "deepseek", "").unwrap();
@@ -355,7 +366,7 @@ fn set_reasoning_effort_writes_then_removes_the_key() {
     );
     let cfg = AivoraConfig::load_from(&dir).unwrap();
     assert_eq!(cfg.providers["deepseek"].reasoning_effort, "");
-    assert_eq!(cfg.models()[0].thinking, "");
+    assert_eq!(row_of(&cfg, "deepseek").thinking, "");
 
     // Round trip: it comes back.
     set_reasoning_effort(&path, "deepseek", "low").unwrap();
@@ -404,7 +415,9 @@ fn add_profile_creates_the_table_and_refuses_a_second_one() {
             .iter()
             .map(|row| row.id.as_str())
             .collect::<Vec<_>>(),
-        vec!["deepseek", "local"]
+        // The legacy table of `FULL` comes first: it is the profile a run with no
+        // `--provider` selects, so the panel lists it beside the named ones.
+        vec![DEFAULT_PROFILE_ID, "deepseek", "local"]
     );
     assert_eq!(cfg.provider.as_ref().unwrap().model, "old-router");
     assert_eq!(cfg.providers["deepseek"].model, "deepseek-chat");
@@ -510,7 +523,7 @@ fn update_profile_rewrites_the_fields_and_drops_the_cleared_one() {
             .iter()
             .map(|row| row.id.as_str())
             .collect::<Vec<_>>(),
-        vec!["deepseek"],
+        vec![DEFAULT_PROFILE_ID, "deepseek"],
     );
 
     // The legacy table answers to "default": an edit of it goes into
@@ -793,6 +806,73 @@ fn editing_a_file_that_is_not_there_is_an_error_not_a_new_file() {
     assert!(!path.exists(), "a failed profile write created a file");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------- api_key_env on the way to the file
+
+/// A pasted key in `api_key_env` is what the loader refuses, whole-file: the field
+/// names the environment variable a key is read from, and a value that cannot be a
+/// name there makes every profile in the file unreadable at the next start-up. The
+/// write layer asks the same rule first, so no path — the panel's form, the wizard,
+/// a caller of this crate — can produce such a file.
+#[test]
+fn a_profile_is_not_written_with_an_api_key_env_that_cannot_be_a_name() {
+    let dir = temp_dir("api-key-env");
+    let path = write_config(&dir, FULL);
+    let before = read(&path);
+
+    let mut pasted = local_profile();
+    pasted.api_key_env = "sk-abc123".to_string();
+    let err = add_profile(&path, "pasted", &pasted)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("pasted"), "the profile is named: {err}");
+    assert!(err.contains("api_key"), "the field to use is named: {err}");
+    assert!(
+        !err.contains("sk-abc123"),
+        "the refusal repeated the value, which is the secret: {err}"
+    );
+    assert_eq!(read(&path), before, "a refused add wrote the file");
+
+    // The same on an edit: the whole table is written back, so a value the loader
+    // refuses is refused before anything is written.
+    let mut garbled = edited_profile();
+    garbled.api_key_env = "MY KEY".to_string();
+    let err = update_profile(&path, "deepseek", &garbled)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("deepseek"), "{err}");
+    assert_eq!(read(&path), before, "a refused edit wrote the file");
+
+    // A name a shell could set, and the empty name an endpoint that needs no key
+    // asks for, are both written — and the file still loads, which is the point.
+    let mut named = local_profile();
+    named.api_key_env = "MY_KEY".to_string();
+    add_profile(&path, "named", &named).unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.providers["named"].api_key_env, "MY_KEY");
+
+    let mut keyless = local_profile();
+    keyless.api_key_env = String::new();
+    keyless.base_url = "http://localhost:1234/v1".to_string();
+    add_profile(&path, "offline", &keyless).unwrap();
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.providers["offline"].api_key_env, "");
+}
+
+/// The rule the loader and the writers share, asked directly: this is the one
+/// answer both use, and a second copy of it is a second answer.
+#[test]
+fn the_api_key_env_rule_is_the_loaders_own() {
+    for good in ["", "AIVORA_API_KEY", "MY_KEY", "_private", "key2"] {
+        assert!(is_api_key_env_name(good), "{good:?} is a name");
+    }
+    for bad in ["sk-abc123", "2keys", "my key", "my-key", "ключ", "a.b"] {
+        assert!(!is_api_key_env_name(bad), "{bad:?} is not a name");
+    }
+    // A name is a word a person types, and the loader draws the line at 64.
+    assert!(is_api_key_env_name(&"K".repeat(64)));
+    assert!(!is_api_key_env_name(&"K".repeat(65)));
 }
 
 // --------------------------------------------------- what a write lands on
