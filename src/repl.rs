@@ -29,6 +29,9 @@ pub(crate) async fn run_repl(
     // The posture this session is in, which `/plan` moves: the gate is the
     // agent's, but the prompt is rebuilt from here and the banner above named it.
     let mut mode = mode;
+    // And the language it speaks, which `/lang` moves: read once from the config
+    // this run already loaded, never from the file again.
+    let mut lang = lang::lang_of(cfg);
     println!(
         "aivora-code {} — model: {} — session: {} — mode: {}",
         VERSION,
@@ -36,7 +39,7 @@ pub(crate) async fn run_repl(
         session,
         mode.as_str()
     );
-    println!("Type a task, /help for commands, /quit to exit.");
+    println!("{}", lang::slash::repl_greeting(lang));
     let stdin = std::io::stdin();
     loop {
         print!("> ");
@@ -61,13 +64,23 @@ pub(crate) async fn run_repl(
             // TUI and its banner; this constant is what the match below
             // answers, and a test keeps the two in step.
             if !REPL_COMMANDS.contains(&command) {
-                println!("unknown command /{command} — try /help");
+                println!(
+                    "{}",
+                    lang::slash::unknown_command(lang).replace("{command}", command)
+                );
                 continue;
             }
             match command {
                 "help" => {
-                    println!("{}", aivora_tui::commands::help());
-                    println!("Type a task, or /quit to exit.");
+                    println!("{}", aivora_tui::commands::help(lang));
+                    println!("{}", lang::slash::repl_after_help(lang));
+                }
+                // The language, in the surface that has no screen to redraw: the
+                // next line printed is the one the choice is about.
+                "lang" => {
+                    let answer = answer_lang(&config_path(), arg, lang);
+                    lang = answer.lang;
+                    println!("{}", answer.line);
                 }
                 "quit" | "exit" => break,
                 "model" => {
@@ -85,7 +98,9 @@ pub(crate) async fn run_repl(
                     let store = backend.store();
                     let store = store.lock().unwrap();
                     match list_sessions(&store, Some(cwd), 20) {
-                        Ok(rows) if rows.is_empty() => println!("no sessions in this directory"),
+                        Ok(rows) if rows.is_empty() => {
+                            println!("{}", lang::slash::repl_no_sessions(lang))
+                        }
                         Ok(rows) => {
                             for row in rows {
                                 let marker = if row.id == session { "*" } else { " " };
@@ -111,11 +126,11 @@ pub(crate) async fn run_repl(
                     // rows, no borders, so a terminal without the TUI still
                     // reads the same numbers.
                     Some(breakdown) => {
-                        for row in aivora_tui::context_panel::plain(&breakdown, 40) {
+                        for row in aivora_tui::context_panel::plain(&breakdown, 40, lang) {
                             println!("{row}");
                         }
                     }
-                    None => println!("{CONTEXT_BUSY}"),
+                    None => println!("{}", context_busy(lang)),
                 },
                 // The plain listing is the REPL's version of the panel: the same
                 // row per skill and the same mark, without the frame.
@@ -148,9 +163,12 @@ pub(crate) async fn run_repl(
                     }
                     // One line, always: which posture is on now and what it
                     // means, so a refused ask does not read as a silent one.
-                    println!("{}", mode_line(mode));
+                    println!("{}", mode_line(mode, lang));
                 }
-                other => println!("unknown command /{other} — try /help"),
+                other => println!(
+                    "{}",
+                    lang::slash::unknown_command(lang).replace("{command}", other)
+                ),
             }
             continue;
         }

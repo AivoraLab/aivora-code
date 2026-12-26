@@ -18,17 +18,8 @@ pub struct Activity {
 impl Activity {
     /// The summary the status row carries, or empty when there is nothing to
     /// say: `todos 3/7 · 2 jobs`.
-    pub fn summary(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some((done, total)) = self.todos {
-            parts.push(format!("todos {done}/{total}"));
-        }
-        match self.jobs {
-            0 => {}
-            1 => parts.push("1 job".to_string()),
-            jobs => parts.push(format!("{jobs} jobs")),
-        }
-        parts.join(" · ")
+    pub fn summary(&self, lang: Lang) -> String {
+        lang::transcript::activity(lang, self.todos, self.jobs)
     }
 }
 
@@ -111,15 +102,20 @@ pub struct Options {
     /// limit. The binary resolves the window from four tiers before the screen
     /// opens, so this is the number compaction measures against.
     pub context_limit: u64,
+    /// The language the interface speaks, as the binary read it from the config
+    /// file. [`Lang::En`] when nobody chose: an installation that has configured
+    /// nothing has not chosen a language either.
+    pub language: Lang,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        // A surface that was handed nothing still pins and still says nothing
-        // about a window it was not told about.
+        // A surface that was handed nothing still pins, still says nothing
+        // about a window it was not told about, and speaks English.
         Options {
             sticky_prompt: true,
             context_limit: 0,
+            language: Lang::default(),
         }
     }
 }

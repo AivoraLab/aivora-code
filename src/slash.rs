@@ -3,11 +3,60 @@ use super::*;
 /// A slash command typed while a turn runs is held, not run: the agent is
 /// busy with the turn, and answering the command must not clear the TUI's busy
 /// state, which belongs to that turn.
-pub(crate) fn slash_while_busy(command: &str) -> String {
-    let name = command.split_whitespace().next().unwrap_or("").to_string();
-    format!(
-        "/{name}: lượt đang chạy nên lệnh chưa chạy được. Gõ chữ thường để chèn vào lượt, hoặc đợi lượt xong."
-    )
+pub(crate) fn slash_while_busy(command: &str, lang: Lang) -> String {
+    let name = command.split_whitespace().next().unwrap_or("");
+    lang::slash::busy(lang).replace("{name}", name)
+}
+
+/// What `/lang` answered: the language now in force, and the one line both
+/// surfaces print about it.
+pub(crate) struct LangAnswer {
+    /// The language the interface speaks from now on, which is the one asked for
+    /// or the one that was already in force.
+    pub(crate) lang: Lang,
+    /// The line to draw or print.
+    pub(crate) line: String,
+}
+
+/// Answer `/lang [en|vi]`: say what the language is, or change it and write the
+/// choice down.
+///
+/// The file is the argument rather than a call to the config crate's own path so
+/// a test can point at a temporary directory; the surfaces pass the real one.
+/// A word that is not a language changes nothing and is said back in the language
+/// still in force, which is the only one the reader has.
+pub(crate) fn answer_lang(config: &Path, arg: &str, current: Lang) -> LangAnswer {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        return LangAnswer {
+            lang: current,
+            line: lang::lang_cmd::current(current),
+        };
+    }
+    let Some(lang) = Lang::parse(arg) else {
+        return LangAnswer {
+            lang: current,
+            line: lang::lang_cmd::unknown(arg, current),
+        };
+    };
+    match aivora_config::set_language(config, config_language(lang)) {
+        Ok(()) => LangAnswer {
+            lang,
+            line: lang::lang_cmd::changed(lang),
+        },
+        Err(error) => LangAnswer {
+            lang: current,
+            line: lang::lang_cmd::write_failed(current, &format!("{error:#}")),
+        },
+    }
+}
+
+/// The config crate's spelling of `lang`: the word that goes into the file.
+pub(crate) fn config_language(lang: Lang) -> aivora_config::Language {
+    match lang {
+        Lang::En => aivora_config::Language::En,
+        Lang::Vi => aivora_config::Language::Vi,
+    }
 }
 
 /// The slash commands the REPL answers, by name.
@@ -17,7 +66,8 @@ pub(crate) fn slash_while_busy(command: &str) -> String {
 /// answer them, and `every_advertised_command_has_a_handler_in_both_surfaces`
 /// keeps the two in step.
 pub(crate) const REPL_COMMANDS: &[&str] = &[
-    "help", "model", "sessions", "context", "skills", "mcp", "plan", "compact", "quit", "exit",
+    "help", "model", "lang", "sessions", "context", "skills", "mcp", "plan", "compact", "quit",
+    "exit",
 ];
 
 /// The same for the TUI. `quit` and `exit` are answered by the widget itself —
@@ -25,7 +75,8 @@ pub(crate) const REPL_COMMANDS: &[&str] = &[
 /// `/plan` is answered by the composer before it ever gets here, and still has
 /// an arm of its own, so the word means the same thing whichever path it takes.
 pub(crate) const TUI_COMMANDS: &[&str] = &[
-    "help", "model", "sessions", "context", "skills", "mcp", "plan", "compact", "quit", "exit",
+    "help", "model", "lang", "sessions", "context", "skills", "mcp", "plan", "compact", "quit",
+    "exit",
 ];
 
 /// What a surface says when the window cannot be counted.
@@ -33,8 +84,9 @@ pub(crate) const TUI_COMMANDS: &[&str] = &[
 /// `/context` is a reading rather than a change, so it is asked for while a turn
 /// streams too — and a running turn owns the agent, so there is no history to
 /// measure. Saying that is better than a panel of invented numbers.
-pub(crate) const CONTEXT_BUSY: &str =
-    "/context: lượt đang chạy nên chưa đếm được cửa sổ context — thử lại khi lượt xong.";
+pub(crate) fn context_busy(lang: Lang) -> &'static str {
+    lang::slash::context_busy(lang)
+}
 
 /// The `/context` numbers, from the runtime's reading of the window.
 ///
@@ -95,13 +147,14 @@ pub(crate) fn tell_context(
     skills: &[Skill],
     disabled: &[String],
     stats: &Arc<Mutex<TurnStats>>,
+    lang: Lang,
 ) {
     match read_context(backend, skills, disabled, stats) {
         Some(breakdown) => {
             let _ = event_tx.send(aivora_tui::UiEvent::Context(breakdown));
         }
         None => {
-            let _ = event_tx.send(aivora_tui::UiEvent::Line(CONTEXT_BUSY.to_string()));
+            let _ = event_tx.send(aivora_tui::UiEvent::Line(context_busy(lang).to_string()));
         }
     }
 }
@@ -128,15 +181,16 @@ pub(crate) fn answer_mode(
     skills: &[Skill],
     args: &Args,
     word: &str,
+    lang: Lang,
 ) -> bool {
     let word = word.trim();
     let Some(mode) = PermissionMode::from_word(word) else {
         // A word this build does not know changes nothing, and says so: the
         // posture in force stays where it is, so no `Mode` follows to move the
         // label off it.
-        let _ = event_tx.send(aivora_tui::UiEvent::Line(format!(
-            "không biết chế độ «{word}» — chọn: read-only, ask, accept-edits, full-access, plan."
-        )));
+        let _ = event_tx.send(aivora_tui::UiEvent::Line(
+            lang::slash::unknown_mode(lang).replace("{word}", word),
+        ));
         return false;
     };
     let rebuilt = apply_mode(
@@ -199,13 +253,10 @@ pub(crate) fn apply_mode(
 /// The one line a posture change prints: which one is on, and what it means for
 /// the tools. Short, because the REPL prints it between turns and the TUI gives
 /// it one row in the transcript.
-pub(crate) fn mode_line(mode: PermissionMode) -> String {
-    let what = match mode {
-        PermissionMode::ReadOnly => "chỉ đọc, mọi lệnh khác bị từ chối",
-        PermissionMode::Ask => "đọc tự do, việc khác hỏi trước",
-        PermissionMode::AcceptEdits => "đọc và sửa tệp tự do, còn lại hỏi trước",
-        PermissionMode::FullAccess => "chạy mọi thứ không hỏi",
-        PermissionMode::Plan => "chỉ đọc: điều tra rồi trình kế hoạch để bạn duyệt",
-    };
-    format!("mode: {} — {what}", mode.as_str())
+pub(crate) fn mode_line(mode: PermissionMode, lang: Lang) -> String {
+    let what = lang::slash::mode_word(lang, mode.as_str());
+    match lang {
+        Lang::En => format!("mode: {} — {what}", mode.as_str()),
+        Lang::Vi => format!("chế độ: {} — {what}", mode.as_str()),
+    }
 }

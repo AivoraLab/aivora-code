@@ -95,14 +95,23 @@ pub(crate) async fn answer_mcp(
     request: aivora_tui::UiRequest,
 ) {
     let mut note: Option<String> = None;
+    // The language the dock was drawn in, read from the config this setup carries:
+    // `/lang` writes the file and updates this copy, so a note cannot arrive in the
+    // language the dock is no longer speaking.
+    let lang = lang_of(&setup.cfg);
     match request {
         // The table itself, asked for when the dock opens.
         aivora_tui::UiRequest::Mcp => {}
         aivora_tui::UiRequest::SetMcp { id, on } => {
-            let word = if on { "bật" } else { "tắt" };
+            let spoken = lang::mcp_cmd::word(lang, on);
             let line = match setup.mcp.set_enabled(&id, on).await {
-                Ok(()) => format!("{id}: {word} · chỉ phiên này"),
-                Err(error) => format!("chưa {word} được {id}: {error:#}"),
+                Ok(()) => lang::mcp_cmd::switched(lang)
+                    .replace("{id}", &id)
+                    .replace("{word}", spoken),
+                Err(error) => lang::mcp_cmd::switch_refused(lang)
+                    .replace("{id}", &id)
+                    .replace("{word}", spoken)
+                    .replace("{error}", &format!("{error:#}")),
             };
             // The surface moved, so the agent is told — now, or when the turn that
             // owns it ends.
@@ -115,17 +124,17 @@ pub(crate) async fn answer_mcp(
                 // note names the wait.
                 let waiting = switches.len();
                 setup.pending_mcp = switches;
-                note = Some(format!(
-                    "xếp hàng {waiting} server — sẽ ghi config khi lượt xong"
-                ));
+                note = Some(lang::mcp_cmd::queued(lang).replace("{waiting}", &waiting.to_string()));
             } else {
                 note = save_mcp(setup, backend, &switches).await;
             }
         }
         aivora_tui::UiRequest::ReloadMcp { id } => {
             let line = match setup.mcp.reload(&id).await {
-                Ok(()) => format!("{id}: đã nạp lại"),
-                Err(error) => format!("chưa nạp lại được {id}: {error:#}"),
+                Ok(()) => lang::mcp_cmd::reloaded(lang).replace("{id}", &id),
+                Err(error) => lang::mcp_cmd::reload_refused(lang)
+                    .replace("{id}", &id)
+                    .replace("{error}", &format!("{error:#}")),
             };
             note = Some(with_surface(setup, backend, line));
         }
@@ -149,10 +158,15 @@ async fn save_mcp(
     switches: &[(String, bool)],
 ) -> Option<String> {
     let path = panel_config_path(&setup.cfg);
+    let lang = lang_of(&setup.cfg);
     let mut refused: Option<String> = None;
     for (id, on) in switches {
         if let Err(error) = aivora_config::set_mcp_server_enabled(&path, id, *on) {
-            refused = Some(format!("chưa ghi được {id}: {error:#}"));
+            refused = Some(
+                lang::mcp_cmd::write_refused(lang)
+                    .replace("{id}", id)
+                    .replace("{error}", &format!("{error:#}")),
+            );
         }
     }
     // The file has the last word now, so this process reads it back: the rows the
@@ -168,7 +182,7 @@ async fn save_mcp(
     let line = match (refused, applied) {
         (Some(why), _) => why,
         (None, Some(why)) => why,
-        (None, None) => format!("đã lưu vào {}", path.display()),
+        (None, None) => lang::mcp_cmd::saved(lang).replace("{path}", &path.display().to_string()),
     };
     Some(with_surface(setup, backend, line))
 }
@@ -199,10 +213,13 @@ async fn apply_switches(setup: &SessionSetup, switches: &[(String, bool)]) -> Op
             continue;
         }
         if let Err(error) = setup.mcp.set_enabled(id, *on).await {
-            refused = Some(format!(
-                "chưa {} được {id}: {error:#}",
-                if *on { "bật" } else { "tắt" }
-            ));
+            let spoken = lang::mcp_cmd::word(lang_of(&setup.cfg), *on);
+            refused = Some(
+                lang::mcp_cmd::switch_write_refused(lang_of(&setup.cfg))
+                    .replace("{id}", id)
+                    .replace("{word}", spoken)
+                    .replace("{error}", &format!("{error:#}")),
+            );
         }
     }
     refused
@@ -219,7 +236,7 @@ fn with_surface(setup: &mut SessionSetup, backend: &InProcessBackend, line: Stri
     if apply_surface(setup, backend) {
         return line;
     }
-    format!("{line} · tool áp khi lượt xong")
+    lang::mcp_cmd::tools_applied(lang_of(&setup.cfg)).replace("{line}", &line)
 }
 
 /// Re-register the tool surface, and answer whether the session took it.

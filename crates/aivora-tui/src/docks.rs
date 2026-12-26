@@ -81,6 +81,7 @@ pub(crate) fn draw_context_dock(
             body.width,
             body.height,
             hovered,
+            app.lang(),
         ))
         .style(Style::default().bg(Color::Reset)),
         body,

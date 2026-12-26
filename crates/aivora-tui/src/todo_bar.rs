@@ -21,8 +21,6 @@ use super::*;
 
 /// The mark the bar opens with: three stacked lines, the usual sign for a list.
 const MARK: &str = "≡";
-/// What a finished plan says in place of a step's name.
-const DONE: &str = "xong";
 /// The marks of the three states, in the column left of every step's words.
 const COMPLETED_MARK: &str = "✓";
 const IN_PROGRESS_MARK: &str = "▸";
@@ -110,14 +108,14 @@ pub(crate) struct Drawn {
 /// Both come back clipped to the width they were measured at, so a narrow
 /// terminal is a shorter line rather than a wider frame — the rule every other
 /// row of the frame follows.
-pub(crate) fn drawn(plan: &Plan, hovered: bool, width: u16) -> Drawn {
+pub(crate) fn drawn(plan: &Plan, hovered: bool, width: u16, lang: Lang) -> Drawn {
     if plan.is_empty() {
         return Drawn {
             lines: Vec::new(),
             width: 0,
         };
     }
-    let bar = bar(plan, hovered);
+    let bar = bar(plan, hovered, lang);
     let mut lines = Vec::with_capacity(1 + MAX_ITEM_ROWS);
     lines.push(bottom_bar::clip_line(&bar, width as usize));
     if plan.open {
@@ -137,7 +135,7 @@ pub(crate) fn drawn(plan: &Plan, hovered: bool, width: u16) -> Drawn {
 }
 
 /// `≡ 3/7 · viết test cho layout`, or `≡ 7/7 · xong` when every step is done.
-fn bar(plan: &Plan, hovered: bool) -> Line<'static> {
+fn bar(plan: &Plan, hovered: bool, lang: Lang) -> Line<'static> {
     let done = plan.done();
     let total = plan.items.len();
     let count = Style::default().fg(if done == total {
@@ -159,7 +157,10 @@ fn bar(plan: &Plan, hovered: bool) -> Line<'static> {
         // Nothing in hand with every step done is a finished plan, and it says
         // so in as many words: a bar left reading `7/7` alone would look like a
         // count that stopped rather than a turn that is through.
-        None if done == total => spans.push(Span::styled(DONE, Style::default().fg(OK.color()))),
+        None if done == total => spans.push(Span::styled(
+            lang::todo::DONE.of(lang),
+            Style::default().fg(OK.color()),
+        )),
         None => {}
     }
     let line = Line::from(spans);
@@ -245,19 +246,19 @@ mod tests {
         ]);
         assert_eq!(p.done(), 1);
         assert_eq!(p.in_hand(), Some("vẽ thanh"));
-        assert_eq!(line_text(&bar(&p, false)), "≡ 1/3 · vẽ thanh");
+        assert_eq!(line_text(&bar(&p, false, Lang::Vi)), "≡ 1/3 · vẽ thanh");
 
         p.items[1].status = TodoStatus::Completed;
         p.items[2].status = TodoStatus::Completed;
         assert_eq!(p.in_hand(), None);
-        assert_eq!(line_text(&bar(&p, false)), "≡ 3/3 · xong");
+        assert_eq!(line_text(&bar(&p, false, Lang::Vi)), "≡ 3/3 · xong");
     }
 
     /// No plan is no rows: the frame spends nothing on a bar it cannot fill.
     #[test]
     fn a_session_with_no_plan_draws_nothing() {
         let empty = plan(Vec::new());
-        let drawn = drawn(&empty, false, 80);
+        let drawn = drawn(&empty, false, 80, Lang::Vi);
         assert!(drawn.lines.is_empty());
         assert_eq!(drawn.width, 0, "and nothing to press");
         // A step in hand with no list cannot happen, and it draws nothing either.
@@ -276,7 +277,11 @@ mod tests {
             item("viết test", TodoStatus::Pending),
         ]);
         p.open = true;
-        let rows: Vec<String> = drawn(&p, false, 80).lines.iter().map(line_text).collect();
+        let rows: Vec<String> = drawn(&p, false, 80, Lang::Vi)
+            .lines
+            .iter()
+            .map(line_text)
+            .collect();
         assert_eq!(rows.len(), 4, "the bar and three steps: {rows:?}");
         assert_eq!(rows[0], "≡ 1/3 · vẽ thanh");
         assert!(rows[1].starts_with("  ✓ đọc layout"), "{rows:?}");
@@ -290,7 +295,10 @@ mod tests {
                 .collect(),
         );
         long.open = true;
-        assert_eq!(drawn(&long, false, 80).lines.len(), 1 + MAX_ITEM_ROWS);
+        assert_eq!(
+            drawn(&long, false, 80, Lang::Vi).lines.len(),
+            1 + MAX_ITEM_ROWS
+        );
     }
 
     /// The bar is clipped to the width it was measured at, and its target is the
@@ -301,13 +309,13 @@ mod tests {
             item("một bước rất dài để thử cắt dòng", TodoStatus::InProgress),
             item("bước nữa", TodoStatus::Pending),
         ]);
-        let wide = drawn(&p, false, 80);
+        let wide = drawn(&p, false, 80, Lang::Vi);
         assert_eq!(
             usize::from(wide.width),
             line_text(&wide.lines[0]).chars().count()
         );
         for width in [40u16, 20, 12, 6, 3, 1] {
-            let drawn = drawn(&p, false, width);
+            let drawn = drawn(&p, false, width, Lang::Vi);
             assert!(
                 drawn.width <= width,
                 "{width}: {:?} is wider than the frame",
@@ -319,6 +327,10 @@ mod tests {
                 line_text(&drawn.lines[0])
             );
         }
-        assert_eq!(drawn(&p, false, 0).width, 0, "no cells, no target");
+        assert_eq!(
+            drawn(&p, false, 0, Lang::Vi).width,
+            0,
+            "no cells, no target"
+        );
     }
 }

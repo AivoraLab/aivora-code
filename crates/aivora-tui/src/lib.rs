@@ -40,6 +40,12 @@ use unicode_width::UnicodeWidthStr;
 mod bottom_bar;
 pub mod commands;
 mod composer_title;
+// The two languages the surface speaks, and the words each one uses. The words
+// live beside each other so a translation cannot go missing quietly, and the
+// surface keeps its own [`Lang`] because this crate depends on no other crate in
+// the workspace and the word a config file holds is translated at the seam.
+pub mod lang;
+pub use lang::Lang;
 mod console;
 pub use console::Utf8Console;
 pub mod context_panel;

@@ -8,6 +8,8 @@
 //! The list is data, not behaviour: who answers a command, and how it is
 //! drawn, stays with the surface.
 
+use crate::lang::{Lang, Words};
+
 /// One command as the reader sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Command {
@@ -15,8 +17,10 @@ pub struct Command {
     pub name: &'static str,
     /// Argument sketch shown after the name, empty when it takes none.
     pub args: &'static str,
-    /// One line saying what it does.
-    pub summary: &'static str,
+    /// One line saying what it does, in both languages: the palette and both
+    /// help pages read the same registry, and a reader who switched with `/lang`
+    /// reads the list in the language they chose.
+    pub summary: Words,
 }
 
 impl Command {
@@ -35,47 +39,82 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "help",
         args: "",
-        summary: "this list",
+        summary: Words {
+            en: "this list",
+            vi: "danh sách này",
+        },
     },
     Command {
         name: "model",
         args: "[id]",
-        summary: "show or switch the model",
+        summary: Words {
+            en: "show or switch the model",
+            vi: "xem hoặc đổi model",
+        },
+    },
+    Command {
+        name: "lang",
+        args: "[en|vi]",
+        summary: Words {
+            en: "show or change the interface language",
+            vi: "xem hoặc đổi ngôn ngữ giao diện",
+        },
     },
     Command {
         name: "sessions",
         args: "",
-        summary: "recent sessions in this directory",
+        summary: Words {
+            en: "recent sessions in this directory",
+            vi: "các phiên gần đây trong thư mục này",
+        },
     },
     Command {
         name: "context",
         args: "",
-        summary: "where the model's context window went",
+        summary: Words {
+            en: "where the model's context window went",
+            vi: "cửa sổ context của model đã đi đâu",
+        },
     },
     Command {
         name: "skills",
         args: "",
-        summary: "discovered skills",
+        summary: Words {
+            en: "discovered skills",
+            vi: "các skill tìm thấy",
+        },
     },
     Command {
         name: "mcp",
         args: "",
-        summary: "MCP servers, their tools and their state",
+        summary: Words {
+            en: "MCP servers, their tools and their state",
+            vi: "server MCP, tool và trạng thái của chúng",
+        },
     },
     Command {
         name: "plan",
         args: "",
-        summary: "investigate read-only and propose a plan, then back",
+        summary: Words {
+            en: "investigate read-only and propose a plan, then back",
+            vi: "điều tra chỉ đọc rồi trình kế hoạch, sau đó quay lại",
+        },
     },
     Command {
         name: "compact",
         args: "",
-        summary: "replace the older part of the conversation with a summary",
+        summary: Words {
+            en: "replace the older part of the conversation with a summary",
+            vi: "thay phần cũ của hội thoại bằng một bản tóm tắt",
+        },
     },
     Command {
         name: "quit",
         args: "",
-        summary: "exit",
+        summary: Words {
+            en: "exit",
+            vi: "thoát",
+        },
     },
 ];
 
@@ -119,11 +158,11 @@ pub fn banner_lines(width: usize) -> Vec<String> {
     lines
 }
 
-/// The `/help` answer: one line per command.
-pub fn help() -> String {
+/// The `/help` answer: one line per command, in `lang`.
+pub fn help(lang: Lang) -> String {
     COMMANDS
         .iter()
-        .map(|command| format!("{:<16}{}", command.usage(), command.summary))
+        .map(|command| format!("{:<16}{}", command.usage(), command.summary.of(lang)))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -137,7 +176,7 @@ mod tests {
     #[test]
     fn the_banner_and_the_help_page_list_the_same_commands() {
         let banner = banner();
-        let help = help();
+        let help = help(Lang::En);
         for command in COMMANDS {
             assert!(
                 banner.contains(&format!("/{}", command.name)),
@@ -178,6 +217,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The list is written twice, and `/lang` is on it: a command that changes the
+    /// language has to be advertised in the language it is about to leave, or the
+    /// reader who does not read English never finds it.
+    #[test]
+    fn the_help_page_speaks_the_language_it_was_asked_for() {
+        let english = help(Lang::En);
+        let vietnamese = help(Lang::Vi);
+        assert!(english.contains("/lang"), "{english}");
+        assert!(vietnamese.contains("/lang"), "{vietnamese}");
+        assert!(english.contains("show or change the interface language"));
+        assert!(vietnamese.contains("xem hoặc đổi ngôn ngữ giao diện"));
+        assert_ne!(english, vietnamese, "the two pages are both written");
+        assert_eq!(english.lines().count(), vietnamese.lines().count());
     }
 
     /// `exit` is the one accepted synonym, and it is not advertised twice.

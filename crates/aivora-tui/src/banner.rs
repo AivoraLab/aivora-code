@@ -73,10 +73,15 @@ fn banner_words(app: &App) -> Vec<Line<'static>> {
     // profile should say which, and the greeting alone said nothing about it.
     // Both forms are short on purpose — this is a banner beside a mascot, not a
     // sentence, and a line long enough to be cut reads worse than a short one.
+    let lang = app.lang();
     let greeting = if app.header.model.is_empty() {
-        "Chào cậu · Kaiyo Shark trông chừng".to_string()
+        lang::banner::GREETING.of(lang).to_string()
     } else {
-        format!("Chào cậu · {}", app.header.model)
+        format!(
+            "{}{}",
+            lang::banner::GREETING_NAMED.of(lang),
+            app.header.model
+        )
     };
     vec![
         Line::from(Span::styled(
@@ -90,9 +95,15 @@ fn banner_words(app: &App) -> Vec<Line<'static>> {
             Style::default().fg(ASSIST_TEXT.color()),
         )),
         Line::from(vec![
-            Span::styled("Gõ ", Style::default().fg(NOTE.color())),
+            Span::styled(
+                lang::banner::HELP_LEAD.of(lang),
+                Style::default().fg(NOTE.color()),
+            ),
             Span::styled("/help", Style::default().fg(PROMPT.color())),
-            Span::styled(" để xem danh sách lệnh", Style::default().fg(NOTE.color())),
+            Span::styled(
+                lang::banner::HELP_TAIL.of(lang),
+                Style::default().fg(NOTE.color()),
+            ),
         ]),
     ]
 }

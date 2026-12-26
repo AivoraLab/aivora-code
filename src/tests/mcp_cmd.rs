@@ -194,7 +194,7 @@ fn the_mcp_command_has_a_handler_on_both_surfaces() {
     assert_eq!(command.usage(), "/mcp", "it takes no argument");
     assert!(REPL_COMMANDS.contains(&"mcp"), "the REPL has no arm");
     assert!(TUI_COMMANDS.contains(&"mcp"), "the TUI has no arm");
-    assert!(aivora_tui::commands::help().contains("/mcp"));
+    assert!(aivora_tui::commands::help(Lang::En).contains("/mcp"));
 
     // The listing is the REPL's whole answer, so it has to carry every server.
     let cfg = config_with(&[("docs", http("https://example.test/mcp"))]);
@@ -241,7 +241,7 @@ async fn a_save_writes_the_file_and_a_second_save_rewrites_nothing() {
         "the row the panel draws follows the file: {rows:?}"
     );
     let note = note_sent(&rx).expect("a save says where it went");
-    assert!(note.starts_with("đã lưu vào "), "{note}");
+    assert!(note.starts_with("saved into "), "{note}");
     assert!(note.contains("aivora.toml"), "{note}");
     assert!(
         setup.pending_mcp.is_empty(),
@@ -265,7 +265,7 @@ async fn a_save_writes_the_file_and_a_second_save_rewrites_nothing() {
         "a second save of the same table rewrote the file"
     );
     assert!(
-        note_sent(&rx).is_some_and(|note| note.starts_with("đã lưu vào ")),
+        note_sent(&rx).is_some_and(|note| note.starts_with("saved into ")),
         "and it still says what it did"
     );
 }
@@ -307,8 +307,8 @@ async fn a_save_while_a_turn_runs_waits_and_lands_when_the_turn_ends() {
     // reader left it — switched off, and not yet written.
     assert_eq!(servers_sent(&rx).len(), 2);
     let note = note_sent(&rx).expect("a queued save says so");
-    assert!(note.contains("xếp hàng"), "{note}");
-    assert!(note.contains("lượt xong"), "{note}");
+    assert!(note.contains("servers queued"), "{note}");
+    assert!(note.contains("when the turn is done"), "{note}");
 
     // The turn ends, and the loop calls this before the queue's next line opens a
     // turn: the file is written now, and nothing is left waiting.
@@ -319,7 +319,7 @@ async fn a_save_while_a_turn_runs_waits_and_lands_when_the_turn_ends() {
     );
     assert!(setup.pending_mcp.is_empty(), "and it is not kept twice");
     assert!(
-        note_sent(&rx).is_some_and(|note| note.starts_with("đã lưu vào ")),
+        note_sent(&rx).is_some_and(|note| note.starts_with("saved into ")),
         "the turn's end is answered in one line"
     );
 
@@ -360,7 +360,7 @@ async fn a_switch_moves_the_session_and_hands_the_agent_its_tools() {
     assert_eq!(servers_sent(&rx).len(), 2, "the table still goes back");
     let note = note_sent(&rx).expect("a refused switch says why");
     assert!(note.contains("docs"), "{note}");
-    assert!(note.contains("chưa bật"), "{note}");
+    assert!(note.contains("could not turn docs on"), "{note}");
 
     // With a manager — one that names a server, so it is built — the switch is
     // carried out on the runtime and the surface is registered with the agent. The
@@ -394,9 +394,9 @@ async fn a_switch_moves_the_session_and_hands_the_agent_its_tools() {
     let rows = servers_sent(&rx);
     let note = note_sent(&rx).expect("a switch says what it did");
     assert!(note.contains("local"), "{note}");
-    assert!(note.contains("tắt"), "{note}");
+    assert!(note.contains("off"), "{note}");
     assert!(
-        note.contains("chỉ phiên này"),
+        note.contains("this session only"),
         "the file was not part of it: {note}"
     );
     assert!(
@@ -435,7 +435,7 @@ async fn a_switch_moves_the_session_and_hands_the_agent_its_tools() {
     )
     .await;
     let note = note_sent(&rx).expect("`r` answers either way");
-    assert!(note.contains("chưa nạp lại được local"), "{note}");
+    assert!(note.contains("could not reload local"), "{note}");
     assert!(note.contains("switched off"), "{note}");
 }
 

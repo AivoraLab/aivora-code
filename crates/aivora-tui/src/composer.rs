@@ -118,9 +118,9 @@ pub(crate) struct TitleLinks {
 /// through the strings the line itself used. Reading it back from the drawing is
 /// what keeps the target on the cells a pointer can see, whatever the status word
 /// or the clock did to the columns before them.
-pub(crate) fn stop_cell(line: &Line<'static>) -> Option<(u16, u16)> {
+pub(crate) fn stop_cell(line: &Line<'static>, lang: Lang) -> Option<(u16, u16)> {
     let (column, key) = span_cell(line, bottom_bar::STOP_KEY)?;
-    let words = span_cell(line, bottom_bar::STOP_WORDS).map_or(0, |(_, width)| width);
+    let words = span_cell(line, lang::loading::STOP_WORDS.of(lang)).map_or(0, |(_, width)| width);
     Some((column, key + words))
 }
 
@@ -194,8 +194,12 @@ pub(crate) fn approval_lines(
     arguments: &str,
     selected: usize,
     width: usize,
+    lang: Lang,
 ) -> Vec<Line<'static>> {
-    let options = ["Cho phép một lần", "Cho phép luôn (session)", "Từ chối"];
+    let options: Vec<&str> = lang::gate::OPTIONS
+        .iter()
+        .map(|option| option.of(lang))
+        .collect();
     let mut lines = vec![
         Line::from(Span::styled(
             format!("  {tool}"),
@@ -224,7 +228,7 @@ pub(crate) fn approval_lines(
         )));
     }
     lines.push(Line::from(Span::styled(
-        "  ↑↓ chọn · Enter xác nhận · Esc từ chối",
+        lang::gate::KEYS.of(lang),
         Style::default().fg(NOTE.color()),
     )));
     lines

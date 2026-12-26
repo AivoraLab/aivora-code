@@ -44,6 +44,7 @@
 //! second press on that same row toggles it. Both answers are the
 //! [`Action::Toggle`] the `Space` key returns, so the ways in cannot drift apart.
 
+use crate::lang::{self, Lang};
 use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -55,7 +56,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub const TITLE: &str = "MCP";
 
 /// The one line the panel says when the config names no server at all.
-pub const NO_SERVERS: &str = "chưa cấu hình server MCP nào";
+pub fn no_servers(lang: Lang) -> &'static str {
+    lang::mcp::NO_SERVERS.of(lang)
+}
 
 /// The column the `[x]`/`[ ]` stands on, counted from the dock's first column.
 ///
@@ -214,7 +217,7 @@ pub enum Act {
 /// when the pointer presses the button instead.
 struct Key {
     glyph: &'static str,
-    what: &'static str,
+    what: lang::Words,
     act: Act,
 }
 
@@ -227,27 +230,27 @@ struct Key {
 const KEYS: [Key; 5] = [
     Key {
         glyph: "↑↓/jk",
-        what: "chọn",
+        what: lang::mcp::MOVE,
         act: Act::Key(KeyCode::Down),
     },
     Key {
         glyph: "Space",
-        what: "bật/tắt",
+        what: lang::mcp::TOGGLE,
         act: Act::Key(KeyCode::Char(' ')),
     },
     Key {
         glyph: "r",
-        what: "nạp lại",
+        what: lang::mcp::RELOAD,
         act: Act::Key(KeyCode::Char('r')),
     },
     Key {
         glyph: "Enter",
-        what: "lưu",
+        what: lang::mcp::SAVE,
         act: Act::Key(KeyCode::Enter),
     },
     Key {
         glyph: "Esc",
-        what: "đóng",
+        what: lang::mcp::CLOSE,
         act: Act::Key(KeyCode::Esc),
     },
 ];
@@ -270,6 +273,8 @@ pub struct View {
     /// How many tools the servers offer between them, summed here so the title and
     /// the rows cannot disagree about it.
     pub tools: usize,
+    /// The language the dock's own words are drawn in.
+    pub lang: Lang,
 }
 
 /// The dock's state machine.
@@ -288,6 +293,9 @@ pub struct Panel {
     /// stops the first click on the row the panel opened with from toggling it: a
     /// keyboard move clears this, so the pair has to be a pair.
     clicked: Option<usize>,
+    /// The language the dock's own words are drawn in: the hand that opened it
+    /// knows, and a dock is a view over the same run.
+    lang: Lang,
 }
 
 impl Panel {
@@ -296,13 +304,20 @@ impl Panel {
     /// The first row rather than none: a list with no selection is a list `Space`,
     /// `r` and `Enter` cannot act on, and a reader who opened the dock to connect
     /// one server is one row away from it.
-    pub fn new(servers: Vec<Server>) -> Panel {
+    pub fn new(servers: Vec<Server>, lang: Lang) -> Panel {
         Panel {
             servers,
             selected: 0,
             note: None,
             clicked: None,
+            lang,
         }
+    }
+
+    /// Draw this dock in `lang` from the next frame on: `/lang` changes the words
+    /// of a dock that is already open, without closing it.
+    pub fn set_lang(&mut self, lang: Lang) {
+        self.lang = lang;
     }
 
     /// Take the list the caller answered with.
@@ -337,7 +352,7 @@ impl Panel {
         };
         // An empty list says why it is empty; a note the caller wrote outranks
         // that, because the caller knows something this file does not.
-        let empty = rows.is_empty().then(|| NO_SERVERS.to_string());
+        let empty = rows.is_empty().then(|| no_servers(self.lang).to_string());
         let note = self.note.clone().or(empty);
         let mut enabled = 0usize;
         let mut tools = 0usize;
@@ -354,6 +369,7 @@ impl Panel {
             enabled,
             total: self.servers.len(),
             tools,
+            lang: self.lang,
         }
     }
 
@@ -692,10 +708,7 @@ fn blank_line(width: usize) -> Line<'static> {
 /// never part of it: a narrower dock drops columns, not servers.
 fn title_line(view: &View) -> Line<'static> {
     Line::from(Span::styled(
-        format!(
-            "{} · {}/{} bật · {} tool",
-            TITLE, view.enabled, view.total, view.tools
-        ),
+        lang::mcp::title(view.lang, view.enabled, view.total, view.tools),
         Style::default()
             .fg(crate::CYAN.color())
             .add_modifier(Modifier::BOLD),
@@ -918,14 +931,14 @@ fn one_row(text: &str, width: usize) -> String {
 /// cannot say. A server that is not connected says what its state means for the two
 /// keys that can change it, because "disabled" on its own leaves the reader wondering
 /// whether the dock can turn it back on.
-fn second_row(server: &Server) -> String {
+fn second_row(server: &Server, lang: Lang) -> String {
     match &server.state {
-        State::Connected if server.tools.is_empty() => "chưa công bố tool nào".to_string(),
+        State::Connected if server.tools.is_empty() => lang::mcp::NO_TOOLS.of(lang).to_string(),
         State::Connected => format!("tools: {}", server.tools.join(", ")),
-        State::Disabled => "đang tắt — Space để bật lại".to_string(),
+        State::Disabled => lang::mcp::OFF.of(lang).to_string(),
         // A server that is on and not connected is one the last attempt has not
         // reached yet, which `r` is the answer to.
-        State::Idle => "chưa kết nối — r để thử lại".to_string(),
+        State::Idle => lang::mcp::IDLE.of(lang).to_string(),
         // The failed server never reaches here: its message takes both rows.
         State::Error(message) => message.clone(),
     }
@@ -966,15 +979,15 @@ fn preview_lines(view: &View, width: usize) -> Vec<String> {
     }
     vec![
         one_row(&server.target, room),
-        one_row(&second_row(server), room),
+        one_row(&second_row(server, view.lang), room),
     ]
 }
 
 /// The note row. The "nothing configured" line is information and takes the muted
 /// grey; every other note this panel writes came from the caller and is about
 /// something that did not land, so it takes the error colour.
-fn note_line(text: &str) -> Line<'static> {
-    let color = if text == NO_SERVERS {
+fn note_line(text: &str, lang: Lang) -> Line<'static> {
+    let color = if text == no_servers(lang) {
         crate::NOTE.color()
     } else {
         crate::ERR.color()
@@ -1000,7 +1013,7 @@ struct Press {
 /// A button is its key and the words beside it — the space between the two belongs to
 /// the button — while the ` · ` separators between buttons belong to neither. That is
 /// what a hover covers: the buttons, and nothing else.
-fn foot_line(row: u16, hovered: Option<usize>) -> (Line<'static>, Vec<Press>) {
+fn foot_line(row: u16, hovered: Option<usize>, lang: Lang) -> (Line<'static>, Vec<Press>) {
     let quiet = Style::default().fg(crate::NOTE.color());
     let keyed = Style::default()
         .fg(crate::CYAN.color())
@@ -1018,7 +1031,7 @@ fn foot_line(row: u16, hovered: Option<usize>) -> (Line<'static>, Vec<Press>) {
         } else {
             (keyed, quiet)
         };
-        let what = format!(" {}", key.what);
+        let what = format!(" {}", key.what.of(lang));
         let wide = UnicodeWidthStr::width(key.glyph) + UnicodeWidthStr::width(what.as_str());
         spans.push(Span::styled(key.glyph.to_string(), key_style));
         spans.push(Span::styled(what, what_style));
@@ -1040,8 +1053,13 @@ fn foot_line(row: u16, hovered: Option<usize>) -> (Line<'static>, Vec<Press>) {
 /// in — and a button the frame cut off is shortened to what it drew, or dropped when
 /// nothing of it is left. A target is never pointed at a column the row does not
 /// have.
-fn foot_row(row: u16, hovered: Option<usize>, width: usize) -> (Line<'static>, Vec<Press>) {
-    let (line, presses) = foot_line(row, hovered);
+fn foot_row(
+    row: u16,
+    hovered: Option<usize>,
+    width: usize,
+    lang: Lang,
+) -> (Line<'static>, Vec<Press>) {
+    let (line, presses) = foot_line(row, hovered, lang);
     // The gutter takes the first column, and the body is cut to what is left of the
     // row: the same arithmetic `gutter` runs, read once more for the targets. A row
     // that had to be cut spends its last cell on the ellipsis, so the cells a button
@@ -1103,7 +1121,9 @@ fn draw(view: &View, width: u16, height: u16, hovered: Option<usize>) -> Drawn {
     // it is empty goes above the foot rather than under a list that is not there.
     if note_first(view, plan) {
         if let Some(note) = view.note.as_ref() {
-            drawn.lines.push(gutter(note_line(note), width, None));
+            drawn
+                .lines
+                .push(gutter(note_line(note, view.lang), width, None));
             noted = true;
         }
     }
@@ -1129,13 +1149,15 @@ fn draw(view: &View, width: u16, height: u16, hovered: Option<usize>) -> Drawn {
         drawn.lines.push(gutter(line, width, None));
     }
     if let Some(note) = view.note.as_ref().filter(|_| plan.note && !noted) {
-        drawn.lines.push(gutter(note_line(note), width, None));
+        drawn
+            .lines
+            .push(gutter(note_line(note, view.lang), width, None));
     }
     if plan.key_gap {
         drawn.lines.push(blank_line(width));
     }
     if plan.keys > 0 {
-        let (line, presses) = foot_row(drawn.lines.len() as u16, hovered, width);
+        let (line, presses) = foot_row(drawn.lines.len() as u16, hovered, width, view.lang);
         drawn.foot = presses;
         drawn.lines.push(line);
     }
@@ -1272,6 +1294,12 @@ mod tests {
     use super::*;
     use ratatui::widgets::Paragraph;
 
+    /// A dock over `servers`, drawn in Vietnamese: these assertions are the
+    /// Vietnamese words, and a translation that lost them should fail here.
+    fn panel(servers: Vec<Server>) -> Panel {
+        Panel::new(servers, Lang::Vi)
+    }
+
     /// One server: an id, how it is reached, what it is doing, and the tools it
     /// offers.
     fn server(id: &str, transport: &str, state: State, tools: &[&str]) -> Server {
@@ -1287,7 +1315,7 @@ mod tests {
     /// Three servers: one connected with three tools, one switched off, and one whose
     /// last attempt failed.
     fn sample() -> Panel {
-        Panel::new(vec![
+        panel(vec![
             server(
                 "docs",
                 "http",
@@ -1525,7 +1553,7 @@ mod tests {
         );
 
         // A connected server that offers exactly one tool says `tool`, not `tools`.
-        let one = Panel::new(vec![server("solo", "stdio", State::Connected, &["only"])]);
+        let one = self::panel(vec![server("solo", "stdio", State::Connected, &["only"])]);
         let drawn = lines(&one.view(), 72, 12);
         assert_eq!(
             shown(drawn.first().expect("a title")),
@@ -1577,7 +1605,7 @@ mod tests {
         assert_eq!(first, "initialize failed: no such program");
         assert_eq!(second, "", "the second row stays empty rather than moving");
 
-        let long = Panel::new(vec![server(
+        let long = self::panel(vec![server(
             "long",
             "stdio",
             State::Error(
@@ -1602,9 +1630,9 @@ mod tests {
 
         // A server that is on and not connected says what `r` is for; a connected one
         // with no tools says that instead of an empty list.
-        let idle = Panel::new(vec![server("cold", "http", State::Idle, &[])]);
+        let idle = self::panel(vec![server("cold", "http", State::Idle, &[])]);
         assert_eq!(under(&idle.view()).2, "chưa kết nối — r để thử lại");
-        let empty = Panel::new(vec![server("bare", "http", State::Connected, &[])]);
+        let empty = self::panel(vec![server("bare", "http", State::Connected, &[])]);
         assert_eq!(under(&empty.view()).2, "chưa công bố tool nào");
     }
 
@@ -1613,7 +1641,7 @@ mod tests {
     #[test]
     fn a_long_list_gets_a_bar_and_a_short_one_does_not() {
         assert_eq!(scroll(&sample().view(), 60, 12), None, "three rows fit");
-        assert_eq!(scroll(&Panel::new(Vec::new()).view(), 60, 12), None);
+        assert_eq!(scroll(&panel(Vec::new()).view(), 60, 12), None);
 
         let servers: Vec<Server> = (0..40)
             .map(|at| {
@@ -1621,7 +1649,7 @@ mod tests {
                 server(&id, "stdio", State::Connected, &["a", "b"])
             })
             .collect();
-        let mut panel = Panel::new(servers);
+        let mut panel = panel(servers);
         for _ in 0..30 {
             panel.key(KeyCode::Char('j'));
         }
@@ -1846,15 +1874,18 @@ mod tests {
     /// zero rather than leaving the title half-written.
     #[test]
     fn an_empty_list_says_so_and_draws_no_rows() {
-        let view = Panel::new(Vec::new()).view();
+        let view = self::panel(Vec::new()).view();
         assert!(view.rows.is_empty());
-        assert_eq!(view.note.as_deref(), Some(NO_SERVERS));
+        assert_eq!(view.note.as_deref(), Some(no_servers(Lang::Vi)));
         assert_eq!((view.enabled, view.total, view.tools), (0, 0, 0));
 
         let drawn = lines(&view, 60, 12);
         assert_eq!(shown(&drawn[0]), "MCP · 0/0 bật · 0 tool");
         assert!(
-            drawn.iter().map(shown).any(|line| line == NO_SERVERS),
+            drawn
+                .iter()
+                .map(shown)
+                .any(|line| line == no_servers(Lang::Vi)),
             "the reason is on screen: {:?}",
             drawn.iter().map(shown).collect::<Vec<_>>()
         );
@@ -1871,7 +1902,7 @@ mod tests {
         );
         // Nothing to act on: the keys that would need a row answer nothing rather
         // than indexing into an empty list.
-        let mut panel = Panel::new(Vec::new());
+        let mut panel = self::panel(Vec::new());
         assert_eq!(panel.press(Act::Key(KeyCode::Char(' '))), None);
         assert_eq!(panel.press(Act::Key(KeyCode::Char('r'))), None);
         assert_eq!(panel.press(Act::Toggle { row: 0 }), None);
@@ -1909,7 +1940,7 @@ mod tests {
 
         // An empty answer is an empty list, with the line that says so.
         panel.set_servers(Vec::new());
-        assert_eq!(panel.view().note.as_deref(), Some(NO_SERVERS));
+        assert_eq!(panel.view().note.as_deref(), Some(no_servers(Lang::Vi)));
     }
 
     /// (10) The caller's note is the one that is drawn — a refusal in the error colour,
@@ -1929,9 +1960,9 @@ mod tests {
             "a refusal takes the error colour: {colours:?}"
         );
 
-        let empty = Panel::new(Vec::new()).view();
+        let empty = self::panel(Vec::new()).view();
         let drawn = lines(&empty, 60, 14);
-        let at = row_saying(&drawn, NO_SERVERS).expect("the line is on screen");
+        let at = row_saying(&drawn, no_servers(Lang::Vi)).expect("the line is on screen");
         let colours: Vec<Option<Color>> =
             drawn[at].spans.iter().map(|span| span.style.fg).collect();
         assert!(
@@ -1939,11 +1970,11 @@ mod tests {
             "the empty-list line stays quiet: {colours:?}"
         );
 
-        let mut panel = Panel::new(Vec::new());
+        let mut panel = self::panel(Vec::new());
         panel.set_note(Some("nối lại xong".to_string()));
         assert_eq!(panel.view().note.as_deref(), Some("nối lại xong"));
         panel.set_note(None);
-        assert_eq!(panel.view().note.as_deref(), Some(NO_SERVERS));
+        assert_eq!(panel.view().note.as_deref(), Some(no_servers(Lang::Vi)));
     }
 
     /// (11) At a sliver, a narrow dock and a wide one, at six rows and at twelve and at

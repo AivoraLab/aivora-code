@@ -1,6 +1,35 @@
 use super::*;
 
 impl App {
+    /// The language this frame speaks.
+    ///
+    /// It rides on [`Options`] rather than on a field of its own: the binary is
+    /// the one that read the config file, and a second copy here would be a second
+    /// thing to keep in step — including when `/lang` changes it mid-session.
+    pub(crate) fn lang(&self) -> Lang {
+        self.options.language
+    }
+
+    /// Handle a language the binary reported: every frame after this one is drawn
+    /// in it, including the rows that were already on screen.
+    ///
+    /// The built-in command summaries are the one thing that would otherwise be
+    /// frozen in the language the run started in: they are handed in at start-up,
+    /// so they are rebuilt from the registry `/help` reads.
+    pub(crate) fn set_lang(&mut self, lang: Lang) {
+        self.options.language = lang;
+        for item in &mut self.commands {
+            if item.source == palette::Source::Builtin {
+                if let Some(command) = commands::COMMANDS
+                    .iter()
+                    .find(|command| command.name == item.name)
+                {
+                    item.summary = command.summary.of(lang).to_string();
+                }
+            }
+        }
+    }
+
     /// Every line of the transcript at `width`, with a blank line before a
     /// new user turn and before a reply so the blocks stay legible.
     pub(crate) fn transcript(&self, width: usize, pulse: char) -> transcript::Rendered {
@@ -12,6 +41,7 @@ impl App {
             &self.folded_items,
             self.live(pulse),
             &durations,
+            self.lang(),
         )
     }
 

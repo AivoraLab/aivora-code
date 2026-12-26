@@ -67,6 +67,7 @@
 //! for the foot rather than guessing at the leading button.
 
 use crate::context_panel::tokens_text;
+use crate::lang::{self, Lang};
 use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -78,7 +79,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub const TITLE: &str = "Skills";
 
 /// The one line the panel says when the list it would draw is empty.
-pub const NO_MATCH: &str = "không có skill nào khớp";
+pub fn no_match(lang: Lang) -> &'static str {
+    lang::skills::NO_MATCH.of(lang)
+}
 
 /// The column the `[x]`/`[ ]` stands on, counted from the dock's first column.
 ///
@@ -140,7 +143,7 @@ const NAME_MAX: usize = 32;
 /// reaches, so the two ways in cannot drift apart.
 struct Key {
     glyph: &'static str,
-    what: &'static str,
+    what: lang::Words,
     act: Act,
 }
 
@@ -153,32 +156,32 @@ struct Key {
 const KEYS: [Key; 6] = [
     Key {
         glyph: "↑↓/jk",
-        what: "chọn",
+        what: lang::skills::MOVE,
         act: Act::Key(KeyCode::Down),
     },
     Key {
         glyph: "Space",
-        what: "bật/tắt",
+        what: lang::skills::TOGGLE,
         act: Act::Key(KeyCode::Char(' ')),
     },
     Key {
         glyph: "/",
-        what: "lọc",
+        what: lang::skills::FILTER,
         act: Act::Key(KeyCode::Char('/')),
     },
     Key {
         glyph: "Enter",
-        what: "lưu",
+        what: lang::skills::SAVE,
         act: Act::Key(KeyCode::Enter),
     },
     Key {
         glyph: "s",
-        what: "phiên này",
+        what: lang::skills::THIS_SESSION,
         act: Act::Key(KeyCode::Char('s')),
     },
     Key {
         glyph: "Esc",
-        what: "đóng",
+        what: lang::skills::CLOSE,
         act: Act::Key(KeyCode::Esc),
     },
 ];
@@ -270,6 +273,8 @@ pub struct View {
     /// What the enabled skills cost the prompt, summed here so the title and the
     /// rows cannot disagree about it.
     pub tokens: u64,
+    /// The language the dock's own words are drawn in.
+    pub lang: Lang,
 }
 
 /// The dock's state machine.
@@ -292,6 +297,8 @@ pub struct Panel {
     /// first click on the row the panel opened with from toggling it: a keyboard
     /// move clears this, so the pair has to be a pair.
     clicked: Option<usize>,
+    /// The language the dock's own words are drawn in.
+    lang: Lang,
 }
 
 impl Panel {
@@ -300,7 +307,7 @@ impl Panel {
     /// The first row rather than none: a list with no selection is a list `Space`
     /// and `Enter` cannot act on, and a reader who opened the dock to turn one thing
     /// off is one key away from it.
-    pub fn new(skills: Vec<Skill>) -> Panel {
+    pub fn new(skills: Vec<Skill>, lang: Lang) -> Panel {
         Panel {
             skills,
             filter: String::new(),
@@ -308,7 +315,14 @@ impl Panel {
             selected: 0,
             note: None,
             clicked: None,
+            lang,
         }
+    }
+
+    /// Draw this dock in `lang` from the next frame on: `/lang` changes the words
+    /// of a dock that is already open, without closing it.
+    pub fn set_lang(&mut self, lang: Lang) {
+        self.lang = lang;
     }
 
     /// Take the list the binary answered with.
@@ -347,7 +361,7 @@ impl Panel {
         };
         // An empty list says why it is empty; a note the caller wrote outranks
         // that, because the caller knows something this file does not.
-        let empty = rows.is_empty().then(|| NO_MATCH.to_string());
+        let empty = rows.is_empty().then(|| no_match(self.lang).to_string());
         let note = self.note.clone().or(empty);
         let mut enabled = 0usize;
         let mut tokens = 0u64;
@@ -364,6 +378,7 @@ impl Panel {
             enabled,
             total: self.skills.len(),
             tokens,
+            lang: self.lang,
         }
     }
 
@@ -752,12 +767,11 @@ fn blank_line(width: usize) -> Line<'static> {
 /// one: a filter narrows what the reader is looking at, not what they have.
 fn title_line(view: &View) -> Line<'static> {
     Line::from(Span::styled(
-        format!(
-            "{} · {}/{} bật (~{} tok)",
-            TITLE,
+        lang::skills::title(
+            view.lang,
             view.enabled,
             view.total,
-            tokens_text(view.tokens)
+            &tokens_text(view.tokens),
         ),
         Style::default()
             .fg(crate::CYAN.color())
@@ -1021,8 +1035,8 @@ fn preview_lines(view: &View, width: usize) -> Vec<String> {
 /// The note row. The "nothing matched" line is information and takes the muted grey;
 /// every other note this panel writes came from the caller and is about something
 /// that did not land, so it takes the error colour.
-fn note_line(text: &str) -> Line<'static> {
-    let color = if text == NO_MATCH {
+fn note_line(text: &str, lang: Lang) -> Line<'static> {
+    let color = if text == no_match(lang) {
         crate::NOTE.color()
     } else {
         crate::ERR.color()
@@ -1048,7 +1062,7 @@ struct Press {
 /// A button is its key and the words beside it — the space between the two belongs to
 /// the button — while the ` · ` separators between buttons belong to neither. That is
 /// what a hover covers: the buttons, and nothing else.
-fn foot_line(row: u16, hovered: Option<usize>) -> (Line<'static>, Vec<Press>) {
+fn foot_line(row: u16, hovered: Option<usize>, lang: Lang) -> (Line<'static>, Vec<Press>) {
     let quiet = Style::default().fg(crate::NOTE.color());
     let keyed = Style::default()
         .fg(crate::CYAN.color())
@@ -1066,7 +1080,7 @@ fn foot_line(row: u16, hovered: Option<usize>) -> (Line<'static>, Vec<Press>) {
         } else {
             (keyed, quiet)
         };
-        let what = format!(" {}", key.what);
+        let what = format!(" {}", key.what.of(lang));
         let wide = UnicodeWidthStr::width(key.glyph) + UnicodeWidthStr::width(what.as_str());
         spans.push(Span::styled(key.glyph.to_string(), key_style));
         spans.push(Span::styled(what, what_style));
@@ -1088,8 +1102,13 @@ fn foot_line(row: u16, hovered: Option<usize>) -> (Line<'static>, Vec<Press>) {
 /// in — and a button the frame cut off is shortened to what it drew, or dropped when
 /// nothing of it is left. A target is never pointed at a column the row does not
 /// have.
-fn foot_row(row: u16, hovered: Option<usize>, width: usize) -> (Line<'static>, Vec<Press>) {
-    let (line, presses) = foot_line(row, hovered);
+fn foot_row(
+    row: u16,
+    hovered: Option<usize>,
+    width: usize,
+    lang: Lang,
+) -> (Line<'static>, Vec<Press>) {
+    let (line, presses) = foot_line(row, hovered, lang);
     // The gutter takes the first column, and the body is cut to what is left of the
     // row: the same arithmetic `gutter` runs, read once more for the targets. A row
     // that had to be cut spends its last cell on the ellipsis, so the cells a button
@@ -1155,7 +1174,9 @@ fn draw(view: &View, width: u16, height: u16, hovered: Option<usize>) -> Drawn {
     // it is empty goes above the foot rather than under a list that is not there.
     if note_first(view, plan) {
         if let Some(note) = view.note.as_ref() {
-            drawn.lines.push(gutter(note_line(note), width, None));
+            drawn
+                .lines
+                .push(gutter(note_line(note, view.lang), width, None));
             noted = true;
         }
     }
@@ -1181,13 +1202,15 @@ fn draw(view: &View, width: u16, height: u16, hovered: Option<usize>) -> Drawn {
         drawn.lines.push(gutter(line, width, None));
     }
     if let Some(note) = view.note.as_ref().filter(|_| plan.note && !noted) {
-        drawn.lines.push(gutter(note_line(note), width, None));
+        drawn
+            .lines
+            .push(gutter(note_line(note, view.lang), width, None));
     }
     if plan.key_gap {
         drawn.lines.push(blank_line(width));
     }
     if plan.keys > 0 {
-        let (line, presses) = foot_row(drawn.lines.len() as u16, hovered, width);
+        let (line, presses) = foot_row(drawn.lines.len() as u16, hovered, width, view.lang);
         drawn.foot = presses;
         drawn.lines.push(line);
     }
@@ -1325,6 +1348,12 @@ mod tests {
     use super::*;
     use ratatui::widgets::Paragraph;
 
+    /// A dock over `skills`, drawn in Vietnamese: these assertions are the
+    /// Vietnamese words, and a translation that lost them should fail here.
+    fn panel(skills: Vec<Skill>) -> Panel {
+        Panel::new(skills, Lang::Vi)
+    }
+
     fn skill(name: &str, source: &str, tokens: u64, enabled: bool) -> Skill {
         described(name, source, "", tokens, enabled)
     }
@@ -1341,7 +1370,7 @@ mod tests {
 
     /// Three packs, two of them on: `2/3 bật (~700 tok)`.
     fn sample() -> Panel {
-        Panel::new(vec![
+        panel(vec![
             described(
                 "slop-audit",
                 "global",
@@ -1428,7 +1457,7 @@ mod tests {
 
     /// The row of the frame the foot was drawn on, by the last button's words.
     fn foot_at(drawn: &[Line<'static>]) -> usize {
-        row_saying(drawn, "đóng").expect("the foot is drawn")
+        row_saying(drawn, lang::skills::CLOSE.of(Lang::Vi)).expect("the foot is drawn")
     }
 
     /// (1) The filter looks at the name, ignores case, says so when it keeps nothing,
@@ -1454,10 +1483,13 @@ mod tests {
         let view = panel.view();
         assert!(view.rows.is_empty());
         assert_eq!(view.selected, 0);
-        assert_eq!(view.note.as_deref(), Some(NO_MATCH));
+        assert_eq!(view.note.as_deref(), Some(no_match(Lang::Vi)));
         let drawn = lines(&view, 80, 12);
         assert!(
-            drawn.iter().map(shown).any(|line| line == NO_MATCH),
+            drawn
+                .iter()
+                .map(shown)
+                .any(|line| line == no_match(Lang::Vi)),
             "the reason is on screen: {:?}",
             drawn.iter().map(shown).collect::<Vec<_>>()
         );
@@ -1714,7 +1746,7 @@ mod tests {
                 let said = cells(line, *column, *wide);
                 let key = &KEYS[at];
                 assert!(
-                    format!("{} {}", key.glyph, key.what).starts_with(said.as_str()),
+                    format!("{} {}", key.glyph, key.what.of(Lang::Vi)).starts_with(said.as_str()),
                     "button {at} says what it drew at {width}: {said:?}"
                 );
                 if *column >= 2 {
@@ -1879,16 +1911,19 @@ mod tests {
     /// zero rather than leaving the title half-written.
     #[test]
     fn an_empty_list_says_so_and_draws_no_rows() {
-        let view = Panel::new(Vec::new()).view();
+        let view = self::panel(Vec::new()).view();
         assert!(view.rows.is_empty());
-        assert_eq!(view.note.as_deref(), Some(NO_MATCH));
+        assert_eq!(view.note.as_deref(), Some(no_match(Lang::Vi)));
         assert_eq!((view.enabled, view.total, view.tokens), (0, 0, 0));
 
         let drawn = lines(&view, 40, 12);
         assert_eq!(shown(&drawn[0]), "Skills · 0/0 bật (~0 tok)");
         assert_eq!(shown(&drawn[1]), "/ Search skills");
         assert!(
-            drawn.iter().map(shown).any(|line| line == NO_MATCH),
+            drawn
+                .iter()
+                .map(shown)
+                .any(|line| line == no_match(Lang::Vi)),
             "the reason is on screen: {:?}",
             drawn.iter().map(shown).collect::<Vec<_>>()
         );
@@ -1910,7 +1945,7 @@ mod tests {
         // Nothing to act on: no row targets at all, and the keys that would need a row
         // answer nothing rather than indexing into an empty list.
         assert!(targets.iter().all(|(_, hit)| matches!(hit, Hit::Foot(_))));
-        let mut panel = Panel::new(Vec::new());
+        let mut panel = self::panel(Vec::new());
         assert_eq!(panel.press(Act::Key(KeyCode::Char(' '))), None);
         assert_eq!(panel.press(Act::Toggle { row: 0 }), None);
         assert_eq!(panel.key(KeyCode::Enter), Some(Action::Save));
@@ -1949,7 +1984,7 @@ mod tests {
         panel.set_skills(Vec::new());
         let view = panel.view();
         assert!(view.rows.is_empty());
-        assert_eq!(view.note.as_deref(), Some(NO_MATCH));
+        assert_eq!(view.note.as_deref(), Some(no_match(Lang::Vi)));
 
         // A filter and a short answer together keep the selection inside the rows the
         // filter left standing.
@@ -1991,9 +2026,9 @@ mod tests {
 
         // The empty-list line is information rather than a refusal, and keeps the muted
         // grey.
-        let empty = Panel::new(Vec::new()).view();
+        let empty = self::panel(Vec::new()).view();
         let drawn = lines(&empty, 60, 12);
-        let at = row_saying(&drawn, NO_MATCH).expect("the line is on screen");
+        let at = row_saying(&drawn, no_match(Lang::Vi)).expect("the line is on screen");
         let colours: Vec<Option<Color>> =
             drawn[at].spans.iter().map(|span| span.style.fg).collect();
         assert!(
@@ -2003,11 +2038,11 @@ mod tests {
 
         // The caller's note wins over the line about the empty list, because the caller
         // knows what happened and this file does not.
-        let mut panel = Panel::new(Vec::new());
+        let mut panel = self::panel(Vec::new());
         panel.set_note(Some("lọc xong".to_string()));
         assert_eq!(panel.view().note.as_deref(), Some("lọc xong"));
         panel.set_note(None);
-        assert_eq!(panel.view().note.as_deref(), Some(NO_MATCH));
+        assert_eq!(panel.view().note.as_deref(), Some(no_match(Lang::Vi)));
 
         // `Enter` answers from the filter line too, because filtering is how a reader
         // finds the pack they want to keep — while `s` is a letter there, so a name that
@@ -2028,7 +2063,7 @@ mod tests {
         let skills = (0..40)
             .map(|at| skill(&format!("pack-{at:02}"), "repo", 10, at % 2 == 0))
             .collect();
-        let mut panel = Panel::new(skills);
+        let mut panel = panel(skills);
         for _ in 0..30 {
             panel.key(KeyCode::Char('j'));
         }
@@ -2206,7 +2241,7 @@ mod tests {
     /// is more text than there are rows.
     #[test]
     fn the_preview_keeps_two_rows_and_cuts_a_long_description() {
-        let mut panel = Panel::new(vec![
+        let mut panel = self::panel(vec![
             described("short", "project", "a taste model", 300, false),
             described(
                 "long",
@@ -2272,7 +2307,7 @@ mod tests {
         );
 
         // A third row's worth of text spends the second row's last cell on the mark.
-        let panel = Panel::new(vec![described(
+        let panel = self::panel(vec![described(
             "worse",
             "project",
             "one two three four five six seven eight nine ten eleven twelve thirteen fourteen",
@@ -2295,12 +2330,12 @@ mod tests {
         // Two rows fit in twelve, so nothing is off screen.
         assert_eq!(scroll(&sample().view(), 60, 12), None);
         // An empty list has nothing to scroll either.
-        assert_eq!(scroll(&Panel::new(Vec::new()).view(), 60, 12), None);
+        assert_eq!(scroll(&panel(Vec::new()).view(), 60, 12), None);
 
         let skills = (0..40)
             .map(|at| skill(&format!("pack-{at:02}"), "project", 10, at % 2 == 0))
             .collect();
-        let mut panel = Panel::new(skills);
+        let mut panel = panel(skills);
         for _ in 0..30 {
             panel.key(KeyCode::Char('j'));
         }

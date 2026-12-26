@@ -79,7 +79,7 @@ pub(crate) async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<
 /// Nothing is replaced until the archive's digest matches the one the release
 /// publishes: a file that arrived wrong is worse than a file that did not arrive,
 /// because the second one leaves a working installation behind.
-pub(crate) async fn run_update(check: bool) -> Result<u8> {
+pub(crate) async fn run_update(check: bool, lang: Lang) -> Result<u8> {
     let current = update::Version::parse(VERSION)
         .with_context(|| format!("this build's version `{VERSION}` is not a version"))?;
     let client = update_client(std::time::Duration::from_secs(20))?;
@@ -95,16 +95,28 @@ pub(crate) async fn run_update(check: bool) -> Result<u8> {
     if check {
         if release.version > current {
             println!(
-                "aivora {VERSION} · có bản mới {} — chạy `aivora update` để cập nhật",
-                release.tag
+                "{}",
+                lang::update::available(lang)
+                    .replace("{version}", VERSION)
+                    .replace("{}", &release.tag)
             );
         } else {
-            println!("aivora {VERSION} · đã là bản mới nhất ({})", release.tag);
+            println!(
+                "{}",
+                lang::update::current(lang)
+                    .replace("{version}", VERSION)
+                    .replace("{tag}", &release.tag)
+            );
         }
         return Ok(0);
     }
     if !(release.version > current) {
-        println!("aivora {VERSION} · đã là bản mới nhất ({})", release.tag);
+        println!(
+            "{}",
+            lang::update::current(lang)
+                .replace("{version}", VERSION)
+                .replace("{tag}", &release.tag)
+        );
         return Ok(0);
     }
 
@@ -114,15 +126,20 @@ pub(crate) async fn run_update(check: bool) -> Result<u8> {
     let archive_name = format!("aivora-{}-{UPDATE_ARCHIVE}", release.tag);
     let Some(archive) = update::asset_named(&release, &archive_name) else {
         eprintln!(
-            "bản {} không có {archive_name} — tải tay từ {}",
-            release.tag, release.html_url
+            "{}",
+            lang::update::missing_archive(lang)
+                .replace("{}", &release.tag)
+                .replace("{archive}", &archive_name)
+                .replace("{url}", &release.html_url)
         );
         return Ok(1);
     };
     let Some(sums) = update::asset_named(&release, UPDATE_SUMS) else {
         eprintln!(
-            "bản {} không có {UPDATE_SUMS} — không có gì để đối chiếu, nên không cài",
-            release.tag
+            "{}",
+            lang::update::missing_sums(lang)
+                .replace("{}", &release.tag)
+                .replace("{sums}", UPDATE_SUMS)
         );
         return Ok(1);
     };
@@ -130,25 +147,35 @@ pub(crate) async fn run_update(check: bool) -> Result<u8> {
     let sums_text = String::from_utf8_lossy(&download(&client, &sums.url).await?).to_string();
     let digests = update::parse_sums(&sums_text);
     let Some(expected) = digests.get(&archive_name) else {
-        eprintln!("{UPDATE_SUMS} không có dòng nào cho {archive_name} — không cài");
+        eprintln!(
+            "{}",
+            lang::update::no_sums_line(lang)
+                .replace("{sums}", UPDATE_SUMS)
+                .replace("{archive}", &archive_name)
+        );
         return Ok(1);
     };
 
-    println!("đang tải {} …", release.tag);
+    println!(
+        "{}",
+        lang::update::downloading(lang).replace("{tag}", &release.tag)
+    );
     let bytes = download(&client, &archive.url).await?;
     // Before anything is unpacked, and long before anything is replaced.
     update::verify_sha256(&bytes, expected).with_context(|| {
-        format!("{archive_name} không khớp {UPDATE_SUMS} — giữ nguyên bản đang chạy")
+        lang::update::mismatch(lang)
+            .replace("{archive}", &archive_name)
+            .replace("{sums}", UPDATE_SUMS)
     })?;
     let exe = update::exe_from_zip(&bytes)
-        .with_context(|| format!("{archive_name} không có một tệp thực thi"))?;
+        .with_context(|| lang::update::no_executable(lang).replace("{archive}", &archive_name))?;
 
     let path = std::env::current_exe().context("find the running executable")?;
     match update::swap_binary(&path, &exe) {
         Ok(()) => {
             println!(
-                "đã cập nhật lên {} — mở lại aivora để dùng bản mới",
-                release.tag
+                "{}",
+                lang::update::installed(lang).replace("{}", &release.tag)
             );
             Ok(0)
         }
@@ -156,14 +183,15 @@ pub(crate) async fn run_update(check: bool) -> Result<u8> {
             // The common failure is a directory this user cannot write: the app
             // sits under a system path, or on a read-only volume. Naming the way
             // out is more use than the io error alone.
-            eprintln!("chưa cập nhật được {}: {error:#}", path.display());
+            eprintln!(
+                "{}",
+                lang::update::failed(lang)
+                    .replace("{path}", &path.display().to_string())
+                    .replace("{error}", &format!("{error:#}"))
+            );
             if let Some(io) = error.downcast_ref::<std::io::Error>() {
                 if io.kind() == std::io::ErrorKind::PermissionDenied {
-                    eprintln!(
-                        "thư mục này không cho ghi — chạy lại bằng một tài khoản có quyền, \
-                         hoặc cài lại bằng trình cài đặt (setup .exe) hay scripts/install.ps1, \
-                         cả hai đều cài vào %LOCALAPPDATA%\\Aivora\\bin"
-                    );
+                    eprintln!("{}", lang::update::read_only(lang));
                 }
             }
             Ok(1)
@@ -176,7 +204,11 @@ pub(crate) async fn run_update(check: bool) -> Result<u8> {
 /// Read from the cache when it is fresh and asked for when it is not, and silent
 /// on any failure: a check that cannot reach the endpoint is not news, and a
 /// start that printed a network error would be worse than one that said nothing.
-pub(crate) async fn newer_release_note(cache: &Path, current: update::Version) -> Option<String> {
+pub(crate) async fn newer_release_note(
+    cache: &Path,
+    current: update::Version,
+    lang: Lang,
+) -> Option<String> {
     if std::env::var_os("AIVORA_NO_UPDATE_CHECK").is_some() {
         return None;
     }
@@ -193,10 +225,6 @@ pub(crate) async fn newer_release_note(cache: &Path, current: update::Version) -
             release.version
         }
     };
-    (latest > current).then(|| {
-        format!(
-            "bản mới {} đã có — chạy `aivora update` để cập nhật (hoặc `aivora update --check` để xem trước)",
-            latest.tag()
-        )
-    })
+    (latest > current)
+        .then(|| lang::update::newer_ready(lang).replace("{}", &latest.tag().to_string()))
 }

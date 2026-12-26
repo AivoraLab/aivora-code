@@ -409,6 +409,23 @@ fn run_inner(
                     // naming a gate the next call is not decided under.
                     app.header.mode = mode;
                 }
+                UiEvent::Language(lang) => {
+                    // `/lang` answered: every frame from this one on speaks it,
+                    // and the docks that are open change with the frame rather
+                    // than waiting for a restart. The bubbles are drawn from the
+                    // tables, so there is nothing else to rebuild but the built-in
+                    // rows the palette was handed at start-up.
+                    app.set_lang(lang);
+                    if let Some(panel) = app.models.as_mut() {
+                        panel.set_lang(lang);
+                    }
+                    if let Some(panel) = app.skills.as_mut() {
+                        panel.set_lang(lang);
+                    }
+                    if let Some(panel) = app.mcp.as_mut() {
+                        panel.set_lang(lang);
+                    }
+                }
                 UiEvent::PageNotice(text) => {
                     if let Some(page) = app.page.as_mut() {
                         page.set_notice(Some(text));

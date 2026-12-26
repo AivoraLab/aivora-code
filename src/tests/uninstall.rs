@@ -247,7 +247,8 @@ fn purge_removes_the_state_directory_only_when_asked() {
 /// answers it, never a wait: a piped run must not hang on a confirmation.
 #[test]
 fn the_confirmation_is_never_waited_for() {
-    let refused = ask_or_refuse(false, false).expect_err("no keyboard, no --yes, no answer");
+    let refused =
+        ask_or_refuse(false, false, Lang::Vi).expect_err("no keyboard, no --yes, no answer");
     let message = format!("{refused:#}");
     assert!(
         message.contains("--yes"),
@@ -255,15 +256,15 @@ fn the_confirmation_is_never_waited_for() {
     );
 
     assert!(
-        !ask_or_refuse(true, false).expect("--yes needs no keyboard"),
+        !ask_or_refuse(true, false, Lang::Vi).expect("--yes needs no keyboard"),
         "--yes is the answer, so nothing is asked"
     );
     assert!(
-        !ask_or_refuse(true, true).expect("--yes needs no keyboard"),
+        !ask_or_refuse(true, true, Lang::Vi).expect("--yes needs no keyboard"),
         "with or without a terminal"
     );
     assert!(
-        ask_or_refuse(false, true).expect("a terminal can be asked"),
+        ask_or_refuse(false, true, Lang::Vi).expect("a terminal can be asked"),
         "without --yes and with a keyboard, the question is asked"
     );
 }

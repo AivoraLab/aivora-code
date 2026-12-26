@@ -50,7 +50,7 @@ fn the_palette_lists_every_command_and_labels_each_skill() {
         },
     ];
 
-    let items = palette_items(&skills, cwd);
+    let items = palette_items(&skills, cwd, Lang::En);
 
     for command in aivora_tui::commands::COMMANDS {
         assert!(
@@ -77,13 +77,17 @@ fn the_palette_lists_every_command_and_labels_each_skill() {
 /// agent is busy, and the TUI's busy state belongs to the running turn.
 #[test]
 fn a_slash_command_waits_while_a_turn_runs() {
-    let line = slash_while_busy("model agnes-3.0-flash");
+    let line = slash_while_busy("model agnes-3.0-flash", Lang::Vi);
     assert!(line.starts_with("/model:"), "{line}");
     assert!(line.contains("lượt đang chạy"), "{line}");
     assert!(
         line.contains("chèn vào lượt"),
         "it says how to reach the turn instead: {line}"
     );
+    // And the same sentence in English, which is what a default run reads.
+    let english = slash_while_busy("model agnes-3.0-flash", Lang::En);
+    assert!(english.starts_with("/model:"), "{english}");
+    assert!(english.contains("a turn is running"), "{english}");
 }
 
 /// Both surfaces answer every command the shared list advertises. The list
@@ -125,7 +129,7 @@ fn the_context_command_has_a_handler_on_both_surfaces() {
     assert_eq!(command.usage(), "/context", "it takes no argument");
     assert!(REPL_COMMANDS.contains(&"context"), "the REPL has no arm");
     assert!(TUI_COMMANDS.contains(&"context"), "the TUI has no arm");
-    assert!(aivora_tui::commands::help().contains("/context"));
+    assert!(aivora_tui::commands::help(Lang::En).contains("/context"));
 
     // Both answer from this breakdown, and both say the same thing when
     // there is none to answer with.
@@ -137,9 +141,11 @@ fn the_context_command_has_a_handler_on_both_surfaces() {
         conversation: 0,
     };
     let breakdown = context_breakdown(facts, &[], &[], None);
-    assert!(aivora_tui::context_panel::title(&breakdown).starts_with("Context"));
-    assert!(aivora_tui::context_panel::plain(&breakdown, 40).len() > 1);
-    assert!(CONTEXT_BUSY.starts_with("/context:"), "{CONTEXT_BUSY}");
+    assert!(aivora_tui::context_panel::title(&breakdown, Lang::En).starts_with("Context"));
+    assert!(aivora_tui::context_panel::plain(&breakdown, 40, Lang::En).len() > 1);
+    let busy = context_busy(Lang::Vi);
+    assert!(busy.starts_with("/context:"), "{busy}");
+    assert!(context_busy(Lang::En).contains("cannot be counted yet"));
 }
 
 /// The parts are the total: the skills listing is taken out of the system
@@ -166,7 +172,7 @@ fn the_context_breakdown_counts_each_part_once_and_marks_the_threshold() {
     // The provider's own count is carried as it came, not recomputed.
     assert_eq!(breakdown.measured, Some(57_400));
     assert_eq!(
-        aivora_tui::context_panel::threshold(&breakdown).as_deref(),
+        aivora_tui::context_panel::threshold(&breakdown, Lang::En).as_deref(),
         Some("auto-compact at 87% ▼")
     );
 }
@@ -210,8 +216,14 @@ fn skills_leave_the_system_prompt_and_an_unknown_window_has_no_threshold() {
         &[],
         None,
     );
-    assert_eq!(aivora_tui::context_panel::threshold(&unknown), None);
-    let rows = aivora_tui::context_panel::plain(&unknown, 40);
+    assert_eq!(
+        aivora_tui::context_panel::threshold(&unknown, Lang::En),
+        None
+    );
+    let rows = aivora_tui::context_panel::plain(&unknown, 40, Lang::En);
+    assert!(rows[0].contains("window unknown"), "{rows:?}");
+    // And the same panel in Vietnamese: the words a reader who chose it reads.
+    let rows = aivora_tui::context_panel::plain(&unknown, 40, Lang::Vi);
     assert!(rows[0].contains("chưa rõ context window"), "{rows:?}");
 }
 
@@ -311,7 +323,7 @@ fn a_posture_word_moves_the_gate_and_an_unknown_one_only_says_so() {
     let (tx, rx) = std::sync::mpsc::channel();
 
     assert!(
-        answer_mode(&tx, &mut setup, &backend, &[], &args, "plan"),
+        answer_mode(&tx, &mut setup, &backend, &[], &args, "plan", Lang::Vi),
         "nothing is running, so the gate takes the word"
     );
     assert_eq!(backend.permission_mode().as_deref(), Some("plan"));
@@ -323,12 +335,20 @@ fn a_posture_word_moves_the_gate_and_an_unknown_one_only_says_so() {
         setup.system_prompt
     );
     assert_eq!(mode_sent(&rx).as_deref(), Some("plan"));
-    let line = mode_line(setup.mode);
+    let line = mode_line(setup.mode, Lang::Vi);
     assert!(line.contains("plan") && line.contains("chỉ đọc"), "{line}");
 
     // A word nobody knows: the gate keeps its posture, the setup keeps its
     // word, and the one line is the whole answer — no `Mode` follows it.
-    assert!(!answer_mode(&tx, &mut setup, &backend, &[], &args, "yolo"));
+    assert!(!answer_mode(
+        &tx,
+        &mut setup,
+        &backend,
+        &[],
+        &args,
+        "yolo",
+        Lang::Vi
+    ));
     assert_eq!(backend.permission_mode().as_deref(), Some("plan"));
     assert_eq!(setup.mode, PermissionMode::Plan);
     assert!(

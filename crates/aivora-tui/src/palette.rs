@@ -12,6 +12,7 @@
 //! after a move, and what `Tab` should type. No terminal is needed to test it.
 
 use crate::commands::Command;
+use crate::lang::Lang;
 
 /// Where an entry came from, shown beside a skill so the reader knows whose
 /// file it is.
@@ -49,13 +50,14 @@ pub struct Item {
 }
 
 impl Item {
-    /// A slash command, taken from the one registry `/help` reads.
-    pub fn command(command: &Command) -> Item {
+    /// A slash command, taken from the one registry `/help` reads, said in the
+    /// language the surface is speaking.
+    pub fn command(command: &Command, lang: Lang) -> Item {
         Item {
             name: command.name.to_string(),
             args: command.args.to_string(),
             source: Source::Builtin,
-            summary: command.summary.to_string(),
+            summary: command.summary.of(lang).to_string(),
         }
     }
 
@@ -303,7 +305,10 @@ mod tests {
     /// The real registry as palette items, so a test that walks the list walks
     /// the six entries the popup will actually show.
     fn registry() -> Vec<Item> {
-        COMMANDS.iter().map(Item::command).collect()
+        COMMANDS
+            .iter()
+            .map(|command| Item::command(command, Lang::En))
+            .collect()
     }
 
     /// A stand-in skill: no arguments, described in one line.

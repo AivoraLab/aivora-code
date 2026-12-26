@@ -6,7 +6,13 @@ pub(crate) async fn run_subcommand(args: &Args, command: &Command) -> Result<u8>
             println!("{}", VERSION);
             Ok(0)
         }
-        Command::Update { check } => run_update(*check).await,
+        Command::Update { check } => {
+            // `aivora update` speaks the language the config file asks for: the
+            // file is read here, once, and nothing below looks at it again.
+            let cwd = resolve_cwd(args)?;
+            let cfg = AivoraConfig::load_from(&cwd).unwrap_or_default();
+            run_update(*check, lang_of(&cfg)).await
+        }
         Command::Config => {
             let cwd = resolve_cwd(args)?;
             let existing = config_candidates(&cwd).into_iter().find(|p| p.is_file());
@@ -96,13 +102,16 @@ pub(crate) async fn run_subcommand(args: &Args, command: &Command) -> Result<u8>
         // reads a keyboard, so it is refused before the first question wherever
         // there is none.
         Command::Setup => {
+            let cwd = resolve_cwd(args)?;
+            let cfg = AivoraConfig::load_from(&cwd).map_err(|e| exit_error(2, format!("{e:#}")))?;
+            // The refusals speak the language the machine already chose: a run
+            // that never asked has not chosen one, and reads English.
             check_terminal(
                 args.print.is_some(),
                 std::io::stdin().is_terminal(),
                 std::io::stdout().is_terminal(),
+                lang_of(&cfg),
             )?;
-            let cwd = resolve_cwd(args)?;
-            let cfg = AivoraConfig::load_from(&cwd).map_err(|e| exit_error(2, format!("{e:#}")))?;
             run_wizard(&cfg, &Endpoints).await?;
             Ok(0)
         }
@@ -111,6 +120,10 @@ pub(crate) async fn run_subcommand(args: &Args, command: &Command) -> Result<u8>
         // and `--purge` is the only thing that reaches the config and the
         // sessions — an uninstall that quietly took a user's history with it
         // would be the one mistake this command cannot make good.
-        Command::Uninstall { purge, yes } => run_uninstall(args, *purge, *yes),
+        Command::Uninstall { purge, yes } => {
+            let cwd = resolve_cwd(args)?;
+            let cfg = AivoraConfig::load_from(&cwd).unwrap_or_default();
+            run_uninstall(args, *purge, *yes, lang_of(&cfg))
+        }
     }
 }

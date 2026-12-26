@@ -175,7 +175,9 @@ fn tui_handles_slash_command_and_resize() {
 
     app.terminal.send_str("/help").expect("type /help");
     app.terminal.send(Key::Enter).expect("submit it");
-    let screen = app.wait_for("phím: Enter gửi", DEADLINE);
+    // The run configured nothing, so it speaks the default language: the key
+    // line under the command list is the English one.
+    let screen = app.wait_for("keys: Enter sends", DEADLINE);
     assert!(
         screen.contains("/quit"),
         "the help lists the commands: {screen}"

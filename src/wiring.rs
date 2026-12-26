@@ -445,6 +445,10 @@ pub(crate) async fn run(args: Args, trace: &mut StartupTrace, mcp: &McpRuntime) 
         let options = aivora_tui::Options {
             sticky_prompt: setup.cfg.sticky_prompt(),
             context_limit: setup.context_window.map(u64::from).unwrap_or(0),
+            // The one place the config crate's word becomes the surface's: read
+            // here, from the config the run already loaded, so nothing below has
+            // to look at the file again.
+            language: lang_of(&setup.cfg),
         };
         return run_tui(
             backend, &mut setup, &stats, &skills, &args, session, header, options,

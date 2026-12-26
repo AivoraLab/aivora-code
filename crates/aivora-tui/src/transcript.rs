@@ -13,6 +13,7 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::lang::{self, Lang};
 use crate::{
     ASSIST_TEXT, CODE_TEXT, CYAN, ERR, GROUP, GROUP_BAR, NOTE, OK, PROMPT, RULE, THOUGHT_TEXT,
     TOOL_DETAIL, TOOL_NAME, USER_TEXT,
@@ -177,6 +178,7 @@ pub fn transcript_lines(
     folded_items: &std::collections::BTreeSet<usize>,
     live: Option<Live>,
     durations: &std::collections::BTreeMap<usize, std::time::Duration>,
+    lang: Lang,
 ) -> Rendered {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut headers: Vec<Block> = Vec::new();
@@ -211,7 +213,7 @@ pub fn transcript_lines(
             let pulse = live.map(|state| state.glyph).unwrap_or(PULSE_SOLID);
             if let [(index, entry)] = items[..] {
                 // One thing done is not a tree: it is the block, so the page
-                // never says "Suy nghĩ" twice. It is one item, so it folds on
+                // never says `Thought` twice. It is one item, so it folds on
                 // the item set — the same key a click writes — and never on a
                 // second set the reader cannot see.
                 let _ = folded;
@@ -221,6 +223,7 @@ pub fn transcript_lines(
                     Frame::Bare,
                     width,
                     entry,
+                    lang,
                     if running {
                         Marker::Live(pulse)
                     } else if open {
@@ -253,6 +256,7 @@ pub fn transcript_lines(
                     live,
                     durations,
                     &mut headers,
+                    lang,
                 );
             }
             // What the model said in between follows, so the page reads as
@@ -463,8 +467,8 @@ impl Live {
 /// behind a bar.
 ///
 /// ```text
-/// ▾ Đã chạy 2 lệnh, đã suy nghĩ · 12s
-/// │ ▸ Suy nghĩ
+/// ▾ Ran 2 commands and thought it over · 12s
+/// │ ▸ Thought
 /// │ ▸ edit /tmp/aivora-face-test/hello.txt
 /// └ ▪ bash ls /nope
 /// ```
@@ -484,6 +488,7 @@ fn push_group(
     live: Option<Live>,
     durations: &std::collections::BTreeMap<usize, std::time::Duration>,
     headers: &mut Vec<Block>,
+    lang: Lang,
 ) {
     let tools = items
         .iter()
@@ -492,13 +497,7 @@ fn push_group(
     let thought = items
         .iter()
         .any(|(_, entry)| matches!(entry, Entry::Thought(_)));
-    let label = match (tools, thought) {
-        (0, _) => "Đã suy nghĩ".to_string(),
-        (1, false) => "Đã chạy 1 lệnh".to_string(),
-        (n, false) => format!("Đã chạy {n} lệnh"),
-        (1, true) => "Đã chạy 1 lệnh, đã suy nghĩ".to_string(),
-        (n, true) => format!("Đã chạy {n} lệnh, đã suy nghĩ"),
-    };
+    let label = lang::transcript::turn_label(lang, tools, thought);
     let Some((group_key, _)) = items.first() else {
         return;
     };
@@ -528,6 +527,7 @@ fn push_group(
                 },
                 width,
                 entry,
+                lang,
                 item_marker(entry, open, live.is_some_and(|state| state.at(*index))),
                 open,
                 headers,
@@ -598,6 +598,7 @@ fn push_item(
     frame: Frame,
     width: usize,
     entry: &Entry,
+    lang: Lang,
     marker: Marker,
     open: bool,
     headers: &mut Vec<Block>,
@@ -605,7 +606,7 @@ fn push_item(
 ) {
     match entry {
         Entry::Thought(text) => {
-            push_reasoning(out, frame, width, text, marker, open, headers, header)
+            push_reasoning(out, frame, width, text, lang, marker, open, headers, header)
         }
         Entry::Tool {
             name,
@@ -627,7 +628,7 @@ fn push_item(
     }
 }
 
-/// A reasoning item: `▸ Suy nghĩ`, then its whole text in italic light blue when
+/// A reasoning item: `▸ Thought`, then its whole text in italic light blue when
 /// it is opened. Nothing is cut: a reader who opened it asked for all of it.
 #[allow(clippy::too_many_arguments)]
 fn push_reasoning(
@@ -635,6 +636,7 @@ fn push_reasoning(
     frame: Frame,
     width: usize,
     text: &str,
+    lang: Lang,
     marker: Marker,
     open: bool,
     headers: &mut Vec<Block>,
@@ -650,7 +652,12 @@ fn push_reasoning(
     // The bar closes on the turn's last row: here, when the item brings none
     // of its own, so a folded item still closes the run it belongs to.
     let closes = rows.is_empty();
-    out.push(block_row(frame.lead(closes), marker, "Suy nghĩ", None));
+    out.push(block_row(
+        frame.lead(closes),
+        marker,
+        lang::transcript::THOUGHT.of(lang),
+        None,
+    ));
     push_rows(out, rows, None, thought_style(), frame);
     headers.push(Block {
         first,

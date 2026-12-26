@@ -55,11 +55,18 @@ pub(crate) fn answer_skills(
         aivora_tui::UiRequest::Skills => {}
         aivora_tui::UiRequest::SetSkill { name, on, save } => {
             let name = name.trim().to_string();
-            let word = if on { "bật" } else { "tắt" };
+            // The language the dock was drawn in, from the config this setup
+            // carries: `/lang` writes the file and moves this copy with it.
+            let word = lang::skills_cmd::word(lang_of(&setup.cfg), on);
             if save {
                 note = Some(match set_skill_enabled(&path, &name, on) {
-                    Ok(()) => format!("{name}: {word} · đã lưu vào {}", path.display()),
-                    Err(error) => format!("chưa ghi được {name}: {error:#}"),
+                    Ok(()) => lang::skills_cmd::saved(lang_of(&setup.cfg))
+                        .replace("{name}", &name)
+                        .replace("{word}", word)
+                        .replace("{path}", &path.display().to_string()),
+                    Err(error) => lang::skills_cmd::refused(lang_of(&setup.cfg))
+                        .replace("{name}", &name)
+                        .replace("{error}", &format!("{error:#}")),
                 });
                 // The file has the last word now, so the session's own word for
                 // that name is spent: an override left behind would outlive the
@@ -74,7 +81,11 @@ pub(crate) fn answer_skills(
                     .lock()
                     .unwrap()
                     .insert(name.clone(), on);
-                note = Some(format!("{name}: {word} · chỉ phiên này"));
+                note = Some(
+                    lang::skills_cmd::session_only(lang_of(&setup.cfg))
+                        .replace("{name}", &name)
+                        .replace("{word}", word),
+                );
             }
             // The prompt is built again from the switches, so the session this
             // process opens next carries what the reader just decided — and the
@@ -200,10 +211,14 @@ pub(crate) fn skills_listing(cwd: &Path, skills: &[Skill], disabled: &[String]) 
 /// `/help` renders and both surfaces are tested against, so the popup cannot
 /// advertise a command no arm answers. A skill under the working directory is
 /// labelled `project`; one found elsewhere is the reader's own, `user`.
-pub(crate) fn palette_items(skills: &[Skill], cwd: &Path) -> Vec<aivora_tui::palette::Item> {
+pub(crate) fn palette_items(
+    skills: &[Skill],
+    cwd: &Path,
+    lang: Lang,
+) -> Vec<aivora_tui::palette::Item> {
     let mut items: Vec<aivora_tui::palette::Item> = aivora_tui::commands::COMMANDS
         .iter()
-        .map(aivora_tui::palette::Item::command)
+        .map(|command| aivora_tui::palette::Item::command(command, lang))
         .collect();
     for skill in skills {
         items.push(aivora_tui::palette::Item::skill(

@@ -22,6 +22,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::lang::{self, Lang};
 use crate::mouse;
 use crate::{ASSIST_TEXT, CYAN, NOTE, PROMPT, USER_TEXT};
 
@@ -118,8 +119,13 @@ impl Queue {
     /// changes a tone and never a cell: the tint is laid over the glyphs that were
     /// going to be drawn anyway, so a button cannot move under the pointer that is
     /// about to press it.
-    pub(crate) fn strip(&self, width: u16, hovered: Option<Slot>) -> Vec<Line<'static>> {
-        self.layout(width, hovered)
+    pub(crate) fn strip(
+        &self,
+        width: u16,
+        hovered: Option<Slot>,
+        lang: Lang,
+    ) -> Vec<Line<'static>> {
+        self.layout(width, hovered, lang)
             .into_iter()
             .map(|drawn| drawn.line)
             .collect()
@@ -139,8 +145,8 @@ impl Queue {
     /// the glyphs. A line the width cut short reports only what survived the cut,
     /// and a target with nothing left of it is not reported at all, so a press can
     /// never point at a cell the row does not have.
-    pub(crate) fn slots(&self, width: u16) -> Vec<(Slot, u16, u16, u16)> {
-        self.layout(width, None)
+    pub(crate) fn slots(&self, width: u16, lang: Lang) -> Vec<(Slot, u16, u16, u16)> {
+        self.layout(width, None, lang)
             .into_iter()
             .enumerate()
             .flat_map(|(row, drawn)| {
@@ -159,13 +165,13 @@ impl Queue {
     /// from disagreeing. No columns means no strip: there is no cell to draw in
     /// and no cell to aim at, and a frame that hands the strip zero width is a
     /// frame with no room for it rather than an error.
-    fn layout(&self, width: u16, hovered: Option<Slot>) -> Vec<Drawn> {
+    fn layout(&self, width: u16, hovered: Option<Slot>, lang: Lang) -> Vec<Drawn> {
         if self.is_empty() || width == 0 {
             return Vec::new();
         }
         let cells = usize::from(width);
         let mut out = Vec::with_capacity(self.len() + 1);
-        out.push(compose(header(hovered), cells));
+        out.push(compose(header(hovered, lang), cells));
         for (at, text) in self.iter().enumerate() {
             out.push(compose(row(at, text, hovered), cells));
         }
@@ -317,7 +323,7 @@ fn compose(pieces: Vec<Piece>, width: usize) -> Drawn {
 /// Each button is its key and the words that say what the key does, in one target:
 /// pointing at the words is pointing at the button, exactly as the docks' feet
 /// behave.
-fn header(hovered: Option<Slot>) -> Vec<Piece> {
+fn header(hovered: Option<Slot>, lang: Lang) -> Vec<Piece> {
     let quiet = Style::default().fg(NOTE.color());
     let keyed = Style::default()
         .fg(CYAN.color())
@@ -329,10 +335,10 @@ fn header(hovered: Option<Slot>) -> Vec<Piece> {
         Piece::new(" Queued", Style::default().fg(ASSIST_TEXT.color()), None),
         Piece::new(" — ", quiet, None),
         Piece::new("Enter", steer_key, Some(Slot::Steer)),
-        Piece::new(" chèn ngay", steer_words, Some(Slot::Steer)),
+        Piece::new(lang::queue::STEER.of(lang), steer_words, Some(Slot::Steer)),
         Piece::new(" · ", quiet, None),
         Piece::new("Ctrl+C", drop_key, Some(Slot::Drop)),
-        Piece::new(" huỷ tin cuối", drop_words, Some(Slot::Drop)),
+        Piece::new(lang::queue::DROP.of(lang), drop_words, Some(Slot::Drop)),
     ]
 }
 
@@ -480,13 +486,13 @@ mod tests {
         );
 
         assert!(
-            queue.strip(80, None).is_empty(),
+            queue.strip(80, None, Lang::Vi).is_empty(),
             "no header over nothing: {:?}",
-            queue.strip(80, None)
+            queue.strip(80, None, Lang::Vi)
         );
-        assert!(queue.slots(80).is_empty(), "and nothing to press");
+        assert!(queue.slots(80, Lang::Vi).is_empty(), "and nothing to press");
         assert!(
-            queue.strip(0, Some(Slot::Steer)).is_empty(),
+            queue.strip(0, Some(Slot::Steer), Lang::Vi).is_empty(),
             "an empty queue is empty even under the pointer"
         );
     }
@@ -504,7 +510,10 @@ mod tests {
         queue.push("\t\n ".to_string());
         assert!(queue.is_empty(), "a stray Enter queues nothing");
         assert_eq!(queue.len(), 0, "and takes no row of the strip");
-        assert!(queue.strip(80, None).is_empty(), "the strip stays away");
+        assert!(
+            queue.strip(80, None, Lang::Vi).is_empty(),
+            "the strip stays away"
+        );
 
         queue.push("  explain the diff  ".to_string());
         queue.push("\n".to_string());
@@ -619,14 +628,14 @@ mod tests {
     #[test]
     fn the_first_line_names_both_buttons_and_slots_points_at_them() {
         let queue = queued(&["one"]);
-        let drawn = queue.strip(80, None);
+        let drawn = queue.strip(80, None, Lang::Vi);
         assert_eq!(
             shown(&drawn[0]),
             "» Queued — Enter chèn ngay · Ctrl+C huỷ tin cuối",
             "the strip's one sentence, exactly as a reader sees it"
         );
 
-        let slots = queue.slots(80);
+        let slots = queue.slots(80, Lang::Vi);
         let (_, steer_row, steer_at, steer_wide) = target(&slots, Slot::Steer);
         let (_, drop_row, drop_at, drop_wide) = target(&slots, Slot::Drop);
         assert_eq!(steer_row, 0, "the hint is row 0 of the strip");
@@ -662,13 +671,13 @@ mod tests {
     #[test]
     fn each_queued_message_gets_a_row_of_its_own_in_order() {
         let queue = queued(&["first", "second", "third"]);
-        let drawn = queue.strip(80, None);
+        let drawn = queue.strip(80, None, Lang::Vi);
         assert_eq!(drawn.len(), 4, "the header and one row per message");
         assert_eq!(shown(&drawn[1]), "> first");
         assert_eq!(shown(&drawn[2]), "> second");
         assert_eq!(shown(&drawn[3]), "> third");
 
-        let slots = queue.slots(80);
+        let slots = queue.slots(80, Lang::Vi);
         assert_eq!(slots.len(), 5, "two buttons and three rows: {slots:?}");
         for (row, line) in drawn.iter().enumerate().skip(1) {
             let index = row - 1;
@@ -697,7 +706,7 @@ mod tests {
     fn a_long_message_is_cut_to_the_width_and_stays_one_row() {
         let long = "x".repeat(200);
         let queue = queued(&[long.as_str()]);
-        let drawn = queue.strip(40, None);
+        let drawn = queue.strip(40, None, Lang::Vi);
         assert_eq!(drawn.len(), 2, "still one row for the message");
         let row = shown(&drawn[1]);
         assert!(
@@ -707,7 +716,7 @@ mod tests {
         assert!(row.ends_with('…'), "the cut announces itself: {row:?}");
         assert!(row.starts_with("> "), "and keeps its marker: {row:?}");
 
-        let (_, row_of, column, width) = target(&queue.slots(40), Slot::Row(0));
+        let (_, row_of, column, width) = target(&queue.slots(40, Lang::Vi), Slot::Row(0));
         assert_eq!(row_of, 1, "the first message sits on row 1, under the hint");
         assert_eq!(column, 0, "the row starts at the first cell");
         assert_eq!(
@@ -726,7 +735,7 @@ mod tests {
         let wide = "日本語のテキストをここに書きます";
         let queue = queued(&[wide]);
         for width in 1..=24u16 {
-            let drawn = queue.strip(width, None);
+            let drawn = queue.strip(width, None, Lang::Vi);
             assert_eq!(drawn.len(), 2, "at {width}: the message keeps its row");
             let row = shown(&drawn[1]);
             assert!(
@@ -748,13 +757,13 @@ mod tests {
     #[test]
     fn hovering_a_slot_tints_the_cells_it_covers_and_nothing_else() {
         let queue = queued(&["one"]);
-        let plain = queue.strip(80, None);
-        let slots = queue.slots(80);
+        let plain = queue.strip(80, None, Lang::Vi);
+        let slots = queue.slots(80, Lang::Vi);
         let tint = mouse::hover_style().bg.expect("the tint has a background");
 
         let (_, steer_row, steer_at, steer_wide) = target(&slots, Slot::Steer);
         assert_eq!(steer_row, 0, "the hint is the row the buttons are on");
-        let lit = queue.strip(80, Some(Slot::Steer));
+        let lit = queue.strip(80, Some(Slot::Steer), Lang::Vi);
         assert_eq!(
             shown(&lit[0]),
             shown(&plain[0]),
@@ -778,7 +787,7 @@ mod tests {
 
         let (_, row_at_row, row_at, row_wide) = target(&slots, Slot::Row(0));
         assert_eq!(row_at_row, 1, "the first message is the second row");
-        let lit = queue.strip(80, Some(Slot::Row(0)));
+        let lit = queue.strip(80, Some(Slot::Row(0)), Lang::Vi);
         assert_eq!(shown(&lit[1]), shown(&plain[1]), "the row has not moved");
         assert_eq!(
             tinted(&lit[row_at_row as usize], tint),
@@ -804,11 +813,17 @@ mod tests {
     #[test]
     fn a_narrow_strip_draws_inside_its_width_and_aims_nowhere_outside_it() {
         let queue = queued(&["first", "a message far longer than the strip", "third"]);
-        assert!(queue.strip(0, None).is_empty(), "no column, no strip");
-        assert!(queue.slots(0).is_empty(), "and nothing to press in it");
+        assert!(
+            queue.strip(0, None, Lang::Vi).is_empty(),
+            "no column, no strip"
+        );
+        assert!(
+            queue.slots(0, Lang::Vi).is_empty(),
+            "and nothing to press in it"
+        );
 
         for width in 0..=60u16 {
-            let drawn = queue.strip(width, None);
+            let drawn = queue.strip(width, None, Lang::Vi);
             for line in &drawn {
                 let used = UnicodeWidthStr::width(shown(line).as_str());
                 assert!(
@@ -817,7 +832,7 @@ mod tests {
                     shown(line)
                 );
             }
-            for (slot, row, column, wide) in queue.slots(width) {
+            for (slot, row, column, wide) in queue.slots(width, Lang::Vi) {
                 assert!(
                     usize::from(row) < drawn.len(),
                     "at {width}: {slot:?} points at row {row}, which the strip does not draw"
@@ -831,7 +846,7 @@ mod tests {
         }
 
         assert_eq!(
-            queue.slots(48).len(),
+            queue.slots(48, Lang::Vi).len(),
             queue.len() + 2,
             "the width the sentence needs holds both buttons and every row"
         );

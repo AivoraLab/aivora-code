@@ -4,15 +4,15 @@ expression: "open.join(\"\\n\")"
 ---
 
          ▄▀▀          AIVORA CODE
-     ▄▄▀▀▀▀▀▄▄   ▄▀   Chào cậu · Kaiyo Shark trông chừng
-   ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  Gõ /help để xem danh sách lệnh
+     ▄▄▀▀▀▀▀▄▄   ▄▀   Hello · Kaiyo Shark on watch
+   ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  Type /help to list the commands
     ▀▀▀▀▀▀▀▀▀▀▀▀   ▀
       ▀▀▀▀▀▀▀
 > dọn build đi
 ────────────────────────────────────────────────────────────────────────────────
 
-▾ Đã chạy 1 lệnh, đã suy nghĩ · 7s
-│ ▾ Suy nghĩ
+▾ Ran 1 command and thought it over · 7s
+│ ▾ Thought
 │ └ xem thư mục trước đã
 │ ▾ bash ls build
 └ └ target

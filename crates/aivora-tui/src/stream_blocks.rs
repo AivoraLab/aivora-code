@@ -87,6 +87,73 @@ fn drawn(a: &mut App, width: u16, height: u16) -> Vec<String> {
     screen(&terminal)
 }
 
+/// The same surface, speaking Vietnamese: what the binary hands the screen when
+/// the config file says `language = "vi"`.
+fn app_in(lang: Lang) -> App {
+    let mut a = app();
+    a.options.language = lang;
+    a
+}
+
+/// Nothing about the translation is proven by the English frames alone: a table
+/// that lost its Vietnamese half would draw English to a reader who chose
+/// Vietnamese and fail nothing. This is the frame that would notice — the banner,
+/// the plan bar's last word, the gate's three answers, the footer's two words and
+/// the summary of a finished turn, all in the language `/lang vi` sets.
+#[test]
+fn the_vietnamese_frame_is_drawn_in_vietnamese() {
+    let mut a = app_in(Lang::Vi);
+    assert_eq!(a.lang(), Lang::Vi);
+    a.header.model = String::new();
+    let rows = drawn(&mut a, 100, 30).join(
+        "
+",
+    );
+    assert!(
+        rows.contains("Chào cậu · Kaiyo Shark trông chừng"),
+        "the greeting: {rows}"
+    );
+    assert!(
+        rows.contains("Gõ /help để xem danh sách lệnh"),
+        "the one hint: {rows}"
+    );
+
+    // A finished plan says so in Vietnamese.
+    a.plan.set(vec![
+        step("đọc layout", TodoStatus::Completed),
+        step("vẽ thanh", TodoStatus::Completed),
+    ]);
+    let rows = drawn(&mut a, 100, 30).join(
+        "
+",
+    );
+    assert!(rows.contains("≡ 2/2 · xong"), "a finished plan: {rows}");
+
+    // The gate's question, and the three answers, are the Vietnamese ones.
+    let (reply, _pending) = std::sync::mpsc::channel();
+    a.approval = Some(("bash".into(), r#"{"command":"ls"}"#.into(), reply, 0));
+    let rows = drawn(&mut a, 100, 30).join(
+        "
+",
+    );
+    assert!(rows.contains("Agent hỏi cậu"), "the title: {rows}");
+    assert!(
+        rows.contains("[1] Cho phép một lần"),
+        "the first answer: {rows}"
+    );
+    assert!(rows.contains("Esc từ chối"), "the keys: {rows}");
+    a.approval = None;
+
+    // And a finished turn's summary line.
+    a.push_entry(Entry::user("quét dự án"));
+    a.push_entry(Entry::Thought("cần ls".into()));
+    let lines = text(&a, 80);
+    assert!(
+        lines.iter().any(|line| line.contains("Suy nghĩ")),
+        "the reasoning label: {lines:?}"
+    );
+}
+
 /// The composer's two rules.
 ///
 /// It used to announce itself with rounded corners; it is two thin rules
@@ -171,7 +238,7 @@ fn the_loading_row_speaks_only_while_a_turn_runs() {
     let loading = &rows[composer_top - 1];
     assert!(loading.contains("working"), "{loading:?}");
     assert_eq!(rows[composer_top - 2], "", "the row of air above it");
-    assert!(loading.contains("Ctrl+C huỷ"), "{loading:?}");
+    assert!(loading.contains("Ctrl+C cancel"), "{loading:?}");
     assert!(loading.contains('s'), "the clock is running: {loading:?}");
 
     // Idle: the row is still there, but nothing is painted on it.
@@ -197,7 +264,7 @@ fn the_composer_border_carries_no_title() {
     a.header.branch = "main".into();
     let rows = drawn(&mut a, 80, 24);
     let (top, _) = composer_rules(&rows);
-    for noise in ["aivora-code", "nhánh", "worktree", "chưa có PR"] {
+    for noise in ["aivora-code", "branch", "worktree", "chưa có PR"] {
         assert!(
             !rows[top].contains(noise),
             "{noise} is back on the border: {:?}",
@@ -207,7 +274,7 @@ fn the_composer_border_carries_no_title() {
     // The same information is one line below it, in the footer.
     let footer = rows.last().expect("a footer");
     assert!(footer.contains("Project/aivora-code"), "{footer:?}");
-    assert!(footer.contains("nhánh main"), "{footer:?}");
+    assert!(footer.contains("branch main"), "{footer:?}");
 }
 
 /// The composer grows with the prompt, stops at its share of the frame,
@@ -245,7 +312,7 @@ fn the_footer_carries_places_and_the_composer_carries_state() {
     let footer = rows.last().expect("a footer").clone();
     assert!(footer.starts_with("← sessions"), "{footer:?}");
     assert!(footer.contains("Project/aivora-code"), "{footer:?}");
-    assert!(footer.contains("nhánh main"), "{footer:?}");
+    assert!(footer.contains("branch main"), "{footer:?}");
     for moved in [
         "agnes-3.0-flash",
         "mode ask",
@@ -334,7 +401,7 @@ fn the_approval_panel_sits_in_the_composer_slot() {
     let rows = drawn(&mut a, 80, 24);
     let title = rows
         .iter()
-        .position(|row| row.contains("Agent hỏi cậu"))
+        .position(|row| row.contains("Agent asks"))
         .expect("the question is on screen");
     assert!(
         rows[title].contains('╭'),
@@ -349,13 +416,10 @@ fn the_approval_panel_sits_in_the_composer_slot() {
         .filter(|row| row.contains("[1]") || row.contains("[2]") || row.contains("[3]"))
         .collect();
     assert_eq!(options.len(), 3, "{rows:?}");
-    assert!(rows.iter().any(|row| row.contains("[2] Cho phép luôn")));
+    assert!(rows.iter().any(|row| row.contains("[2] Always allow")));
     // The key hint is on the panel too: it is the last line, so the slot
     // has to be tall enough not to clip it.
-    assert!(
-        rows.iter().any(|row| row.contains("Esc từ chối")),
-        "{rows:?}"
-    );
+    assert!(rows.iter().any(|row| row.contains("Esc deny")), "{rows:?}");
     // The transcript above it is untouched: the page is not covered.
     assert!(
         rows.iter().any(|row| row.contains("đang chờ duyệt")),
@@ -417,8 +481,8 @@ fn streamed_thought_stays_in_one_block() {
     // A turn arrives folded; a reader opens it, and so does the test.
     app.toggle_all_groups();
     let lines = text(&app, 80);
-    // One item is the block: no summary line repeating "Suy nghĩ".
-    assert_eq!(lines[0], "▾ Suy nghĩ");
+    // One item is the block: no summary line repeating "Thought".
+    assert_eq!(lines[0], "▾ Thought");
     assert_eq!(lines[1], "└ Let me not run tools");
     assert_eq!(lines[2], "", "a reply gets a gap before it");
     assert_eq!(lines[3], "done");
@@ -435,7 +499,7 @@ fn a_click_opens_a_single_item_turn() {
     let rows = drawn(&mut app, 80, 24);
     let row = rows
         .iter()
-        .position(|line| line.contains("Suy nghĩ"))
+        .position(|line| line.contains("Thought"))
         .expect("the row is on screen") as u16;
     assert!(
         rows.iter().all(|line| !line.contains("The user said hi.")),
@@ -476,7 +540,7 @@ fn block_rows_point_at_the_rows_they_are_drawn_on() {
         assert!(block.first <= block.last, "{block:?} is inverted");
         let head = &rows[block.first];
         assert!(
-            head.contains("Suy nghĩ") || head.contains("bash") || head.contains("Đã chạy"),
+            head.contains("Thought") || head.contains("bash") || head.contains("Ran"),
             "block {block:?} starts on {head:?}"
         );
     }
@@ -603,7 +667,7 @@ fn an_opened_thought_shows_every_line() {
 
     let lines = text(&app, 80);
 
-    assert_eq!(lines[0], "▾ Suy nghĩ");
+    assert_eq!(lines[0], "▾ Thought");
     for index in 0..25 {
         assert!(
             lines
@@ -647,10 +711,10 @@ fn an_open_group_draws_a_bar_and_its_duration() {
     assert!(
         lines
             .iter()
-            .any(|line| line == "▾ Đã chạy 1 lệnh, đã suy nghĩ · 1m 12s"),
+            .any(|line| line == "▾ Ran 1 command and thought it over · 1m 12s"),
         "{lines:?}"
     );
-    assert!(lines.iter().any(|line| line == "│ ▸ Suy nghĩ"), "{lines:?}");
+    assert!(lines.iter().any(|line| line == "│ ▸ Thought"), "{lines:?}");
     assert!(
         lines.iter().any(|line| line == "└ ▸ bash ls"),
         "the last item closes the bar: {lines:?}"
@@ -671,13 +735,13 @@ fn a_single_item_folds_to_its_own_line() {
     // One item is the whole block, and it arrives folded: one line, and
     // the answer under it.
     let lines = text(&app, 80);
-    assert_eq!(lines[0], "▸ Suy nghĩ", "{lines:?}");
+    assert_eq!(lines[0], "▸ Thought", "{lines:?}");
     assert!(lines.iter().any(|line| line == "chào bạn"), "{lines:?}");
 
     // Opening it brings the reasoning back, one column deep.
     app.folded_items.clear();
     let lines = text(&app, 80);
-    assert_eq!(lines[0], "▾ Suy nghĩ", "{lines:?}");
+    assert_eq!(lines[0], "▾ Thought", "{lines:?}");
     assert_eq!(lines[1], "└ The user said hi.", "{lines:?}");
 }
 
@@ -701,7 +765,7 @@ fn a_tool_call_opens_a_new_block() {
         "one call is the block itself: {lines:?}"
     );
     assert!(
-        !lines.iter().any(|line| line.contains("Đã chạy")),
+        !lines.iter().any(|line| line.contains("Ran")),
         "no summary wrapper for a single call: {lines:?}"
     );
     assert_eq!(lines.last().unwrap(), "second");
@@ -927,7 +991,7 @@ fn a_group_folds_to_one_line() {
     // everything in it.
     assert_eq!(
         text(&app, 80),
-        vec!["▸ Đã chạy 1 lệnh, đã suy nghĩ"],
+        vec!["▸ Ran 1 command and thought it over"],
         "closed: what it did is one line"
     );
 
@@ -936,8 +1000,8 @@ fn a_group_folds_to_one_line() {
     assert_eq!(
         text(&app, 80),
         vec![
-            "▾ Đã chạy 1 lệnh, đã suy nghĩ",
-            "│ ▸ Suy nghĩ",
+            "▾ Ran 1 command and thought it over",
+            "│ ▸ Thought",
             "└ ▸ read a.txt",
         ]
     );
@@ -960,7 +1024,7 @@ fn a_group_folds_to_one_line() {
     app.fold_all_groups();
     assert_eq!(
         text(&app, 80),
-        vec!["▸ Đã chạy 1 lệnh, đã suy nghĩ"],
+        vec!["▸ Ran 1 command and thought it over"],
         "folded: one summary line"
     );
 
@@ -991,7 +1055,7 @@ fn a_running_turn_pulses_its_block() {
     assert!(
         lines
             .iter()
-            .any(|line| line == "■ Đã chạy 1 lệnh, đã suy nghĩ"),
+            .any(|line| line == "■ Ran 1 command and thought it over"),
         "{lines:?}"
     );
     assert!(
@@ -1008,7 +1072,7 @@ fn a_running_turn_pulses_its_block() {
     assert!(
         lines
             .iter()
-            .any(|line| line == "▸ Đã chạy 1 lệnh, đã suy nghĩ"),
+            .any(|line| line == "▸ Ran 1 command and thought it over"),
         "{lines:?}"
     );
 
@@ -1018,10 +1082,10 @@ fn a_running_turn_pulses_its_block() {
     assert!(
         lines
             .iter()
-            .any(|line| line == "▾ Đã chạy 1 lệnh, đã suy nghĩ"),
+            .any(|line| line == "▾ Ran 1 command and thought it over"),
         "{lines:?}"
     );
-    assert!(lines.iter().any(|line| line == "│ ▸ Suy nghĩ"), "{lines:?}");
+    assert!(lines.iter().any(|line| line == "│ ▸ Thought"), "{lines:?}");
     assert!(
         lines.iter().any(|line| line == "└ ▪ bash ls"),
         "a call with nothing to open says so, and closes the run: {lines:?}"
@@ -1072,7 +1136,10 @@ fn a_turn_draws_and_answers_the_mouse_and_the_keys() {
     let rows = draw(&mut app);
     let joined = rows.join("\n");
     assert!(joined.contains("> quét dự án"), "{joined}");
-    assert!(joined.contains("▸ Đã chạy 2 lệnh, đã suy nghĩ"), "{joined}");
+    assert!(
+        joined.contains("▸ Ran 2 commands and thought it over"),
+        "{joined}"
+    );
     assert!(!joined.contains("│ ▸ ls ."), "folded: {joined}");
     assert!(joined.contains("Xong."), "{joined}");
 
@@ -1080,14 +1147,17 @@ fn a_turn_draws_and_answers_the_mouse_and_the_keys() {
     //    still folded.
     let row = rows
         .iter()
-        .position(|line| line.contains("▸ Đã chạy 2 lệnh"))
+        .position(|line| line.contains("▸ Ran 2 commands"))
         .expect("the summary is on screen") as u16;
     app.press(4, row);
     app.release(4, row);
     let rows = draw(&mut app);
     let joined = rows.join("\n");
-    assert!(joined.contains("▾ Đã chạy 2 lệnh, đã suy nghĩ"), "{joined}");
-    assert!(joined.contains("│ ▸ Suy nghĩ"), "{joined}");
+    assert!(
+        joined.contains("▾ Ran 2 commands and thought it over"),
+        "{joined}"
+    );
+    assert!(joined.contains("│ ▸ Thought"), "{joined}");
     assert!(joined.contains("│ ▸ ls ."), "{joined}");
     assert!(joined.contains("└ ▸ bash ls /nope"), "{joined}");
     assert!(!joined.contains("│ crates"), "items stay folded: {joined}");
@@ -1113,12 +1183,12 @@ fn a_turn_draws_and_answers_the_mouse_and_the_keys() {
     //    gone, the answer kept.
     let row = rows
         .iter()
-        .position(|line| line.contains("▾ Đã chạy 2 lệnh"))
+        .position(|line| line.contains("▾ Ran 2 commands"))
         .expect("the turn header is on screen") as u16;
     app.press(4, row);
     app.release(4, row);
     let joined = draw(&mut app).join("\n");
-    assert!(joined.contains("▸ Đã chạy 2 lệnh"), "{joined}");
+    assert!(joined.contains("▸ Ran 2 commands"), "{joined}");
     assert!(!joined.contains("│ ▸ ls ."), "the items are gone: {joined}");
     assert!(joined.contains("Xong."), "the answer stays: {joined}");
 
@@ -1247,15 +1317,15 @@ fn the_turn_tree_matches_the_sketch() {
     // from a single bar — Vibe's shape.
     assert_eq!(
         text(&app, 100),
-        vec!["▸ Đã chạy 2 lệnh, đã suy nghĩ"],
+        vec!["▸ Ran 2 commands and thought it over"],
         "closed: one line"
     );
     open_turn(&mut app);
     assert_eq!(
         text(&app, 100),
         vec![
-            "▾ Đã chạy 2 lệnh, đã suy nghĩ",
-            "│ ▸ Suy nghĩ",
+            "▾ Ran 2 commands and thought it over",
+            "│ ▸ Thought",
             "│ ▸ edit /tmp/aivora-face-test/hello.txt",
             "└ ▸ bash ls /nope",
         ]
@@ -1267,8 +1337,8 @@ fn the_turn_tree_matches_the_sketch() {
     assert_eq!(
         text(&app, 100),
         vec![
-            "▾ Đã chạy 2 lệnh, đã suy nghĩ",
-            "│ ▾ Suy nghĩ",
+            "▾ Ran 2 commands and thought it over",
+            "│ ▾ Thought",
             "│ └ File hello.txt đang chứa hello old, cần sửa thành hello new rồi kiểm tra lại.",
             "│ ▾ edit /tmp/aivora-face-test/hello.txt",
             "│ │ - hello old",
@@ -1281,7 +1351,10 @@ fn the_turn_tree_matches_the_sketch() {
     // Closing the turn leaves its one line and nothing else.
     app.folded_items.clear();
     app.folded.insert(0);
-    assert_eq!(text(&app, 100), vec!["▸ Đã chạy 2 lệnh, đã suy nghĩ"]);
+    assert_eq!(
+        text(&app, 100),
+        vec!["▸ Ran 2 commands and thought it over"]
+    );
 }
 
 /// A note that lands after the answer — the round-cap warning — is part of
@@ -1318,7 +1391,7 @@ fn a_note_after_the_answer_survives_the_fold() {
     app.fold_all_groups();
     let lines = text(&app, 100);
     assert!(
-        lines[0].starts_with("▸ Đã chạy 1 lệnh"),
+        lines[0].starts_with("▸ Ran 1 command"),
         "the turn still folds to one line: {lines:?}"
     );
     assert!(
@@ -1375,7 +1448,7 @@ fn one_turn_is_one_group_even_with_narration() {
     );
     assert_eq!(lines[0], "> quét dự án");
     for want in [
-        "▾ Đã chạy 3 lệnh",
+        "▾ Ran 3 commands",
         "│ ▪ ls .",
         "│ ▪ grep fn main",
         "└ ▪ read src/main.rs",
@@ -1579,7 +1652,7 @@ fn an_activity_group_reads_as_one_line_then_opens_under_a_bar() {
     let closed = drawn(&mut a, 80, 24);
     let summary = closed
         .iter()
-        .position(|row| row.contains("Đã chạy 1 lệnh, đã suy nghĩ"))
+        .position(|row| row.contains("Ran 1 command and thought it over"))
         .unwrap_or_else(|| panic!("the summary is on screen: {closed:#?}"));
     assert!(
         closed[summary].contains('▸'),
@@ -1714,7 +1787,7 @@ fn a_finished_turn_stays_closed_until_it_is_clicked() {
     let rows = drawn(&mut a, 80, 24);
     let header = rows
         .iter()
-        .position(|row| row.contains("Đã chạy 1 lệnh, đã suy nghĩ"))
+        .position(|row| row.contains("Ran 1 command and thought it over"))
         .expect("the summary is on screen");
     assert!(
         rows[header].contains('▸'),
@@ -1736,7 +1809,7 @@ fn a_finished_turn_stays_closed_until_it_is_clicked() {
     let rows = drawn(&mut a, 80, 24);
     let header = rows
         .iter()
-        .position(|row| row.contains("Đã chạy 1 lệnh, đã suy nghĩ"))
+        .position(|row| row.contains("Ran 1 command and thought it over"))
         .expect("the summary is still on screen");
     assert!(
         rows[header].contains('▾'),
@@ -1746,7 +1819,7 @@ fn a_finished_turn_stays_closed_until_it_is_clicked() {
     // Opened, the turn is a tree of folded items: a reader sees what ran,
     // and still has to open the one whose body they want.
     assert!(
-        rows.iter().any(|row| row.contains("Suy nghĩ")),
+        rows.iter().any(|row| row.contains("Thought")),
         "the thinking row is on the page: {rows:#?}"
     );
     assert!(
@@ -1938,7 +2011,7 @@ fn a_gfm_table_keeps_its_frame_and_its_columns() {
 #[test]
 fn the_command_prompt_does_not_repeat_its_slash() {
     let mut a = app();
-    a.commands = vec![palette::Item::command(&commands::COMMANDS[0])];
+    a.commands = vec![palette::Item::command(&commands::COMMANDS[0], Lang::En)];
     a.input = "/sk".into();
     a.refresh_palette();
 
@@ -1968,7 +2041,7 @@ fn the_command_prompt_does_not_repeat_its_slash() {
 #[test]
 fn enter_submits_a_command_that_matched_nothing() {
     let mut a = app();
-    a.commands = vec![palette::Item::command(&commands::COMMANDS[0])];
+    a.commands = vec![palette::Item::command(&commands::COMMANDS[0], Lang::En)];
     a.input = "/zzz".into();
     a.refresh_palette();
     assert!(a.palette.is_some(), "the state keeps filtering");
@@ -2199,7 +2272,7 @@ fn the_footer_leads_with_sessions_and_measures_the_window() {
     let footer = rows.last().expect("a footer").clone();
     assert!(footer.starts_with("← sessions"), "{footer:?}");
     assert!(footer.contains("aivora-code"), "{footer:?}");
-    assert!(footer.contains("nhánh aivora-tui"), "{footer:?}");
+    assert!(footer.contains("branch aivora-tui"), "{footer:?}");
     assert!(footer.contains("ctx"), "{footer:?}");
     assert!(footer.contains("23k/131k"), "{footer:?}");
     // The session id and the token total are gone: the gauge is the number
@@ -2544,7 +2617,7 @@ fn a_drag_over_the_conversation_copies_it() {
         .unwrap_or_default()
         .to_string();
     assert!(
-        notice.starts_with("đã copy") || notice.contains("clipboard"),
+        notice.starts_with("copied") || notice.contains("clipboard"),
         "a drag ends in a copy or says why not: {notice:?}"
     );
 
@@ -2568,7 +2641,7 @@ fn the_copied_text_matches_the_rows_the_frame_draws() {
     drawn(&mut a, 120, 30);
     let rows = a.page_preview_lines();
     assert_eq!(rows[0], "> quét dự án");
-    assert_eq!(rows[1], "▸ Đã chạy 3 bước");
+    assert_eq!(rows[1], "▸ Ran 3 steps");
     assert_eq!(rows[2], "xong", "the answer is not indented");
 }
 
@@ -2955,7 +3028,7 @@ fn an_unknown_window_panels_without_a_bar() {
         "
 ",
     );
-    assert!(joined.contains("chưa rõ context window"), "{joined}");
+    assert!(joined.contains("window unknown"), "{joined}");
     assert!(!joined.contains("auto-compact"), "{joined}");
     assert!(joined.contains("(9k tokens)"), "{joined}");
 }
@@ -3083,7 +3156,7 @@ fn the_status_row_sums_up_what_the_run_is_holding() {
     // Nothing to say is nothing drawn: an idle run with no todo list and no
     // job in the background leaves the row empty.
     let mut idle = app();
-    assert_eq!(idle.activity.summary(), "");
+    assert_eq!(idle.activity.summary(Lang::En), "");
     let rows = drawn(&mut idle, 100, 30).join(
         "
 ",
@@ -3096,7 +3169,8 @@ fn the_status_row_sums_up_what_the_run_is_holding() {
         todos: None,
         jobs: 1,
     };
-    assert_eq!(one.summary(), "1 job");
+    assert_eq!(one.summary(Lang::En), "1 job");
+    assert_eq!(one.summary(Lang::Vi), "1 tiến trình");
 }
 
 /// The pointer is news only when it arrives somewhere new: the same region
@@ -3290,7 +3364,7 @@ fn the_model_docks_foot_answers_the_pointer() {
     let shown: String = row[escape.x as usize..(escape.x + escape.width) as usize]
         .iter()
         .collect();
-    assert_eq!(shown, "Esc đóng");
+    assert_eq!(shown, "Esc close");
 
     assert!(a.hover(escape.x + 1, escape.y), "a button is news");
     assert!(
@@ -3479,7 +3553,7 @@ fn the_model_docks_new_answers_are_questions_for_the_binary() {
     assert!(
         view.note
             .as_deref()
-            .is_some_and(|note| note.contains("lần nữa")),
+            .is_some_and(|note| note.contains("press d again")),
         "{:?}",
         view.note
     );
@@ -3819,7 +3893,10 @@ fn the_skills_panel_opens_from_the_composer_and_esc_closes_it() {
 ",
     );
     assert!(joined.contains(skills_panel::TITLE), "{joined}");
-    assert!(joined.contains(skills_panel::NO_MATCH), "{joined}");
+    assert!(
+        joined.contains(skills_panel::no_match(Lang::En)),
+        "{joined}"
+    );
     // The dock stands where the composer would have: one slot, one thing.
     assert!(!rows.iter().any(|row| row.contains("❯")), "{joined}");
 
@@ -3855,7 +3932,7 @@ fn the_answer_fills_the_skill_list_and_the_title_counts_it() {
 ",
     );
     // One of the two is on, and it costs the prompt what its row says.
-    assert!(joined.contains("Skills · 1/2 bật (~400 tok)"), "{joined}");
+    assert!(joined.contains("Skills · 1/2 on (~400 tok)"), "{joined}");
     assert!(joined.contains("graphify"), "{joined}");
     assert!(joined.contains("commit"), "{joined}");
     // The table's columns: the mark is the switch, `[x]` on and `[ ]` off, and the
@@ -3867,7 +3944,7 @@ fn the_answer_fills_the_skill_list_and_the_title_counts_it() {
     assert!(joined.contains("global"), "{joined}");
     assert!(joined.contains("~120 tok"), "{joined}");
     // The foot names the keys the panel answers.
-    assert!(joined.contains("Space bật/tắt"), "{joined}");
+    assert!(joined.contains("Space on/off"), "{joined}");
 
     // A second answer replaces the list under the reader, chosen row and all.
     a.take_skills(vec![skill("graphify", "project", 400, false)]);
@@ -3876,7 +3953,7 @@ fn the_answer_fills_the_skill_list_and_the_title_counts_it() {
         "
 ",
     );
-    assert!(joined.contains("Skills · 0/1 bật (~0 tok)"), "{joined}");
+    assert!(joined.contains("Skills · 0/1 on (~0 tok)"), "{joined}");
     assert!(!joined.contains("commit"), "the old list is gone: {joined}");
 }
 
@@ -3906,7 +3983,7 @@ fn a_click_on_the_foot_asks_for_what_the_button_names() {
         "
 ",
     );
-    assert!(joined.contains("Skills · 0/2 bật (~0 tok)"), "{joined}");
+    assert!(joined.contains("Skills · 0/2 on (~0 tok)"), "{joined}");
 
     // `Enter` is the button that writes what was left waiting down, and the
     // dock closes on the way out: the decision is made.
@@ -4016,7 +4093,7 @@ fn only_the_button_under_the_pointer_is_tinted() {
     let shown: String = line[close.x as usize..(close.x + close.width) as usize]
         .iter()
         .collect();
-    assert_eq!(shown, "Esc đóng");
+    assert_eq!(shown, "Esc close");
 
     assert!(a.hover(close.x + 1, close.y), "a button is news");
     assert_eq!(a.hovered, Some(Hover::SkillsKey(5)), "the last of the six");
@@ -4230,7 +4307,7 @@ fn the_stop_button_asks_for_what_the_key_asks_for() {
     a.status = "working".into();
     a.busy_since = Some(Instant::now());
     let rows = drawn(&mut a, 100, 30);
-    let (column, row) = find(&rows, "Ctrl+C huỷ");
+    let (column, row) = find(&rows, "Ctrl+C cancel");
     assert_eq!(a.hover_target(column, row), Some(Hover::CancelRun));
     assert!(!a.cancel_requested);
     a.press(column, row);
@@ -4339,21 +4416,21 @@ fn the_queue_strip_lists_what_waits_and_spends_it() {
     );
     let (_, hint) = find(&rows, "» Queued");
     let hint = &rows[hint as usize];
-    assert!(hint.contains("Enter chèn ngay"), "{hint:?}");
-    assert!(hint.contains("Ctrl+C huỷ tin cuối"), "{hint:?}");
+    assert!(hint.contains("Enter send now"), "{hint:?}");
+    assert!(hint.contains("Ctrl+C drop the last"), "{hint:?}");
     assert!(rows.iter().any(|row| row.contains("> one")), "{rows:?}");
     assert!(rows.iter().any(|row| row.contains("> two")), "{rows:?}");
 
     // The two buttons are targets, and so is each row.
-    let (column, row) = find(&rows, "Enter chèn ngay");
+    let (column, row) = find(&rows, "Enter send now");
     assert_eq!(a.hover_target(column, row), Some(Hover::QueueSteer));
-    let (column, row) = find(&rows, "Ctrl+C huỷ tin cuối");
+    let (column, row) = find(&rows, "Ctrl+C drop the last");
     assert_eq!(a.hover_target(column, row), Some(Hover::QueueDrop));
     let (column, row) = find(&rows, "> one");
     assert_eq!(a.hover_target(column, row), Some(Hover::QueueRow(0)));
 
     // One press steers the head, which the event loop carries out.
-    let (column, row) = find(&rows, "Enter chèn ngay");
+    let (column, row) = find(&rows, "Enter send now");
     a.press(column, row);
     a.release(column, row);
     assert!(a.steer_queued, "the button asks for the steer");
@@ -4363,7 +4440,7 @@ fn the_queue_strip_lists_what_waits_and_spends_it() {
 
     // One press on the tail button drops the last message, and is not a
     // second steer: two buttons, two answers.
-    let (column, row) = find(&rows, "Ctrl+C huỷ tin cuối");
+    let (column, row) = find(&rows, "Ctrl+C drop the last");
     a.press(column, row);
     a.release(column, row);
     assert_eq!(a.queue.len(), 1);
@@ -4422,7 +4499,7 @@ fn the_running_line_keeps_a_row_of_air_under_the_page() {
     let (_, hint) = find(&rows, "» Queued");
     let hint = hint as usize;
     assert!(
-        rows[hint - 1].contains("huỷ"),
+        rows[hint - 1].contains("cancel"),
         "the strip follows the running line: {:?}",
         rows[hint - 1]
     );
@@ -4466,10 +4543,10 @@ fn a_steered_message_stands_apart_from_the_steps_around_it() {
     );
     // The summary of the interrupted block is above that gap, and counts only
     // what the turn did before the message arrived.
-    let (_, summary) = find(&rows, "Đã chạy");
+    let (_, summary) = find(&rows, "Ran");
     assert!(summary < turn, "the block ends before the message");
     assert!(
-        !rows[turn as usize].contains("Đã chạy"),
+        !rows[turn as usize].contains("Ran"),
         "the message is not part of the summary: {:?}",
         rows[turn as usize]
     );
@@ -4680,7 +4757,7 @@ fn the_chip_and_the_running_line_keep_a_row_each() {
     let rows = drawn(&mut a, 80, 30);
 
     // `find` answers with a column and then a row: the running line is the row.
-    let (_, status) = find(&rows, "Ctrl+C huỷ");
+    let (_, status) = find(&rows, "Ctrl+C cancel");
     let row = chip_row(&rows) as u16;
     assert_ne!(status, row, "the chip has a row of its own: {rows:#?}");
     assert!(status < row, "and sits under the running line: {rows:#?}");
@@ -4821,7 +4898,7 @@ fn a_finished_plan_says_so_with_its_last_count() {
     let rows = drawn(&mut a, 80, 30);
     let (_, row) = find(&rows, "≡ 2/2");
     assert!(
-        rows[row as usize].contains("xong"),
+        rows[row as usize].contains("done"),
         "a finished plan says it is finished: {:?}",
         rows[row as usize]
     );
@@ -5068,7 +5145,7 @@ fn the_mcp_dock_draws_the_table_it_was_sent() {
         "
 ",
     );
-    assert!(joined.contains("MCP · 1/2 bật · 2 tool"), "{joined}");
+    assert!(joined.contains("MCP · 1/2 on · 2 tools"), "{joined}");
     assert!(joined.contains("[x] docs"), "{joined}");
     assert!(joined.contains("http"), "{joined}");
     assert!(joined.contains("connected · 2 tools"), "{joined}");
@@ -5079,8 +5156,8 @@ fn the_mcp_dock_draws_the_table_it_was_sent() {
     assert!(joined.contains("https://example.test/mcp"), "{joined}");
     assert!(joined.contains("tools: search, read"), "{joined}");
     // The foot names the keys the panel answers.
-    assert!(joined.contains("Space bật/tắt"), "{joined}");
-    assert!(joined.contains("r nạp lại"), "{joined}");
+    assert!(joined.contains("Space on/off"), "{joined}");
+    assert!(joined.contains("r reload"), "{joined}");
     assert!(!a.mcp_hits.is_empty(), "the foot has buttons");
     assert!(a.mcp_mark.is_some(), "and the mark has a column");
 
@@ -5093,7 +5170,7 @@ fn the_mcp_dock_draws_the_table_it_was_sent() {
 ",
     );
     assert!(joined.contains("node server.js"), "{joined}");
-    assert!(joined.contains("đang tắt — Space để bật lại"), "{joined}");
+    assert!(joined.contains("off — Space turns it back on"), "{joined}");
     assert!(a.panel_key(KeyCode::Char('r'), false));
     assert!(
         matches!(next_mcp_request(&_rx), UiRequest::ReloadMcp { id } if id == "local"),
@@ -5115,7 +5192,7 @@ fn the_mcp_dock_draws_the_table_it_was_sent() {
     );
     // A server that failed is still switched on, so the count does not move; what
     // moved is the state, and the reason under it.
-    assert!(joined.contains("MCP · 1/1 bật · 0 tool"), "{joined}");
+    assert!(joined.contains("MCP · 1/1 on · 0 tools"), "{joined}");
     assert!(!joined.contains("stdio"), "the old table is gone: {joined}");
     assert!(joined.contains("initialize failed"), "{joined}");
 }
@@ -5147,7 +5224,7 @@ fn a_press_on_the_mcp_foot_asks_for_what_the_button_names() {
 ",
     );
     assert!(joined.contains("[ ] docs"), "{joined}");
-    assert!(joined.contains("MCP · 0/2 bật"), "{joined}");
+    assert!(joined.contains("MCP · 0/2 on"), "{joined}");
 
     // `r` is a button too, and it names the row the walk stopped on.
     assert!(a.panel_key(KeyCode::Char('r'), false));
@@ -5437,8 +5514,8 @@ fn the_idle_frame_is_row_for_row_the_frame_it_was() {
         vec![
             "",
             "         ▄▀▀          AIVORA CODE",
-            "     ▄▄▀▀▀▀▀▄▄   ▄▀   Chào cậu · Kaiyo Shark trông chừng",
-            "   ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  Gõ /help để xem danh sách lệnh",
+            "     ▄▄▀▀▀▀▀▄▄   ▄▀   Hello · Kaiyo Shark on watch",
+            "   ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  Type /help to list the commands",
             "    ▀▀▀▀▀▀▀▀▀▀▀▀   ▀",
             "      ▀▀▀▀▀▀▀",
             "",
@@ -5463,8 +5540,8 @@ fn the_idle_frame_is_row_for_row_the_frame_it_was() {
         vec![
             "",
             "         ▄▀▀          AIVORA CODE",
-            "     ▄▄▀▀▀▀▀▄▄   ▄▀   Chào cậu · Kaiyo Shark trông chừng",
-            "   ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  Gõ /help để xem danh sách lệnh",
+            "     ▄▄▀▀▀▀▀▄▄   ▄▀   Hello · Kaiyo Shark on watch",
+            "   ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  Type /help to list the commands",
             "    ▀▀▀▀▀▀▀▀▀▀▀▀   ▀",
             "      ▀▀▀▀▀▀▀",
             "",

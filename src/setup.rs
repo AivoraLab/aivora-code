@@ -132,22 +132,16 @@ pub(crate) fn check_terminal(
     print: bool,
     stdin_is_terminal: bool,
     stdout_is_terminal: bool,
+    lang: Lang,
 ) -> Result<()> {
     if print {
-        return Err(exit_error(
-            2,
-            "setup là một wizard trên terminal và không chạy cùng --print: chạy `aivora setup` \
-             riêng, rồi dùng --print sau đó",
-        ));
+        return Err(exit_error(2, lang::setup::refused_print(lang)));
     }
     if !stdin_is_terminal || !stdout_is_terminal {
         return Err(exit_error(
             2,
-            format!(
-                "setup cần một terminal: stdin hoặc stdout đang được chuyển hướng. Chạy `aivora \
-                 setup` trong terminal, hoặc viết thẳng [providers.<id>] vào {}",
-                config_path().display()
-            ),
+            lang::setup::refused_redirected(lang)
+                .replace("{path}", &config_path().display().to_string()),
         ));
     }
     Ok(())
@@ -330,14 +324,18 @@ impl ModelSource for Endpoints {
 /// a timeout are told apart.
 pub(crate) fn model_choices(
     listing: Result<Vec<(String, Option<u32>)>, String>,
+    lang: Lang,
 ) -> (Vec<(String, Option<u32>)>, Option<String>) {
     match listing {
         Ok(ids) if !ids.is_empty() => (ids, None),
         Ok(_) => (
             Vec::new(),
-            Some("endpoint không liệt kê model nào: gõ tay mã model".to_string()),
+            Some(lang::setup::empty_listing(lang).to_string()),
         ),
-        Err(why) => (Vec::new(), Some(format!("{why} — gõ tay mã model"))),
+        Err(why) => (
+            Vec::new(),
+            Some(format!("{why}{}", lang::setup::type_model_id(lang))),
+        ),
     }
 }
 
@@ -351,15 +349,20 @@ pub(crate) async fn run_wizard(
     cfg: &AivoraConfig,
     source: &dyn ModelSource,
 ) -> Result<Option<String>> {
-    println!("\naivora-code {} — cấu hình lần đầu", VERSION);
-    println!("Năm bước; câu hỏi nào có giá trị trong ngoặc thì Enter là dùng giá trị đó.\n");
+    // Step 1, and the only question that cannot wait for an answer to itself: the
+    // rest of the wizard is written in whatever this one decides, so it asks in
+    // both languages at once and takes English for an Enter.
+    let path = config_path();
+    let lang = ask_language(&path)?;
+    println!("{}", lang::setup::heading(lang));
+    println!("{}\n", lang::setup::intro(lang));
 
-    // 1. Which endpoint, from the table or a custom one.
-    let preset = ask_preset()?;
-    // 2. The URL, defaulted to the row's own.
-    let base_url = ask_base_url(preset)?;
-    // 3. The key: the name of a variable, or the key itself.
-    let (api_key_env, api_key, run_key) = ask_key(preset)?;
+    // 2. Which endpoint, from the table or a custom one.
+    let preset = ask_preset(lang)?;
+    // 3. The URL, defaulted to the row's own.
+    let base_url = ask_base_url(preset, lang)?;
+    // 4. The key: the name of a variable, or the key itself.
+    let (api_key_env, api_key, run_key) = ask_key(preset, lang)?;
     let mut answers = Answers {
         preset,
         base_url,
@@ -367,26 +370,64 @@ pub(crate) async fn run_wizard(
         api_key,
         ..Answers::default()
     };
-    // 4. The model, asked with the key the run will use rather than a second
+    // 5. The model, asked with the key the run will use rather than a second
     // guess at where it comes from.
     let key = listing_key(cfg, &answers, &run_key);
-    let (model, stated) = ask_model(source, &answers.base_url, &key).await?;
+    let (model, stated) = ask_model(source, &answers.base_url, &key, lang).await?;
     answers.model = model;
-    // 5. The window and the answer cap, with what the endpoint stated as a hint
+    // 6. The window and the answer cap, with what the endpoint stated as a hint
     // rather than as a value: a number the reader did not type must not end up in
     // the file.
-    answers.context = ask_context(stated)?;
-    answers.output = ask_output_tokens()?;
+    answers.context = ask_context(stated, lang)?;
+    answers.output = ask_output_tokens(lang)?;
 
     let (id, profile) = profile_from(&answers);
-    let path = config_path();
     save(&path, &id, &profile)?;
     println!(
-        "đã lưu profile `{id}` (model {}) vào {} — lần chạy sau dùng luôn profile này",
-        profile.model,
-        path.display()
+        "{}",
+        lang::setup::saved(lang)
+            .replace("{id}", &id)
+            .replace("{model}", &profile.model)
+            .replace("{path}", &path.display().to_string())
     );
     Ok((!run_key.is_empty()).then_some(run_key))
+}
+
+/// Step 1: the language, written down before anything is asked in it.
+///
+/// The answer is saved at once rather than at the end, so a wizard abandoned at
+/// step 3 still leaves the reader with the language they chose. English is the
+/// default because it is the default everywhere else: an Enter here has to mean
+/// what an absent key means in the file.
+fn ask_language(path: &Path) -> Result<Lang> {
+    loop {
+        let typed = read_line(lang::setup::LANGUAGE)?;
+        if let Some(lang) = language_from(path, &typed)? {
+            return Ok(lang);
+        }
+    }
+}
+
+/// The decision behind step 1, apart from the keyboard: the word that was typed,
+/// or `None` for one that is not a language and asks again.
+///
+/// English is the default because it is the default everywhere else: an Enter
+/// here has to mean what an absent key means in the file. The answer is written
+/// at once rather than at the end of the wizard, so a run abandoned at step 3
+/// still leaves the reader with the language they chose.
+pub(crate) fn language_from(path: &Path, typed: &str) -> Result<Option<Lang>> {
+    let typed = typed.trim();
+    let lang = if typed.is_empty() {
+        Lang::En
+    } else {
+        match Lang::parse(typed) {
+            Some(lang) => lang,
+            None => return Ok(None),
+        }
+    };
+    aivora_config::set_language(path, config_language(lang))
+        .with_context(|| format!("write language into {}", path.display()))?;
+    Ok(Some(lang))
 }
 
 /// The key step 4's fetch goes out with.
@@ -417,28 +458,32 @@ fn listing_key(cfg: &AivoraConfig, answers: &Answers, run_key: &str) -> String {
 /// The first row is the default answer, because the question is a choice between
 /// endpoints a reader has usually already decided about, and Enter should not
 /// demand a number for the most common one.
-fn ask_preset() -> Result<usize> {
+fn ask_preset(lang: Lang) -> Result<usize> {
     let last = PRESETS.len() + 1;
-    println!("1/5 chọn nhà cung cấp:");
+    println!("{}", lang::setup::ask_providers(lang));
     for (index, preset) in PRESETS.iter().enumerate() {
         println!(
             "  {}. {:<12} {} — {}",
             index + 1,
-            preset.label,
+            lang::setup::preset::label(lang, preset.label),
             preset.base_url,
-            preset.note
+            lang::setup::preset::note(lang, index, preset.note)
         );
     }
-    println!("  {last}. Custom OpenAI-compatible — tự nhập base url");
+    println!("  {last}. {}", lang::setup::custom_row(lang));
     loop {
-        let typed = read_line(&format!("chọn [1-{last}, Enter = 1]: "))?;
+        let prompt = lang::setup::choose_number(lang).replace("{last}", &last.to_string());
+        let typed = read_line(&prompt)?;
         let typed = typed.trim();
         if typed.is_empty() {
             return Ok(0);
         }
         match typed.parse::<usize>() {
             Ok(choice) if (1..=last).contains(&choice) => return Ok(choice - 1),
-            _ => println!("chọn một số từ 1 đến {last}"),
+            _ => println!(
+                "{}",
+                lang::setup::out_of_range(lang).replace("{last}", &last.to_string())
+            ),
         }
     }
 }
@@ -449,23 +494,23 @@ fn ask_preset() -> Result<usize> {
 /// repeats until there is something to save: an endpoint is the one thing the
 /// wizard cannot guess, and a profile written without one is a config file the
 /// loader refuses.
-fn ask_base_url(preset: usize) -> Result<String> {
+fn ask_base_url(preset: usize, lang: Lang) -> Result<String> {
     let default = preset_at(preset).map_or("", |preset| preset.base_url);
     loop {
         let prompt = if default.is_empty() {
-            "2/5 base url (OpenAI-compatible, ví dụ https://api.example.com/v1): ".to_string()
+            lang::setup::base_url(lang).to_string()
         } else {
-            format!("2/5 base url [Enter = {default}]: ")
+            lang::setup::base_url_default(lang).replace("{default}", default)
         };
         let typed = read_line(&prompt)?;
         let typed = typed.trim();
         let url = if typed.is_empty() { default } else { typed };
         if url.is_empty() {
-            println!("cần một base url: endpoint là thứ duy nhất không đoán được");
+            println!("{}", lang::setup::url_needed(lang));
             continue;
         }
         if !(url.starts_with("http://") || url.starts_with("https://")) {
-            println!("base url phải bắt đầu bằng http:// hoặc https://");
+            println!("{}", lang::setup::url_scheme(lang));
             continue;
         }
         return Ok(url.to_string());
@@ -483,19 +528,17 @@ fn ask_base_url(preset: usize) -> Result<String> {
 /// Returns `(api_key_env, api_key, run_key)`, where `run_key` is a key pasted only
 /// for this process — the named variable being unset is the one situation where
 /// the wizard's own next step would otherwise go out without a key.
-fn ask_key(preset: usize) -> Result<(String, String, String)> {
+fn ask_key(preset: usize, lang: Lang) -> Result<(String, String, String)> {
     let needs_key = preset_at(preset).is_none_or(|preset| preset.needs_key);
-    println!("\n3/5 API key");
+    println!("{}", lang::setup::key_heading(lang));
     if !needs_key {
-        println!("endpoint local không cần key: bỏ trống cả hai là được.");
+        println!("{}", lang::setup::key_optional(lang));
     }
     loop {
-        let choice = read_line(
-            "  (a) ghi tên biến môi trường, hay (b) ghi thẳng key vào config? [a/b, Enter = a]: ",
-        )?;
+        let choice = read_line(lang::setup::key_choice(lang))?;
         match choice.trim().to_ascii_lowercase().as_str() {
             "" | "a" => {
-                let typed = read_line("  tên biến môi trường [Enter = AIVORA_API_KEY]: ")?;
+                let typed = read_line(lang::setup::key_env_name(lang))?;
                 let name = if typed.trim().is_empty() {
                     DEFAULT_API_KEY_ENV.to_string()
                 } else {
@@ -506,10 +549,7 @@ fn ask_key(preset: usize) -> Result<(String, String, String)> {
                 // config for it, and losing five answers to a file that cannot be
                 // read back is the worse way to learn it.
                 if !env_name_shape(&name) {
-                    println!(
-                        "  một tên biến chỉ gồm chữ, số và dấu gạch dưới và không bắt đầu bằng \
-                         số — nếu vừa dán key vào đây thì chọn (b)"
-                    );
+                    println!("{}", lang::setup::key_env_shape(lang));
                     continue;
                 }
                 // The variable is this process's only way to a key the file does
@@ -518,24 +558,25 @@ fn ask_key(preset: usize) -> Result<(String, String, String)> {
                 // between a configured run and a run that stops on 401.
                 let mut run_key = String::new();
                 if std::env::var(&name).map_or(true, |value| value.is_empty()) {
-                    println!("  biến {name} chưa được đặt trong môi trường này");
-                    let pasted = read_secret(
-                        "  dán key để dùng cho lần chạy này (không ghi vào file, Enter = bỏ qua): ",
-                    )?;
+                    println!(
+                        "{}",
+                        lang::setup::key_env_unset(lang).replace("{name}", &name)
+                    );
+                    let pasted = read_secret(lang::setup::key_paste_once(lang), lang)?;
                     run_key = pasted.trim().to_string();
                 }
                 return Ok((name, String::new(), run_key));
             }
             "b" => {
-                let key = read_secret("  dán API key (không hiện ký tự): ")?;
+                let key = read_secret(lang::setup::key_paste(lang), lang)?;
                 let key = key.trim().to_string();
                 if key.is_empty() && needs_key {
-                    println!("  cần một key: endpoint này sẽ trả 401 nếu không có");
+                    println!("{}", lang::setup::key_needed(lang));
                     continue;
                 }
                 return Ok((String::new(), key, String::new()));
             }
-            _ => println!("  chọn a hoặc b"),
+            _ => println!("{}", lang::setup::key_choice_shape(lang)),
         }
     }
 }
@@ -570,14 +611,18 @@ async fn ask_model(
     source: &dyn ModelSource,
     base_url: &str,
     api_key: &str,
+    lang: Lang,
 ) -> Result<(String, Option<u32>)> {
-    let (ids, note) = if ask_yes("4/5 hỏi /models để lấy danh sách model? [Y/n]: ")? {
-        println!("đang hỏi {base_url} ...");
-        model_choices(source.list(base_url, api_key).await)
+    let (ids, note) = if ask_yes(lang::setup::ask_models(lang), lang)? {
+        println!(
+            "{}",
+            lang::setup::asking(lang).replace("{base_url}", base_url)
+        );
+        model_choices(source.list(base_url, api_key).await, lang)
     } else {
         (
             Vec::new(),
-            Some("đã bỏ qua /models: gõ tay mã model".to_string()),
+            Some(lang::setup::skipped_listing(lang).to_string()),
         )
     };
     if let Some(note) = &note {
@@ -590,7 +635,7 @@ async fn ask_model(
         }
     }
     loop {
-        let typed = read_line("  mã model (số trong danh sách, hoặc id): ")?;
+        let typed = read_line(lang::setup::model_prompt(lang))?;
         let typed = typed.trim();
         if let Ok(choice) = typed.parse::<usize>() {
             if let Some((id, window)) = choice.checked_sub(1).and_then(|row| ids.get(row)) {
@@ -600,7 +645,7 @@ async fn ask_model(
         if !typed.is_empty() {
             return Ok((typed.to_string(), None));
         }
-        println!("  cần một mã model: chạy không có model thì không có gì để gửi");
+        println!("{}", lang::setup::model_needed(lang));
     }
 }
 
@@ -611,14 +656,13 @@ async fn ask_model(
 /// wrote a number back would freeze today's answer into the file. The parse is
 /// the config crate's — the same function the panel's field uses — so the two
 /// cannot accept different shapes.
-fn ask_context(stated: Option<u32>) -> Result<Option<u32>> {
+fn ask_context(stated: Option<u32>, lang: Lang) -> Result<Option<u32>> {
     loop {
         let prompt = match stated {
-            Some(window) => format!(
-                "5/5 context window, ví dụ 128k (Enter = mặc định của hệ thống; endpoint báo \
-                 {window}): "
-            ),
-            None => "5/5 context window, ví dụ 128k (Enter = mặc định của hệ thống): ".to_string(),
+            Some(window) => {
+                lang::setup::context_prompt_stated(lang).replace("{window}", &window.to_string())
+            }
+            None => lang::setup::context_prompt(lang).to_string(),
         };
         let typed = read_line(&prompt)?;
         match parse_context_window(&typed) {
@@ -643,10 +687,9 @@ fn ask_context(stated: Option<u32>) -> Result<Option<u32>> {
 /// No floor is offered or enforced: a window below the compaction floor is a
 /// broken run, while a cap of 512 tokens is a short answer and a perfectly good
 /// setting.
-fn ask_output_tokens() -> Result<Option<u32>> {
+fn ask_output_tokens(lang: Lang) -> Result<Option<u32>> {
     loop {
-        let typed =
-            read_line("5/5 số token trả ra tối đa, ví dụ 8k (Enter = để endpoint tự quyết): ")?;
+        let typed = read_line(lang::setup::output_prompt(lang))?;
         // Named in full rather than imported: this file reaches the window's
         // parser through the crate-root glob, and the answer cap's parser is not
         // in that import list.
@@ -660,13 +703,13 @@ fn ask_output_tokens() -> Result<Option<u32>> {
 }
 
 /// Ask a yes/no question, with `y` as the answer and Enter as the default.
-fn ask_yes(prompt: &str) -> Result<bool> {
+fn ask_yes(prompt: &str, lang: Lang) -> Result<bool> {
     loop {
         let typed = read_line(prompt)?;
         match typed.trim().to_ascii_lowercase().as_str() {
             "" | "y" | "yes" | "c" | "có" => return Ok(true),
             "n" | "no" | "không" => return Ok(false),
-            _ => println!("  trả lời y hoặc n"),
+            _ => println!("{}", lang::setup::yes_or_no(lang)),
         }
     }
 }
@@ -679,7 +722,7 @@ fn read_line(prompt: &str) -> Result<String> {
     if std::io::stdin().lock().read_line(&mut line)? == 0 {
         // End of input is not an answer: a wizard that read it as "the default"
         // would write a profile nobody described.
-        return Err(exit_error(2, "setup: hết dữ liệu nhập (stdin đã đóng)"));
+        return Err(exit_error(2, lang::setup::end_of_input(Lang::En)));
     }
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
@@ -698,11 +741,11 @@ fn read_line(prompt: &str) -> Result<String> {
 /// use, after one warning on stderr saying it will appear on screen. Stopping
 /// there would leave a machine that can be configured unconfigured; a key typed in
 /// the open is at least a decision the reader made after being told.
-fn read_secret(prompt: &str) -> Result<String> {
+fn read_secret(prompt: &str, lang: Lang) -> Result<String> {
     print!("{prompt}");
     std::io::stdout().flush()?;
     let Some(_raw) = RawMode::on() else {
-        eprintln!("warning: không bật được chế độ ẩn ký tự: key sẽ hiện trên màn hình");
+        eprintln!("{}", lang::setup::no_raw_mode(lang));
         return read_line("");
     };
     let mut typed = String::new();
@@ -734,7 +777,7 @@ fn read_secret(prompt: &str) -> Result<String> {
                     .modifiers
                     .contains(crossterm::event::KeyModifiers::CONTROL) =>
             {
-                return Err(exit_error(130, "setup đã bị huỷ"));
+                return Err(exit_error(130, lang::setup::cancelled(lang)));
             }
             crossterm::event::KeyCode::Char(ch) => {
                 typed.push(ch);

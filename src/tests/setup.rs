@@ -90,7 +90,7 @@ fn the_wizard_opens_only_on_a_first_interactive_run() {
 #[test]
 fn setup_is_refused_without_a_terminal_or_with_print() {
     assert!(
-        check_terminal(false, true, true).is_ok(),
+        check_terminal(false, true, true, Lang::En).is_ok(),
         "a terminal with no --print is where the wizard runs"
     );
 
@@ -99,7 +99,7 @@ fn setup_is_refused_without_a_terminal_or_with_print() {
         (false, true, false, "redirected stdout"),
         (true, true, true, "--print"),
     ] {
-        let refused = check_terminal(print, stdin, stdout).expect_err(why);
+        let refused = check_terminal(print, stdin, stdout, Lang::En).expect_err(why);
         let text = format!("{refused:#}");
         assert!(
             text.contains("aivora setup"),
@@ -385,7 +385,10 @@ fn every_preset_names_a_distinct_endpoint() {
 /// keeps the wizard alive on an endpoint with no `/models`.
 #[test]
 fn a_listing_that_fails_invites_a_typed_model_instead() {
-    let (ids, note) = model_choices(Err("không tải được /models — HTTP 401".to_string()));
+    let (ids, note) = model_choices(
+        Err("không tải được /models — HTTP 401".to_string()),
+        Lang::Vi,
+    );
     assert!(ids.is_empty());
     let note = note.expect("a line to show before the question");
     assert!(note.contains("gõ tay"), "{note}");
@@ -394,7 +397,7 @@ fn a_listing_that_fails_invites_a_typed_model_instead() {
         "the endpoint's reason is kept: {note}"
     );
 
-    let (ids, note) = model_choices(Ok(Vec::new()));
+    let (ids, note) = model_choices(Ok(Vec::new()), Lang::Vi);
     assert!(ids.is_empty(), "an empty listing offers nothing");
     assert!(
         note.as_deref().is_some_and(|note| note.contains("gõ tay")),
@@ -402,7 +405,7 @@ fn a_listing_that_fails_invites_a_typed_model_instead() {
     );
 
     let listed = vec![("some-model".to_string(), Some(200_000))];
-    let (ids, note) = model_choices(Ok(listed.clone()));
+    let (ids, note) = model_choices(Ok(listed.clone()), Lang::Vi);
     assert_eq!(ids, listed);
     assert!(note.is_none(), "a listing needs no excuse: {note:?}");
 }
@@ -426,7 +429,7 @@ async fn the_model_step_asks_the_source_it_was_given() {
         }
     }
 
-    let listed = model_choices(Stub.list("http://127.0.0.1:1/v1", "k-test").await);
+    let listed = model_choices(Stub.list("http://127.0.0.1:1/v1", "k-test").await, Lang::Vi);
     assert_eq!(
         listed.0,
         vec![("http://127.0.0.1:1/v1|k-test".to_string(), Some(128_000u32))],
@@ -436,7 +439,7 @@ async fn the_model_step_asks_the_source_it_was_given() {
 
     // A source that answers with a failure lands on the invitation, not on a
     // panic: the wizard's next step is a typed id either way.
-    let failed = model_choices(Stub.list("", "k-test").await);
+    let failed = model_choices(Stub.list("", "k-test").await, Lang::Vi);
     assert!(failed.0.is_empty());
     assert!(failed
         .1

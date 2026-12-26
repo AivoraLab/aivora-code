@@ -15,6 +15,8 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::lang::{self, Lang};
+
 /// The six parts of a window, in the order the bar paints them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
@@ -245,28 +247,25 @@ pub fn tokens_text(tokens: u64) -> String {
 
 /// The panel's title row: `Context  5% (57k of 1.05M tokens)`, or what is left
 /// to say when nobody resolved a window.
-pub fn title(breakdown: &ContextBreakdown) -> String {
+pub fn title(breakdown: &ContextBreakdown, lang: Lang) -> String {
     let used = breakdown.used();
+    let used_text = tokens_text(used);
     match breakdown.window.filter(|window| *window > 0) {
-        Some(window) => format!(
-            "Context  {} ({} of {} tokens)",
-            percent_text(used, window),
-            tokens_text(used),
-            tokens_text(window)
+        Some(window) => lang::context::title(
+            lang,
+            &used_text,
+            Some((&percent_text(used, window), &tokens_text(window))),
         ),
-        None => format!(
-            "Context ({} tokens · chưa rõ context window)",
-            tokens_text(used)
-        ),
+        None => lang::context::title(lang, &used_text, None),
     }
 }
 
 /// The mark above the bar: `auto-compact at 87% ▼`, or `None` when there is no
 /// window to be a fraction of.
-pub fn threshold(breakdown: &ContextBreakdown) -> Option<String> {
+pub fn threshold(breakdown: &ContextBreakdown, lang: Lang) -> Option<String> {
     breakdown
         .auto_compact_at()
-        .map(|percent| format!("auto-compact at {percent}% ▼"))
+        .map(|percent| lang::context::mark(lang, percent))
 }
 
 /// The column the `▼` of [`threshold`] sits on, out of a bar `cells` wide: the
@@ -410,7 +409,7 @@ pub struct Hit {
 /// reading, not a control — so this is the whole of the panel's hit list, and an
 /// empty answer means the frame had no foot to point at.
 pub fn footer_hits(breakdown: &ContextBreakdown, width: u16, height: u16) -> Vec<Hit> {
-    let (_, footer) = draw(breakdown, width, height, false);
+    let (_, footer) = draw(breakdown, width, height, false, Lang::En);
     let Some(row) = footer else {
         return Vec::new();
     };
@@ -435,8 +434,13 @@ pub fn footer_hits(breakdown: &ContextBreakdown, width: u16, height: u16) -> Vec
 /// legend rows, never the other way round. Every row fills exactly `width`
 /// columns, so the inside of the frame is one rectangle and no row ends short of
 /// it, and a panel with no room at all draws nothing.
-pub fn panel(breakdown: &ContextBreakdown, width: u16, height: u16) -> Vec<Line<'static>> {
-    draw(breakdown, width, height, false).0
+pub fn panel(
+    breakdown: &ContextBreakdown,
+    width: u16,
+    height: u16,
+    lang: Lang,
+) -> Vec<Line<'static>> {
+    draw(breakdown, width, height, false, lang).0
 }
 
 /// The panel with the pointer on its foot.
@@ -449,8 +453,9 @@ pub fn panel_hovered(
     width: u16,
     height: u16,
     hovered: bool,
+    lang: Lang,
 ) -> Vec<Line<'static>> {
-    draw(breakdown, width, height, hovered).0
+    draw(breakdown, width, height, hovered, lang).0
 }
 
 /// The rows, and which of them carries the foot's button.
@@ -463,6 +468,7 @@ fn draw(
     width: u16,
     height: u16,
     hovered: bool,
+    lang: Lang,
 ) -> (Vec<Line<'static>>, Option<u16>) {
     let width = width as usize;
     let height = height as usize;
@@ -470,8 +476,8 @@ fn draw(
         return (Vec::new(), None);
     }
     let mut rows: Vec<Line<'static>> = Vec::new();
-    rows.push(fill(title_row(breakdown, width), width));
-    if let Some(mark) = threshold(breakdown) {
+    rows.push(fill(title_row(breakdown, width, lang), width));
+    if let Some(mark) = threshold(breakdown, lang) {
         rows.push(fill(
             clip(
                 marked(mark, threshold_column(breakdown, width as u16), width),
@@ -576,9 +582,9 @@ fn marked(mark: String, column: u16, width: usize) -> String {
 /// styling could not show anyway: spent tokens are `█`, room before the
 /// threshold is `░`, and the reserve is `▒`, so the three things the reader is
 /// comparing stay apart without a palette.
-pub fn plain(breakdown: &ContextBreakdown, width: usize) -> Vec<String> {
-    let mut rows = vec![title(breakdown)];
-    if let Some(mark) = threshold(breakdown) {
+pub fn plain(breakdown: &ContextBreakdown, width: usize, lang: Lang) -> Vec<String> {
+    let mut rows = vec![title(breakdown, lang)];
+    if let Some(mark) = threshold(breakdown, lang) {
         rows.push(marked(
             mark,
             threshold_column(breakdown, width as u16),
@@ -597,10 +603,10 @@ pub fn plain(breakdown: &ContextBreakdown, width: usize) -> Vec<String> {
         rows.push(row);
     }
     if breakdown.overflow() {
-        rows.push(format!(
-            "quá ngưỡng auto-compact: {} trên {} tokens",
-            tokens_text(breakdown.used()),
-            tokens_text(breakdown.limit().unwrap_or(0))
+        rows.push(lang::context::overflow(
+            lang,
+            &tokens_text(breakdown.used()),
+            &tokens_text(breakdown.limit().unwrap_or(0)),
         ));
     }
     rows
@@ -637,9 +643,9 @@ fn clip_text(line: String, width: usize) -> String {
 
 /// The panel's own sentence: `Context  5% (57k of 1.05M tokens)`, in the accent
 /// and bold, so the frame says what it is showing before the bar says how much.
-fn title_row(breakdown: &ContextBreakdown, width: usize) -> Line<'static> {
+fn title_row(breakdown: &ContextBreakdown, width: usize, lang: Lang) -> Line<'static> {
     Line::from(Span::styled(
-        clip_text(title(breakdown), width),
+        clip_text(title(breakdown, lang), width),
         Style::default()
             .fg(Color::Rgb(56, 214, 238))
             .add_modifier(Modifier::BOLD),
@@ -674,7 +680,7 @@ mod tests {
     fn the_used_parts_add_up_to_the_total_the_title_shows() {
         let b = measured();
         assert_eq!(b.used(), 57_000);
-        assert_eq!(title(&b), "Context  43% (57k of 131k tokens)");
+        assert_eq!(title(&b, Lang::En), "Context  43% (57k of 131k tokens)");
     }
 
     /// The mark comes from the reserve the agent compacts with, not from a
@@ -683,7 +689,10 @@ mod tests {
     fn the_auto_compact_mark_is_the_reserve_and_not_a_constant() {
         let b = measured();
         assert_eq!(b.auto_compact_at(), Some(87));
-        assert_eq!(threshold(&b).as_deref(), Some("auto-compact at 87% ▼"));
+        assert_eq!(
+            threshold(&b, Lang::En).as_deref(),
+            Some("auto-compact at 87% ▼")
+        );
 
         // A smaller window has a smaller threshold, because the reserve is
         // clamped to it rather than subtracted from under zero.
@@ -750,9 +759,14 @@ mod tests {
         let b = windowless();
         assert_eq!(b.limit(), None);
         assert_eq!(b.auto_compact_at(), None);
-        assert_eq!(threshold(&b), None);
+        assert_eq!(threshold(&b, Lang::En), None);
         assert!(bar_cells(&b, 40).is_empty());
-        assert_eq!(title(&b), "Context (57k tokens · chưa rõ context window)");
+        assert_eq!(title(&b, Lang::En), "Context (57k tokens · window unknown)");
+        // The same panel in Vietnamese: the words a reader who chose it reads.
+        assert_eq!(
+            title(&b, Lang::Vi),
+            "Context (57k tokens · chưa rõ context window)"
+        );
         // And the legend still names the parts and their counts.
         let row = legend_row(&b.slots()[0], &b);
         let text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -848,7 +862,7 @@ mod tests {
     #[test]
     fn every_row_fits_the_width_it_was_given() {
         for width in [1u16, 6, 20, 40, 80, 140] {
-            let rows = panel(&measured(), width, 12);
+            let rows = panel(&measured(), width, 12, Lang::En);
             for row in &rows {
                 let text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
                 assert!(
@@ -858,8 +872,8 @@ mod tests {
                 );
             }
         }
-        assert!(panel(&measured(), 0, 12).is_empty());
-        assert!(panel(&measured(), 40, 0).is_empty());
+        assert!(panel(&measured(), 0, 12, Lang::En).is_empty());
+        assert!(panel(&measured(), 40, 0, Lang::En).is_empty());
     }
 
     /// Every row fills the width it was handed — the dock's inside is one
@@ -868,7 +882,7 @@ mod tests {
     fn every_row_fills_the_width_and_the_foot_stays_inside() {
         for width in [20u16, 40, 80] {
             for height in [4u16, 9, 12] {
-                let rows = panel(&measured(), width, height);
+                let rows = panel(&measured(), width, height, Lang::En);
                 assert!(rows.len() <= height as usize, "width {width}");
                 for row in &rows {
                     let text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -902,7 +916,7 @@ mod tests {
         assert_eq!(hits[0].act, Act::Close);
         assert_eq!(hits[0].column, 0);
         assert_eq!(hits[0].width, FOOTER.chars().count() as u16);
-        let rows = panel(&measured(), 40, 12);
+        let rows = panel(&measured(), 40, 12, Lang::En);
         assert_eq!(
             hits[0].row as usize,
             rows.len() - 1,
@@ -935,14 +949,14 @@ mod tests {
     fn only_the_foot_is_tinted_under_the_pointer() {
         let tint = crate::mouse::hover_style().bg;
         assert!(tint.is_some());
-        for row in panel(&measured(), 40, 12) {
+        for row in panel(&measured(), 40, 12, Lang::En) {
             assert!(
                 row.spans.iter().all(|span| span.style.bg.is_none()),
                 "no pointer, no tint"
             );
         }
 
-        let lit = panel_hovered(&measured(), 40, 12, true);
+        let lit = panel_hovered(&measured(), 40, 12, true, Lang::En);
         let hint = footer_hits(&measured(), 40, 12)[0];
         for (at, row) in lit.iter().enumerate() {
             let painted: usize = row
@@ -973,7 +987,7 @@ mod tests {
     /// not — the panel says its own name where the reader is already looking.
     #[test]
     fn the_title_inside_the_frame_is_the_accent() {
-        let rows = panel(&measured(), 40, 12);
+        let rows = panel(&measured(), 40, 12, Lang::En);
         assert_eq!(
             rows[0].spans[0].content.as_ref(),
             "Context  43% (57k of 131k tokens)"

@@ -1,0 +1,911 @@
+//! The words the binary itself says, in the two languages the interface speaks.
+//!
+//! The surface has its own table ([`aivora_tui::lang`]) because the TUI crate
+//! depends on no other crate in the workspace and must not learn the config
+//! crate's vocabulary. The binary is the seam: it is the one place that reads the
+//! config file, so it is the one place that turns `language = "vi"` into a
+//! [`Lang`], and everything below hangs off that single read.
+//!
+//! The tables are grouped by the thing that prints them — the wizard, the
+//! updater, the uninstaller, the slash commands both surfaces share — and each
+//! entry is a pair rather than two functions, for the same reason the surface's
+//! are: a sentence written in one language only cannot be written by accident.
+
+use aivora_tui::Lang;
+
+/// The language a config file asks for.
+///
+/// The one conversion in the program: the config crate spells the choice its own
+/// way because it must survive a file, and the surface spells it its own way
+/// because it must draw it. Both are two variants of the same two things, and
+/// this is where they meet.
+pub(crate) fn of(language: aivora_config::Language) -> Lang {
+    match language {
+        aivora_config::Language::En => Lang::En,
+        aivora_config::Language::Vi => Lang::Vi,
+    }
+}
+
+/// The language this run speaks, read from a config that was already loaded.
+pub(crate) fn lang_of(cfg: &aivora_config::AivoraConfig) -> Lang {
+    of(cfg.language())
+}
+
+/// The answer `/lang` prints, and what it did.
+///
+/// The command is answered in the language it is asking about the moment the
+/// word is known: a reader who typed `/lang vi` reads the confirmation in
+/// Vietnamese, and a reader who typed `/lang` alone reads where they are.
+pub(crate) mod lang_cmd {
+    use super::Lang;
+
+    /// What `/lang` with no argument says, given the language in force.
+    pub(crate) fn current(lang: Lang) -> String {
+        match lang {
+            Lang::En => "language: en (English) — `/lang vi` switches to Vietnamese".to_string(),
+            Lang::Vi => "ngôn ngữ: vi (Tiếng Việt) — `/lang en` chuyển sang tiếng Anh".to_string(),
+        }
+    }
+
+    /// What `/lang <word>` says once the choice is written down.
+    pub(crate) fn changed(lang: Lang) -> String {
+        match lang {
+            Lang::En => "language: en — saved to the config file".to_string(),
+            Lang::Vi => "ngôn ngữ: vi — đã lưu vào config".to_string(),
+        }
+    }
+
+    /// What `/lang <word>` says when the choice could not be written down.
+    pub(crate) fn write_failed(lang: Lang, error: &str) -> String {
+        match lang {
+            Lang::En => format!("language: kept as it was — could not write the config: {error}"),
+            Lang::Vi => format!("ngôn ngữ: giữ nguyên — chưa ghi được config: {error}"),
+        }
+    }
+
+    /// What `/lang <word>` says for a word that is not a language.
+    pub(crate) fn unknown(word: &str, lang: Lang) -> String {
+        match lang {
+            Lang::En => format!("`{word}` is not a language — try `/lang en` or `/lang vi`"),
+            Lang::Vi => {
+                format!("`{word}` không phải một ngôn ngữ — thử `/lang en` hoặc `/lang vi`")
+            }
+        }
+    }
+}
+
+/// The first-run wizard.
+pub(crate) mod setup {
+    use super::Lang;
+    use crate::cli::VERSION;
+
+    /// The one question that has to be readable before any language is chosen,
+    /// so it asks in both at once.
+    pub(crate) const LANGUAGE: &str = "1/6 Language / Ngôn ngữ — [en/vi, Enter = en]: ";
+
+    pub(crate) const INTRO: &str =
+        "Six steps; where a question shows a value in brackets, Enter takes it.";
+    pub(crate) const INTRO_VI: &str =
+        "Sáu bước; câu hỏi nào có giá trị trong ngoặc thì Enter là dùng giá trị đó.";
+
+    pub(crate) mod preset {
+        use super::Lang;
+
+        /// The English of the note the table holds in Vietnamese: the two are
+        /// written in one place per row, and the row's own field is the one the
+        /// config file's history already used.
+        pub(crate) fn note_en(index: usize) -> &'static str {
+            const EN: [&str; 4] = [
+                "DeepSeek's endpoint, key required",
+                "the big public endpoint, key required",
+                "a gateway over many model vendors, key required",
+                "a local endpoint, no key needed",
+            ];
+            EN.get(index).copied().unwrap_or_default()
+        }
+
+        /// The row that is not a vendor: the local server, whose label is a
+        /// sentence and not a product name.
+        pub(crate) fn label(lang: Lang, label: &'static str) -> &'static str {
+            match (lang, label) {
+                (Lang::En, "Máy cục bộ") => "Local machine",
+                _ => label,
+            }
+        }
+
+        /// The note as this run says it.
+        pub(crate) fn note(lang: Lang, index: usize, vi: &'static str) -> &'static str {
+            match lang {
+                Lang::En => note_en(index),
+                Lang::Vi => vi,
+            }
+        }
+    }
+
+    pub(crate) fn heading(lang: Lang) -> String {
+        match lang {
+            Lang::En => format!("\naivora-code {} — first-time setup", VERSION),
+            Lang::Vi => format!("\naivora-code {} — cấu hình lần đầu", VERSION),
+        }
+    }
+
+    pub(crate) fn intro(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => INTRO,
+            Lang::Vi => INTRO_VI,
+        }
+    }
+
+    pub(crate) fn ask_providers(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "2/6 which provider:",
+            Lang::Vi => "2/6 chọn nhà cung cấp:",
+        }
+    }
+
+    pub(crate) fn custom_row(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "Custom OpenAI-compatible — type a base url",
+            Lang::Vi => "Custom OpenAI-compatible — tự nhập base url",
+        }
+    }
+
+    pub(crate) fn choose_number(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "choose [1-{last}, Enter = 1]: ",
+            Lang::Vi => "chọn [1-{last}, Enter = 1]: ",
+        }
+    }
+
+    pub(crate) fn out_of_range(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "choose a number from 1 to {last}",
+            Lang::Vi => "chọn một số từ 1 đến {last}",
+        }
+    }
+
+    pub(crate) fn base_url(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "3/6 base url (OpenAI-compatible, e.g. https://api.example.com/v1): ",
+            Lang::Vi => "3/6 base url (OpenAI-compatible, ví dụ https://api.example.com/v1): ",
+        }
+    }
+
+    pub(crate) fn base_url_default(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "3/6 base url [Enter = {default}]: ",
+            Lang::Vi => "3/6 base url [Enter = {default}]: ",
+        }
+    }
+
+    pub(crate) fn url_needed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "a base url is required: the endpoint is the one thing that cannot be guessed"
+            }
+            Lang::Vi => "cần một base url: endpoint là thứ duy nhất không đoán được",
+        }
+    }
+
+    pub(crate) fn url_scheme(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "a base url has to start with http:// or https://",
+            Lang::Vi => "base url phải bắt đầu bằng http:// hoặc https://",
+        }
+    }
+
+    pub(crate) fn key_heading(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "\n4/6 API key",
+            Lang::Vi => "\n4/6 API key",
+        }
+    }
+
+    pub(crate) fn key_optional(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "a local endpoint needs no key: leaving both empty is fine.",
+            Lang::Vi => "endpoint local không cần key: bỏ trống cả hai là được.",
+        }
+    }
+
+    pub(crate) fn key_choice(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "  (a) name an environment variable, or (b) write the key into the config? [a/b, Enter = a]: "
+            }
+            Lang::Vi => {
+                "  (a) ghi tên biến môi trường, hay (b) ghi thẳng key vào config? [a/b, Enter = a]: "
+            }
+        }
+    }
+
+    pub(crate) fn key_env_name(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "  environment variable name [Enter = AIVORA_API_KEY]: ",
+            Lang::Vi => "  tên biến môi trường [Enter = AIVORA_API_KEY]: ",
+        }
+    }
+
+    pub(crate) fn key_env_shape(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "  a variable name holds letters, digits and underscores only and does not start \
+                 with a digit — if you just pasted a key here, choose (b)"
+            }
+            Lang::Vi => {
+                "  một tên biến chỉ gồm chữ, số và dấu gạch dưới và không bắt đầu bằng \
+                 số — nếu vừa dán key vào đây thì chọn (b)"
+            }
+        }
+    }
+
+    pub(crate) fn key_env_unset(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "  the variable {name} is not set in this environment",
+            Lang::Vi => "  biến {name} chưa được đặt trong môi trường này",
+        }
+    }
+
+    pub(crate) fn key_paste_once(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "  paste a key for this run only (not written to the file, Enter = skip): ",
+            Lang::Vi => "  dán key để dùng cho lần chạy này (không ghi vào file, Enter = bỏ qua): ",
+        }
+    }
+
+    pub(crate) fn key_paste(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "  paste the API key (the characters are not shown): ",
+            Lang::Vi => "  dán API key (không hiện ký tự): ",
+        }
+    }
+
+    pub(crate) fn key_needed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "  a key is required: this endpoint answers 401 without one",
+            Lang::Vi => "  cần một key: endpoint này sẽ trả 401 nếu không có",
+        }
+    }
+
+    pub(crate) fn key_choice_shape(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "  choose a or b",
+            Lang::Vi => "  chọn a hoặc b",
+        }
+    }
+
+    pub(crate) fn ask_models(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "5/6 ask /models for the list of models? [Y/n]: ",
+            Lang::Vi => "5/6 hỏi /models để lấy danh sách model? [Y/n]: ",
+        }
+    }
+
+    pub(crate) fn asking(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "asking {base_url} ...",
+            Lang::Vi => "đang hỏi {base_url} ...",
+        }
+    }
+
+    pub(crate) fn skipped_listing(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "skipped /models: type the model id",
+            Lang::Vi => "đã bỏ qua /models: gõ tay mã model",
+        }
+    }
+
+    pub(crate) fn empty_listing(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "the endpoint lists no model: type the model id",
+            Lang::Vi => "endpoint không liệt kê model nào: gõ tay mã model",
+        }
+    }
+
+    pub(crate) fn type_model_id(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => " — type the model id",
+            Lang::Vi => " — gõ tay mã model",
+        }
+    }
+
+    pub(crate) fn model_prompt(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "  model id (a number in the list, or the id): ",
+            Lang::Vi => "  mã model (số trong danh sách, hoặc id): ",
+        }
+    }
+
+    pub(crate) fn model_needed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "  a model id is required: a run without one has nothing to send",
+            Lang::Vi => "  cần một mã model: chạy không có model thì không có gì để gửi",
+        }
+    }
+
+    pub(crate) fn context_prompt(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "6/6 context window, e.g. 128k (Enter = the system default): ",
+            Lang::Vi => "6/6 context window, ví dụ 128k (Enter = mặc định của hệ thống): ",
+        }
+    }
+
+    pub(crate) fn context_prompt_stated(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "6/6 context window, e.g. 128k (Enter = the system default; the endpoint states \
+                 {window}): "
+            }
+            Lang::Vi => {
+                "6/6 context window, ví dụ 128k (Enter = mặc định của hệ thống; endpoint báo \
+                 {window}): "
+            }
+        }
+    }
+
+    pub(crate) fn output_prompt(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "6/6 most tokens one answer may hold, e.g. 8k (Enter = the endpoint decides): "
+            }
+            Lang::Vi => "6/6 số token trả ra tối đa, ví dụ 8k (Enter = để endpoint tự quyết): ",
+        }
+    }
+
+    pub(crate) fn yes_or_no(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "  answer y or n",
+            Lang::Vi => "  trả lời y hoặc n",
+        }
+    }
+
+    pub(crate) fn saved(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "saved profile `{id}` (model {model}) into {path} — the next run uses it",
+            Lang::Vi => "đã lưu profile `{id}` (model {model}) vào {path} — lần chạy sau dùng luôn profile này",
+        }
+    }
+
+    pub(crate) fn refused_print(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "setup is a wizard on a terminal and does not run with --print: run `aivora setup` \
+                 on its own, then use --print"
+            }
+            Lang::Vi => {
+                "setup là một wizard trên terminal và không chạy cùng --print: chạy `aivora setup` \
+                 riêng, rồi dùng --print sau đó"
+            }
+        }
+    }
+
+    pub(crate) fn refused_redirected(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "setup needs a terminal: stdin or stdout is redirected. Run `aivora setup` in a \
+                 terminal, or write [providers.<id>] into {path} yourself"
+            }
+            Lang::Vi => {
+                "setup cần một terminal: stdin hoặc stdout đang được chuyển hướng. Chạy `aivora \
+                 setup` trong terminal, hoặc viết thẳng [providers.<id>] vào {path}"
+            }
+        }
+    }
+
+    pub(crate) fn end_of_input(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "setup: out of input (stdin is closed)",
+            Lang::Vi => "setup: hết dữ liệu nhập (stdin đã đóng)",
+        }
+    }
+
+    pub(crate) fn cancelled(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "setup cancelled",
+            Lang::Vi => "setup đã bị huỷ",
+        }
+    }
+
+    pub(crate) fn no_raw_mode(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "warning: could not hide what is typed: the key will show on screen",
+            Lang::Vi => "warning: không bật được chế độ ẩn ký tự: key sẽ hiện trên màn hình",
+        }
+    }
+}
+
+/// `aivora update`, and the release the run started from.
+pub(crate) mod update {
+    use super::Lang;
+
+    pub(crate) fn available(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "aivora {version} · {} is out — run `aivora update` to upgrade",
+            Lang::Vi => "aivora {version} · có bản mới {} — chạy `aivora update` để cập nhật",
+        }
+    }
+
+    pub(crate) fn current(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "aivora {version} · already the newest release ({tag})",
+            Lang::Vi => "aivora {version} · đã là bản mới nhất ({tag})",
+        }
+    }
+
+    pub(crate) fn missing_archive(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "release {} has no {archive} — download it by hand from {url}",
+            Lang::Vi => "bản {} không có {archive} — tải tay từ {url}",
+        }
+    }
+
+    pub(crate) fn missing_sums(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "release {} has no {sums} — nothing to check against, so nothing is installed"
+            }
+            Lang::Vi => "bản {} không có {sums} — không có gì để đối chiếu, nên không cài",
+        }
+    }
+
+    pub(crate) fn no_sums_line(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{sums} has no line for {archive} — not installing",
+            Lang::Vi => "{sums} không có dòng nào cho {archive} — không cài",
+        }
+    }
+
+    pub(crate) fn downloading(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "downloading {tag} …",
+            Lang::Vi => "đang tải {tag} …",
+        }
+    }
+
+    pub(crate) fn mismatch(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{archive} does not match {sums} — keeping the running build",
+            Lang::Vi => "{archive} không khớp {sums} — giữ nguyên bản đang chạy",
+        }
+    }
+
+    pub(crate) fn no_executable(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{archive} holds no executable",
+            Lang::Vi => "{archive} không có một tệp thực thi",
+        }
+    }
+
+    pub(crate) fn installed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "updated to {} — reopen aivora to use the new build",
+            Lang::Vi => "đã cập nhật lên {} — mở lại aivora để dùng bản mới",
+        }
+    }
+
+    pub(crate) fn failed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not update {path}: {error}",
+            Lang::Vi => "chưa cập nhật được {path}: {error}",
+        }
+    }
+
+    pub(crate) fn read_only(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "this directory is not writable — run again as an account that may write it, or \
+                 reinstall with the installer (setup .exe) or scripts/install.ps1, both of which \
+                 install into %LOCALAPPDATA%\\Aivora\\bin"
+            }
+            Lang::Vi => {
+                "thư mục này không cho ghi — chạy lại bằng một tài khoản có quyền, \
+                 hoặc cài lại bằng trình cài đặt (setup .exe) hay scripts/install.ps1, \
+                 cả hai đều cài vào %LOCALAPPDATA%\\Aivora\\bin"
+            }
+        }
+    }
+
+    pub(crate) fn newer_ready(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "release {} is out — run `aivora update` to upgrade (or `aivora update --check` to \
+                 look first)"
+            }
+            Lang::Vi => {
+                "bản mới {} đã có — chạy `aivora update` để cập nhật (hoặc `aivora update --check` \
+                 để xem trước)"
+            }
+        }
+    }
+}
+
+/// `aivora uninstall`.
+pub(crate) mod uninstall {
+    use super::Lang;
+
+    pub(crate) fn heading(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "Uninstall Aivora Code",
+            Lang::Vi => "Gỡ cài đặt Aivora Code",
+        }
+    }
+
+    pub(crate) fn program(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "  program: {}",
+            Lang::Vi => "  chương trình: {}",
+        }
+    }
+
+    pub(crate) fn install_dir(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "  install directory: {}",
+            Lang::Vi => "  thư mục cài đặt: {}",
+        }
+    }
+
+    pub(crate) fn user_data(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "  user data: {} ({})",
+            Lang::Vi => "  dữ liệu người dùng: {} ({})",
+        }
+    }
+
+    pub(crate) fn purged(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "deleted, because --purge was given",
+            Lang::Vi => "xoá luôn, vì có --purge",
+        }
+    }
+
+    pub(crate) fn kept(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "kept; add --purge to delete it",
+            Lang::Vi => "giữ nguyên; thêm --purge để xoá",
+        }
+    }
+
+    pub(crate) fn continue_prompt(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "Continue? [y/N] ",
+            Lang::Vi => "Tiếp tục? [y/N] ",
+        }
+    }
+
+    pub(crate) fn cancelled(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "cancelled: nothing was deleted",
+            Lang::Vi => "đã huỷ: không xoá gì",
+        }
+    }
+
+    pub(crate) fn refused_no_terminal(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "uninstall cannot ask because stdin is not a terminal: add --yes to run without \
+                 questions"
+            }
+            Lang::Vi => {
+                "uninstall không hỏi được vì stdin không phải terminal: thêm --yes để chạy không hỏi"
+            }
+        }
+    }
+
+    pub(crate) fn opening_uninstaller(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "opening the uninstaller: {}",
+            Lang::Vi => "mở trình gỡ cài đặt: {}",
+        }
+    }
+
+    pub(crate) fn will_delete(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "will delete {} and {} once this process exits",
+            Lang::Vi => "sẽ xoá {} và {} sau khi tiến trình này thoát",
+        }
+    }
+
+    pub(crate) fn deleted(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "deleted {}",
+            Lang::Vi => "đã xoá {}",
+        }
+    }
+
+    pub(crate) fn nothing_to_delete(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{} has nothing to delete",
+            Lang::Vi => "{} không có gì để xoá",
+        }
+    }
+
+    pub(crate) fn kept_dir(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "kept {}",
+            Lang::Vi => "giữ lại {}",
+        }
+    }
+
+    pub(crate) fn failed_delete(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not delete {} ({})",
+            Lang::Vi => "chưa xoá được {} ({})",
+        }
+    }
+
+    pub(crate) fn done(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "done. Open a new terminal to see the changed Path.",
+            Lang::Vi => "xong. Mở terminal mới để thấy Path đã đổi.",
+        }
+    }
+
+    pub(crate) fn path_unset(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "Path: the user's own Path has no value",
+            Lang::Vi => "Path: chưa có giá trị Path cho riêng người dùng",
+        }
+    }
+
+    pub(crate) fn path_unreadable(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "Path: unreadable, so it was left alone ({})",
+            Lang::Vi => "Path: không đọc được nên chưa gỡ ({})",
+        }
+    }
+
+    pub(crate) fn path_absent(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "Path: {} is not on it",
+            Lang::Vi => "Path: {} không có trên Path",
+        }
+    }
+
+    pub(crate) fn path_removed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "Path: removed {}",
+            Lang::Vi => "Path: đã gỡ {}",
+        }
+    }
+
+    pub(crate) fn path_failed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "Path: could not remove {} ({})",
+            Lang::Vi => "Path: chưa gỡ được {} ({})",
+        }
+    }
+}
+
+/// The one line the `/skills` dock prints back after a switch.
+pub(crate) mod skills_cmd {
+    use super::Lang;
+
+    /// The word a switch writes about itself: English in the first place,
+    /// Vietnamese in the second.
+    pub(crate) fn word(lang: Lang, on: bool) -> &'static str {
+        match (lang, on) {
+            (Lang::En, true) => "on",
+            (Lang::En, false) => "off",
+            (Lang::Vi, true) => "bật",
+            (Lang::Vi, false) => "tắt",
+        }
+    }
+
+    /// `saved into <file>`, or `kept for this session`.
+    pub(crate) fn saved(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{name}: {word} · saved into {path}",
+            Lang::Vi => "{name}: {word} · đã lưu vào {path}",
+        }
+    }
+
+    pub(crate) fn session_only(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{name}: {word} · this session only",
+            Lang::Vi => "{name}: {word} · chỉ phiên này",
+        }
+    }
+
+    pub(crate) fn refused(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not write {name}: {error}",
+            Lang::Vi => "chưa ghi được {name}: {error}",
+        }
+    }
+}
+
+/// The one line the `/mcp` dock prints back, and how a server's row reads.
+pub(crate) mod mcp_cmd {
+    use super::Lang;
+
+    pub(crate) fn word(lang: Lang, on: bool) -> &'static str {
+        match (lang, on) {
+            (Lang::En, true) => "on",
+            (Lang::En, false) => "off",
+            (Lang::Vi, true) => "bật",
+            (Lang::Vi, false) => "tắt",
+        }
+    }
+
+    pub(crate) fn switched(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{id}: {word} · this session only",
+            Lang::Vi => "{id}: {word} · chỉ phiên này",
+        }
+    }
+
+    pub(crate) fn switch_refused(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not turn {id} {word}: {error}",
+            Lang::Vi => "chưa {word} được {id}: {error}",
+        }
+    }
+
+    pub(crate) fn queued(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{waiting} servers queued — the config is written when the turn is done",
+            Lang::Vi => "xếp hàng {waiting} server — sẽ ghi config khi lượt xong",
+        }
+    }
+
+    pub(crate) fn reloaded(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{id}: reloaded",
+            Lang::Vi => "{id}: đã nạp lại",
+        }
+    }
+
+    pub(crate) fn reload_refused(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not reload {id}: {error}",
+            Lang::Vi => "chưa nạp lại được {id}: {error}",
+        }
+    }
+
+    pub(crate) fn write_refused(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not write {id}: {error}",
+            Lang::Vi => "chưa ghi được {id}: {error}",
+        }
+    }
+
+    pub(crate) fn saved(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "saved into {path}",
+            Lang::Vi => "đã lưu vào {path}",
+        }
+    }
+
+    pub(crate) fn switch_write_refused(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not turn {word} {id}: {error}",
+            Lang::Vi => "chưa {word} được {id}: {error}",
+        }
+    }
+
+    pub(crate) fn tools_applied(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "{line} · the tools apply when the turn is done",
+            Lang::Vi => "{line} · tool áp khi lượt xong",
+        }
+    }
+}
+
+/// The lines the two surfaces share: a slash command answered, a posture changed,
+/// a turn that is already running.
+pub(crate) mod slash {
+    use super::Lang;
+
+    pub(crate) fn busy(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "/{name}: a turn is running, so the command cannot run yet. Type a plain message to \
+                 steer it into the turn, or wait for the turn to finish."
+            }
+            Lang::Vi => {
+                "/{name}: lượt đang chạy nên lệnh chưa chạy được. Gõ chữ thường để chèn vào lượt, \
+                 hoặc đợi lượt xong."
+            }
+        }
+    }
+
+    pub(crate) fn context_busy(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "/context: a turn is running, so the context window cannot be counted yet — try \
+                 again when the turn is done."
+            }
+            Lang::Vi => {
+                "/context: lượt đang chạy nên chưa đếm được cửa sổ context — thử lại khi lượt xong."
+            }
+        }
+    }
+
+    pub(crate) fn unknown_mode(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "unknown mode «{word}» — choose: read-only, ask, accept-edits, full-access, plan."
+            }
+            Lang::Vi => {
+                "không biết chế độ «{word}» — chọn: read-only, ask, accept-edits, full-access, plan."
+            }
+        }
+    }
+
+    /// What a posture means for the tools, in one clause.
+    pub(crate) fn mode_word(lang: Lang, mode: &str) -> &'static str {
+        let (en, vi) = match mode {
+            "read-only" => (
+                "read only, every other command is refused",
+                "chỉ đọc, mọi lệnh khác bị từ chối",
+            ),
+            "ask" => (
+                "read freely, anything else asks first",
+                "đọc tự do, việc khác hỏi trước",
+            ),
+            "accept-edits" => (
+                "read and edit files freely, everything else asks first",
+                "đọc và sửa tệp tự do, còn lại hỏi trước",
+            ),
+            "full-access" => ("run everything without asking", "chạy mọi thứ không hỏi"),
+            "plan" => (
+                "read only: investigate and then propose a plan for you to approve",
+                "chỉ đọc: điều tra rồi trình kế hoạch để bạn duyệt",
+            ),
+            _ => ("", ""),
+        };
+        match lang {
+            Lang::En => en,
+            Lang::Vi => vi,
+        }
+    }
+
+    pub(crate) fn unknown_command(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "unknown command /{command} — try /help",
+            Lang::Vi => "lệnh không rõ /{command} — thử /help",
+        }
+    }
+
+    pub(crate) fn steered(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "↳ steered into the running turn: {input}",
+            Lang::Vi => "↳ đã chèn vào lượt đang chạy: {input}",
+        }
+    }
+
+    pub(crate) fn steer_failed(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "could not steer: {error}",
+            Lang::Vi => "không chèn được: {error}",
+        }
+    }
+
+    pub(crate) fn running_no_model(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "model: (a turn is running)",
+            Lang::Vi => "model: (lượt đang chạy)",
+        }
+    }
+
+    pub(crate) fn repl_greeting(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "Type a task, /help for commands, /quit to exit.",
+            Lang::Vi => "Gõ một việc cần làm, /help để xem lệnh, /quit để thoát.",
+        }
+    }
+
+    pub(crate) fn repl_after_help(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "Type a task, or /quit to exit.",
+            Lang::Vi => "Gõ một việc cần làm, hoặc /quit để thoát.",
+        }
+    }
+
+    pub(crate) fn repl_no_sessions(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "no sessions in this directory",
+            Lang::Vi => "không có phiên nào trong thư mục này",
+        }
+    }
+}

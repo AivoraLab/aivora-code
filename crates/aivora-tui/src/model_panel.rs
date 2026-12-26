@@ -92,6 +92,7 @@
 //! the form submits is the string the reader typed, and the crate that writes the
 //! file decides whether it lands in `api_key_env` or in `api_key`.
 
+use crate::lang::{self, Lang};
 use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -103,23 +104,29 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub const TITLE: &str = "Select Model";
 
 /// The one line the panel says when the list it would draw is empty.
-pub const NO_MATCH: &str = "không có model nào khớp";
+pub fn no_match(lang: Lang) -> &'static str {
+    lang::model::NO_MATCH.of(lang)
+}
 
 /// The last line of the list: the form without the `a` key. It is drawn even
 /// when the list is empty, because an empty config is exactly the one that needs
 /// a way to add to it.
-pub const ADD_ROW: &str = "+ Thêm model / provider mới";
+pub fn add_row(lang: Lang) -> &'static str {
+    lang::model::ADD_ROW.of(lang)
+}
 
 /// What the form says while the binary is asking the endpoint for its ids. The
 /// dock itself opens no connection, so this is a wait it can only report.
-pub const LOADING: &str = "đang tải /models...";
+pub fn loading(lang: Lang) -> &'static str {
+    lang::model::LOADING.of(lang)
+}
 
 /// One key of a foot: the glyphs to press, what it does, and what the dock does
 /// when the pointer presses the button instead — the same [`Act`] the keyboard
 /// reaches, so the two ways in cannot drift apart.
 struct Key {
     glyph: &'static str,
-    what: &'static str,
+    what: lang::Words,
     act: Act,
 }
 
@@ -131,52 +138,52 @@ struct Key {
 const KEYS: [Key; 10] = [
     Key {
         glyph: "↑↓/jk",
-        what: "di chuyển",
+        what: lang::model::MOVE,
         act: Act::Key(KeyCode::Down),
     },
     Key {
         glyph: "Enter",
-        what: "áp dụng và lưu",
+        what: lang::model::APPLY_AND_SAVE,
         act: Act::Key(KeyCode::Enter),
     },
     Key {
         glyph: "s",
-        what: "chỉ phiên này",
+        what: lang::model::THIS_SESSION,
         act: Act::Key(KeyCode::Char('s')),
     },
     Key {
         glyph: "/",
-        what: "tìm kiếm",
+        what: lang::model::SEARCH,
         act: Act::Key(KeyCode::Char('/')),
     },
     Key {
         glyph: "Esc",
-        what: "đóng",
+        what: lang::model::CLOSE,
         act: Act::Key(KeyCode::Esc),
     },
     Key {
         glyph: "a",
-        what: "thêm model",
+        what: lang::model::ADD,
         act: Act::Key(KeyCode::Char('a')),
     },
     Key {
         glyph: "e",
-        what: "sửa",
+        what: lang::model::EDIT,
         act: Act::Key(KeyCode::Char('e')),
     },
     Key {
         glyph: "d",
-        what: "xoá",
+        what: lang::model::DELETE,
         act: Act::Key(KeyCode::Char('d')),
     },
     Key {
         glyph: "c",
-        what: "context window",
+        what: lang::Words::same("context window"),
         act: Act::Key(KeyCode::Char('c')),
     },
     Key {
         glyph: "t",
-        what: "thinking",
+        what: lang::Words::same("thinking"),
         act: Act::Key(KeyCode::Char('t')),
     },
 ];
@@ -197,22 +204,22 @@ const KEYS_FIRST_LINE: usize = 4;
 const FORM_KEYS: [Key; 4] = [
     Key {
         glyph: "Tab/↑↓",
-        what: "chuyển ô",
+        what: lang::model::NEXT_FIELD,
         act: Act::Key(KeyCode::Tab),
     },
     Key {
         glyph: "Enter",
-        what: "lưu",
+        what: lang::model::SAVE,
         act: Act::Save,
     },
     Key {
         glyph: "Ctrl+F",
-        what: "tải /models",
+        what: lang::model::FETCH,
         act: Act::Fetch,
     },
     Key {
         glyph: "Esc",
-        what: "quay lại",
+        what: lang::model::BACK,
         act: Act::Key(KeyCode::Esc),
     },
 ];
@@ -222,27 +229,27 @@ const FORM_KEYS: [Key; 4] = [
 const FORM_KEYS_BASE_URL: [Key; 5] = [
     Key {
         glyph: "↑↓",
-        what: "chọn base url có sẵn",
+        what: lang::model::BASE_URL,
         act: Act::Key(KeyCode::Down),
     },
     Key {
         glyph: "Tab",
-        what: "ô sau",
+        what: lang::model::NEXT_CELL,
         act: Act::Key(KeyCode::Tab),
     },
     Key {
         glyph: "Enter",
-        what: "lưu",
+        what: lang::model::SAVE,
         act: Act::Save,
     },
     Key {
         glyph: "Ctrl+F",
-        what: "tải /models",
+        what: lang::model::FETCH,
         act: Act::Fetch,
     },
     Key {
         glyph: "Esc",
-        what: "quay lại",
+        what: lang::model::BACK,
         act: Act::Key(KeyCode::Esc),
     },
 ];
@@ -253,17 +260,17 @@ const FORM_KEYS_BASE_URL: [Key; 5] = [
 const PICK_KEYS: [Key; 3] = [
     Key {
         glyph: "↑↓",
-        what: "chọn model",
+        what: lang::model::PICK_MODEL,
         act: Act::Key(KeyCode::Down),
     },
     Key {
         glyph: "Enter",
-        what: "điền model",
+        what: lang::model::FILL_MODEL,
         act: Act::Key(KeyCode::Enter),
     },
     Key {
         glyph: "Esc",
-        what: "đóng danh sách",
+        what: lang::model::CLOSE_LIST,
         act: Act::Key(KeyCode::Esc),
     },
 ];
@@ -275,27 +282,27 @@ const PICK_KEYS: [Key; 3] = [
 const FORM_KEYS_SUGGEST: [Key; 5] = [
     Key {
         glyph: "↑↓",
-        what: "chọn model",
+        what: lang::model::PICK_MODEL,
         act: Act::Key(KeyCode::Down),
     },
     Key {
         glyph: "Tab",
-        what: "ô sau",
+        what: lang::model::NEXT_CELL,
         act: Act::Key(KeyCode::Tab),
     },
     Key {
         glyph: "Enter",
-        what: "điền model",
+        what: lang::model::FILL_MODEL,
         act: Act::Key(KeyCode::Enter),
     },
     Key {
         glyph: "Ctrl+F",
-        what: "tải lại /models",
+        what: lang::model::FETCH_AGAIN,
         act: Act::Fetch,
     },
     Key {
         glyph: "Esc",
-        what: "quay lại",
+        what: lang::model::BACK,
         act: Act::Key(KeyCode::Esc),
     },
 ];
@@ -846,6 +853,8 @@ pub struct View {
     /// Whether a `/models` fetch is in flight, so the form can say it is waiting
     /// rather than look like a key that did nothing.
     pub loading: bool,
+    /// The language the dock's own words are drawn in.
+    pub lang: Lang,
 }
 
 /// The dock's state machine.
@@ -895,6 +904,8 @@ pub struct Panel {
     /// is what stops the first click on the row the panel opened with from
     /// applying it: a keyboard move clears this, so the pair has to be a pair.
     clicked: Option<usize>,
+    /// The language the dock's own words are drawn in.
+    lang: Lang,
 }
 
 impl Panel {
@@ -903,7 +914,7 @@ impl Panel {
     /// A `current` that names no profile — a config edited while the binary
     /// looked the other way — leaves the first row chosen rather than none,
     /// because a list with no selection is a list `Enter` cannot act on.
-    pub fn new(models: Vec<Model>, current: &str) -> Panel {
+    pub fn new(models: Vec<Model>, current: &str, lang: Lang) -> Panel {
         let mut panel = Panel {
             models,
             current: current.to_string(),
@@ -925,9 +936,16 @@ impl Panel {
             due: None,
             auto_wait: false,
             clicked: None,
+            lang,
         };
         panel.selected = panel.rows().iter().position(|row| row.current).unwrap_or(0);
         panel
+    }
+
+    /// Draw this dock in `lang` from the next frame on: `/lang` changes the words
+    /// of a dock that is already open, without closing it.
+    pub fn set_lang(&mut self, lang: Lang) {
+        self.lang = lang;
     }
 
     /// Take the list the binary answered with.
@@ -990,7 +1008,7 @@ impl Panel {
         // case the line is for.
         let empty = (self.mode == Mode::List && rows.is_empty()
             || self.picking && fetched.is_empty())
-        .then(|| NO_MATCH.to_string());
+        .then(|| no_match(self.lang).to_string());
         let note = self.note.clone().or(empty);
         let mut form = self.form.clone();
         form.note = note.clone();
@@ -1010,6 +1028,7 @@ impl Panel {
             suggesting: self.suggesting,
             picked,
             loading: self.loading,
+            lang: self.lang,
         }
     }
 
@@ -1468,11 +1487,16 @@ impl Panel {
         let row = self.chosen()?;
         if self.models.len() <= 1 {
             let why = if row.current {
-                "đây là model duy nhất đang chạy"
+                lang::model::ONLY_RUNNING.of(self.lang)
             } else {
-                "đây là model duy nhất trong config"
+                lang::model::ONLY_IN_CONFIG.of(self.lang)
             };
-            self.note = Some(format!("không xoá được {}: {why}", row.id));
+            self.note = Some(
+                lang::model::CANNOT_DELETE
+                    .of(self.lang)
+                    .replacen("{}", &row.id, 1)
+                    .replacen("{}", why, 1),
+            );
             self.pending_delete = None;
             return None;
         }
@@ -1482,7 +1506,11 @@ impl Panel {
             return Some(Action::Delete { id: row.id });
         }
         self.pending_delete = Some(row.id.clone());
-        self.note = Some(format!("bấm d lần nữa để xoá {}", row.id));
+        self.note = Some(
+            lang::model::CONFIRM_DELETE
+                .of(self.lang)
+                .replace("{}", &row.id),
+        );
         None
     }
 
@@ -1738,18 +1766,22 @@ impl Panel {
         let model = self.form.model.trim().to_string();
         let original = self.form.original.clone();
         if id.is_empty() {
-            self.note = Some("id không được để trống".to_string());
+            self.note = Some(lang::model::ID_EMPTY.of(self.lang).to_string());
             return None;
         }
         if model.is_empty() {
-            self.note = Some("model không được để trống".to_string());
+            self.note = Some(lang::model::MODEL_EMPTY.of(self.lang).to_string());
             return None;
         }
         if !id
             .chars()
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
         {
-            self.note = Some(format!("id {id:?} chỉ dùng a-z, 0-9, - và _"));
+            self.note = Some(
+                lang::model::ID_SHAPE
+                    .of(self.lang)
+                    .replace("{id:?}", &format!("{id:?}")),
+            );
             return None;
         }
         if self
@@ -1757,7 +1789,11 @@ impl Panel {
             .iter()
             .any(|existing| existing.id == id && original.as_deref() != Some(existing.id.as_str()))
         {
-            self.note = Some(format!("id {id:?} đã có trong cấu hình"));
+            self.note = Some(
+                lang::model::ID_TAKEN
+                    .of(self.lang)
+                    .replace("{id:?}", &format!("{id:?}")),
+            );
             return None;
         }
         // The two token cells are handed over as the reader typed them. What
@@ -2271,7 +2307,7 @@ fn second_line(view: &View) -> Line<'static> {
         // key that did nothing.
         if view.loading {
             spans.push(Span::styled(
-                format!("  {LOADING}"),
+                format!("  {}", loading(view.lang)),
                 Style::default()
                     .fg(crate::NOTE.color())
                     .add_modifier(Modifier::DIM),
@@ -2410,12 +2446,12 @@ fn fetch_line(id: &str, window: Option<u32>, chosen: bool) -> Line<'static> {
 
 /// The last line of the list: the way into the form for a reader who is holding
 /// the mouse and not the keyboard.
-fn add_line() -> Line<'static> {
+fn add_line(lang: Lang) -> Line<'static> {
     Line::from(vec![
         Span::styled("+", Style::default().fg(crate::CYAN.color())),
         Span::styled(
-            // `ADD_ROW` starts with the `+` this line paints in the accent.
-            ADD_ROW[1..].to_string(),
+            // The add row starts with the `+` this line paints in the accent.
+            add_row(lang)[1..].to_string(),
             Style::default().fg(crate::NOTE.color()),
         ),
     ])
@@ -2449,7 +2485,7 @@ struct FormLine {
 /// typing into is the box they see, and a row they are not in is a reading. The
 /// three cells of the last row share the row and are lit one at a time, because
 /// there the row holds three answers and the caret has to say which one it is in.
-fn form_row(form: &Form, row: usize, width: usize, hovered: Option<Field>) -> FormLine {
+fn form_row(form: &Form, row: usize, width: usize, hovered: Option<Field>, lang: Lang) -> FormLine {
     let active_row = form.field.row() == row;
     let marker = if active_row { "› " } else { "  " };
     let name = ROWS[row][0].label();
@@ -2548,9 +2584,9 @@ fn form_row(form: &Form, row: usize, width: usize, hovered: Option<Field>) -> Fo
             // that a starred value is a key and that a plain one is a variable's
             // name, and the words never stand between the caret and the value.
             let tag = match shape {
-                KeyShape::Empty => " · không cần key",
-                KeyShape::Env => " · dạng env",
-                KeyShape::Inline => " · dạng key",
+                KeyShape::Empty => lang::model::KEY_NONE.of(lang),
+                KeyShape::Env => lang::model::KEY_ENV.of(lang),
+                KeyShape::Inline => lang::model::KEY_INLINE.of(lang),
             };
             used += UnicodeWidthStr::width(tag);
             cell_width += UnicodeWidthStr::width(tag);
@@ -2608,8 +2644,8 @@ fn suggest_line(id: &str, window: Option<u32>, chosen: bool) -> Line<'static> {
 /// The note row. The "nothing matched" line is information and takes the muted
 /// grey; every other note this panel writes is a refusal about something the
 /// reader typed, and takes the error colour.
-fn note_line(text: &str) -> Line<'static> {
-    let color = if text == NO_MATCH {
+fn note_line(text: &str, lang: Lang) -> Line<'static> {
+    let color = if text == no_match(lang) {
         crate::NOTE.color()
     } else {
         crate::ERR.color()
@@ -2630,6 +2666,7 @@ fn foot_line(
     first: usize,
     row: u16,
     hovered: Option<usize>,
+    lang: Lang,
 ) -> (Line<'static>, Vec<Press>) {
     let quiet = Style::default().fg(crate::NOTE.color());
     let keyed = Style::default()
@@ -2648,7 +2685,7 @@ fn foot_line(
         } else {
             (keyed, quiet)
         };
-        let what = format!(" {}", key.what);
+        let what = format!(" {}", key.what.of(lang));
         let wide = UnicodeWidthStr::width(key.glyph) + UnicodeWidthStr::width(what.as_str());
         spans.push(Span::styled(key.glyph.to_string(), key_style));
         spans.push(Span::styled(what, what_style));
@@ -2676,8 +2713,9 @@ fn foot_row(
     row: u16,
     hovered: Option<usize>,
     width: usize,
+    lang: Lang,
 ) -> (Line<'static>, Vec<Press>) {
-    let (line, presses) = foot_line(keys, first, row, hovered);
+    let (line, presses) = foot_line(keys, first, row, hovered, lang);
     // The gutter takes the first column, and the body is cut to what is left of
     // the row: the same arithmetic `gutter` runs, read once more for the targets.
     let room = width.saturating_sub(1);
@@ -2790,7 +2828,7 @@ fn draw(
             // out of it: "no model matched, and here is where one comes from".
             if note_first(view, plan) {
                 if let Some(note) = view.note.as_ref() {
-                    out.push(gutter(note_line(note), width, None));
+                    out.push(gutter(note_line(note, view.lang), width, None));
                     noted = true;
                 }
             }
@@ -2800,7 +2838,7 @@ fn draw(
                 out.push(gutter(row_line(row, selected), width, band));
             }
             if add {
-                out.push(gutter(add_line(), width, None));
+                out.push(gutter(add_line(view.lang), width, None));
             }
         }
         Mode::Add | Mode::Edit => {
@@ -2850,7 +2888,7 @@ fn draw(
                         .enumerate()
                         .find(|(cell, _)| hovered == Some(base + cell))
                         .map(|(_, field)| *field);
-                    let drawn = form_row(&view.form, row, width, under);
+                    let drawn = form_row(&view.form, row, width, under, view.lang);
                     let top_row = top.saturating_add(at) as u16;
                     match drawn.cells.as_slice() {
                         // A row with one cell is one target, label and all: a
@@ -2915,7 +2953,7 @@ fn draw(
         }
     }
     if let Some(note) = view.note.as_ref().filter(|_| plan.note && !noted) {
-        out.push(gutter(note_line(note), width, None));
+        out.push(gutter(note_line(note, view.lang), width, None));
     }
     if plan.key_gap {
         out.push(blank_line(width));
@@ -2930,6 +2968,7 @@ fn draw(
                 out.len() as u16,
                 hovered,
                 width,
+                view.lang,
             );
             presses.extend(here);
             out.push(line);
@@ -2946,7 +2985,14 @@ fn draw(
             };
             // The second line's buttons are the second half of [`KEYS`], so the
             // index of its leading button is simply where the list stands.
-            let (line, here) = foot_row(keys, presses.len(), out.len() as u16, hovered, width);
+            let (line, here) = foot_row(
+                keys,
+                presses.len(),
+                out.len() as u16,
+                hovered,
+                width,
+                view.lang,
+            );
             presses.extend(here);
             out.push(line);
         }
@@ -2993,8 +3039,13 @@ pub fn rows_at(view: &View, width: u16, height: u16, top: u16) -> Vec<(u16, Hit)
 mod tests {
     use super::*;
 
+    /// A dock over `models`, drawn in Vietnamese: these assertions are the
+    /// Vietnamese words, and a translation that lost them should fail here.
+    fn panel(models: Vec<Model>, current: &str) -> Panel {
+        Panel::new(models, current, Lang::Vi)
+    }
     fn sample() -> Panel {
-        Panel::new(
+        panel(
             vec![
                 Model {
                     id: "opus".to_string(),
@@ -3042,7 +3093,7 @@ mod tests {
                 thinking: Thinking::Off,
             })
             .collect();
-        Panel::new(models, "m0")
+        panel(models, "m0")
     }
 
     fn typed(panel: &mut Panel, text: &str) {
@@ -3143,10 +3194,13 @@ mod tests {
         let view = panel.view();
         assert!(view.rows.is_empty());
         assert_eq!(view.selected, 0);
-        assert_eq!(view.note.as_deref(), Some(NO_MATCH));
+        assert_eq!(view.note.as_deref(), Some(no_match(Lang::Vi)));
         let drawn = lines(&view, 40, 12);
         assert!(
-            drawn.iter().map(shown).any(|line| line == ADD_ROW),
+            drawn
+                .iter()
+                .map(shown)
+                .any(|line| line == add_row(Lang::Vi)),
             "the way in survives an empty list: {:?}",
             drawn.iter().map(shown).collect::<Vec<_>>()
         );
@@ -4288,7 +4342,7 @@ mod tests {
             let targets = rows_at(&view, 40, 12, 0);
             let (row, hit) = *targets.last().expect("the add line is a target");
             assert_eq!(hit, Hit::Add);
-            assert_eq!(shown(&drawn[row as usize]), ADD_ROW);
+            assert_eq!(shown(&drawn[row as usize]), add_row(Lang::Vi));
 
             // One click asks for the form; the panel keeps its list until the
             // caller opens it, so the answer and the asking are the same shape
@@ -4313,7 +4367,7 @@ mod tests {
         let targets = rows_at(&view, 40, 12, 0);
         let (row, hit) = *targets.last().expect("the add line is a target");
         assert_eq!(hit, Hit::Add);
-        assert_eq!(shown(&drawn[row as usize]), ADD_ROW);
+        assert_eq!(shown(&drawn[row as usize]), add_row(Lang::Vi));
         let body = plan(12, false, false);
         assert_eq!(
             row as usize,
@@ -4351,7 +4405,7 @@ mod tests {
                     text.contains(&view.rows[*index].id),
                     "frame row {screen} is {text:?}, not row {index}"
                 ),
-                Hit::Add => assert_eq!(text, ADD_ROW, "frame row {screen}"),
+                Hit::Add => assert_eq!(text, add_row(Lang::Vi), "frame row {screen}"),
             }
         }
         // The chosen row is the one with the marker, and it is the only one.
@@ -4467,7 +4521,7 @@ mod tests {
         // a list with no rows cannot apply one.
         let mut panel = sample();
         panel.set_models(Vec::new(), "");
-        assert_eq!(panel.view().note.as_deref(), Some(NO_MATCH));
+        assert_eq!(panel.view().note.as_deref(), Some(no_match(Lang::Vi)));
         assert_eq!(panel.key(KeyCode::Enter), None);
         assert_eq!(panel.key(KeyCode::Char('s')), None);
         assert_eq!(panel.key(KeyCode::Char('t')), None);
@@ -4712,7 +4766,10 @@ mod tests {
         assert!(view.loading, "the form says it is waiting");
         assert!(!view.picking, "there is nothing to pick from yet");
         let drawn = lines(&view, 80, 12).iter().map(shown).collect::<Vec<_>>();
-        assert!(drawn.iter().any(|line| line.contains(LOADING)), "{drawn:?}");
+        assert!(
+            drawn.iter().any(|line| line.contains(loading(Lang::Vi))),
+            "{drawn:?}"
+        );
 
         // An answer with nothing in it is the one line about why, and the form
         // the reader was typing into is untouched.

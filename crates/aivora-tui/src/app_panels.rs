@@ -30,7 +30,7 @@ impl App {
     /// in when the answer lands is better than a panel of guesses — the same
     /// bargain `/context` makes.
     pub(crate) fn open_models(&mut self) {
-        self.models = Some(model_panel::Panel::new(Vec::new(), ""));
+        self.models = Some(model_panel::Panel::new(Vec::new(), "", self.lang()));
         self.model_rows.clear();
         self.model_hits.clear();
         self.hovered = None;
@@ -240,7 +240,7 @@ impl App {
     /// fills in when the answer lands is better than a panel of guesses — the
     /// same bargain `/model` makes.
     pub(crate) fn open_skills(&mut self) {
-        self.skills = Some(skills_panel::Panel::new(Vec::new()));
+        self.skills = Some(skills_panel::Panel::new(Vec::new(), self.lang()));
         self.skill_rows.clear();
         self.skills_hits.clear();
         self.skills_mark = None;
@@ -422,7 +422,7 @@ impl App {
     /// the answer lands is better than a panel of guesses, the same bargain
     /// `/skills` makes.
     pub(crate) fn open_mcp(&mut self) {
-        self.mcp = Some(mcp_panel::Panel::new(Vec::new()));
+        self.mcp = Some(mcp_panel::Panel::new(Vec::new(), self.lang()));
         self.mcp_rows.clear();
         self.mcp_hits.clear();
         self.mcp_mark = None;
@@ -854,7 +854,10 @@ impl App {
                 },
                 sessions::PreviewRow::Steps { count, open, .. } => {
                     let mark = if open { '▾' } else { '▸' };
-                    format!("{mark} Đã chạy {count} bước")
+                    // The copied line is the line the page draws, so it speaks the
+                    // language the page speaks: a paste into a message should read
+                    // like the row it came from.
+                    format!("{mark} {}", lang::transcript::steps(self.lang(), count))
                 }
             })
             .collect()

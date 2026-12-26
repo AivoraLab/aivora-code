@@ -11,6 +11,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::lang::{self, Lang};
 use crate::mouse;
 use crate::{CYAN, HINT_KEY, NOTE, PROMPT, RULE};
 
@@ -19,7 +20,6 @@ use crate::{CYAN, HINT_KEY, NOTE, PROMPT, RULE};
 /// a rename here is a rename everywhere rather than a click target left pointing
 /// at nothing.
 pub(crate) const STOP_KEY: &str = "Ctrl+C";
-pub(crate) const STOP_WORDS: &str = " huỷ";
 
 /// Frames of the busy spinner. Four cells read as motion without the line
 /// flickering at the speed the frame timer redraws.
@@ -55,10 +55,12 @@ pub(crate) fn loading_lines(
     elapsed: Option<Duration>,
     frame: usize,
     cancel_hovered: bool,
+    lang: Lang,
 ) -> Vec<Line<'static>> {
     if !busy {
         return Vec::new();
     }
+    let stop_words = lang::loading::STOP_WORDS.of(lang);
     let spin = SPINNER[frame % SPINNER.len()];
     let seconds = elapsed.unwrap_or_default().as_secs();
     // The key and its words are one button with two tones: under the pointer
@@ -67,12 +69,12 @@ pub(crate) fn loading_lines(
     let (stop_key, stop_words) = if cancel_hovered {
         (
             Span::styled(STOP_KEY, mouse::hover_accent()),
-            Span::styled(STOP_WORDS, mouse::hover_style()),
+            Span::styled(stop_words, mouse::hover_style()),
         )
     } else {
         (
             Span::styled(STOP_KEY, Style::default().fg(HINT_KEY.color())),
-            Span::styled(STOP_WORDS, Style::default().fg(NOTE.color())),
+            Span::styled(stop_words, Style::default().fg(NOTE.color())),
         )
     };
     vec![Line::from(vec![
@@ -106,6 +108,8 @@ pub(crate) enum Window {
 pub(crate) struct FooterInput<'a> {
     pub cwd: &'a str,
     pub branch: &'a str,
+    /// The language the two words of this row are written in.
+    pub lang: Lang,
     pub window: Window,
     /// Whether the `← sessions` hint still fits on the left.
     pub sessions: bool,
@@ -136,10 +140,7 @@ const BAR_CELLS: usize = 6;
 const EIGHTHS: [&str; 8] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
 /// The one cell a narrowed gauge keeps, from a sliver to full.
 const LEVELS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
-/// The way to the session list, with the separator that ties it to the path
-/// behind it: it is painted whole or not at all, because half a link is not a
-/// link and half a separator is a stray dot.
-const HINT: &str = "← sessions · ";
+
 /// Between the path and the branch.
 const SEP: &str = " · ";
 /// One form of the gauge: the spans that paint it, widest form first.
@@ -156,9 +157,14 @@ type Gauge = Vec<Span<'static>>;
 /// guessed limit reads as a measurement.
 pub(crate) fn footer(input: &FooterInput, width: u16) -> Footer {
     let width = width as usize;
+    let lang = input.lang;
+    // The way to the session list, with the separator that ties it to the path
+    // behind it: it is painted whole or not at all, because half a link is not a
+    // link and half a separator is a stray dot.
+    let hint = lang::footer::SESSIONS_HINT.of(lang);
     let gauges = gauge_forms(input.window);
     let gauge_cells: Vec<usize> = gauges.iter().map(|form| width_of(form)).collect();
-    let branch = branch_label(input.branch);
+    let branch = branch_label(input.branch, lang);
     let branch_cells = branch
         .as_ref()
         .map_or(0, |label| SEP.width() + label.width());
@@ -177,7 +183,7 @@ pub(crate) fn footer(input: &FooterInput, width: u16) -> Footer {
     let row = |gauge: usize, path: usize, with_branch: bool, with_hint: bool| {
         let mut left = path;
         if path > 0 && input.sessions && with_hint {
-            left += HINT.width();
+            left += hint.width();
         }
         if path > 0 && with_branch {
             left += branch_cells;
@@ -227,10 +233,13 @@ pub(crate) fn footer(input: &FooterInput, width: u16) -> Footer {
             // The words are the link; the separator behind them belongs to the
             // path it separates, so a pointer over the link must not tint it.
             left.push(Span::styled("← ", mouse::hover_accent()));
-            left.push(Span::styled("sessions", mouse::hover_style()));
+            left.push(Span::styled(
+                lang::footer::SESSIONS_WORD.of(lang),
+                mouse::hover_style(),
+            ));
             left.push(Span::styled(" · ", Style::default().fg(NOTE.color())));
         } else {
-            left.push(Span::styled(HINT, Style::default().fg(NOTE.color())));
+            left.push(Span::styled(hint, Style::default().fg(NOTE.color())));
         }
     }
     if !path.is_empty() {
@@ -264,7 +273,7 @@ pub(crate) fn footer(input: &FooterInput, width: u16) -> Footer {
     Footer {
         left: Line::from(left),
         right,
-        sessions_width: if hint_painted { HINT.width() as u16 } else { 0 },
+        sessions_width: if hint_painted { hint.width() as u16 } else { 0 },
         ctx_width,
     }
 }
@@ -421,11 +430,11 @@ pub(crate) fn compact(tokens: u64) -> String {
 
 /// The branch, or nothing when there is not one: the placeholder the backend
 /// uses for "no repository" must not reach the line.
-fn branch_label(branch: &str) -> Option<String> {
+fn branch_label(branch: &str, lang: Lang) -> Option<String> {
     if branch.is_empty() || branch == "—" {
         None
     } else {
-        Some(format!("nhánh {branch}"))
+        Some(format!("{}{branch}", lang::footer::BRANCH.of(lang)))
     }
 }
 
@@ -510,9 +519,22 @@ mod tests {
 
     /// Everything the footer needs, so a test names only what it is about.
     fn input<'a>(cwd: &'a str, branch: &'a str, window: Window, sessions: bool) -> FooterInput<'a> {
+        input_in(cwd, branch, window, sessions, Lang::En)
+    }
+
+    /// The same row in a named language: the footer's two words are the only
+    /// thing here that changes with it.
+    fn input_in<'a>(
+        cwd: &'a str,
+        branch: &'a str,
+        window: Window,
+        sessions: bool,
+        lang: Lang,
+    ) -> FooterInput<'a> {
         FooterInput {
             cwd,
             branch,
+            lang,
             window,
             sessions,
             hover_sessions: false,
@@ -523,13 +545,20 @@ mod tests {
     /// A running turn: the spinner, the status, the clock and the way out.
     #[test]
     fn the_loading_row_says_what_runs_and_how_to_stop_it() {
-        let lines = loading_lines(true, "working", Some(Duration::from_secs(12)), 0, false);
+        let lines = loading_lines(
+            true,
+            "working",
+            Some(Duration::from_secs(12)),
+            0,
+            false,
+            Lang::En,
+        );
         assert_eq!(lines.len(), 1, "one turn, one line");
         let text = flat(&lines[0]);
         assert!(text.contains(SPINNER[0]), "{text:?}");
         assert!(text.contains("working"), "{text:?}");
         assert!(text.contains("12s"), "{text:?}");
-        assert!(text.contains("Ctrl+C huỷ"), "{text:?}");
+        assert!(text.contains("Ctrl+C cancel"), "{text:?}");
     }
 
     /// The spinner cycles on the frame clock instead of standing still, which
@@ -550,9 +579,9 @@ mod tests {
     /// the chip's row, which the frame draws from `jump`, not this bar's.
     #[test]
     fn an_idle_loading_row_is_blank() {
-        assert!(loading_lines(false, "ready", None, 0, false).is_empty());
+        assert!(loading_lines(false, "ready", None, 0, false, Lang::En).is_empty());
         assert_eq!(
-            loading_lines(true, "working", None, 1, false).len(),
+            loading_lines(true, "working", None, 1, false, Lang::En).len(),
             1,
             "the running line, and nothing beside it"
         );
@@ -565,8 +594,22 @@ mod tests {
     /// are read back from what was drawn.
     #[test]
     fn the_stop_button_takes_the_hover_tint_without_moving() {
-        let plain = loading_lines(true, "working", Some(Duration::from_secs(4)), 0, false);
-        let hovered = loading_lines(true, "working", Some(Duration::from_secs(4)), 0, true);
+        let plain = loading_lines(
+            true,
+            "working",
+            Some(Duration::from_secs(4)),
+            0,
+            false,
+            Lang::En,
+        );
+        let hovered = loading_lines(
+            true,
+            "working",
+            Some(Duration::from_secs(4)),
+            0,
+            true,
+            Lang::En,
+        );
         assert_eq!(flat(&plain[0]), flat(&hovered[0]), "the cells are the same");
         let part = |line: &Line<'static>, needle: &str| {
             line.spans
@@ -575,7 +618,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{needle} is on the line"))
                 .style
         };
-        for half in [STOP_KEY, STOP_WORDS] {
+        for half in [STOP_KEY, lang::loading::STOP_WORDS.of(Lang::En)] {
             assert_eq!(part(&plain[0], half).bg, None, "{half} paints no ground");
             assert_eq!(
                 part(&hovered[0], half).bg,
@@ -591,7 +634,14 @@ mod tests {
     /// key — recedes. The key itself is the one thing in blue.
     #[test]
     fn the_running_line_is_warm_where_it_moves_and_muted_where_it_is_read() {
-        let lines = loading_lines(true, "working", Some(Duration::from_secs(2)), 0, false);
+        let lines = loading_lines(
+            true,
+            "working",
+            Some(Duration::from_secs(2)),
+            0,
+            false,
+            Lang::En,
+        );
         let line = &lines[0];
         let fg = |needle: &str| {
             line.spans
@@ -610,10 +660,14 @@ mod tests {
         assert_eq!(fg("working"), Some(PROMPT.color()), "and so is its word");
         assert_eq!(fg(" · 2s · "), Some(NOTE.color()), "the clock recedes");
         assert_eq!(fg(STOP_KEY), Some(HINT_KEY.color()), "the key is the blue");
-        assert_eq!(fg(STOP_WORDS), Some(NOTE.color()), "its words recede");
+        assert_eq!(
+            fg(lang::loading::STOP_WORDS.of(Lang::En)),
+            Some(NOTE.color()),
+            "its words recede"
+        );
         // Two temperatures, and never a third colour nobody chose.
         assert_ne!(PROMPT.color(), HINT_KEY.color());
-        assert_eq!(flat(line), "  ⠋ working · 2s · Ctrl+C huỷ");
+        assert_eq!(flat(line), "  ⠋ working · 2s · Ctrl+C cancel");
     }
 
     /// A token count reads at a glance: no long digit runs on a one-line bar.
@@ -760,8 +814,11 @@ mod tests {
             format!("ctx {} 23k/131k", bar(share).content)
         );
         let whole = flat(&widest.left);
-        assert!(whole.starts_with(HINT), "{whole:?}");
-        assert!(whole.ends_with("nhánh main"), "{whole:?}");
+        assert!(
+            whole.starts_with(lang::footer::SESSIONS_HINT.of(Lang::En)),
+            "{whole:?}"
+        );
+        assert!(whole.ends_with("branch main"), "{whole:?}");
 
         // One cell short of the bar: the level with the share takes its place
         // and the left keeps every column it had.
@@ -783,10 +840,14 @@ mod tests {
         let cut = footer(&footer_input, (row_width(&bare) - 1) as u16);
         assert_eq!(flat(&cut.right), flat(&bare.right), "the gauge never goes");
         assert_ne!(flat(&cut.left), whole);
-        assert!(flat(&cut.left).starts_with(HINT), "{:?}", flat(&cut.left));
+        assert!(
+            flat(&cut.left).starts_with(lang::footer::SESSIONS_HINT.of(Lang::En)),
+            "{:?}",
+            flat(&cut.left)
+        );
         assert!(flat(&cut.left).contains('…'), "the head is what is cut");
         assert!(flat(&cut.left).contains("aivora-code"), "the tail is kept");
-        assert!(flat(&cut.left).ends_with("nhánh main"));
+        assert!(flat(&cut.left).ends_with("branch main"));
     }
 
     /// The directory gives up its head, not its name: every step of the way the
@@ -845,7 +906,7 @@ mod tests {
     fn the_branch_drops_before_the_sessions_hint_does() {
         let footer_input = input(CWD, "main", measured(), true);
         let branch_from = (0..=200u16)
-            .find(|width| flat(&footer(&footer_input, *width).left).contains("nhánh"))
+            .find(|width| flat(&footer(&footer_input, *width).left).contains("branch"))
             .expect("some row is wide enough for the branch");
         let hint_from = (0..=200u16)
             .find(|width| footer(&footer_input, *width).sessions_width > 0)
@@ -856,17 +917,17 @@ mod tests {
         // the path has taken the branch's columns for itself.
         let without = footer(&footer_input, branch_from - 1);
         assert!(
-            !flat(&without.left).contains("nhánh"),
+            !flat(&without.left).contains("branch"),
             "{:?}",
             flat(&without.left)
         );
-        assert!(flat(&without.left).starts_with(HINT));
+        assert!(flat(&without.left).starts_with(lang::footer::SESSIONS_HINT.of(Lang::En)));
         // One cell below the hint's last row: both are gone, and the path is
         // still on the row.
         let bare = footer(&footer_input, hint_from - 1);
         assert_eq!(bare.sessions_width, 0);
         assert!(
-            !flat(&bare.left).contains("nhánh"),
+            !flat(&bare.left).contains("branch"),
             "{:?}",
             flat(&bare.left)
         );
@@ -881,13 +942,15 @@ mod tests {
         for width in 0..=200u16 {
             let footer = footer(&footer_input, width);
             assert!(
-                footer.sessions_width == 0 || footer.sessions_width == HINT.width() as u16,
+                footer.sessions_width == 0
+                    || footer.sessions_width
+                        == lang::footer::SESSIONS_HINT.of(Lang::En).width() as u16,
                 "{width}: {:?}",
                 footer.sessions_width
             );
             assert_eq!(
                 footer.sessions_width > 0,
-                flat(&footer.left).starts_with(HINT),
+                flat(&footer.left).starts_with(lang::footer::SESSIONS_HINT.of(Lang::En)),
                 "{width}: {:?}",
                 flat(&footer.left)
             );
@@ -899,7 +962,7 @@ mod tests {
         // And a caller that does not want the hint never gets its columns.
         let no_hint = footer(&input(CWD, "main", measured(), false), 200);
         assert_eq!(no_hint.sessions_width, 0);
-        assert!(!flat(&no_hint.left).starts_with(HINT));
+        assert!(!flat(&no_hint.left).starts_with(lang::footer::SESSIONS_HINT.of(Lang::En)));
     }
 
     /// The gauge's columns are reported exactly as it paints them, in all three
@@ -1061,7 +1124,7 @@ mod tests {
                 }
                 assert_eq!(
                     footer.sessions_width > 0,
-                    flat(&footer.left).starts_with(HINT),
+                    flat(&footer.left).starts_with(lang::footer::SESSIONS_HINT.of(Lang::En)),
                     "{width}: {:?}",
                     flat(&footer.left)
                 );
@@ -1094,7 +1157,10 @@ mod tests {
     #[test]
     fn a_hovered_hint_tints_its_words_and_not_its_separator() {
         let plain = footer(&input(CWD, "main", measured(), true), 80);
-        assert_eq!(plain.left.spans[0].content.as_ref(), HINT);
+        assert_eq!(
+            plain.left.spans[0].content.as_ref(),
+            lang::footer::SESSIONS_HINT.of(Lang::En)
+        );
         assert_eq!(plain.left.spans[0].style.bg, None, "no pointer, no tint");
 
         let mut hovered = input(CWD, "main", measured(), true);

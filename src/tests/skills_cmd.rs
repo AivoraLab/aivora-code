@@ -163,7 +163,7 @@ fn a_saved_switch_writes_the_file_and_a_session_switch_does_not() {
         "the list the panel draws follows the switch: {rows:?}"
     );
     assert!(
-        note_sent(&rx).is_some_and(|note| note.contains("phiên này")),
+        note_sent(&rx).is_some_and(|note| note.contains("this session only")),
         "the note says which half it wrote"
     );
 

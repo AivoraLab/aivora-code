@@ -165,6 +165,10 @@ pub(crate) async fn run_tui(
 ) -> Result<u8> {
     let mut backend = backend;
     let mut session = session;
+    // The language this surface speaks, read once from the config the run already
+    // loaded: `/lang` moves it, and every line printed below asks this variable
+    // rather than the file.
+    let mut lang = lang::lang_of(&setup.cfg);
     let (input_tx, input_rx) = std::sync::mpsc::channel::<String>();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<aivora_tui::UiEvent>();
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
@@ -176,7 +180,7 @@ pub(crate) async fn run_tui(
         let note_tx = event_tx.clone();
         let cache = update_cache_path();
         tokio::spawn(async move {
-            if let Some(note) = newer_release_note(&cache, current).await {
+            if let Some(note) = newer_release_note(&cache, current, lang).await {
                 let _ = note_tx.send(aivora_tui::UiEvent::Line(note));
             }
         });
@@ -187,7 +191,7 @@ pub(crate) async fn run_tui(
     // The page reads no store, so its questions — the list, a preview, an open
     // — come out on their own channel and are answered here.
     let (request_tx, request_rx) = std::sync::mpsc::channel::<aivora_tui::UiRequest>();
-    let commands = palette_items(skills, &setup.cwd);
+    let commands = palette_items(skills, &setup.cwd, lang);
     let ui = std::thread::spawn(move || {
         aivora_tui::run(
             header, options, request_tx, input_tx, event_rx, cancel_tx, commands,
@@ -293,7 +297,7 @@ pub(crate) async fn run_tui(
                         // `TurnDone`, so the new posture and the end of the turn
                         // reach the surface in the same frame.
                         if let Some(word) = pending_mode.take() {
-                            answer_mode(&event_tx, setup, &backend, skills, args, &word);
+                            answer_mode(&event_tx, setup, &backend, skills, args, &word, lang);
                         }
                         // And the prompt a skill switch could not deliver goes in
                         // now, before the queue's next line opens a turn: a turn
@@ -332,7 +336,7 @@ pub(crate) async fn run_tui(
                 if matches!(request, aivora_tui::UiRequest::Context) {
                     let disabled =
                         disabled_names(&setup.cfg, &setup.session_skills.lock().unwrap());
-                    tell_context(&event_tx, &backend, skills, &disabled, stats);
+                    tell_context(&event_tx, &backend, skills, &disabled, stats, lang);
                     continue;
                 }
                 // The model panel's questions are answered here too: they edit
@@ -379,7 +383,7 @@ pub(crate) async fn run_tui(
                     // turn ends, so the reader gets the posture they asked for
                     // one turn later instead of never.
                     aivora_tui::UiRequest::SetMode { mode } => {
-                        if !answer_mode(&event_tx, setup, &backend, skills, args, &mode)
+                        if !answer_mode(&event_tx, setup, &backend, skills, args, &mode, lang)
                             && PermissionMode::from_word(&mode).is_some()
                         {
                             pending_mode = Some(mode);
@@ -430,17 +434,18 @@ pub(crate) async fn run_tui(
         // take the agent out from under the turn.
         if running.is_some() {
             if let Some(command) = input.strip_prefix('/') {
-                let _ = event_tx.send(aivora_tui::UiEvent::Line(slash_while_busy(command)));
+                let _ = event_tx.send(aivora_tui::UiEvent::Line(slash_while_busy(command, lang)));
             } else {
                 match backend.steer(&session, input.clone()) {
                     Ok(()) => {
-                        let _ = event_tx.send(aivora_tui::UiEvent::Line(format!(
-                            "↳ đã chèn vào lượt đang chạy: {input}"
-                        )));
+                        let _ = event_tx.send(aivora_tui::UiEvent::Line(
+                            lang::slash::steered(lang).replace("{input}", &input),
+                        ));
                     }
                     Err(e) => {
-                        let _ = event_tx
-                            .send(aivora_tui::UiEvent::Line(format!("không chèn được: {e}")));
+                        let _ = event_tx.send(aivora_tui::UiEvent::Line(
+                            lang::slash::steer_failed(lang).replace("{error}", &format!("{e}")),
+                        ));
                     }
                 }
             }
@@ -457,7 +462,7 @@ pub(crate) async fn run_tui(
                 None => (rest, ""),
             };
             if !TUI_COMMANDS.contains(&command) {
-                let line = format!("unknown command /{command} — try /help");
+                let line = lang::slash::unknown_command(lang).replace("{command}", command);
                 let _ = event_tx.send(aivora_tui::UiEvent::Line(line));
                 let _ = event_tx.send(aivora_tui::UiEvent::TurnDone);
                 continue;
@@ -467,19 +472,31 @@ pub(crate) async fn run_tui(
                 // both help pages cannot drift apart. The footer carries state
                 // only, so the keys live here.
                 "help" => [
-                    aivora_tui::commands::help(),
-                    "phím: Enter gửi · Shift+Tab / bấm nhãn đổi chế độ · Ctrl+C dừng lượt (lần nữa thoát) · Esc thoát"
-                        .to_string(),
-                    "cuộn: PgUp/PgDn · Ctrl+U/Ctrl+D · Shift+↑/↓ · Home đầu · End cuối".to_string(),
-                    "nhóm / từng mục: bấm dòng ▸/▾ để mở/gập · Ctrl+E mở/gập tất cả".to_string(),
-                    "chuột: con lăn 3 dòng · kéo để bôi đen rồi copy tự động · Shift+kéo: chọn của terminal".to_string(),
+                    aivora_tui::commands::help(lang),
+                    aivora_tui::lang::help::KEYS
+                        .iter()
+                        .map(|line| line.of(lang).to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
                 ]
-                .join(&'\n'.to_string()),
+                .join("\n"),
+                // The language the interface speaks: the file is the binary's, and
+                // the surface is told so that the next frame is drawn in it.
+                "lang" => {
+                    let answer = answer_lang(&config_path(), arg, lang);
+                    lang = answer.lang;
+                    // The copy of the config this loop carries moves with the file,
+                    // so a dock's next note is written in the language the dock is
+                    // drawn in rather than the one it opened with.
+                    setup.cfg.language = Some(config_language(lang));
+                    let _ = event_tx.send(aivora_tui::UiEvent::Language(lang));
+                    answer.line
+                }
                 "model" => {
                     if arg.is_empty() {
                         match backend.model() {
                             Some(model) => format!("model: {model}"),
-                            None => "model: (a turn is running)".to_string(),
+                            None => lang::slash::running_no_model(lang).to_string(),
                         }
                     } else {
                         backend.set_model(arg);
@@ -500,15 +517,17 @@ pub(crate) async fn run_tui(
                 // The composer intercepts `/context` itself; this arm is what
                 // answers the name if it ever reaches the match.
                 "context" => {
-                    let disabled = disabled_names(&setup.cfg, &setup.session_skills.lock().unwrap());
-                    tell_context(&event_tx, &backend, skills, &disabled, stats);
+                    let disabled =
+                        disabled_names(&setup.cfg, &setup.session_skills.lock().unwrap());
+                    tell_context(&event_tx, &backend, skills, &disabled, stats, lang);
                     String::new()
                 }
                 // The composer opens the panel for a bare `/skills`, so this
                 // arm answers the name if it ever reaches the match: the same
                 // rows, printed instead of drawn.
                 "skills" => {
-                    let disabled = disabled_names(&setup.cfg, &setup.session_skills.lock().unwrap());
+                    let disabled =
+                        disabled_names(&setup.cfg, &setup.session_skills.lock().unwrap());
                     skills_listing(&setup.cwd, skills, &disabled)
                 }
                 // The composer opens the dock for a bare `/mcp`, so this arm
@@ -536,15 +555,15 @@ pub(crate) async fn run_tui(
                     } else {
                         "plan"
                     };
-                    if !answer_mode(&event_tx, setup, &backend, skills, args, word) {
+                    if !answer_mode(&event_tx, setup, &backend, skills, args, word, lang) {
                         // Nothing runs here — a command typed during a turn is
                         // answered by `slash_while_busy` — but a gate can still
                         // refuse, and then the word waits like any other ask.
                         pending_mode = Some(word.to_string());
                     }
-                    mode_line(setup.mode)
+                    mode_line(setup.mode, lang)
                 }
-                other => format!("unknown command /{other} — try /help"),
+                other => lang::slash::unknown_command(lang).replace("{command}", other),
             };
             for part in line.lines() {
                 let _ = event_tx.send(aivora_tui::UiEvent::Line(part.to_string()));

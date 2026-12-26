@@ -43,13 +43,14 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
                     arguments,
                     *selected,
                     rect.width as usize,
+                    app.lang(),
                 ))
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
                         .border_type(BorderType::Rounded)
                         .border_style(Style::default().fg(Rgb(251, 191, 36).color()))
-                        .title(" ? Agent hỏi cậu "),
+                        .title(lang::gate::TITLE.of(app.lang())),
                 ),
                 rect,
             );
@@ -76,17 +77,23 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         app.busy_elapsed(),
         bottom_bar::spinner_frame(t),
         app.hovered == Some(Hover::CancelRun),
+        app.lang(),
     );
     // What waits its turn sits under what is running: the same tier, because
     // both are about the turn and neither belongs to the composer the reader is
     // typing into.
-    let strip = app.queue.strip(area.width, app.queue_hovered());
+    let strip = app.queue.strip(area.width, app.queue_hovered(), app.lang());
     let strip_rows = strip.len() as u16;
     // The session's plan, on the tier's first rows: the bar counts the steps and
     // names the one in hand, and the checklist a press opens prints all of them.
     // A run with no list gets no rows here, so the frame it draws is the frame it
     // drew before this tier had a plan in it.
-    let plan = todo_bar::drawn(&app.plan, app.hovered == Some(Hover::TodoBar), area.width);
+    let plan = todo_bar::drawn(
+        &app.plan,
+        app.hovered == Some(Hover::TodoBar),
+        area.width,
+        app.lang(),
+    );
     let plan_rows = plan.lines.len() as u16;
     // One blank row between the page and whatever the tier says next. The status
     // sits under the last thing the turn wrote, and without the gap the two read
@@ -107,7 +114,7 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     // chip went missing exactly while a plan was on screen and the reader had
     // scrolled away from the tail. A summary that fits beside the running line
     // adds no row, which is why the idle frame is the one it always was.
-    let summary = app.activity.summary();
+    let summary = app.activity.summary(app.lang());
     let loading = with_summary(status, &summary, area.width);
     let loading_rows = (plan_rows + loading.len() as u16 + strip_rows + air + jump_rows).max(1);
     // The gate's question needs its own height, and it is never shown beside
@@ -383,7 +390,7 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         // that was drawn rather than measured a second time: a longer status or
         // a clock that reached three digits moves the word, and the target moves
         // with it.
-        app.cancel_link = stop_cell(&loading[0]).map(|(x, width)| Rect {
+        app.cancel_link = stop_cell(&loading[0], app.lang()).map(|(x, width)| Rect {
             x: tiers.loading.x + x,
             y: top,
             width,
@@ -404,7 +411,7 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
                 ..tiers.loading
             },
         );
-        for (slot, row, column, width) in app.queue.slots(area.width) {
+        for (slot, row, column, width) in app.queue.slots(area.width, app.lang()) {
             app.queue_hits.push((
                 Rect {
                     x: tiers.loading.x + column,
@@ -448,13 +455,14 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             arguments,
             *selected,
             tiers.input.width as usize,
+            app.lang(),
         ))
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(Rgb(251, 191, 36).color()))
-                .title(" ? Agent hỏi cậu "),
+                .title(lang::gate::TITLE.of(app.lang())),
         );
         frame.render_widget(panel, tiers.input);
     } else if let Some(breakdown) = app.context {
@@ -501,6 +509,7 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         &FooterInput {
             cwd: &app.header.cwd,
             branch: &app.header.branch,
+            lang: app.lang(),
             window,
             sessions: true,
             hover_sessions: app.hovered == Some(Hover::SessionsLink),

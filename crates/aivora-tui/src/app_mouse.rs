@@ -153,9 +153,9 @@ impl App {
             }
             let lines = text.lines().count();
             let notice = if selection::copy(&text) {
-                format!("đã copy {lines} dòng")
+                lang::copy::copied(self.lang(), lines)
             } else {
-                "chưa copy được: không có clipboard".to_string()
+                lang::copy::NO_CLIPBOARD.of(self.lang()).to_string()
             };
             if let Some(page) = self.page.as_mut() {
                 page.set_notice(Some(notice));
@@ -185,9 +185,9 @@ impl App {
         }
         let lines = text.lines().count();
         self.status = if selection::copy(&text) {
-            format!("đã copy {lines} dòng")
+            lang::copy::copied(self.lang(), lines)
         } else {
-            "chưa copy được: không có clipboard".to_string()
+            lang::copy::NO_CLIPBOARD.of(self.lang()).to_string()
         };
     }
 

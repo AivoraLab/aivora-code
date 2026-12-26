@@ -274,33 +274,47 @@ pub(crate) fn hex_decode(hex: &str) -> Option<String> {
 /// Nothing is written when the answer is the value that is already there: an
 /// install that is already gone, or a directory that was never on the `Path`,
 /// leaves the registry exactly as it was found.
-fn drop_from_user_path(dir: &Path) -> Result<()> {
+fn drop_from_user_path(dir: &Path, lang: Lang) -> Result<()> {
     let current = match read_user_path() {
         Ok(Some(current)) => current,
         Ok(None) => {
-            println!("Path: chưa có giá trị Path cho riêng người dùng");
+            println!("{}", lang::uninstall::path_unset(lang));
             return Ok(());
         }
         // A `Path` that cannot be read is not a reason to stop: the executable
         // still has to go, and the entry it would have removed can be removed by
         // hand. Say so and carry on.
         Err(error) => {
-            println!("Path: không đọc được nên chưa gỡ ({error:#})");
+            println!(
+                "{}",
+                lang::uninstall::path_unreadable(lang).replace("{}", &format!("{error:#}"))
+            );
             return Ok(());
         }
     };
     let updated = without_dir(&current, dir);
     if updated == current {
-        println!("Path: {} không có trên Path", dir.display());
+        println!(
+            "{}",
+            lang::uninstall::path_absent(lang).replace("{}", &dir.display().to_string())
+        );
         return Ok(());
     }
     match write_user_path(&updated) {
         Ok(()) => {
-            println!("Path: đã gỡ {}", dir.display());
+            println!(
+                "{}",
+                lang::uninstall::path_removed(lang).replace("{}", &dir.display().to_string())
+            );
             Ok(())
         }
         Err(error) => {
-            println!("Path: chưa gỡ được {} ({error:#})", dir.display());
+            println!(
+                "{}",
+                lang::uninstall::path_failed(lang)
+                    .replacen("{}", &dir.display().to_string(), 1)
+                    .replacen("{}", &format!("{error:#}"), 1)
+            );
             Ok(())
         }
     }
@@ -423,23 +437,19 @@ pub(crate) fn spawn_removal(argv: &[String]) -> Result<()> {
 /// answer nobody can type, so it refuses instead, in the words of the flag that
 /// answers the question by not asking it. That flag is named in the sentence
 /// because it is the one thing a reader in that position can do about it.
-pub(crate) fn ask_or_refuse(yes: bool, stdin_is_terminal: bool) -> Result<bool> {
+pub(crate) fn ask_or_refuse(yes: bool, stdin_is_terminal: bool, lang: Lang) -> Result<bool> {
     if yes {
         return Ok(false);
     }
     if stdin_is_terminal {
         return Ok(true);
     }
-    Err(exit_error(
-        2,
-        "uninstall không hỏi được vì stdin không phải terminal: thêm --yes để chạy không hỏi \
-         (`aivora uninstall --yes`)",
-    ))
+    Err(exit_error(2, lang::uninstall::refused_no_terminal(lang)))
 }
 
 /// Ask the one question, and take anything but a clear yes as a no.
-fn confirmed() -> Result<bool> {
-    print!("Tiếp tục? [y/N] ");
+fn confirmed(lang: Lang) -> Result<bool> {
+    print!("{}", lang::uninstall::continue_prompt(lang));
     std::io::stdout().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
@@ -455,29 +465,40 @@ fn confirmed() -> Result<bool> {
 ///
 /// Both flags that could mean "no questions" count: the command's own `--yes` and
 /// the run-wide one, because a reader who typed either has answered.
-pub(crate) fn run_uninstall(args: &Args, purge: bool, yes: bool) -> Result<u8> {
+pub(crate) fn run_uninstall(args: &Args, purge: bool, yes: bool, lang: Lang) -> Result<u8> {
     let exe = std::env::current_exe().context("locate the running executable")?;
     let install_dir = exe.parent().map(Path::to_path_buf);
     let data_dir = purge_target();
 
     // Everything is named before anything is touched: an uninstall that surprises
     // its reader has no undo.
-    println!("Gỡ cài đặt Aivora Code");
-    println!("  chương trình: {}", exe.display());
+    println!("{}", lang::uninstall::heading(lang));
+    println!(
+        "{}",
+        lang::uninstall::program(lang).replace("{}", &exe.display().to_string())
+    );
     if let Some(dir) = &install_dir {
-        println!("  thư mục cài đặt: {}", dir.display());
+        println!(
+            "{}",
+            lang::uninstall::install_dir(lang).replace("{}", &dir.display().to_string())
+        );
     }
     println!(
-        "  dữ liệu người dùng: {} ({})",
-        data_dir.display(),
-        if purge {
-            "xoá luôn, vì có --purge"
-        } else {
-            "giữ nguyên; thêm --purge để xoá"
-        }
+        "{}",
+        lang::uninstall::user_data(lang)
+            .replacen("{}", &data_dir.display().to_string(), 1)
+            .replacen(
+                "{}",
+                if purge {
+                    lang::uninstall::purged(lang)
+                } else {
+                    lang::uninstall::kept(lang)
+                },
+                1
+            )
     );
-    if ask_or_refuse(yes || args.yes, std::io::stdin().is_terminal())? && !confirmed()? {
-        return Err(exit_error(130, "đã huỷ: không xoá gì"));
+    if ask_or_refuse(yes || args.yes, std::io::stdin().is_terminal(), lang)? && !confirmed(lang)? {
+        return Err(exit_error(130, lang::uninstall::cancelled(lang)));
     }
 
     // 1. The Path entry, while the binary and its directory are still there to be
@@ -487,7 +508,7 @@ pub(crate) fn run_uninstall(args: &Args, purge: bool, yes: bool) -> Result<u8> {
     //    entry this process can justify removing. Compared as text, so the entry
     //    goes even if the directory has already been emptied by something else.
     if let Some(dir) = &install_dir {
-        drop_from_user_path(dir)?;
+        drop_from_user_path(dir, lang)?;
     }
 
     // 2. The executable leaves by whichever route put it here. The setup's own
@@ -497,7 +518,11 @@ pub(crate) fn run_uninstall(args: &Args, purge: bool, yes: bool) -> Result<u8> {
     //    progress, and this process is on its way out.
     match installer_beside(&exe) {
         Some(uninstaller) => {
-            println!("mở trình gỡ cài đặt: {}", uninstaller.display());
+            println!(
+                "{}",
+                lang::uninstall::opening_uninstaller(lang)
+                    .replace("{}", &uninstaller.display().to_string())
+            );
             std::process::Command::new(&uninstaller)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -508,9 +533,10 @@ pub(crate) fn run_uninstall(args: &Args, purge: bool, yes: bool) -> Result<u8> {
         None => {
             let argv = removal_command(&exe, std::process::id());
             println!(
-                "sẽ xoá {} và {} sau khi tiến trình này thoát",
-                exe.display(),
-                update::sibling(&exe, "old").display()
+                "{}",
+                lang::uninstall::will_delete(lang)
+                    .replacen("{}", &exe.display().to_string(), 1)
+                    .replacen("{}", &update::sibling(&exe, "old").display().to_string(), 1)
             );
             spawn_removal(&argv)?;
         }
@@ -521,12 +547,26 @@ pub(crate) fn run_uninstall(args: &Args, purge: bool, yes: bool) -> Result<u8> {
     //    directory, and a config file left behind is a directory to remove by hand
     //    rather than a reason to claim the uninstall did not happen.
     match purge_data_dir(purge, &data_dir) {
-        Ok(true) => println!("đã xoá {}", data_dir.display()),
-        Ok(false) if purge => println!("{} không có gì để xoá", data_dir.display()),
-        Ok(false) => println!("giữ lại {}", data_dir.display()),
-        Err(error) => println!("chưa xoá được {} ({error})", data_dir.display()),
+        Ok(true) => println!(
+            "{}",
+            lang::uninstall::deleted(lang).replace("{}", &data_dir.display().to_string())
+        ),
+        Ok(false) if purge => println!(
+            "{}",
+            lang::uninstall::nothing_to_delete(lang).replace("{}", &data_dir.display().to_string())
+        ),
+        Ok(false) => println!(
+            "{}",
+            lang::uninstall::kept_dir(lang).replace("{}", &data_dir.display().to_string())
+        ),
+        Err(error) => println!(
+            "{}",
+            lang::uninstall::failed_delete(lang)
+                .replacen("{}", &data_dir.display().to_string(), 1)
+                .replacen("{}", &format!("{error}"), 1)
+        ),
     }
 
-    println!("xong. Mở terminal mới để thấy Path đã đổi.");
+    println!("{}", lang::uninstall::done(lang));
     Ok(0)
 }

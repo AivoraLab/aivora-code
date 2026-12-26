@@ -1,17 +1,17 @@
 ---
-source: crates/aivora-tui/src/stream_blocks.rs
+source: crates/aivora-tui/src/lib.rs
 expression: "top.join(\"\\n\")"
 ---
                                                                                ▐
          ▄▀▀          AIVORA CODE                                              ▐
-     ▄▄▀▀▀▀▀▄▄   ▄▀   Chào cậu · Kaiyo Shark trông chừng                       ▐
-   ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  Gõ /help để xem danh sách lệnh                           ▐
+     ▄▄▀▀▀▀▀▄▄   ▄▀   Hello · Kaiyo Shark on watch                             ▐
+   ▄▀▀▀▀▀▀▀▀▀▀▀▀▄▀ ▄  Type /help to list the commands                          ▐
     ▀▀▀▀▀▀▀▀▀▀▀▀   ▀                                                           ▐
       ▀▀▀▀▀▀▀                                                                  ▐
 > nghĩ kỹ rồi làm                                                              │
 ───────────────────────────────────────────────────────────────────────────────│
                                                                                │
-▾ Suy nghĩ                                                                     │
+▾ Thought                                                                      │
 │ dòng suy nghĩ số 1                                                           │
 │ dòng suy nghĩ số 2                                                           │
 │ dòng suy nghĩ số 3                                                           │

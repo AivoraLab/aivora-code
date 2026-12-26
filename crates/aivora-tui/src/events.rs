@@ -237,5 +237,9 @@ pub enum UiEvent {
     /// is not always the one asked for: a turn that owns the gate keeps the
     /// posture it started with, and the title has to say so.
     Mode(String),
+    /// The language the interface speaks, after `/lang`. The binary owns the
+    /// config file the choice is written to; this is the half that says the
+    /// choice landed, so the next frame is drawn in it.
+    Language(Lang),
     TurnDone,
 }

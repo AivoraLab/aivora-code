@@ -24,7 +24,7 @@ use aivora_runtime::{
     InProcessBackend, LeaseOutcome, Recorder, SessionInfo, SessionStore, TurnState, WindowFacts,
 };
 use aivora_telemetry::TelemetrySink;
-use aivora_tui::{model_panel, skills_panel};
+use aivora_tui::{model_panel, skills_panel, Lang};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -41,6 +41,7 @@ use std::str::FromStr;
 mod cli;
 mod gate;
 mod host;
+mod lang;
 mod mcp;
 mod mcp_cmd;
 mod model_cmd;
@@ -61,6 +62,7 @@ mod wiring;
 use cli::*;
 use gate::*;
 use host::*;
+use lang::*;
 use mcp::*;
 use mcp_cmd::*;
 use model_cmd::*;
