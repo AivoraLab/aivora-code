@@ -218,7 +218,10 @@ impl StdioTransport {
     /// started, which is the point — those processes have no stdin to close and no
     /// handle of their own to kill.
     fn close_tree(&mut self) {
-        drop(self.job.take());
+        // Taking it and letting it fall out of scope, rather than dropping the
+        // temporary: `Option` is not a type that needs a `drop` call, and a call
+        // that does nothing is a warning on one platform and not another.
+        self.job = None;
     }
 }
 
