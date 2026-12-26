@@ -159,15 +159,23 @@ jobs:
           SETUP: aivora-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-setup.exe
         run: |
           $ErrorActionPreference = "Stop"
-          $stage = Join-Path $pwd "dist"
-          New-Item -ItemType Directory -Path $stage | Out-Null
-          Copy-Item ".\target\release\aivora.exe" $stage
-          foreach ($doc in @("README.md", "LICENSE")) {
-            if (Test-Path $doc) {
-              Copy-Item $doc $stage
-            }
+          # The zip holds the executable and nothing else. The updater in the
+          # copies already installed unpacked this archive with a reader that
+          # refused anything but a single entry, and those copies are the ones an
+          # update has to reach: a README beside the binary would make the update
+          # fail on exactly the machines it is meant for. The documentation is not
+          # lost: it is in the repository and in the release notes.
+          Compress-Archive -Path ".\target\release\aivora.exe" -DestinationPath $env:ASSET
+          # Checked by unpacking rather than trusted: a path plus a wildcard is one
+          # edit away from packing a directory, and the shape of this archive is
+          # what the updater on an installed machine depends on.
+          $unpacked = Join-Path $pwd "dist-check"
+          Expand-Archive -LiteralPath $env:ASSET -DestinationPath $unpacked
+          $entries = @(Get-ChildItem -LiteralPath $unpacked -Recurse -File)
+          if ($entries.Count -ne 1 -or $entries[0].Name -ne "aivora.exe") {
+            throw "$($env:ASSET) must hold aivora.exe and nothing else; it holds $(($entries.Name) -join ', ')"
           }
-          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $env:ASSET
+          Remove-Item -LiteralPath $unpacked -Recurse -Force
           # One line per uploaded file: the archive the zip names, then the installer
           # built from the same binary, so both can be checked against this file
           # before either is run.

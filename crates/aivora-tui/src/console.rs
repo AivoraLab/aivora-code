@@ -209,6 +209,12 @@ mod imp {
 
     pub fn restore_utf8(_pages: (u32, u32)) {}
 
+    /// Nothing to read back: there is no page here to claim, so the only caller
+    /// this has is a test asserting exactly that, and it is compiled only for
+    /// one. Left here rather than moved into the tests because the Windows side
+    /// has the same function with the same signature, and a test that reads the
+    /// page on both platforms is what keeps the two sides honest.
+    #[cfg(test)]
     pub fn code_page() -> Option<(u32, u32)> {
         None
     }

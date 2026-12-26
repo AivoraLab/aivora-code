@@ -264,19 +264,25 @@ fn the_setup_uninstaller_is_found_beside_the_binary() {
 /// The sentence that deletes the files this process cannot: both of them, each
 /// quoted for the child's own parser, and the running process named so the child
 /// knows what it is waiting for.
+///
+/// The paths are built from the `Path` the command was given rather than spelled
+/// out, because `join` writes this platform's separator: a test that pasted
+/// backslashes would be asserting on the machine it runs on, and would be red on
+/// the one that joined with a slash.
 #[test]
 fn the_removal_command_names_both_files_quoted() {
     let exe = install_dir().join("aivora.exe");
+    let name = exe.to_string_lossy().to_string();
     let argv = removal_command(&exe, 4242);
     let sentence = argv.join(" ");
 
     assert_eq!(argv[0], "powershell.exe", "a program, then its arguments");
     assert!(
-        sentence.contains(r"'C:\Users\Admin\AppData\Local\Aivora\bin\aivora.exe'"),
+        sentence.contains(&format!("'{name}'")),
         "the binary is named and quoted: `{sentence}`"
     );
     assert!(
-        sentence.contains(r"'C:\Users\Admin\AppData\Local\Aivora\bin\aivora.exe.old'"),
+        sentence.contains(&format!("'{name}.old'")),
         "and so is the image a previous update renamed aside"
     );
     assert!(
@@ -286,7 +292,6 @@ fn the_removal_command_names_both_files_quoted() {
 
     // Nothing arrived unquoted: each mention of the binary sits inside a pair of
     // quotes, so a path with a space in it is one argument to the child too.
-    let name = exe.to_string_lossy().to_string();
     let mut at = 0;
     let mut mentions = 0;
     while let Some(found) = sentence[at..].find(&name) {

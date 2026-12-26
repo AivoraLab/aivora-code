@@ -23,10 +23,11 @@
 //!    while the old image is still mapped.
 //!
 //! Each step refuses rather than guesses. The tag must be three numbers, the
-//! digest must match exactly, the archive must hold exactly one file that is
-//! not a directory. A caller that gets a refusal has installed nothing, which
-//! is the only outcome this module can promise; a caller that gets `Ok` has a
-//! new executable at the path it named, or the old one exactly where it was.
+//! digest must match exactly, the archive must hold one executable named for the
+//! release and no second one to choose between. A caller that gets a refusal has
+//! installed nothing, which is the only outcome this module can promise; a
+//! caller that gets `Ok` has a new executable at the path it named, or the old
+//! one exactly where it was.
 //!
 //! The 24-hour record exists because a version check is the one thing an
 //! interactive program does that a user never asked for. One line of text,
@@ -339,45 +340,125 @@ pub(crate) fn verify_sha256(bytes: &[u8], expected: &str) -> Result<()> {
 // The archive
 // ---------------------------------------------------------------------------
 
-/// The executable inside the release archive. One file; a directory entry or a
-/// second file is a wrong archive, not something to pick from.
+/// The name of the executable inside the release archive.
 ///
-/// A release archive is written by a packaging script and holds the one
-/// executable a platform runs, so an archive that holds two entries, or one
-/// entry that is a directory, is not the file the reader meant to install. The
-/// digest has already tied these bytes to the release by the time this runs, so
-/// this check is not about corruption: it is about the shape of the thing those
-/// bytes describe, and about refusing to choose. The zip names its entries in
-/// whatever order the packer wrote them, and picking "the first file" would be a
-/// choice made by code that has no idea which platform it is running on, made at
-/// the moment it is about to overwrite a binary.
+/// A literal `.exe`, not the binary's name plus this platform's suffix: the
+/// archive the updater fetches is the Windows build — `UPDATE_ARCHIVE` names it
+/// in `release.rs` — so the file it holds is named this way whichever platform
+/// unpacks it. Written here rather than derived from `current_exe`, which under
+/// `cargo test` is the harness and not the file an update replaces.
+const ARCHIVE_EXE: &str = "aivora.exe";
+
+/// The last component of an entry's path, with either separator treated as one.
 ///
-/// The name of the entry is not checked. The archive for this platform has one
-/// executable in it and the packaging script decides where it sits and what it
-/// is called; requiring a particular name would be a second, private convention
-/// that a change in the packaging script would break for no gain.
+/// Zip entries are written with `/`, but a packer that ran on Windows has been
+/// known to write `\`; both spell a directory, and which directory is the
+/// packaging script's business rather than this function's.
+fn entry_file_name(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
+}
+
+/// Whether an entry's name marks it as a program rather than content travelling
+/// beside one: a file name ending in `.exe`.
+///
+/// `.exe` and nothing else, because the archive this reads is built for Windows
+/// whichever machine is looking at it, so the extension is the marker the
+/// release process actually uses. Case is ignored: a Windows file name is not
+/// case sensitive, and a packer that wrote `AIVORA.EXE` shipped the same binary.
+fn looks_like_a_program(file_name: &str) -> bool {
+    file_name.to_ascii_lowercase().ends_with(".exe")
+}
+
+/// The names an entry list is reported by, quoted, so a refused archive says
+/// what it found instead of only what it wanted.
+fn quoted_list(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The executable inside the release archive.
+///
+/// The archive is a container the release builder writes, and it may carry the
+/// documentation that ships with the same release; what it must carry is
+/// [`ARCHIVE_EXE`]. Everything else in it is content: ignored, whatever it is
+/// named. A release that put `README.md` beside the binary is not a wrong
+/// archive, and refusing it because it has more than one entry would leave every
+/// machine that runs the previous version unable to update — the reason this
+/// reads names instead of counting entries.
+///
+/// Exactly one program, and a refusal rather than a ranking. An archive holding
+/// `aivora.exe` and a second `.exe` is not a corrupted download — the digest has
+/// already tied these bytes to the release by the time this runs — it is a shape
+/// this code cannot read with confidence. Which of the two an update should
+/// install is the packaging script's decision, and picking here, from whatever
+/// order the packer happened to write, would mean overwriting a running binary
+/// with a guess. Refusing costs the reader one manual download; guessing costs
+/// them an installation. The same refusal from the other side covers an archive
+/// whose only program is named something else: a file called `aivora-setup.exe`
+/// is not this program, and installing it would replace the app with the
+/// installer.
+///
+/// An entry below a directory is taken by its file name alone, so `bin/aivora.exe`
+/// is the program just as `aivora.exe` at the top is. A zip carries names, not
+/// directories: `bin/` is a prefix on one entry, nothing here writes a tree out,
+/// and nothing else in the update reads the name — the bytes go straight to the
+/// path the running image occupies. Requiring the root would be a second
+/// convention kept in this function rather than in the script that decides it.
 pub(crate) fn exe_from_zip(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut archive =
         ZipArchive::new(Cursor::new(bytes)).context("the download is not a zip archive")?;
-    if archive.len() != 1 {
-        bail!(
-            "the archive holds {} entries, not the one executable this platform runs",
-            archive.len()
-        );
+    // Every entry is classified first and the chosen one read afterwards: opening
+    // an entry borrows the archive, so the pass that reads the bytes cannot be
+    // the pass that decides which entry they are in.
+    let mut programs: Vec<(usize, String)> = Vec::new();
+    let mut content: Vec<String> = Vec::new();
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index_data(index)
+            .context("read the archive's entry list")?;
+        if entry.is_dir() {
+            continue;
+        }
+        // A name the archive cannot spell is not the executable and is not
+        // reported as candidate content either: it is unreadable, and neither
+        // answer depends on it.
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        let name = name.into_owned();
+        if looks_like_a_program(entry_file_name(&name)) {
+            programs.push((index, name));
+        } else {
+            content.push(name);
+        }
+    }
+    let (index, name) = match programs.len() {
+        0 if content.is_empty() => bail!(
+            "the archive holds no executable: it has no file in it at all, and no `{ARCHIVE_EXE}`"
+        ),
+        0 => bail!(
+            "the archive holds no executable: its files are {} and none of them is `{ARCHIVE_EXE}`",
+            quoted_list(&content)
+        ),
+        1 => programs.remove(0),
+        count => {
+            let names: Vec<String> = programs.into_iter().map(|(_, name)| name).collect();
+            bail!(
+                "the archive holds {count} executables ({}), so which one to install is not a \
+                 question this update can answer",
+                quoted_list(&names)
+            )
+        }
+    };
+    if !entry_file_name(&name).eq_ignore_ascii_case(ARCHIVE_EXE) {
+        bail!("the archive's only executable is `{name}`, not `{ARCHIVE_EXE}`");
     }
     let mut entry = archive
-        .by_index(0)
-        .context("open the archive's only entry")?;
-    // The name is read before the bytes and only for the errors below: an entry
-    // named in the message is what makes a refused archive diagnosable, and a
-    // name the archive cannot spell is no reason to refuse one that reads.
-    let name = entry
-        .name()
-        .map(|name| name.into_owned())
-        .unwrap_or_else(|_| String::from("?"));
-    if entry.is_dir() {
-        bail!("the archive's only entry `{name}` is a directory, not an executable");
-    }
+        .by_index(index)
+        .context("open the executable in the archive")?;
     let mut executable = Vec::new();
     entry
         .read_to_end(&mut executable)
@@ -968,29 +1049,28 @@ mod tests {
         );
     }
 
-    /// A zip is built in the test, unpacked, and the bytes come back unchanged.
+    /// The executable is found beside the documentation the same release ships,
+    /// and the bytes come back decompressed.
     ///
     /// The entry is deflated, which is what a release archive uses and what the
-    /// enabled feature of the `zip` dependency has to be able to read. Then the
-    /// two archives that are not this build's: one with two files, and one that
-    /// is not a zip. Both are refused rather than picked from.
+    /// enabled feature of the `zip` dependency has to be able to read. The
+    /// documentation is the case a real archive has: `README.md` travelling with
+    /// the binary is content, not a second program, and an update that refused
+    /// the archive for holding it would refuse every archive the release builds.
+    /// Then the two shapes that are not this build's, a download that is not a
+    /// zip and an archive whose only program is named something else: both are
+    /// refused rather than picked from.
     #[test]
-    fn exe_from_zip_takes_the_one_file_and_refuses_the_rest() {
+    fn exe_from_zip_finds_the_executable_beside_its_documentation() {
         let executable = b"MZ\x90\x00 the packaged executable".to_vec();
-        let archive = zip_of(&[("aivora.exe", executable.as_slice())]);
+        let archive = zip_of(&[
+            ("README.md", b"notes".as_slice()),
+            (ARCHIVE_EXE, executable.as_slice()),
+        ]);
         assert_eq!(
-            exe_from_zip(&archive).expect("one deflated file"),
+            exe_from_zip(&archive).expect("the executable beside its documentation"),
             executable,
             "the bytes inside the archive, decompressed"
-        );
-
-        let two_files = zip_of(&[
-            ("aivora.exe", executable.as_slice()),
-            ("README.md", b"notes".as_slice()),
-        ]);
-        assert!(
-            exe_from_zip(&two_files).is_err(),
-            "an archive with two entries is the wrong archive"
         );
 
         let not_a_zip = b"this is not a zip file, however much it would like to be";
@@ -998,13 +1078,91 @@ mod tests {
             exe_from_zip(not_a_zip).is_err(),
             "a download that is not an archive is refused before anything is read"
         );
+
+        let installer = zip_of(&[("aivora-setup.exe", b"the installer".as_slice())]);
+        let error = exe_from_zip(&installer).expect_err("a setup executable is not the program");
+        let message = error.to_string();
+        assert!(
+            message.contains("aivora-setup.exe") && message.contains(ARCHIVE_EXE),
+            "the refusal names the program it found and the one it wanted: {message}"
+        );
     }
 
-    /// A zip holding a directory entry and nothing else has one entry, and it is
-    /// still not an executable.
+    /// An archive that holds no program at all is refused, and the message says
+    /// what it does hold.
     ///
-    /// This is the case the entry count alone cannot catch, so it is asserted on
-    /// its own: a release built by a script that copied a directory instead of a
+    /// This is the shape that made an update install nothing: a release that
+    /// packed its documentation and not the binary. Its digest matches, so no
+    /// earlier step notices, and this is the only place that can say so.
+    #[test]
+    fn exe_from_zip_refuses_an_archive_of_documentation_only() {
+        let archive = zip_of(&[
+            ("README.md", b"notes".as_slice()),
+            ("LICENSE", b"the licence".as_slice()),
+        ]);
+        let error = exe_from_zip(&archive).expect_err("no executable at all");
+        let message = error.to_string();
+        assert!(
+            message.contains("README.md") && message.contains("LICENSE"),
+            "the refusal names the files it found instead: {message}"
+        );
+        assert!(
+            message.contains(ARCHIVE_EXE),
+            "and the file it was looking for: {message}"
+        );
+    }
+
+    /// Two programs is a question this code refuses to answer, and it says which
+    /// two.
+    ///
+    /// The archive is not a wrong download — the digest already tied it to the
+    /// release — it is one where the choice of what to install would be made by
+    /// whichever entry the packer wrote first, at the moment a running binary is
+    /// about to be replaced. There is no second chance to ask, so it is asked
+    /// here, by refusing.
+    #[test]
+    fn exe_from_zip_refuses_two_executables() {
+        let archive = zip_of(&[
+            (ARCHIVE_EXE, b"the program".as_slice()),
+            ("aivora-setup.exe", b"the installer".as_slice()),
+        ]);
+        let error = exe_from_zip(&archive).expect_err("two programs, no way to choose");
+        let message = error.to_string();
+        assert!(
+            message.contains(ARCHIVE_EXE) && message.contains("aivora-setup.exe"),
+            "the refusal names both: {message}"
+        );
+    }
+
+    /// An executable below a directory is the same program: an entry is taken by
+    /// its file name, and the directory part of the name is the packing script's
+    /// business.
+    ///
+    /// A zip holds names, not a tree, and nothing in the update writes one out —
+    /// the bytes go to the path the running image occupies. Which folder the
+    /// packer chose therefore changes nothing about what can be installed, and
+    /// reading only the top level would be a second copy of a decision that
+    /// belongs to the script.
+    #[test]
+    fn exe_from_zip_finds_the_executable_in_a_subdirectory() {
+        let executable = b"MZ\x90\x00 the packaged executable".to_vec();
+        let nested = format!("bin/{ARCHIVE_EXE}");
+        let archive = zip_of(&[
+            (nested.as_str(), executable.as_slice()),
+            ("docs/README.md", b"notes".as_slice()),
+        ]);
+        assert_eq!(
+            exe_from_zip(&archive).expect("the executable one directory down"),
+            executable,
+            "the bytes are the program's, wherever the packer put it"
+        );
+    }
+
+    /// A zip holding a directory entry and nothing else holds no file, and a
+    /// directory is not an executable.
+    ///
+    /// Asserted on its own because it is the shape the name check alone cannot
+    /// catch: a release built by a script that copied a directory instead of a
     /// file would arrive with the right digest and the wrong contents.
     #[test]
     fn exe_from_zip_refuses_a_directory_entry() {
