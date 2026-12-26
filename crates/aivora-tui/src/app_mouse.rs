@@ -51,7 +51,14 @@ impl App {
             return;
         }
         if self.palette.is_some() {
-            self.pressed = None;
+            // The popup sits over the page and covers the composer's rows, so
+            // only its own box answers: a press on one of its rows is a click
+            // waiting for its release, and a press anywhere else is not a click
+            // at all — it must not start a selection over text nobody can see.
+            let on_box = self
+                .palette_link
+                .is_some_and(|rect| mouse::contains(rect, x, y));
+            self.pressed = on_box.then_some((x, y));
             self.selection = None;
             return;
         }
@@ -159,6 +166,17 @@ impl App {
             };
             if let Some(page) = self.page.as_mut() {
                 page.set_notice(Some(notice));
+            }
+            return;
+        }
+        if self.palette.is_some() {
+            // The popup is over the page and the composer: a click on one of
+            // its rows takes that row, and a click on its frame or anywhere else
+            // is nothing at all. A drag over it selects no text.
+            if !moved {
+                if let Some((px, py)) = pressed {
+                    self.palette_click(px, py);
+                }
             }
             return;
         }
@@ -285,6 +303,15 @@ impl App {
             .any(|rect| mouse::contains(*rect, x, y))
         {
             return Some(Hover::ContextClose);
+        }
+        // The `/` popup answers a press, not a hover: its rows carry no tint of
+        // their own, and a cell of the box that reached a link behind it would
+        // light up something the reader cannot see.
+        if self
+            .palette_link
+            .is_some_and(|rect| mouse::contains(rect, x, y))
+        {
+            return None;
         }
         if let Some((_, rect)) = self.sticky {
             if mouse::contains(rect, x, y) {
@@ -426,6 +453,52 @@ impl App {
         }
         self.ask_preview();
         true
+    }
+
+    /// A click on a row of the `/` popup: that row takes the highlight and the
+    /// surface answers it the way `Enter` does — the same completion in the
+    /// composer, the same command run, the same line sent.
+    ///
+    /// The box draws a rule over its first and last rows and fills the rows a
+    /// short list leaves over with blanks, so only a row the window really holds
+    /// takes a press: a rule, a blank row, or a cell outside the box is a press
+    /// on nothing.
+    pub(crate) fn palette_click(&mut self, x: u16, y: u16) {
+        let Some(area) = self.palette_link else {
+            return;
+        };
+        if !mouse::contains(area, x, y) {
+            return;
+        }
+        let Some(at) = self.palette_row(area, y) else {
+            return;
+        };
+        if let Some(open) = self.palette.as_mut() {
+            open.select(at);
+        }
+        // What `Enter` does with the row the popup now highlights: a name that
+        // takes an argument is typed for the reader to finish, and one that runs
+        // as it stands leaves through the composer.
+        if !self.palette_enter() {
+            return;
+        }
+        if let Submission::Line(line) = self.press_enter() {
+            // The press is answered deep inside the surface, where the channel
+            // that carries a line is not in reach: the line leaves with the next
+            // frame, by the door a click on the gauge uses.
+            self.pending_line = Some(line);
+        }
+    }
+
+    /// The entry the box drew on screen row `y`, as an index into the filtered
+    /// list: the window stands `offset` rows into the matches, and row zero of
+    /// the box is its top rule.
+    fn palette_row(&self, area: Rect, y: u16) -> Option<usize> {
+        let view = self.palette.as_ref()?.view();
+        // The top rule is the box's own row zero, and a cell above the box has
+        // no row at all: both are `None` rather than the first entry.
+        let row = usize::from(y.checked_sub(area.y)?.checked_sub(1)?);
+        (row < view.rows.len()).then_some(view.offset + row)
     }
 
     /// A click on something the frame painted that is not a block of the page:

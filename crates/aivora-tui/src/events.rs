@@ -148,6 +148,19 @@ pub enum UiEvent {
     /// The model answering changed, so the title over the composer can say
     /// which one it is now: `/model` used to leave the old name on screen.
     Model(String),
+    /// The profile the session is really running, and how much that profile
+    /// thinks, after `/model` moved the session to another one or renamed the
+    /// one it was running.
+    ///
+    /// The name on the border is the model — what answers — and the bracket
+    /// beside it is the level. The table a press on that bracket writes to is
+    /// this profile's, so the surface has to be told which id is running: an
+    /// id the session has already left is a change that is written and reaches
+    /// nothing.
+    Profile {
+        id: String,
+        thinking: String,
+    },
     /// The stored sessions, newest first, for the page's folder and list
     /// columns.
     Sessions(Vec<sessions::Row>),

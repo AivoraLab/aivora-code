@@ -198,6 +198,19 @@ impl Palette {
         self.scroll_into_view();
     }
 
+    /// Highlight the entry at `index` of the filtered list, clamped to the
+    /// last one and scrolled into view.
+    ///
+    /// A row of the window is what a press lands on, and the window is scrolled
+    /// past `offset`: the caller adds that back, and this turns the entry it
+    /// names into the highlight `Enter` and `Tab` read. A click on a row a
+    /// shorter list does not fill, or on the frame around it, is the caller's
+    /// to drop — nothing here can tell a row of the list from a blank one.
+    pub fn select(&mut self, index: usize) {
+        self.selected = index.min(self.matches().len().saturating_sub(1));
+        self.scroll_into_view();
+    }
+
     /// Tell the palette how many rows the popup may draw, so the window keeps
     /// the selection visible on a short terminal.
     pub fn set_height(&mut self, height: usize) {

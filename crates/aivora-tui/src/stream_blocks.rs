@@ -30,6 +30,7 @@ fn app() -> App {
         pressed: None,
         commands: Vec::new(),
         palette: None,
+        palette_link: None,
         last_usage: None,
         turn_opened: false,
         sticky: None,
@@ -45,6 +46,7 @@ fn app() -> App {
         queue_hits: Vec::new(),
         cancel_requested: false,
         steer_queued: false,
+        leave_requested: false,
         models: None,
         model_rows: Vec::new(),
         model_hits: Vec::new(),
@@ -2049,6 +2051,187 @@ fn enter_submits_a_command_that_matched_nothing() {
     assert!(a.palette_enter(), "Enter falls through to the composer");
     assert!(a.palette.is_none(), "and the popup is closed");
     assert_eq!(a.input, "/zzz", "the line goes out as it was typed");
+}
+
+// ---------------------------------------------------------------------
+// The `/` popup under the pointer: a row is a row, whatever typed it.
+// ---------------------------------------------------------------------
+
+/// A surface with the whole registry in its popup, and the composer holding
+/// `typed`, so the box on the last frame is the one a press is measured against.
+fn with_palette(typed: &str) -> App {
+    let mut a = app();
+    a.commands = commands::COMMANDS
+        .iter()
+        .map(|command| palette::Item::command(command, Lang::En))
+        .collect();
+    a.input = typed.to_string();
+    a.refresh_palette();
+    a
+}
+
+/// The window the popup is showing, as `(entry, offset, rows)`: which entry of
+/// the filtered list is highlighted, how many rows the window has scrolled past,
+/// and how many rows it draws.
+fn showing(a: &App) -> (usize, usize, usize) {
+    let view = a.palette.as_ref().expect("the popup is still open").view();
+    // The view counts within the window it draws; the entry is what the list is
+    // holding, and what `Tab` would type.
+    (view.offset + view.selected, view.offset, view.rows.len())
+}
+
+/// A click on a row of the `/` popup takes that row and leaves the way `Enter`
+/// does: the row the reader pointed at is the row that answers, and the command
+/// it names is the one that runs.
+///
+/// The box lists the registry from the top, so the row clicked here is not the
+/// first one: a press that answered `/help` because it was highlighted would be
+/// a press on the wrong row.
+#[test]
+fn a_click_on_a_palette_row_runs_that_row_the_way_enter_does() {
+    let mut a = with_palette("/");
+    let rows = drawn(&mut a, 90, 24);
+    let box_ = a
+        .palette_link
+        .expect("the popup was drawn on the last frame");
+    assert!(box_.height >= 3, "a frame and a row: {box_:?}");
+    assert_eq!(
+        a.regions.hit(box_.x + 1, box_.y + 1),
+        Some(Target::Completion),
+        "the box is its own area, over the transcript it covers"
+    );
+
+    // The popup asks for a view; the answer comes back as an event, so the ask
+    // itself is what says which command ran. `/help` would have left a line for
+    // the binary instead, and the first row is the one already highlighted.
+    let rx = watched(&mut a);
+    let (column, row) = find(&rows, "/context");
+    assert!(row > box_.y + 1, "not the row at the top of the list");
+    a.press(column, row);
+    a.release(column, row);
+
+    assert!(
+        matches!(rx.try_recv(), Ok(UiRequest::Context)),
+        "the row's own command ran, not the row that was highlighted"
+    );
+    assert!(a.palette.is_none(), "the popup is spent");
+    assert!(
+        a.input.is_empty(),
+        "the command left the composer for its dock"
+    );
+    assert!(
+        a.pending_line.is_none(),
+        "a view is the surface's own: nothing was sent for it"
+    );
+}
+
+/// A row that takes an argument is a name to finish, and a click on it types the
+/// name `Enter` would type: the composer keeps the row for the reader to add to.
+#[test]
+fn a_click_on_a_palette_row_types_what_enter_would_type() {
+    let mut a = with_palette("/mo");
+    let rows = drawn(&mut a, 90, 24);
+    let (column, row) = find(&rows, "/model [id]");
+
+    a.press(column, row);
+    a.release(column, row);
+
+    // `Enter` types the name and then trims the line, so the space `Tab` leaves
+    // for an argument is not on it: this is the same line the key leaves.
+    assert_eq!(a.input, "/model", "the name, ready for an argument");
+    assert!(a.palette.is_none(), "the popup is spent");
+    assert!(a.pending_line.is_none(), "nothing left the surface yet");
+}
+
+/// A press anywhere but a row of the list is nothing at all: not a selection over
+/// the text the box covers, not a block folded behind it, not a link.
+///
+/// The pointer over the box is over nothing that answers a hover either, so
+/// travelling across it does not repaint a frame for a tint nobody can see.
+#[test]
+fn a_click_outside_the_palette_changes_nothing() {
+    let mut a = with_palette("/");
+    a.push_entry(Entry::user("một câu hỏi"));
+    let rows = drawn(&mut a, 90, 24);
+    let box_ = a
+        .palette_link
+        .expect("the popup was drawn on the last frame");
+
+    // The prompt above the box, and the rule that opens it: neither is a row.
+    let (column, row) = find(&rows, "một câu hỏi");
+    assert!(row < box_.y, "the prompt is above the popup");
+    a.press(column, row);
+    a.release(column, row);
+    assert!(
+        a.selection.is_none(),
+        "a press on the page started no selection"
+    );
+    assert!(a.palette.is_some(), "the popup is still open");
+    assert_eq!(a.input, "/", "and the composer is untouched");
+    assert!(a.context.is_none() && a.models.is_none(), "no view opened");
+
+    a.press(box_.x, box_.y);
+    a.release(box_.x, box_.y);
+    assert!(
+        a.palette.is_some(),
+        "the rule that opens the box is not a row"
+    );
+    assert_eq!(a.input, "/");
+
+    assert_eq!(
+        a.hover_target(box_.x + 2, box_.y + 1),
+        None,
+        "a row of the box answers a press, not a hover"
+    );
+    assert!(!a.hover(box_.x + 2, box_.y + 1), "nothing to repaint");
+}
+
+/// The wheel over an open popup walks the list, scrolls the window once the list
+/// is longer than the box, and stops at both ends.
+///
+/// The transcript behind the box does not move: while a command is being typed,
+/// the list is what the reader is choosing between.
+#[test]
+fn the_wheel_walks_the_palette_and_stops_at_both_ends() {
+    let mut a = with_palette("/");
+    drawn(&mut a, 90, 24);
+    let box_ = a
+        .palette_link
+        .expect("the popup was drawn on the last frame");
+    let visible = box_.height as usize - 2;
+    let listed = a.palette.as_ref().expect("open").matches().len();
+    assert!(
+        listed > visible,
+        "the list is longer than the box: {listed} in {visible}"
+    );
+
+    // Down a notch, twice: the highlight walks and the window stays put while
+    // the highlighted row is one the box draws.
+    a.palette_wheel(false);
+    a.palette_wheel(false);
+    assert_eq!(showing(&a), (2, 0, visible));
+
+    // Held down, it stops on the last entry, with the window scrolled as little
+    // as it can be and still show it.
+    for _ in 0..listed {
+        a.palette_wheel(false);
+    }
+    assert_eq!(
+        showing(&a),
+        (listed - 1, listed - visible, visible),
+        "the last entry, at the bottom of the window"
+    );
+
+    // And back up to the top, where it stops again.
+    for _ in 0..listed {
+        a.palette_wheel(true);
+    }
+    assert_eq!(
+        showing(&a),
+        (0, 0, visible),
+        "the first entry, the window at the top"
+    );
+    assert_eq!(a.top, 0, "the transcript behind the box never moved");
 }
 
 // ---------------------------------------------------------------------
@@ -4322,6 +4505,43 @@ fn the_label_and_the_bracket_answer_their_own_presses() {
         ),
         "the bracket walks the effort on the profile's own id, not the name \
          of the model the profile is running"
+    );
+}
+
+/// `/model` moving the session to another profile arrives as the id that is
+/// really running, and the bracket asks for that one.
+///
+/// The id the run started with is a table nothing is sending to any more, so a
+/// press that carried it wrote the level where it could not be reached: the
+/// session kept thinking what it thought, and the panel reported a write.
+#[test]
+fn the_bracket_asks_for_the_profile_the_binary_reported_last() {
+    let mut a = app();
+    a.header.model = "deepseek-chat".into();
+    a.header.profile = "deepseek".into();
+    a.header.thinking = "high".into();
+    let rx = watched(&mut a);
+
+    // What the binary sends when `/model` moves the session: the model that
+    // answers, and the profile it answers under, with that row's effort.
+    a.header.model = "router-model".into();
+    a.running_profile("router", "medium");
+    assert_eq!(a.header.profile, "router", "the id that is really running");
+    assert_eq!(
+        a.header.thinking, "medium",
+        "the bracket reads the row that runs, not the one it left"
+    );
+
+    a.turn_thinking();
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Ok(UiRequest::SetThinking {
+                id,
+                thinking: model_panel::Thinking::High,
+            }) if id == "router"
+        ),
+        "the press carries the id the binary last reported"
     );
 }
 

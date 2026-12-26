@@ -693,6 +693,9 @@ fn events_sent(event_rx: &std::sync::mpsc::Receiver<aivora_tui::UiEvent>) -> Vec
                 format!("applied {id} {}", note.unwrap_or_default())
             }
             aivora_tui::UiEvent::Model(model) => format!("model {model}"),
+            aivora_tui::UiEvent::Profile { id, thinking } => {
+                format!("profile {id} {thinking}")
+            }
             aivora_tui::UiEvent::Thinking(level) => format!("thinking {level}"),
             aivora_tui::UiEvent::ContextWindow(window) => format!("window {window}"),
             aivora_tui::UiEvent::ModelsFetched { ids, note } => {
@@ -882,6 +885,163 @@ fn an_edit_writes_over_the_profile_the_form_came_from() {
         sent.iter()
             .any(|event| event.starts_with("applied deepseek edited")),
         "{sent:?}"
+    );
+}
+
+/// Where the effort's bracket is about to write: the profile the surface was
+/// told is running, and the level that profile thinks at.
+///
+/// The surface reads it off the event, so the id is read back here the same way
+/// `event_loop` reads it — nothing in this test knows the name of the row that
+/// should win.
+fn told_profile(sent: &[String]) -> (String, String) {
+    let told = sent
+        .iter()
+        .find_map(|event| event.strip_prefix("profile "))
+        .unwrap_or_else(|| panic!("the surface is told which profile is running: {sent:?}"));
+    let (id, thinking) = told
+        .split_once(' ')
+        .unwrap_or_else(|| panic!("the answer carries both halves: {told:?}"));
+    (id.to_string(), thinking.to_string())
+}
+
+/// Choosing another profile in the list tells the surface which id is really
+/// running, and how much that profile thinks, so the next press on the effort's
+/// bracket writes into the row the session is running rather than the one it left.
+///
+/// The press is replayed with the id the event carried, because that is the only
+/// id the surface has: without the event it keeps the id the run started with,
+/// and every later press wrote the level into a table nothing was sending to —
+/// a write that reported success and reached nothing.
+#[test]
+fn a_profile_change_tells_the_surface_which_row_the_bracket_writes() {
+    let dir = TempDir::new("panel-profile-sync");
+    let path = dir.0.join("aivora.toml");
+    std::fs::write(&path, PANEL_TWO_ENDPOINTS).expect("a config");
+    let mut setup = page_setup(&dir.0);
+    setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+    setup.profile = "deepseek".to_string();
+    setup.model = "deepseek-chat".to_string();
+    setup.reasoning_effort = String::new();
+    let backend = prompt_backend(&dir.0, "skills: none");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let args = Args::parse_from(["aivora"]);
+
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::ApplyModel {
+            id: "router".to_string(),
+            thinking: model_panel::Thinking::High,
+            save: false,
+        },
+    );
+
+    let sent = events_sent(&rx);
+    let (told, level) = told_profile(&sent);
+    assert_eq!(told, "router", "the row the session moved to: {sent:?}");
+    assert_eq!(level, "high", "and the level that row states");
+    assert_ne!(
+        told, "deepseek",
+        "the id the run started with is not the one the bracket may write"
+    );
+
+    // The press the bracket makes, with the id the surface was handed, and the
+    // level after the one it was told.
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::SetThinking {
+            id: told,
+            thinking: model_panel::Thinking::Low,
+        },
+    );
+    assert_eq!(
+        setup.reasoning_effort, "low",
+        "the session's next request is what changed"
+    );
+    let text = std::fs::read_to_string(&path).expect("read");
+    let (left, router) = text
+        .split_once("[providers.router]")
+        .expect("the profile the session moved to is in the file");
+    assert!(
+        router.contains("reasoning_effort = \"low\""),
+        "the level landed in the running row: {router}"
+    );
+    assert!(
+        !left.contains("reasoning_effort"),
+        "and the row the session left is untouched: {left}"
+    );
+}
+
+/// Renaming the profile a session is running renames the table its bracket writes
+/// to, so the surface is told the new id: an id the file no longer holds is a
+/// press that can only be refused.
+#[test]
+fn renaming_the_running_profile_tells_the_surface_its_new_name() {
+    let dir = TempDir::new("panel-profile-rename");
+    let path = dir.0.join("aivora.toml");
+    std::fs::write(&path, PANEL_EDITABLE).expect("a config");
+    let mut setup = page_setup(&dir.0);
+    setup.cfg = AivoraConfig::load_from(&dir.0).expect("the config parses");
+    setup.profile = "deepseek".to_string();
+    setup.model = "deepseek-chat".to_string();
+    let backend = prompt_backend(&dir.0, "skills: none");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let args = Args::parse_from(["aivora"]);
+
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::UpdateModel {
+            id: "deepseek-next".to_string(),
+            original: "deepseek".to_string(),
+            model: "deepseek-chat".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            // The key this profile already carried, pasted back into the cell.
+            api_key_env: "sk-inline".to_string(),
+            context: "131072".to_string(),
+            output: String::new(),
+            thinking: model_panel::Thinking::Medium,
+        },
+    );
+
+    assert_eq!(
+        setup.profile, "deepseek-next",
+        "the session runs the table the edit renamed"
+    );
+    let sent = events_sent(&rx);
+    let (told, level) = told_profile(&sent);
+    assert_eq!(told, "deepseek-next", "{sent:?}");
+    assert_eq!(level, "medium");
+
+    // The next press writes the renamed row, which is the only row the file has
+    // under that name.
+    answer_models(
+        &tx,
+        &mut setup,
+        &backend,
+        &args,
+        aivora_tui::UiRequest::SetThinking {
+            id: told,
+            thinking: model_panel::Thinking::Off,
+        },
+    );
+    assert_eq!(setup.reasoning_effort, "", "off sends no effort at all");
+    let text = std::fs::read_to_string(&path).expect("read");
+    let renamed = text
+        .split_once("[providers.deepseek-next]")
+        .expect("the renamed table")
+        .1;
+    assert!(
+        !renamed.contains("reasoning_effort = \"medium\""),
+        "the level the surface was told was written away: {renamed}"
     );
 }
 

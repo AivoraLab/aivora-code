@@ -63,6 +63,9 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         app.cancel_link = None;
         app.jump_link = None;
         app.todo_link = None;
+        // The page covers the popup, so the box it was drawn in is not a
+        // place a press can land on any more.
+        app.palette_link = None;
         app.queue_hits.clear();
         app.sticky = None;
         return;
@@ -326,17 +329,28 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
 
     // The palette sits over the bottom of the page, so opening it never
     // reflows the transcript the reader is looking at.
-    if let Some(open) = &app.palette {
+    //
+    // The box is a target the moment it is painted: a press on one of its rows
+    // is a press on that row. It is worked out and painted in one place, because
+    // a rectangle kept from a box that was measured differently would be a row a
+    // reader aims at and misses.
+    app.palette_link = None;
+    let popup = app.palette.as_ref().and_then(|open| {
         let view = open.view();
         let rows = (view.rows.len() as u16).saturating_add(2);
-        if !view.rows.is_empty() && rows >= 3 && tiers.chat.height >= rows {
-            let area = Rect {
-                y: tiers.chat.y + tiers.chat.height - rows,
-                height: rows,
-                ..tiers.chat
-            };
-            frame.render_widget(Paragraph::new(palette_view::block(&view, area)), area);
+        if view.rows.is_empty() || rows < 3 || tiers.chat.height < rows {
+            return None;
         }
+        let area = Rect {
+            y: tiers.chat.y + tiers.chat.height - rows,
+            height: rows,
+            ..tiers.chat
+        };
+        Some((palette_view::block(&view, area), area))
+    });
+    if let Some((lines, area)) = popup {
+        frame.render_widget(Paragraph::new(lines), area);
+        app.palette_link = Some(area);
     }
 
     // The loading tier: nothing at all while idle, so the line stays quiet —
@@ -569,6 +583,11 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             Target::Composer
         },
     );
+    // The popup again, last, so it wins over the transcript it covers: the cell
+    // a press lands on is a row of the list, not the block underneath it.
+    if let Some(area) = app.palette_link {
+        app.regions.register(area, Target::Completion);
+    }
     if let Some(selection) = &app.selection {
         // A click is not a selection: one highlighted cell after a plain press
         // would read as a stuck cursor.

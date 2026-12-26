@@ -30,6 +30,47 @@ impl App {
         }
     }
 
+    /// Handle the profile the binary reported as running, and the level that
+    /// profile thinks at.
+    ///
+    /// Both halves are read from the header: the id is what a press on the
+    /// bracket beside the model's name asks the binary to write, and the level
+    /// is what the bracket says. A session moved to another profile by `/model`
+    /// used to keep the id it started with, so every press afterwards wrote the
+    /// level into a row the session had already left — a change that succeeded
+    /// and reached nothing.
+    pub(crate) fn running_profile(&mut self, id: &str, thinking: &str) {
+        self.header.profile = id.to_string();
+        self.header.thinking = thinking.to_string();
+    }
+
+    /// One notch of the wheel over the `/` popup: the same step `Up` and `Down`
+    /// take, from the same place, so the highlight a wheel leaves is the entry
+    /// `Tab` would type.
+    ///
+    /// The list moves rather than its window: the highlight is what the reader
+    /// is choosing, and a window scrolled away from it would show rows nobody
+    /// picked. Both ends stop where the keys stop, so a wheel held down does not
+    /// walk off the list.
+    pub(crate) fn palette_wheel(&mut self, up: bool) {
+        self.palette_step(!up);
+    }
+
+    /// `Enter` on the composer, once the popup has had its say: the word that
+    /// ends the surface, the view a command opens, the line a prompt becomes.
+    ///
+    /// One door for the key and for a press on a row of the `/` popup, because a
+    /// command run from a row and the same command typed must not take two routes
+    /// out of the surface. Leaving is a flag rather than a return, because a press
+    /// is answered where the loop is not in reach.
+    pub(crate) fn press_enter(&mut self) -> Submission {
+        if matches!(self.input.trim(), "/quit" | "/exit") {
+            self.leave_requested = true;
+            return Submission::Handled;
+        }
+        self.submit_composer()
+    }
+
     /// Every line of the transcript at `width`, with a blank line before a
     /// new user turn and before a reply so the blocks stay legible.
     pub(crate) fn transcript(&self, width: usize, pulse: char) -> transcript::Rendered {

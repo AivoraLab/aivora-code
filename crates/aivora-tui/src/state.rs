@@ -198,6 +198,11 @@ pub(crate) struct App {
     pub(crate) commands: Vec<palette::Item>,
     /// The popup, while the composer holds a command being typed.
     pub(crate) palette: Option<palette::Palette>,
+    /// The rectangle the popup was drawn in on the last frame, while it was
+    /// drawn at all: a press on one of its rows is a press on that row, so the
+    /// box the frame used is what the next mouse event is measured against.
+    /// `None` when the popup was closed or the frame was too short for it.
+    pub(crate) palette_link: Option<Rect>,
     /// The last request's usage, which is what the context gauge measures: the
     /// totals beside it are the session's, and a window is not filled by them.
     pub(crate) last_usage: Option<(u64, u64)>,
@@ -249,6 +254,10 @@ pub(crate) struct App {
     /// same flag, for the same reason, and the same door as `Enter` on an empty
     /// composer.
     pub(crate) steer_queued: bool,
+    /// A press asked for the trip out: the row of the `/` popup that ends the
+    /// surface, which the loop leaves by the door `/quit` leaves by. Like the
+    /// two above, the press is answered where the loop is not in reach.
+    pub(crate) leave_requested: bool,
     /// The "Select Model" dock, while it is open over the composer.
     pub(crate) models: Option<model_panel::Panel>,
     /// The dock's model rows on the last frame, so a click selects the one the

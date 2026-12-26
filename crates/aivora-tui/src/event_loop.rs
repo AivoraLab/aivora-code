@@ -214,6 +214,7 @@ fn run_inner(
         pressed: None,
         commands,
         palette: None,
+        palette_link: None,
         last_usage: None,
         turn_opened: false,
         sticky: None,
@@ -229,6 +230,7 @@ fn run_inner(
         queue_hits: Vec::new(),
         cancel_requested: false,
         steer_queued: false,
+        leave_requested: false,
         models: None,
         model_rows: Vec::new(),
         model_hits: Vec::new(),
@@ -282,6 +284,12 @@ fn run_inner(
                 app.status = "cancelling…".into();
                 let _ = cancel_tx.send(());
             }
+        }
+        // A press on the row that ends the surface — `/quit` in the `/` popup —
+        // asks for the trip the key asks for: the terminal it borrowed is handed
+        // back, and no frame is owed on the way out.
+        if app.leave_requested {
+            return Ok(());
         }
         if app.steer_queued {
             app.steer_queued = false;
@@ -353,6 +361,10 @@ fn run_inner(
                 }
                 UiEvent::Status(s) => app.status = s,
                 UiEvent::Model(model) => app.header.model = model,
+                // Which profile is really running, and how much it thinks: what
+                // a press on the effort's bracket writes to, so the change lands
+                // on the row the session is running rather than the one it left.
+                UiEvent::Profile { id, thinking } => app.running_profile(&id, &thinking),
                 UiEvent::Sessions(rows) => {
                     if let Some(page) = app.page.as_mut() {
                         page.set_rows(rows, &app.header.session);
@@ -573,11 +585,16 @@ fn run_inner(
                     // The "Skills" dock is modal, so the wheel over it is the dock's:
                     // it walks the list rather than the conversation standing behind
                     // the frame the reader is looking at.
+                    // The `/` popup takes the same bargain: it is open only
+                    // while a command is being typed, and while it is open the
+                    // list is what the reader is choosing between.
                     MouseEventKind::ScrollUp => {
                         if app.skills.is_some() {
                             app.skills_wheel(true);
                         } else if app.mcp.is_some() {
                             app.mcp_wheel(true);
+                        } else if app.palette.is_some() {
+                            app.palette_wheel(true);
                         } else {
                             app.scroll_by(WHEEL_STEP);
                         }
@@ -587,6 +604,8 @@ fn run_inner(
                             app.skills_wheel(false);
                         } else if app.mcp.is_some() {
                             app.mcp_wheel(false);
+                        } else if app.palette.is_some() {
+                            app.palette_wheel(false);
                         } else {
                             app.scroll_by(-WHEEL_STEP);
                         }
@@ -736,12 +755,10 @@ fn run_inner(
                     KeyCode::Left if app.input.is_empty() => app.open_page(),
                     KeyCode::Enter => {
                         // Leaving is the loop's own affair: it returns, it does
-                        // not send.
-                        let text = app.input.trim().to_string();
-                        if text == "/quit" || text == "/exit" {
-                            return Ok(());
-                        }
-                        if let Submission::Line(line) = app.submit_composer() {
+                        // not send — and the flag a press on the popup's last row
+                        // sets is read at the top of the next round, which is the
+                        // same trip.
+                        if let Submission::Line(line) = app.press_enter() {
                             if input_tx.send(line).is_err() {
                                 return Ok(());
                             }

@@ -37,6 +37,7 @@ pub(crate) fn answer_models(
                 // The name on the composer's border follows the change, and it is
                 // the binary that says which model the next turn will send.
                 let _ = event_tx.send(aivora_tui::UiEvent::Model(setup.model.clone()));
+                tell_running_profile(event_tx, setup);
             }
             window = answer.window;
             note = Some(answer.note);
@@ -175,6 +176,7 @@ pub(crate) fn answer_models(
             let answer = update_model(setup, backend, args, &path, &form);
             if answer.moved {
                 let _ = event_tx.send(aivora_tui::UiEvent::Model(setup.model.clone()));
+                tell_running_profile(event_tx, setup);
             }
             window = answer.window;
             note = Some(answer.note);
@@ -477,6 +479,27 @@ fn apply_to_session(
     setup.reasoning_effort = choice.thinking.as_config().to_string();
     setup.context_window = Some(sized);
     (applied, sized)
+}
+
+/// Tell the surface which profile the session is running, and how much that
+/// profile thinks, after a change that really moved it.
+///
+/// The border draws the model's name, so the surface can read what answers from
+/// [`aivora_tui::UiEvent::Model`]; the table a press on the bracket beside it
+/// writes to is the profile's, and an id the surface is never told is the id it
+/// keeps. `/model` moving the session from one profile to another used to leave
+/// that older id on screen, so the next press wrote the level into a row the
+/// session had already left: a write that reported success and reached nothing.
+/// The level travels with the id because a profile states its own effort — the
+/// bracket has to read the row that is running, not the one that is not.
+fn tell_running_profile(
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    setup: &SessionSetup,
+) {
+    let _ = event_tx.send(aivora_tui::UiEvent::Profile {
+        id: setup.profile.clone(),
+        thinking: setup.reasoning_effort.clone(),
+    });
 }
 
 /// The endpoint `profile` sends to, resolved: the base URL, the key the next
