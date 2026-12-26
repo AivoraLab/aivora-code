@@ -7,6 +7,102 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-26
+
+Three rounds, in one release. The interface learns a second language and stops
+speaking only the one it was written in; it keeps itself current without being
+asked; and a long list of things that were wrong under the surface — a profile
+switch that moved the label and not the endpoint, a child process whose children
+survived it, a lease nobody held that still refused to be taken — are put right.
+
+### Added
+
+- Two languages, English by default. `language = "vi"` in the config, a first
+  question in `aivora setup`, or `/lang vi` mid-session — the last of which is the
+  only way to find out whether the Vietnamese fits a narrow frame without editing a
+  file and starting again. Every user-facing surface speaks both: the banner, the
+  composer's hints, the status row and the footer, `/help`, the three docks, the
+  plan, the permission question, the pages, the wizard, the updater, the uninstaller
+  and the errors a reader meets most often.
+- Updating itself, silently. On by default: the first run of a build that has the
+  setting says so once and names both ways to stop it, and from there a background
+  task asks once a day, downloads the archive, checks it against the published
+  digests and swaps the executable in — beside the screen rather than before the
+  first frame, and silent on every failure, of which there are many that should not
+  become somebody's problem. With `auto_update = false` nothing is downloaded, and
+  a release is named once per version instead.
+- A commit written here names its co-author. `co_author = true`, the default, puts
+  the trailer in the prompt with the words that have to be exact; `false` removes
+  the paragraph and every mention of it.
+- `max_output_tokens` per profile, so the answer's cap is stated where the window
+  already was, and sent as the request's `max_tokens`. Both numbers are typed the
+  same way — `300k`, `20k`, `1m`, `1.5m` — through one parser that refuses a zero,
+  an overflow and a word, and says which value it refused.
+- The `/model` form asks the endpoint for its model list by itself, half a second
+  after the typing stops, once per endpoint rather than once per keystroke. The
+  answer lands under the cells so an arrow can pick from it while typing still goes
+  where it was going; `Ctrl+F` stays as the manual reload.
+
+### Changed
+
+- The add/edit form is a two-column table now: the marker, the label, and the value
+  in a column that does not move at any width, the row in use lit across to the
+  frame's edge, and a foot that lists the keys. The key cell stars a pasted key —
+  one star per character, so the caret still lands — and says which of the three
+  things it holds. The two token cells share one row: `in: 300k · out: 20k`.
+- A session-wide trust of one server's tools no longer trusts every server the file
+  names. The grant is a set of server names, and a record written by the previous
+  build still reads: an old `true` means what it meant at the time.
+- On Windows a server's child is assigned to a job object that takes the whole tree
+  with it, so a launcher's own children stop outliving the server they belonged to.
+- `aivora uninstall` drives the newer shell when the machine has it, which is the
+  same question the shell tool already asks.
+- One rule decides whether a run is interactive — not a terminal, not interactive —
+  so a REPL fed through a pipe is no longer asked a question by a prompt that told
+  the model nobody could answer. The surface it draws on is still decided apart.
+- The pages speak both languages too, which leaves no surface in one language.
+
+### Fixed
+
+- Choosing another profile in `/model` moved the model and left the endpoint: the
+  next request went to the old base URL with the old key. The whole endpoint moves
+  now — URL, key, attribution headers — and a header the previous profile set is
+  cleared.
+- A key pasted into the form's variable-name cell was written through and the file
+  then failed to parse on the next start. The rule the loader applies is applied
+  before writing, at the layer every writer goes through, and the form reads the
+  cell three ways: empty, a legal name, or a key kept in the file.
+- A published archive that carried two documents beside the executable could not be
+  installed by the updater that had shipped with it. The archive holds one file
+  again, and the reader finds the executable by name among entries, refusing none
+  and refusing two.
+- A model repeating a tool call with arguments the schema refuses was in a loop with
+  nothing counting it. The repeat guard sees those answers now.
+- A pasted block arrived as keys: every newline pressed Enter and the first line was
+  sent. Bracketed paste is asked for while the screen runs, and a block lands in the
+  composer as text.
+- The control chords ran their action and then typed their letter, so `Ctrl+U`
+  scrolled and inserted a `u`.
+- The row above the composer was sized before the `todos x/y` summary was attached
+  to it, so a session whose only news was its plan lost the row the jump chip needed
+  and the chip vanished exactly when it was useful.
+- Opening a session from the pages brought back its transcript and not its plan.
+- A server whose child process died left every later call failing until the
+  application was restarted; a call that finds its transport gone reconnects once.
+- A lease named a process that had crashed still locked `--resume` out for sixty
+  seconds. The holder is asked whether it is alive, and only a definite "gone" takes
+  the lease over.
+- The profile actually running was the one row `/model` did not list, whenever the
+  file still had its legacy table beside the named ones.
+- A failed tool reported the wrapper's sentence and dropped the cause behind it —
+  the timeout, the HTTP status, the protocol error, the interrupted stream. The
+  chain travels with it now, for tools and for the server that backed one.
+- Two things were red only on one platform: a helper that exists for the console
+  tests is compiled only with them, and an assertion in the uninstall tests spelled
+  a path separator by hand. And the tests no longer read or write the state
+  directory of whoever runs them — two of them had been, one of which wrote two
+  profiles into a configuration that did not belong to it.
+
 ## [0.3.2] - 2026-12-25
 
 Five rounds, in one release. The interface stops being a window onto the model and
@@ -872,7 +968,8 @@ First release.
 - Windows-first build; CI runs format, clippy, check, and tests on
   Windows and Ubuntu for every push.
 
-[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/AivoraLab/aivora-code/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/AivoraLab/aivora-code/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/AivoraLab/aivora-code/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/AivoraLab/aivora-code/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/AivoraLab/aivora-code/compare/v0.2.4...v0.3.0
