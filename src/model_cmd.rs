@@ -120,6 +120,10 @@ pub(crate) fn answer_models(
                             api_key,
                             model: model.clone(),
                             context_limit,
+                            // The form asks for a window and a thinking level,
+                            // not for an answer cap: a profile added here states
+                            // none, and the endpoint decides.
+                            max_output_tokens: None,
                             referer: String::new(),
                             title: String::new(),
                             reasoning_effort: thinking.as_config().to_string(),
@@ -431,6 +435,10 @@ fn apply_to_session(
     // switched off: the level is dropped from the request rather than sent as a
     // word some endpoints reject.
     backend.set_reasoning_effort(choice.thinking.as_config());
+    // The cap travels with the profile for the same reason the effort does: a
+    // switch to a profile that bounds its answers would otherwise answer under
+    // the previous profile's bound, or under none at all.
+    backend.set_max_output_tokens(max_output_tokens_of(&setup.cfg, &choice.id));
     backend.set_context_window(Some(sized));
     // The values a session the page switches to is built from, so a reader who
     // applies a profile and then opens another session gets the same endpoint
@@ -655,6 +663,10 @@ fn edited_profile(
         api_key,
         model: model.to_string(),
         context_limit,
+        // One of the keys the form cannot show, carried over like the key,
+        // `referer` and `title`: an edit of a model's name must not silently
+        // drop the cap that keeps its answers in bounds.
+        max_output_tokens: existing.and_then(|p| p.max_output_tokens),
         referer: existing.map(|p| p.referer.clone()).unwrap_or_default(),
         title: existing.map(|p| p.title.clone()).unwrap_or_default(),
         reasoning_effort: thinking.as_config().to_string(),
@@ -882,6 +894,7 @@ pub(crate) fn fetch_api_key(cfg: &AivoraConfig, api_key_env: &str) -> Result<Str
         api_key: inline,
         model: String::new(),
         context_limit: None,
+        max_output_tokens: None,
         referer: String::new(),
         title: String::new(),
         reasoning_effort: String::new(),

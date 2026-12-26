@@ -43,6 +43,7 @@ fn a_profile_becomes_the_row_the_panel_draws() {
         id: "local".into(),
         model: String::new(),
         context: None,
+        output: None,
         thinking: String::new(),
     };
     let local = AivoraConfig {
@@ -55,6 +56,7 @@ fn a_profile_becomes_the_row_the_panel_draws() {
                 api_key: String::new(),
                 model: String::new(),
                 context_limit: None,
+                max_output_tokens: None,
                 referer: String::new(),
                 title: String::new(),
                 reasoning_effort: String::new(),
@@ -909,6 +911,7 @@ fn a_delete_is_refused_for_the_only_profile_and_writes_for_any_other() {
                 api_key: String::new(),
                 model: "m".to_string(),
                 context_limit: None,
+                max_output_tokens: None,
                 referer: String::new(),
                 title: String::new(),
                 reasoning_effort: String::new(),

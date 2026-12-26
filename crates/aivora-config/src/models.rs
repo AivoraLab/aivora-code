@@ -32,6 +32,9 @@ pub struct ModelEntry {
     /// `context_limit`, when the profile states one. `None` means the run sizes
     /// itself from the endpoint, which is what most profiles should do.
     pub context: Option<u32>,
+    /// `max_output_tokens`, when the profile states one. `None` means the
+    /// endpoint decides how much it may write.
+    pub output: Option<u32>,
     /// `reasoning_effort`; `""` is off, and sends no field at all.
     pub thinking: String,
 }
@@ -42,6 +45,7 @@ impl ModelEntry {
             id: id.into(),
             model: profile.model.clone(),
             context: profile.context_limit,
+            output: profile.max_output_tokens,
             thinking: profile.reasoning_effort.clone(),
         }
     }
@@ -83,56 +87,165 @@ impl AivoraConfig {
     }
 }
 
-/// Turn what the user typed into a context window override.
+/// Turn what the user typed into a token count: the one shape both the context
+/// window and the output cap are typed in.
 ///
 /// - `""` (or only spaces) is `Ok(None)`: the field was emptied, and that means
-///   "remove the override", not "a window of zero".
+///   "the default", not "a count of zero".
 /// - A bare number is taken as tokens: `"200000"` is 200000.
 /// - A trailing `k` or `m` multiplies by a thousand or by a million:
 ///   `"128k"` and `"128K"` are 128_000, `"1m"` is 1_000_000. Decimal
 ///   multipliers, not binary ones: this is the number the user typed and will
-///   read back, and 128_000 is what `128k` means everywhere else. A profile's
-///   `context_limit` is the user's own statement of their endpoint's window, so
-///   it is written back as the round number they typed rather than rounded to
-///   131_072.
+///   read back, and 128_000 is what `128k` means everywhere else.
+/// - A fraction needs that suffix, because it is the suffix that makes it a
+///   whole count: `"1.5m"` is 1_500_000, while `"1.5"` is refused rather than
+///   rounded to 1 or to 2 — half a token is not a thing to write into a file.
+///   A fraction the multiplier cannot turn into whole tokens (`"1.0005k"`) is
+///   refused for the same reason. The point is the decimal separator: a comma is
+///   refused, since in one locale it groups thousands and in another it splits a
+///   decimal, and a count that changes meaning with the reader's keyboard is
+///   worse than one that asks to be typed again.
 ///
-/// Surrounding spaces are ignored. Anything else — a word, a zero, a count
-/// below [`MIN_CONTEXT_LIMIT`] (which the loader would refuse anyway), a number
-/// too large for a `u32` — is an error whose message restates what is accepted.
+/// Surrounding spaces are ignored, and case never matters. A zero, a word, and a
+/// count too large for a `u32` are errors whose message restates what is
+/// accepted and repeats what was typed. There is no floor here: what a count is
+/// too small *for* is the caller's business, and both callers add their own rule
+/// ([`parse_context_window`] has one, [`parse_output_tokens`] has none).
+pub fn parse_token_count(text: &str) -> Result<Option<u32>> {
+    let text = text.trim();
+    token_count(text).map_err(|shape| {
+        anyhow!(
+            "{text:?} is not a token count: {}. Write the number — 20000 — or a count followed \
+             by k or m, meaning a thousand and a million (128k = 128000, 1.5m = 1500000); empty \
+             the field to use the default.",
+            shape.why()
+        )
+    })
+}
+
+/// Turn what the user typed into a context window override: [`parse_token_count`]
+/// plus the floor a window has to clear.
+///
+/// The floor is the loader's ([`MIN_CONTEXT_LIMIT`]), asked here as well so the
+/// panel or the wizard cannot write a config that the next start-up refuses.
 pub fn parse_context_window(text: &str) -> Result<Option<u32>> {
     let text = text.trim();
+    let window = token_count(text).map_err(|shape| window_shape_error(text, shape.why()))?;
+    match window {
+        Some(window) if window < MIN_CONTEXT_LIMIT => Err(window_shape_error(
+            text,
+            &format!("the smallest window a profile may declare is {MIN_CONTEXT_LIMIT} tokens"),
+        )),
+        _ => Ok(window),
+    }
+}
+
+/// Turn what the user typed into an output cap: [`parse_token_count`] and nothing
+/// else.
+///
+/// No floor, deliberately: the window's floor exists because compaction cannot
+/// work below it, and an answer has no such invariant — 512 tokens is a
+/// perfectly good cap for a one-line reply, and a build that refused it would be
+/// arguing with a number the endpoint accepts.
+pub fn parse_output_tokens(text: &str) -> Result<Option<u32>> {
+    let text = text.trim();
+    token_count(text).map_err(|shape| {
+        anyhow!(
+            "{text:?} is not an output token count: {}. Write the number — 8192 — or a count \
+             followed by k or m, meaning a thousand and a million (20k = 20000, 1.5m = 1500000); \
+             empty the field to let the endpoint decide how much it may write.",
+            shape.why()
+        )
+    })
+}
+
+/// Why a typed count is not a count: the shape the text has, which each reader
+/// says in its own sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenShape {
+    /// Letters, a sign, a comma, a stray space, more than one point.
+    NotANumber,
+    /// A fraction with no `k` or `m` after it, which names no whole count.
+    FractionWithoutSuffix,
+    /// A fraction the multiplier cannot turn into whole tokens.
+    NotWholeTokens,
+    /// More tokens than a `u32` holds.
+    TooLarge,
+    /// A typed zero, which no request can carry.
+    Zero,
+}
+
+impl TokenShape {
+    /// The clause both readers put after the colon.
+    fn why(self) -> &'static str {
+        match self {
+            TokenShape::NotANumber => "it is not a number: digits, and a point for a fraction",
+            TokenShape::FractionWithoutSuffix => "a fraction of a token needs k or m after it",
+            TokenShape::NotWholeTokens => "that fraction of a token is not a whole token",
+            TokenShape::TooLarge => "it is more tokens than a 32-bit count can hold",
+            TokenShape::Zero => "0 tokens is not a count",
+        }
+    }
+}
+
+/// [`parse_token_count`] without the sentence: `text` is already trimmed, and
+/// the caller turns a shape into its own words.
+fn token_count(text: &str) -> Result<Option<u32>, TokenShape> {
     if text.is_empty() {
         return Ok(None);
     }
     // The last byte is ASCII in both branches, so slicing it off is on a char
     // boundary whatever the digits before it are.
     let (digits, multiplier) = match text.as_bytes().last() {
-        Some(b'k' | b'K') => (&text[..text.len() - 1], 1_000u64),
-        Some(b'm' | b'M') => (&text[..text.len() - 1], 1_000_000u64),
-        _ => (text, 1u64),
+        Some(b'k' | b'K') => (&text[..text.len() - 1], 1_000u128),
+        Some(b'm' | b'M') => (&text[..text.len() - 1], 1_000_000u128),
+        _ => (text, 1u128),
     };
-    let Ok(count) = digits.trim_end().parse::<u64>() else {
-        return Err(window_shape_error(text, "it is not a number"));
+    // `128 k` is the same count as `128k`: the space belongs to the number.
+    let digits = digits.trim_end();
+    let (whole, fraction) = match digits.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (digits, None),
     };
-    let Some(window) = count
-        .checked_mul(multiplier)
-        .and_then(|window| u32::try_from(window).ok())
-    else {
-        return Err(window_shape_error(
-            text,
-            "it is more tokens than a window can be",
-        ));
-    };
-    if window == 0 {
-        return Err(window_shape_error(text, "0 tokens is not a window"));
+    if whole.is_empty() || !whole.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(TokenShape::NotANumber);
     }
-    if window < MIN_CONTEXT_LIMIT {
-        return Err(window_shape_error(
-            text,
-            &format!("the smallest window a profile may declare is {MIN_CONTEXT_LIMIT} tokens"),
-        ));
+    let whole: u128 = match whole.parse::<u64>() {
+        Ok(whole) => u128::from(whole),
+        // Digits that do not fit a `u64` are not a bad shape: they are a count
+        // too large, and the message has to say so rather than call them a word.
+        Err(_) => return Err(TokenShape::TooLarge),
+    };
+    let mut count = whole * multiplier;
+    if let Some(fraction) = fraction {
+        if multiplier == 1 {
+            return Err(TokenShape::FractionWithoutSuffix);
+        }
+        if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(TokenShape::NotANumber);
+        }
+        // The fraction as an integer over its own power of ten, kept exact: a
+        // float would round `1.0005k` into 1000.5 and quietly pick one side.
+        let scale = 10u128
+            .checked_pow(u32::try_from(fraction.len()).unwrap_or(u32::MAX))
+            .ok_or(TokenShape::NotWholeTokens)?;
+        let numerator = fraction
+            .parse::<u128>()
+            .ok()
+            .and_then(|fraction| fraction.checked_mul(multiplier))
+            .ok_or(TokenShape::NotWholeTokens)?;
+        if numerator % scale != 0 {
+            return Err(TokenShape::NotWholeTokens);
+        }
+        count += numerator / scale;
     }
-    Ok(Some(window))
+    let Some(count) = u32::try_from(count).ok() else {
+        return Err(TokenShape::TooLarge);
+    };
+    if count == 0 {
+        return Err(TokenShape::Zero);
+    }
+    Ok(Some(count))
 }
 
 /// The one refusal for a typed context window. It says what shape was wanted
@@ -171,6 +284,27 @@ pub fn set_context_window(config_path: &Path, id: &str, window: Option<u32>) -> 
     })
 }
 
+/// Set profile `id`'s `max_output_tokens`, or remove the key with `None` so the
+/// endpoint decides how much it may write.
+///
+/// A zero is refused here rather than written: it is the one count no request can
+/// carry, and refusing it at the keystroke keeps it out of the file instead of
+/// leaving the endpoint to say so on the next turn. There is no floor beside
+/// that — a short cap is a real setting, and the window's 4096 does not apply to
+/// an answer.
+pub fn set_max_output_tokens(config_path: &Path, id: &str, tokens: Option<u32>) -> Result<()> {
+    if tokens == Some(0) {
+        anyhow::bail!(
+            "profile {id:?} cannot be written with a max_output_tokens of 0: write a positive \
+             count, or None to remove the key and let the endpoint decide how much it may write"
+        );
+    }
+    edit_profile(config_path, id, |profile| match tokens {
+        Some(tokens) => profile.set("max_output_tokens", Value::from(i64::from(tokens))),
+        None => profile.remove("max_output_tokens"),
+    })
+}
+
 /// Set profile `id`'s `reasoning_effort`; `""` removes the key, which is how a
 /// profile says "send no thinking field" — an endpoint that reasons on request
 /// then returns no reasoning at all.
@@ -202,6 +336,7 @@ pub fn set_reasoning_effort(config_path: &Path, id: &str, effort: &str) -> Resul
 pub fn add_profile(config_path: &Path, id: &str, profile: &ProviderProfile) -> Result<()> {
     let id = checked_profile_id(id)?;
     check_profile_window(id, profile)?;
+    check_profile_output_tokens(id, profile)?;
     check_profile_api_key_env(id, profile)?;
 
     let mut doc = read_document(config_path)?;
@@ -243,6 +378,7 @@ pub fn add_profile(config_path: &Path, id: &str, profile: &ProviderProfile) -> R
 pub fn update_profile(config_path: &Path, id: &str, profile: &ProviderProfile) -> Result<()> {
     let id = checked_profile_id(id)?;
     check_profile_window(id, profile)?;
+    check_profile_output_tokens(id, profile)?;
     check_profile_api_key_env(id, profile)?;
 
     let mut doc = read_document(config_path)?;
@@ -326,6 +462,12 @@ fn profile_table_of(profile: &ProviderProfile) -> Table {
     if let Some(window) = profile.context_limit {
         table.insert("context_limit", Item::Value(Value::from(i64::from(window))));
     }
+    if let Some(tokens) = profile.max_output_tokens {
+        table.insert(
+            "max_output_tokens",
+            Item::Value(Value::from(i64::from(tokens))),
+        );
+    }
     if !profile.referer.is_empty() {
         table.insert(
             "referer",
@@ -352,12 +494,13 @@ fn renamed_id<'a>(id: &str, profile: &'a ProviderProfile) -> Option<&'a str> {
 
 /// The keys `[providers.<id>]` may hold. Anything else in a profile's table is a
 /// key this crate has never heard of, and stays where the user put it.
-const PROFILE_KEYS: [&str; 8] = [
+const PROFILE_KEYS: [&str; 9] = [
     "base_url",
     "api_key_env",
     "api_key",
     "model",
     "context_limit",
+    "max_output_tokens",
     "referer",
     "title",
     "reasoning_effort",
@@ -547,6 +690,23 @@ fn check_profile_window(id: &str, profile: &ProviderProfile) -> Result<()> {
             "profile {id:?} declares a context window of {window}, which is too small: use at \
              least {MIN_CONTEXT_LIMIT} tokens, or leave the window unset to let the run size \
              itself from the endpoint"
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Refuse an output cap no request can carry, before the file is written.
+///
+/// Only a zero: unlike the window, an answer has no floor compaction depends on,
+/// so there is no second number to check here. The check exists at all because a
+/// profile built in code can hold what no keystroke would have typed — see
+/// [`set_max_output_tokens`], whose refusal this repeats for the whole-profile
+/// writers.
+fn check_profile_output_tokens(id: &str, profile: &ProviderProfile) -> Result<()> {
+    match profile.max_output_tokens {
+        Some(0) => anyhow::bail!(
+            "profile {id:?} declares max_output_tokens = 0, which no request can carry: write a \
+             positive count, or leave the key out to let the endpoint decide how much it may write"
         ),
         _ => Ok(()),
     }

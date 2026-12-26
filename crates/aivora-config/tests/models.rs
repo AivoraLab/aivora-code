@@ -129,7 +129,12 @@ fn parse_context_window_reads_what_a_person_types() {
     assert_eq!(parse_context_window(" 128K ").unwrap(), Some(128_000));
     assert_eq!(parse_context_window("\t200000\n").unwrap(), Some(200_000));
 
-    for bad in ["0", "0k", "abc", "128kk", "-5", "1.5m", "12 8", "k"] {
+    // A fraction needs its suffix, and with one it is read exactly: the suffix
+    // is what makes "half of a million" a statement worth writing down.
+    assert_eq!(parse_context_window("1.5m").unwrap(), Some(1_500_000));
+    assert_eq!(parse_context_window("1.5M").unwrap(), Some(1_500_000));
+
+    for bad in ["0", "0k", "abc", "128kk", "-5", "1.5", "12 8", "k"] {
         let err = parse_context_window(bad)
             .expect_err(&format!("{bad:?} must be refused"))
             .to_string();
@@ -171,6 +176,7 @@ reasoning_effort = "high"
             id: "default".to_string(),
             model: "old-router".to_string(),
             context: Some(65_536),
+            output: None,
             thinking: "high".to_string(),
         }]
     );
@@ -386,6 +392,7 @@ fn local_profile() -> ProviderProfile {
         api_key: String::new(),
         model: "local-model".to_string(),
         context_limit: Some(32_000),
+        max_output_tokens: None,
         referer: String::new(),
         title: String::new(),
         reasoning_effort: String::new(),
@@ -464,6 +471,7 @@ fn edited_profile() -> ProviderProfile {
         api_key: String::new(),
         model: "deepseek-reasoner".to_string(),
         context_limit: None,
+        max_output_tokens: None,
         referer: "https://example.invalid/aivora".to_string(),
         title: "aivora".to_string(),
         reasoning_effort: "high".to_string(),
@@ -977,6 +985,228 @@ fn a_write_keeps_the_mode_the_config_had() {
         mode, 0o600,
         "a new config was created {mode:o} instead of 0600"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------- token counts: in and out
+
+/// Every shape the two fields are typed in, read by the one shared parser: the
+/// context window and the output cap must not disagree about what "20k" means.
+#[test]
+fn parse_token_count_is_the_one_shape_both_fields_are_typed_in() {
+    for (typed, tokens) in [
+        ("8192", 8_192u32),
+        ("300k", 300_000),
+        ("20k", 20_000),
+        ("1m", 1_000_000),
+        ("1.5m", 1_500_000),
+        ("1.5M", 1_500_000),
+        ("  300K  ", 300_000),
+        ("20K", 20_000),
+        ("512", 512),
+        ("4.29m", 4_290_000),
+    ] {
+        assert_eq!(
+            parse_token_count(typed).unwrap(),
+            Some(tokens),
+            "{typed:?} is {tokens}"
+        );
+        // The same text, through the two field parsers: the floor of the window
+        // is the only rule that separates them.
+        if tokens >= MIN_CONTEXT_LIMIT {
+            assert_eq!(
+                parse_context_window(typed).unwrap(),
+                Some(tokens),
+                "the window reads {typed:?} the same way"
+            );
+        }
+        assert_eq!(
+            parse_output_tokens(typed).unwrap(),
+            Some(tokens),
+            "the cap reads {typed:?} the same way"
+        );
+    }
+
+    // Emptied field: the default, in both fields, and not a zero.
+    for empty in ["", "   ", "\t\n"] {
+        assert_eq!(parse_token_count(empty).unwrap(), None, "{empty:?}");
+        assert_eq!(parse_output_tokens(empty).unwrap(), None, "{empty:?}");
+        assert_eq!(parse_context_window(empty).unwrap(), None, "{empty:?}");
+    }
+}
+
+/// What both fields refuse, and that the refusal names the value typed: a
+/// mistyped count is the one mistake the panel has to be able to explain.
+#[test]
+fn token_counts_refuse_a_zero_an_overflow_and_a_word() {
+    let refused = [
+        ("0", "zero"),
+        ("0k", "zero"),
+        ("0m", "zero"),
+        ("999999999999", "the overflow of a u32"),
+        ("99999999999999999999999", "the overflow of every count"),
+        ("abc", "a word"),
+        ("k", "a suffix with no count"),
+        ("m", "a suffix with no count"),
+        ("-5", "a sign"),
+        ("1.5", "a fraction with no suffix"),
+        ("1,5m", "a comma for the point"),
+        ("1.0005k", "a fraction of a token"),
+        ("128kk", "two suffixes"),
+        ("12 8", "a space inside the count"),
+        ("1.m", "a point with no decimals"),
+    ];
+    for (typed, what) in refused {
+        for (field, parsed) in [
+            ("count", parse_token_count(typed)),
+            ("out", parse_output_tokens(typed)),
+        ] {
+            let err = parsed
+                .expect_err(&format!("{field}: {typed:?} ({what}) must be refused"))
+                .to_string();
+            assert!(
+                err.contains(&format!("{typed:?}")),
+                "{field}: the message must repeat what was typed: {err}"
+            );
+        }
+    }
+
+    // The messages say what is accepted, and a zero says it is a zero rather
+    // than calling it a word.
+    let zero = parse_output_tokens("0").unwrap_err().to_string();
+    assert!(zero.contains("0 tokens"), "{zero}");
+    let word = parse_output_tokens("abc").unwrap_err().to_string();
+    assert!(word.contains("k or m"), "{word}");
+    let signed = parse_context_window("-5").unwrap_err().to_string();
+    assert!(signed.contains("k or m"), "{signed}");
+}
+
+/// The answer cap has no floor. A window below the compaction floor is a broken
+/// run; 512 tokens of answer is a short reply somebody asked for, and refusing it
+/// would be this crate arguing with a number the endpoint accepts.
+#[test]
+fn parse_output_tokens_has_no_floor_the_window_has() {
+    assert_eq!(parse_output_tokens("512").unwrap(), Some(512));
+    assert_eq!(parse_output_tokens("4095").unwrap(), Some(4_095));
+    assert_eq!(parse_output_tokens("4096").unwrap(), Some(4_096));
+    // The same two counts, read as a window: the floor is the window's alone.
+    assert!(
+        parse_context_window("512").is_err(),
+        "a 512-token window is below the floor the loader enforces"
+    );
+    assert_eq!(parse_context_window("4096").unwrap(), Some(4_096));
+}
+
+/// The parts of the fixture below that belong to no profile: the file around the
+/// profiles, and the legacy `[provider]` body an edit of a named profile leaves
+/// alone. Not [`assert_untouched`], which is about [`FULL`].
+fn assert_cap_file_kept(text: &str, what: &str) {
+    for kept in [
+        "# the file the user wrote",
+        "max_rounds = 3     # a cap, not a default",
+        "[provider]",
+        "base_url = \"https://router.example/v1\"",
+        "model = \"old-router\"",
+        "# a table this crate knows nothing about",
+        "note = \"keep me\"",
+    ] {
+        assert!(
+            text.contains(kept),
+            "{what} lost {kept:?}:
+{text}"
+        );
+    }
+}
+
+/// A config with a cap in it: written by `add_profile`, read back, and taken away
+/// again by an `update_profile` that states none — with the comment on the line
+/// above and the tables around it left exactly where they were.
+#[test]
+fn max_output_tokens_is_written_read_and_removed() {
+    let dir = temp_dir("max-output");
+    let path = write_config(
+        &dir,
+        r#"# the file the user wrote
+max_rounds = 3     # a cap, not a default
+
+[provider]
+base_url = "https://router.example/v1"
+model = "old-router"
+
+# a table this crate knows nothing about
+[aivora_extras]
+note = "keep me"
+"#,
+    );
+
+    // Written: the key appears on the profile that states it, and nowhere else.
+    let mut profile = local_profile();
+    profile.max_output_tokens = Some(20_000);
+    add_profile(&path, "local", &profile).unwrap();
+
+    let text = read(&path);
+    assert_cap_file_kept(&text, "adding a profile with a cap");
+    assert!(
+        text.contains("max_output_tokens = 20000"),
+        "the cap was not written:\n{text}"
+    );
+    assert_eq!(
+        text.matches("max_output_tokens").count(),
+        1,
+        "only the profile that states a cap may carry the key:\n{text}"
+    );
+
+    // Read back: the number in the file, the same number in the profile, and one
+    // row of the panel listing that says so.
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.providers["local"].max_output_tokens, Some(20_000));
+    assert_eq!(
+        cfg.provider.as_ref().unwrap().max_output_tokens,
+        None,
+        "a profile that states no cap holds none"
+    );
+    assert_eq!(row_of(&cfg, "local").output, Some(20_000));
+    assert_eq!(row_of(&cfg, DEFAULT_PROFILE_ID).output, None);
+
+    // Taken away: a profile with `None` loses the key, and the file keeps its
+    // comments, its cap and its unknown table.
+    let mut cleared = local_profile();
+    cleared.max_output_tokens = None;
+    update_profile(&path, "local", &cleared).unwrap();
+    let text = read(&path);
+    assert_cap_file_kept(&text, "updating a profile back to no cap");
+    assert!(
+        !text.contains("max_output_tokens"),
+        "the removed cap is still there:\n{text}"
+    );
+    let cfg = AivoraConfig::load_from(&dir).unwrap();
+    assert_eq!(cfg.providers["local"].max_output_tokens, None);
+
+    // The one-key writer both ways, which is what the panel's field uses.
+    set_max_output_tokens(&path, "local", Some(8_192)).unwrap();
+    assert_eq!(
+        AivoraConfig::load_from(&dir).unwrap().providers["local"].max_output_tokens,
+        Some(8_192)
+    );
+    set_max_output_tokens(&path, "local", None).unwrap();
+    let text = read(&path);
+    assert!(!text.contains("max_output_tokens"), "{text}");
+    assert_cap_file_kept(&text, "clearing the cap key");
+
+    // A zero is refused before it reaches the file, by both writers.
+    let before = read(&path);
+    let err = set_max_output_tokens(&path, "local", Some(0))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("0"), "{err}");
+    let mut zero = local_profile();
+    zero.max_output_tokens = Some(0);
+    let err = update_profile(&path, "local", &zero)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("max_output_tokens = 0"), "{err}");
+    assert_eq!(read(&path), before, "a refused cap wrote the file");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

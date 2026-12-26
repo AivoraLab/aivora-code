@@ -475,6 +475,23 @@ impl InProcessBackend {
         true
     }
 
+    /// Bound the next answer by `tokens`, without starting the process again.
+    /// `None` removes the cap and hands the decision back to the endpoint, which
+    /// is what a profile that states no `max_output_tokens` asks for.
+    ///
+    /// A per-call budget still wins over this — the summariser asks for one of
+    /// its own — so moving the cap never resizes a summary.
+    ///
+    /// Returns false while a turn is running, like the setters around it.
+    pub fn set_max_output_tokens(&self, tokens: Option<u32>) -> bool {
+        let mut guard = self.shared.state.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        state.agent.provider.set_max_output_tokens(tokens);
+        true
+    }
+
     /// Resize the window the next turn and `/context` measure against, without
     /// starting the process again. `None` leaves the agent to size itself from
     /// what the provider reports, which is what a profile that states no

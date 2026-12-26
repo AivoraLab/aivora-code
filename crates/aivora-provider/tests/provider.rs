@@ -236,6 +236,71 @@ fn reasoning_effort_is_sent_only_when_asked_for() {
     );
 }
 
+/// The profile's answer cap reaches the request, and only when it should: a call
+/// that names none of its own (every ordinary turn) sends the profile's, a profile
+/// that states none sends no field at all, and a call that does name one — the
+/// summariser, with a budget of its own — gets exactly what it asked for rather
+/// than the profile's bound.
+#[test]
+fn the_profiles_output_cap_is_sent_unless_the_call_states_its_own() {
+    let body = sse(&[json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]})]);
+    let stub = stub(vec![(200, "text/event-stream", body)]);
+
+    // The cap a profile with `max_output_tokens = 20000` is built with, on the
+    // path an ordinary turn takes: `chat`, which names no options at all.
+    let capped = provider(&stub).with_max_output_tokens(Some(20_000));
+    block_on(async { capped.chat(&[Message::user("hi")], &[]).await }).unwrap();
+
+    // The same call on a profile that states no cap: byte for byte what this
+    // provider sent before the key existed.
+    let uncapped = provider(&stub).with_max_output_tokens(None);
+    block_on(async { uncapped.chat(&[Message::user("hi")], &[]).await }).unwrap();
+
+    // A call with a budget of its own wins over the profile's.
+    let asked = ChatOptions {
+        max_tokens: Some(1_234),
+        ..ChatOptions::default()
+    };
+    block_on(async {
+        capped
+            .chat_with_options(&[Message::user("hi")], &[], &asked)
+            .await
+    })
+    .unwrap();
+
+    // And taking the profile's cap away puts the request back to sending none,
+    // which is what a panel moving to a profile without one asks for.
+    let mut cleared = capped.clone();
+    cleared.set_max_output_tokens(None);
+    block_on(async { cleared.chat(&[Message::user("hi")], &[]).await }).unwrap();
+
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let sent = |request: &str| -> Value {
+        serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    assert_eq!(
+        sent(&requests[0])["max_tokens"],
+        json!(20_000),
+        "the profile's cap is the one an ordinary turn sends"
+    );
+    assert!(
+        sent(&requests[1]).get("max_tokens").is_none(),
+        "a profile with no cap must send no field: {}",
+        sent(&requests[1])
+    );
+    assert_eq!(
+        sent(&requests[2])["max_tokens"],
+        json!(1_234),
+        "a call's own budget wins over the profile's"
+    );
+    assert!(
+        sent(&requests[3]).get("max_tokens").is_none(),
+        "a cleared cap must send nothing: {}",
+        sent(&requests[3])
+    );
+}
+
 #[test]
 fn empty_api_key_sends_no_auth_header_and_omits_tools() {
     let body = sse(&[json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]})]);

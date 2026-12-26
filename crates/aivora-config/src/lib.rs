@@ -39,8 +39,9 @@ pub use mcp::{
     McpTransport,
 };
 pub use models::{
-    add_profile, parse_context_window, remove_profile, set_context_window, set_model,
-    set_reasoning_effort, update_profile, ModelEntry, DEFAULT_PROFILE_ID,
+    add_profile, parse_context_window, parse_output_tokens, parse_token_count, remove_profile,
+    set_context_window, set_max_output_tokens, set_model, set_reasoning_effort, update_profile,
+    ModelEntry, DEFAULT_PROFILE_ID,
 };
 pub use skills::{
     discover_skills, enabled_skills, format_skills_for_prompt, format_skills_for_prompt_for,
@@ -74,6 +75,7 @@ use std::path::{Path, PathBuf};
 /// api_key_env = ""            # empty = endpoint needs no key
 /// model = "local-model"
 /// context_limit = 131072
+/// max_output_tokens = 8192
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderProfile {
@@ -108,6 +110,24 @@ pub struct ProviderProfile {
     /// that truncates below the model's real window can be described here.
     #[serde(default)]
     pub context_limit: Option<u32>,
+    /// The most tokens one answer may hold, in tokens, when the user wants to
+    /// state it.
+    ///
+    /// `None` — no key written — means the endpoint's own default, which is what
+    /// a profile should usually do: a cap the user states wins over everything,
+    /// so a proxy that truncates answers below the model's real limit can be
+    /// described here, and a model that rambles can be bounded without editing
+    /// the request by hand.
+    ///
+    /// It bounds one answer, not one conversation: [`Self::context_limit`] sizes
+    /// what goes in, this sizes what comes back, and they are read by different
+    /// layers. Unlike a window there is no floor — 512 tokens is a legal cap on a
+    /// short answer — and a zero is refused where one is typed rather than at
+    /// load, because a hand-written zero costs the endpoint's own error message
+    /// for one field, while refusing the file at load would take every other
+    /// profile in it too.
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
     /// Optional `HTTP-Referer` attribution header, for proxies that ask
     /// for one (OpenRouter). Empty means "send nothing".
     #[serde(default)]

@@ -506,6 +506,13 @@ pub struct ProviderConfig {
     /// it. `None` sends nothing, so a profile that never sets it gets
     /// exactly the request it got before.
     pub reasoning_effort: Option<String>,
+    /// Sent as `max_tokens` when the profile states a cap and the call
+    /// states none. A call's own [`ChatOptions::max_tokens`] wins, which
+    /// is what keeps a summariser on the budget it asked for: the
+    /// profile bounds an answer, not the housekeeping around one.
+    /// `None` sends nothing, so a profile that never sets it gets
+    /// exactly the request it got before.
+    pub max_output_tokens: Option<u32>,
 }
 
 impl ProviderConfig {
@@ -520,6 +527,7 @@ impl ProviderConfig {
             referer: None,
             title: None,
             reasoning_effort: None,
+            max_output_tokens: None,
         }
     }
 
@@ -562,6 +570,7 @@ impl fmt::Debug for ProviderConfig {
             .field("referer", &self.referer)
             .field("title", &self.title)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("max_output_tokens", &self.max_output_tokens)
             .finish()
     }
 }
@@ -611,6 +620,9 @@ pub struct OpenAiCompatibleProvider {
     referer: Option<String>,
     title: Option<String>,
     reasoning_effort: Option<String>,
+    /// The cap the profile states, sent for every call that names none of
+    /// its own. See [`ProviderConfig::max_output_tokens`].
+    max_output_tokens: Option<u32>,
     client: reqwest::Client,
 }
 
@@ -626,6 +638,7 @@ impl fmt::Debug for OpenAiCompatibleProvider {
             .field("referer", &self.referer)
             .field("title", &self.title)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("max_output_tokens", &self.max_output_tokens)
             .finish_non_exhaustive()
     }
 }
@@ -646,6 +659,7 @@ impl OpenAiCompatibleProvider {
             referer: config.referer,
             title: config.title,
             reasoning_effort: config.reasoning_effort,
+            max_output_tokens: config.max_output_tokens,
             client: reqwest::Client::new(),
         }
     }
@@ -696,6 +710,21 @@ impl OpenAiCompatibleProvider {
     pub fn with_reasoning_effort(mut self, effort: &str) -> Self {
         self.reasoning_effort = non_empty(effort.trim().to_ascii_lowercase());
         self
+    }
+
+    /// Bound every answer this provider asks for, unless a call states its
+    /// own cap. `None` sends nothing, which is what a profile that writes no
+    /// `max_output_tokens` asks for: the endpoint decides.
+    pub fn with_max_output_tokens(mut self, tokens: Option<u32>) -> Self {
+        self.max_output_tokens = tokens;
+        self
+    }
+
+    /// Replace the cap the next answer is bounded by, without rebuilding the
+    /// provider around it — the same shape [`Self::with_reasoning_effort`] has,
+    /// for the same reason: a panel that moves a profile moves this with it.
+    pub fn set_max_output_tokens(&mut self, tokens: Option<u32>) {
+        self.max_output_tokens = tokens;
     }
 
     /// Point the next request somewhere else: another base URL, another key, and
@@ -916,7 +945,11 @@ impl OpenAiCompatibleProvider {
         if !tools.is_empty() {
             body["tools"] = serde_json::json!(tools);
         }
-        if let Some(max_tokens) = options.max_tokens {
+        // The call's own cap first: the compactor asks for a budget of its own
+        // and must get exactly that, while a plain turn names none and therefore
+        // inherits the profile's. Falling back the other way round would let a
+        // profile cap quietly resize a summary.
+        if let Some(max_tokens) = options.max_tokens.or(self.max_output_tokens) {
             body["max_tokens"] = serde_json::json!(max_tokens);
         }
         if let Some(temperature) = options.temperature {

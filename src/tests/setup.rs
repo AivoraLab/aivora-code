@@ -26,6 +26,7 @@ fn configured() -> AivoraConfig {
             api_key: String::new(),
             model: "local-model".to_string(),
             context_limit: None,
+            max_output_tokens: None,
             referer: String::new(),
             title: String::new(),
             reasoning_effort: String::new(),
@@ -173,6 +174,70 @@ fn a_saved_profile_is_the_one_the_next_run_loads() {
     assert!(saved.api_key.is_empty(), "no key in the file: {saved:?}");
     assert_eq!(saved.context_limit, None, "step 5 was left empty");
     assert_eq!(cfg.providers.len(), 2, "two ids, two tables");
+}
+
+/// Step 5 asks for both numbers — what goes in, what comes back — in the same
+/// shorthand, and Enter at either writes no key at all. The test hands over what
+/// the two questions hand over, parsed by the crate the questions use, so the
+/// shorthand and the profile it reaches are one path.
+#[test]
+fn the_last_step_sets_both_the_window_and_the_answer_cap() {
+    let dir = TempDir::new("setup-two-counts");
+    let path = dir.0.join("aivora.toml");
+
+    let answered = Answers {
+        preset: 0,
+        model: "deepseek-v4-1-flash".to_string(),
+        context: parse_context_window("300k").expect("a shorthand window"),
+        output: aivora_config::parse_output_tokens("8k").expect("a shorthand cap"),
+        ..Answers::default()
+    };
+    let (id, profile) = profile_from(&answered);
+    assert_eq!(profile.context_limit, Some(300_000));
+    assert_eq!(profile.max_output_tokens, Some(8_000));
+    save(&path, &id, &profile).expect("the profile is written");
+
+    let cfg = AivoraConfig::load_from(&dir.0).expect("the file reads back");
+    let saved = cfg.providers.get(&id).expect("the profile is under the id");
+    assert_eq!(
+        saved.context_limit,
+        Some(300_000),
+        "300k is what the window question typed"
+    );
+    assert_eq!(
+        saved.max_output_tokens,
+        Some(8_000),
+        "8k is what the cap question typed"
+    );
+
+    // Enter at both questions: the documented default, which is no key for
+    // either — not a line saying zero.
+    let entered = Answers {
+        preset: PRESETS.len(),
+        base_url: "https://api.example.com/v1".to_string(),
+        model: "some-model".to_string(),
+        context: parse_context_window("").expect("an emptied window field"),
+        output: aivora_config::parse_output_tokens("").expect("an emptied cap field"),
+        ..Answers::default()
+    };
+    let (id, profile) = profile_from(&entered);
+    assert_eq!(profile.context_limit, None);
+    assert_eq!(profile.max_output_tokens, None);
+    save(&path, &id, &profile).expect("the second profile is written");
+    // The second profile's own table, which is the one both questions were
+    // emptied for: the first profile keeps the two keys it was given.
+    let text = std::fs::read_to_string(&path).expect("the file is readable");
+    let table = text
+        .split(&format!("[providers.{id}]"))
+        .nth(1)
+        .expect("the second profile's table");
+    assert!(
+        !table.contains("max_output_tokens") && !table.contains("context_limit"),
+        "an emptied field wrote a key of its own:\n{table}"
+    );
+    let cfg = AivoraConfig::load_from(&dir.0).expect("reads back");
+    assert_eq!(cfg.providers[&id].max_output_tokens, None);
+    assert_eq!(cfg.providers[&id].context_limit, None);
 }
 
 /// An endpoint that needs no key is written as exactly that: an empty

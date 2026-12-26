@@ -86,6 +86,9 @@ pub(crate) struct Answers {
     pub(crate) model: String,
     /// Step 5's window, already parsed. `None` writes no key at all.
     pub(crate) context: Option<u32>,
+    /// Step 5's answer cap, already parsed. `None` writes no key at all, and the
+    /// endpoint decides how much one answer may hold.
+    pub(crate) output: Option<u32>,
 }
 
 /// The preset `index` names, and `None` for the custom row past the table.
@@ -247,6 +250,7 @@ pub(crate) fn profile_from(answers: &Answers) -> (String, ProviderProfile) {
         api_key,
         model: answers.model.trim().to_string(),
         context_limit: answers.context,
+        max_output_tokens: answers.output,
         referer: String::new(),
         title: String::new(),
         reasoning_effort: String::new(),
@@ -368,9 +372,11 @@ pub(crate) async fn run_wizard(
     let key = listing_key(cfg, &answers, &run_key);
     let (model, stated) = ask_model(source, &answers.base_url, &key).await?;
     answers.model = model;
-    // 5. The window, with what the endpoint stated as a hint rather than as a
-    // value: a number the reader did not type must not end up in the file.
+    // 5. The window and the answer cap, with what the endpoint stated as a hint
+    // rather than as a value: a number the reader did not type must not end up in
+    // the file.
     answers.context = ask_context(stated)?;
+    answers.output = ask_output_tokens()?;
 
     let (id, profile) = profile_from(&answers);
     let path = config_path();
@@ -620,6 +626,34 @@ fn ask_context(stated: Option<u32>) -> Result<Option<u32>> {
             // The crate's message already says what shape it wanted and what it
             // got, so the step repeats the question rather than inventing a second
             // sentence about the same mistake.
+            Err(error) => println!("{error:#}"),
+        }
+    }
+}
+
+/// The other half of step 5: how much one answer may hold.
+///
+/// Asked in the same shorthand as the window — `20k`, `8192` — because it is the
+/// same kind of number, and parsed by the same crate (`parse_token_count` under
+/// `parse_output_tokens`) so the two fields cannot accept different shapes. Empty
+/// is `None`, which writes no key: an answer cap nobody typed would be the wizard
+/// bounding the endpoint on the reader's behalf, and the endpoint's own default is
+/// the only number here that is not a guess.
+///
+/// No floor is offered or enforced: a window below the compaction floor is a
+/// broken run, while a cap of 512 tokens is a short answer and a perfectly good
+/// setting.
+fn ask_output_tokens() -> Result<Option<u32>> {
+    loop {
+        let typed =
+            read_line("5/5 số token trả ra tối đa, ví dụ 8k (Enter = để endpoint tự quyết): ")?;
+        // Named in full rather than imported: this file reaches the window's
+        // parser through the crate-root glob, and the answer cap's parser is not
+        // in that import list.
+        match aivora_config::parse_output_tokens(&typed) {
+            Ok(tokens) => return Ok(tokens),
+            // The crate's message already says what it wanted and what it got,
+            // so the step asks again instead of inventing a second sentence.
             Err(error) => println!("{error:#}"),
         }
     }

@@ -1007,6 +1007,7 @@ fn api_key_for_refuses_a_profile_built_with_a_key_in_the_name_field() {
         api_key: String::new(),
         model: "m".into(),
         context_limit: None,
+        max_output_tokens: None,
         referer: String::new(),
         title: String::new(),
         reasoning_effort: String::new(),

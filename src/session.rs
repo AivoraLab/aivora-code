@@ -297,6 +297,27 @@ pub(crate) struct OpenSession<'a> {
     pub(crate) screen: bool,
 }
 
+/// The output cap profile `id` states, if it states one.
+///
+/// Read from the config where the session is built rather than carried down in
+/// [`SessionSetup`], because it belongs to the profile the session *runs* and not
+/// to a flag this process was started with: a value resolved once at start-up
+/// would be the answer for the profile that run named, and every session the page
+/// opens afterwards would inherit a cap nobody chose for it.
+///
+/// An id the config does not know is `None`, not an error: this is a bound with a
+/// safe default — the endpoint's own — and a run must not stop over a key it can
+/// do without. An empty id is the run that named no profile, which is the file's
+/// default profile, the only one it could have meant.
+pub(crate) fn max_output_tokens_of(cfg: &AivoraConfig, id: &str) -> Option<u32> {
+    let id = id.trim();
+    let selector = (!id.is_empty()).then_some(id);
+    cfg.profile(selector)
+        .ok()
+        .flatten()
+        .and_then(|profile| profile.max_output_tokens)
+}
+
 impl SessionSetup {
     /// Build one session's runtime: its stored history under a fresh system
     /// prompt, an agent and a gate of its own with the grants it remembers, the
@@ -380,7 +401,8 @@ impl SessionSetup {
 
         let provider = OpenAiCompatibleProvider::new(&self.base_url, &self.api_key, model)
             .with_app_headers(&self.referer, &self.title)
-            .with_reasoning_effort(&self.reasoning_effort);
+            .with_reasoning_effort(&self.reasoning_effort)
+            .with_max_output_tokens(max_output_tokens_of(&self.cfg, &self.profile));
         let mut agent = Agent::new(provider, self.max_rounds);
         agent.tool_execution = self.tool_execution;
         agent.run_budget = self.run_budget;
