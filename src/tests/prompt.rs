@@ -335,6 +335,44 @@ fn the_prompt_sends_scanning_to_the_tools_and_keeps_scripts_out_of_the_project()
     );
 }
 
+/// The prompt sends a listing, a count and a read to the tools and never to a
+/// shell command: `Get-ChildItem` and `Select-String` name exactly the two jobs
+/// the read-only tools do for free, so naming them as the route there is what
+/// sends the model to the shell — and to an approval it did not need to spend.
+#[test]
+fn the_prompt_points_at_the_tools_rather_than_a_shell_listing() {
+    let dir = TempDir::new("tools-not-shell");
+    let prompt = prompt_at(&dir.0);
+
+    for tool in ["list_dir", "find_files", "search_text"] {
+        assert!(
+            prompt.contains(tool),
+            "{tool} is the tool named for the job, so the prompt points there: {prompt}"
+        );
+    }
+    for command in ["Get-ChildItem", "Select-String"] {
+        assert!(
+            !prompt.contains(command),
+            "naming {command} as the listing and search route is what sends the model to a \
+             shell command, which must wait for approval, instead of the read-only tool that \
+             does not: {prompt}"
+        );
+    }
+
+    // The shell that is not `sh` still gets its own two facts, so removing the
+    // command names took the route away without taking the shell away.
+    if aivora_tools::shell_kind() != aivora_tools::ShellKind::PosixSh {
+        assert!(
+            prompt.contains("$env:"),
+            "PowerShell's variable syntax is still taught: {prompt}"
+        );
+        assert!(
+            prompt.contains("cmd.exe"),
+            "and the shell it is not is still named: {prompt}"
+        );
+    }
+}
+
 /// A plan goes in the todo list, and a one-answer question does not: the rule is
 /// one section of every prompt, because `update_todos` is in the reduced tool set
 /// as much as in the full one — a run told to keep a checklist it was never

@@ -210,7 +210,9 @@ pub(crate) fn build_system_prompt(
 /// The tool advice belongs here for the same reason: scanning, counting and
 /// reading are what the dedicated tools do, and a shell one-liner that does them
 /// anyway is cut at the output budget, cannot say which files it skipped, and
-/// usually leaves a file behind.
+/// usually leaves a file behind. It also costs the user a decision: in the mode
+/// that asks, the shell call waits for approval while the tools never do, so a
+/// listing typed into the shell is an approval spent on an answer already free.
 fn environment_section() -> String {
     let platform = format!(
         "Platform: {} ({}).",
@@ -225,7 +227,10 @@ fn environment_section() -> String {
          many matches each file holds, and read_lines reads exactly the range you want. A shell \
          line that scans, counts or reads files is slower, is cut at the output budget without \
          telling you what it cut, and cannot say which files it skipped or why; the tools can do \
-         all three.\n\
+         all three. Every one of them takes a path that is either relative to the working directory \
+         or absolute, and none of them asks for approval in the \"ask\" permission mode. The shell \
+         tool does ask for approval there, so a shell line that lists, counts or reads files makes \
+         the user approve by hand what a tool answers at once.\n\
          Do not leave a script in the project to scan or count files — a `_scan.ps1`, a `tmp.sh`, \
          a `_stats.*` of any kind. It lands in the user's working tree, it outlives the turn, and \
          whatever it computes is an answer the tools above already give. If a loop genuinely needs \
@@ -242,6 +247,10 @@ fn environment_section() -> String {
 /// is the way to run two statements. So it is stated for the shell that was
 /// chosen, from [`aivora_tools::ShellKind`] — the decision the spawn makes, not a
 /// second guess here.
+///
+/// The sentence teaches the shell and stops there: it names no directory-listing
+/// and no text-search command, because a model reaches for the command it was
+/// shown, and those two jobs belong to the read-only tools that answer at once.
 fn shell_section() -> String {
     let kind = aivora_tools::shell_kind();
     if kind == aivora_tools::ShellKind::PosixSh {
@@ -258,8 +267,8 @@ fn shell_section() -> String {
     format!(
         "The shell tool runs {} — started with -NoProfile -NonInteractive and UTF-8 console \
          output — so write PowerShell, not cmd.exe: `$env:NAME` is a variable and `%NAME%` is not, \
-         `Get-ChildItem` lists a directory where `dir /b` does not, `Select-String` is the search, \
-         {chaining}.",
+         a path holding a space goes in single quotes instead of escaped, and `|` hands one \
+         command's output to the next, {chaining}.",
         kind.name()
     )
 }
