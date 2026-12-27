@@ -14,6 +14,9 @@ speaking only the one it was written in; it keeps itself current without being
 asked; and a long list of things that were wrong under the surface — a profile
 switch that moved the label and not the endpoint, a child process whose children
 survived it, a lease nobody held that still refused to be taken — are put right.
+Under all three, the tools the model reaches for got cheaper: reading a project is
+one call rather than a loop of shell lines, and on Windows a plain program is started
+without a shell in front of it.
 
 ### Added
 
@@ -21,7 +24,7 @@ survived it, a lease nobody held that still refused to be taken — are put righ
   question in `aivora setup`, or `/lang vi` mid-session — the last of which is the
   only way to find out whether the Vietnamese fits a narrow frame without editing a
   file and starting again. Every user-facing surface speaks both: the banner, the
-  composer's hints, the status row and the footer, `/help`, the three docks, the
+  composer's hints, the status row and the footer, `/help`, every dock, the
   plan, the permission question, the pages, the wizard, the updater, the uninstaller
   and the errors a reader meets most often.
 - Updating itself, silently. On by default: the first run of a build that has the
@@ -51,6 +54,15 @@ survived it, a lease nobody held that still refused to be taken — are put righ
   framed box beside the `AIVORA CODE` cluster instead of a paragraph at the top of
   the conversation, taking the column a wide terminal already had. Too narrow for
   that column and it goes underneath; narrower still and it is not drawn at all.
+- The list a slash opens in the composer takes the pointer: a click runs the row
+  under it, the wheel walks a list longer than the frame. It was the one surface of
+  the frame a reader could move through only with two keys.
+- Two reading tools answer more of the questions that used to cost a loop. `list_dir`
+  takes `depth` — the levels below, indented — `dirsOnly`, and `summary`, which puts
+  each directory's own file and directory counts beside its name; `find_files` takes
+  `entryType` and `maxDepth`, so a file-only answer, or the top of a tree, is one
+  call. A call that names none of them prints exactly the bytes it printed before,
+  and a test holds it to the whole string rather than to a few lines of it.
 
 ### Changed
 
@@ -69,6 +81,25 @@ survived it, a lease nobody held that still refused to be taken — are put righ
 - One rule decides whether a run is interactive — not a terminal, not interactive —
   so a REPL fed through a pipe is no longer asked a question by a prompt that told
   the model nobody could answer. The surface it draws on is still decided apart.
+- Reading a project is the tools' work, and the prompt says so first. It reaches for
+  the reading tools before any shell line, and stops teaching a directory listing and
+  a text search as shell commands — naming them as the route is what sent the model
+  there. Those tools now say they take a path either way and ask for no approval in
+  the mode that asks, while the shell's own description says that it does wait, points
+  at the working-directory argument instead of a `cd` in front of the command, and
+  names the listing, counting and reading commands it should not be asked for.
+- On Windows, a line that is one plain program starts the program itself instead of
+  starting a shell to run it, which takes about a quarter of a second off every such
+  call — a turn that runs five commands paid it five times. The saving is refused
+  rather than guessed at: a character a shell would act on, a builtin, an alias, a
+  word shaped like a cmdlet, or a batch script keeps the shell. An alias is a word the
+  shell answers with a command of its own, so naming the program with its extension is
+  how a reader says which of the two they mean. A program that resolves and then will
+  not start falls back to the shell in silence, and arguments are split with the
+  platform's quoting rules, so what the model wrote is what the program reads.
+- The permission mode a session starts in is written to the configuration, the one
+  preference that could only be changed by editing the file. The allow and deny lines
+  beside it are untouched: a starting position is not the reader's standing rules.
 - The pages speak both languages too, which leaves no surface in one language.
 
 ### Fixed
@@ -82,12 +113,18 @@ survived it, a lease nobody held that still refused to be taken — are put righ
   binary now reports the running profile and its level whenever a switch actually
   moves the session, and a rename reports the new name.
 - Closing a server's job object was written as `drop(…take())`, which drops a value
-  with nothing to drop: the build that compiles everywhere failed on the one platform
-  whose lint says so.
+  with nothing to drop: the Windows build accepted it and the Linux one failed on the
+  lint that says so.
 - A key pasted into the form's variable-name cell was written through and the file
   then failed to parse on the next start. The rule the loader applies is applied
   before writing, at the layer every writer goes through, and the form reads the
   cell three ways: empty, a legal name, or a key kept in the file.
+- The form's model list asked the endpoint with that same cell read one way only, as
+  the name of a variable, so a key pasted there was refused before the request left
+  and no list ever arrived from an endpoint reached that way — which is how most
+  people fill that cell in. The request reads the cell the way the write path does
+  now, and a profile that keeps its key in the file still answers a list asked for
+  from the form that opened on it.
 - A published archive that carried two documents beside the executable could not be
   installed by the updater that had shipped with it. The archive holds one file
   again, and the reader finds the executable by name among entries, refusing none
@@ -105,6 +142,11 @@ survived it, a lease nobody held that still refused to be taken — are put righ
 - Opening a session from the pages brought back its transcript and not its plan.
 - A server whose child process died left every later call failing until the
   application was restarted; a call that finds its transport gone reconnects once.
+- A line whose first word the in-process runner answers went to it whole, whatever
+  followed the separator: `echo hi; cd ..` printed `hi`, the change of directory was
+  silently nothing, and the session carried on believing it had moved — an answer that
+  reads like a success is worse than a refusal. The name is checked in every segment
+  now, split the way a shell splits a line.
 - A lease named a process that had crashed still locked `--resume` out for sixty
   seconds. The holder is asked whether it is alive, and only a definite "gone" takes
   the lease over.
