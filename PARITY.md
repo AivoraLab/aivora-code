@@ -12,13 +12,14 @@ code that builds and passes its tests. Rows still flip to demonstrated
 only when a milestone's pass criteria are actually run; see the status
 section of `BUILD-PLAN.md`.
 
-**Counts: 205 behaviors — 120 done, 30 partial, 55 missing.**
+**Counts: 209 behaviors — 131 done, 30 partial, 48 missing.**
 
 Status key: `done` = implemented in the user-facing surface,
 `partial` = partly implemented or library-only, `missing` = not
 implemented. "Closes" is the milestone that finishes the item
-(M0 = 0.1.0, M1 = 0.2.0, M2 = 0.3.0; see `BUILD-PLAN.md`). For done
-items it is the milestone that delivered them.
+(M0 = 0.1.0, M1 = 0.2.0, M2 = 0.3.0; M3.5 is the protocol and async
+backend gate, landed in 0.2.0 — see `BUILD-PLAN.md`). For done items
+it is the milestone that delivered them.
 
 ## CLI flags and subcommands
 
@@ -41,6 +42,8 @@ items it is the milestone that delivered them.
 | `--help` / `--version` | done | M0 | Generated from the flag definitions. |
 | `version` subcommand (bare number) | done | M0 | |
 | `config` subcommand | partial | M1 | Prints config/agent/sessions/skills/hooks paths only; no get/set/edit. |
+| `setup` subcommand: guided first-run wizard | done | M2 | Delivered in 0.3.2: `aivora setup` asks five questions — endpoint, key with the echo off, model from the endpoint's own listing, window — writes the profile through the config layer, and carries on into the screen it was started for. It opens by itself when there is no profile and nothing in the environment, and refuses under `--print` or without a terminal on both ends (`src/setup.rs`, `src/subcommand.rs`). |
+| `uninstall` subcommand | done | M2 | Delivered in 0.3.2: `aivora uninstall` takes the install directory off the user `Path` as text, so every other segment survives byte for byte, and deletes the binary once the process holding it has exited, or hands the job to the setup executable's own `unins000.exe`. Config and sessions survive unless `--purge`, `--yes` answers the question, and `scripts/uninstall.ps1` does the same from a prompt (`src/uninstall.rs`, `src/subcommand.rs`). |
 | `session list [--all] [--json]` | done | M0 | This directory by default; listing creates no database. |
 | Session export/import/rename/delete subcommands | partial | M1 | Runtime library implements export/import/rename; no CLI surface, no delete anywhere. |
 | Prompt from stdin / piped input | missing | M1 | `--print` takes an argument only. |
@@ -235,9 +238,9 @@ items it is the milestone that delivered them.
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| Full-screen TUI | done | M3 | Delivered in 0.2.0: live transcript, tool lines, usage footer, splash, approval popup. Default surface when stdout is a terminal. |
-| Slash commands: help, model, sessions, skills, compact, quit | done | M0 | In both the TUI and the REPL. One list (in `aivora-tui::commands`) drives the banner, the TUI `/help` and the REPL `/help`, and a test keeps every advertised command matched to a handler in both surfaces. |
-| Slash commands: clear/new, resume, export, config, permissions, cost | missing | M1 | |
+| Full-screen TUI | done | M1 | Delivered in 0.2.0, ahead of the M3 scope it belongs to: live transcript, tool lines, usage footer, splash, approval popup. Default surface when stdout is a terminal. |
+| Slash commands: help, model, lang, sessions, context, skills, mcp, plan, settings, compact, quit (and `exit`) | partial | M0 | Eleven of the twelve are answered in both surfaces; `/compact` is answered only by the TUI (`src/host.rs`), so the REPL's `/help` advertises a command `src/repl.rs` has no arm for and it falls through to the unknown-command line. One list (in `aivora-tui::commands`) drives the banner and both `/help` pages, and `every_advertised_command_has_a_handler_in_both_surfaces` compares the two surfaces' constant lists — which is why the gap survives. `/sessions`, `/context`, `/skills` and `/compact` landed in 0.3.0, `/mcp` and `/plan` in 0.3.2, `/lang` and `/settings` in 0.3.3. |
+| Slash commands: clear/new, resume, export, config, permissions, cost | missing | M1 | None of these is in the registry: both surfaces answer the twelve names above and nothing else. |
 | Multiline input, input history, completion | missing | M3 | Line-based stdin. |
 | Keybindings (mode cycling, editor, interrupt) | partial | M3 | Ctrl+C cancels, F2 toggles mouse capture, Ctrl+E toggles tool groups, PgUp/PgDn/Ctrl+U/Ctrl+D/Shift+Arrows/Home/End scroll. No mode cycling and no external editor. |
 | Themes and color schemes | missing | M3 | |
@@ -259,9 +262,9 @@ items it is the milestone that delivered them.
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| MCP client over stdio | missing | M2 | |
-| MCP tools routed through the permission gate | missing | M2 | Design constraint for when the client lands. |
-| MCP over HTTP/SSE transports | missing | M3 | |
+| MCP client over stdio | done | M2 | Delivered in 0.3.2: the manager opens the transport the config describes, runs `initialize` → `notifications/initialized` → `tools/list`, and answers `tools` and `call` afterwards (`crates/aivora-mcp/src/stdio.rs`, `protocol.rs`, `manager.rs`). The process starts the servers once the config is read and stops them on the way out (`src/mcp.rs`), and one server failing is that server's warning line — never a failed start-up. |
+| MCP tools routed through the permission gate | done | M2 | Delivered in 0.3.2: a server's tools are offered as `mcp__<server>__<tool>`, a prefix no built-in name holds, and every call goes through the same gate as the built-ins — `mcp(<server>/<tool>)`, `mcp(<server>/*)`, `mcp(*)` or the mode's own answer — with no second path to a server (`crates/aivora-mcp/src/naming.rs`, the `mcp__srv__` tests in `crates/aivora-agent/src/lib.rs`, and the module doc of `src/mcp.rs`). |
+| MCP over HTTP/SSE transports | done | M2 | Delivered in 0.3.2: streamable HTTP, one POST per JSON-RPC message, the answer read either as a JSON document or as an event stream; the `Mcp-Session-Id` a server opens is kept and sent with every request after it, and the bearer token is scrubbed from every error and every body a server echoed back (`crates/aivora-mcp/src/http.rs`). |
 | MCP resources and prompts | missing | M4 | |
 | Acting as an MCP server | missing | M5+ | |
 
@@ -296,15 +299,15 @@ items it is the milestone that delivered them.
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| Release binaries / installer | missing | M4 | Build from source with Cargo. |
-| Self-update command | missing | M4 | |
-| New-version notice | missing | M4 | |
+| Release binaries / installer | done | M4 | Delivered in 0.3.1: a per-user Windows installer (`installer/aivora.iss`, published as `aivora-<tag>-x86_64-pc-windows-setup.exe`) with no administrator prompt and an uninstall that removes exactly its own `Path` entry, `scripts/install.ps1` for a machine with no installer to run, and `.github/workflows/release.yml` building both. `scripts/uninstall.ps1` followed in 0.3.2. |
+| Self-update command | done | M4 | Delivered in 0.3.1: `aivora update` replaces the running executable, and `aivora update --check` only says whether a newer release exists. The release endpoint's latest tag is compared with the version compiled in, this platform's archive is downloaded and checked against the published digest, and only then does the `<exe>.old` rename dance swap the file — a digest that does not match touches nothing (`src/subcommand.rs`, `src/update.rs`). |
+| New-version notice | done | M4 | Delivered in 0.3.3: the notice record in `src/update.rs` keeps the version it has named, so a release is named once per version, and the notice is drawn as a box in the banner column beside the `AIVORA CODE` cluster — under it on a narrow page, not at all narrower than that (`crates/aivora-tui/src/banner.rs`). The check itself, run beside the start rather than in front of it, arrived in 0.3.1. |
 
 ## Telemetry and usage
 
 | Behavior | Status | Closes | Notes |
 |---|---|---|---|
-| Project-local event telemetry in SQLite | done | M0 | `.aivora/events.sqlite` with a never-commit gitignore guard. Deliberate divergence. |
+| Per-workspace event telemetry in SQLite | done | M0 | A per-workspace state directory, `<aivora_home>/workspaces/<key>/events.sqlite`, where `<key>` is the workspace's directory name plus a hash of its full path so two checkouts of one name do not share a database. Nothing a run produces is written inside the workspace, so `git status` stays clean. A database an older build left at `.aivora/events.sqlite` is adopted once — copied, checked to hold at least as many events as the original, and only then removed — and the `.gitignore` guard holding `*` stays on that old location for the fallback. Deliberate divergence. |
 | Queryable projections (kind, tool, token columns) | done | M0 | Plain SQL over the events table. |
 | Per-session usage summary | partial | M1 | Library query exists; no CLI surface. |
 | Usage/cost command and in-session display | missing | M1 | |
@@ -331,10 +334,12 @@ rows above that they affect are marked accordingly.
 - **`--yes` flag.** A single explicit flag approves ask-tier calls in
   print mode (and implies full-access when no mode is configured),
   instead of requiring a mode change to run unattended.
-- **Project-local telemetry.** Events are recorded in
-  `.aivora/events.sqlite` inside the project and nowhere else: no
-  remote collection, no account, and the directory guards itself
-  against being committed.
+- **Local telemetry.** Events are recorded in the workspace's own state
+  directory, `<aivora_home>/workspaces/<key>/events.sqlite`, and nowhere
+  else: no remote collection, no account. Nothing a run produces is
+  written inside the project, and the one directory that can still be
+  inside a repository — the old in-project location a failed move falls
+  back to — keeps the `.gitignore` guard holding `*`.
 - **`max_rounds` cap.** A user turn has no round cap by default: it
   runs as long as the model keeps calling tools, which is the shape the
   reference turn loop uses (`while has_more_tool_calls ||
