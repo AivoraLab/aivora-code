@@ -12,15 +12,17 @@ every tool call, and durable sessions you can resume.
   when it is redirected. For scripts, `--print` runs one turn and
   returns plain text, a single JSON result object, or a stream of JSON
   events (`stream-json`).
-- **Read and change the run without leaving it** — four docks open over the
+- **Read and change the run without leaving it** — five docks open over the
   composer. `/context` says where the model's window went, in six coloured parts
   and with the mark compaction starts at; `/model` switches profile, states a
   context window, walks the thinking level, and adds, edits or deletes a profile
   in place; `/skills` turns discovered packs on and off with the tokens each one
   costs; `/mcp` lists the configured MCP servers with their transport and state,
   connects and stops them, reloads one server's tools, and writes the switches
-  down. All four take the mouse and all four rewrite the config file atomically,
-  and the posture the gate is in (`ask`, `plan`, `accept-edits`, `full-access`,
+  down; `/settings` holds the language, the update switch, the co-author switch
+  and the permission mode. All five take the mouse, and the four that hold a
+  `key = value` write the config file atomically; the posture the gate is in
+  (`ask`, `plan`, `accept-edits`, `full-access`,
   `read-only`) turns from the composer's border, with `Shift+Tab`, or with
   `/plan`.
 - **A message typed mid-turn waits its turn** — it joins a queue drawn above the
@@ -51,6 +53,10 @@ every tool call, and durable sessions you can resume.
   background job, which `job_output`, `job_list` and `job_stop` read, list
   and end. Tool results are bounded to 16 KiB / 2,000 lines with truncation
   announced in-band; search respects hidden-file and `.gitignore` rules.
+  `list_dir` takes `depth` (1–5, default 1) to walk that many levels below the
+  path, `dirsOnly` to list subdirectories alone and `summary` to append each
+  directory's own file and directory counts; `find_files` takes `entryType`
+  (`any`, `file`, `dir`) and `maxDepth` to stop its walk that many levels down.
   A session advertises twelve of these — `read_file`, `read_lines`,
   `write_file`, `edit_file`, `shell`, `search_text`, `find_files`, `list_dir`,
   `update_todos`, `job_output`, `job_list` and `job_stop` — and `--toolset
@@ -163,9 +169,9 @@ and you choose whether the config keeps the key or names the variable that does 
 pick a model from the endpoint's own list, and state a context window if you know
 one. `aivora setup` asks the same five questions at any time, and nothing else in
 this section is required after it has run once. Type a task, or
-use a slash command: `/help`, `/model [id]`, `/sessions`, `/context`,
-`/skills`, `/mcp`, `/plan`, `/compact`, `/quit`. When the gate asks about a tool
-call, answer `1` to allow
+use a slash command: `/help`, `/model [id]`, `/lang [en|vi]`, `/sessions`,
+`/context`, `/skills`, `/mcp`, `/plan`, `/settings`, `/compact`, `/quit`.
+When the gate asks about a tool call, answer `1` to allow
 once, `2` to always allow that tool group for this session, or `3` /
 `Esc` to refuse; arrows move the selection and `Enter` confirms.
 Redirected output (a pipe, a file) falls back to the line-based REPL,
@@ -279,6 +285,20 @@ Rule keys are a tool name, optionally with an argument pattern in
 parentheses matched against the call's main argument (command, path, or
 search pattern). Decisions are `allow`, `ask`, or `deny`. A
 `--permission-mode` flag overrides the configured mode.
+
+Four keys are preferences, and an absent one means the default:
+
+| Key | Default | What it decides |
+|---|---|---|
+| `language` | `"en"` | What the interface speaks: `en` or `vi`. |
+| `auto_update` | on | Whether a start that finds a newer release installs it; `AIVORA_NO_UPDATE_CHECK` in the environment stops the check and wins. |
+| `co_author` | on | Whether the commits the agent writes carry the co-author trailer. |
+| `max_output_tokens` | absent | On a profile: the most tokens one answer may hold. Absent means the endpoint's own default. |
+
+`/settings` shows the first three over the composer, beside the permission mode,
+and prints the same rows in the REPL; `/lang en` / `/lang vi` is the shortcut for
+the language. `max_output_tokens` is written per profile, and `/model` sets it in
+the profile's `out:` cell.
 
 MCP servers live under `[mcp.servers.<id>]`, one table each, and are started with
 the run. A server that names `command` is spoken to over stdio; one that names
