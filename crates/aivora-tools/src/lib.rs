@@ -28,6 +28,8 @@
 //! static registry would be one answer to a question asked once per session.
 
 mod budget;
+#[cfg(windows)]
+mod direct;
 mod jobs;
 mod lines;
 mod poll;
@@ -2826,6 +2828,28 @@ fn bash_cancel(
         }
     }
 
+    // A Windows line that is one plain program is started directly: no shell
+    // process, no script to encode, nothing to decode. `plan_direct` refuses
+    // anything it is not certain means the same thing without a shell — a
+    // metacharacter, a builtin, a batch shim — and every refusal falls through to
+    // the shell below, which runs the line exactly as it always did.
+    #[cfg(windows)]
+    if let direct::DirectPlan::Exe { program, args } = direct::plan_direct(
+        command,
+        cwd.map(Path::new).unwrap_or_else(|| Path::new(".")),
+    ) {
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        prepare_child(&mut cmd, cwd);
+        // A program that resolved and then would not start — a file removed
+        // between the search and the spawn, a binary this host cannot load — is
+        // not a refusal the model should read: the shell runs the same line, and
+        // that is the path every line took before this one existed.
+        if let Ok(child) = cmd.spawn() {
+            return wait_child(child, command, clamped, requested, timeout, cancel);
+        }
+    }
+
     #[cfg(windows)]
     let mut cmd = {
         // PowerShell, not `cmd /C`. `cmd /C` hands the line to a parser that
@@ -2850,6 +2874,20 @@ fn bash_cancel(
         c.args(["-c", command]);
         c
     };
+    prepare_child(&mut cmd, cwd);
+    let child = cmd.spawn().context("shell: failed to start shell")?;
+    wait_child(child, command, clamped, requested, timeout, cancel)
+}
+
+/// Everything a spawned command is given: the working directory, the environment
+/// with the credential-shaped names taken out, the pipes, and the group it is
+/// killed with — a process group on Unix, a suspended start on Windows so the job
+/// object can be assigned before the process runs its first instruction.
+///
+/// Split out of the run itself because there are two ways to start a command now
+/// and exactly one way to prepare either of them: the fast path and the shell must
+/// not drift apart on what a child may see.
+fn prepare_child(cmd: &mut Command, cwd: Option<&str>) {
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -2887,7 +2925,21 @@ fn bash_cancel(
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
         cmd.creation_flags(CREATE_SUSPENDED);
     }
-    let mut child = cmd.spawn().context("shell: failed to start shell")?;
+}
+
+/// Wait for a started command and answer the way `shell` answers: its output, its
+/// exit status, or the job it became when it outlived its timeout.
+///
+/// One body for both ways of starting a command, so a line that took the fast
+/// path cannot report its result differently from one that took the shell.
+fn wait_child(
+    mut child: std::process::Child,
+    command: &str,
+    clamped: bool,
+    requested: u64,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<String> {
     // A job outlives this call, so what confines its group has to outlive it
     // too: on Windows that is the job object, handed to the job in `jobs.rs`
     // below; on Unix the group is the child's own group id and needs nothing.
