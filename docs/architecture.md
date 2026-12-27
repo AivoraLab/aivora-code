@@ -40,9 +40,20 @@ aivora (binary)
   │       ├──────────── aivora-provider
   │       ├──────────── aivora-protocol
   │       └──────────── aivora-telemetry ── aivora-protocol
+  ├── aivora-mcp ────── aivora-config
+  ├── aivora-tools ──── aivora-exec
+  ├── aivora-backend ── aivora-protocol
+  ├── aivora-telemetry ── aivora-protocol
+  ├── aivora-provider
+  ├── aivora-protocol
+  ├── aivora-gate
   ├── aivora-tui
   └── aivora-config
 ```
+
+The binary names all eleven of these directly: the process, not the turn
+loop, is what starts the MCP servers and stops them on the way out, and it is
+the only place that knows the run is over and the jobs it started must end.
 
 `aivora-protocol` depends on nothing else in the workspace; it is the
 shared vocabulary. `aivora-exec` is the core every tool runs on,
@@ -51,7 +62,11 @@ reads and writes alike, and it depends on nothing in the workspace but
 client can link the contract without the agent, the store or a UI. The
 provider never learns about tools or sessions, the agent never renders
 UI, `aivora-runtime` owns the agent for a turn because it is the host
-layer, and the binary is the only place that wires everything together.
+layer, `aivora-mcp` reads `aivora-config` for the shape of a
+`[mcp.servers.<id>]` table and depends on nothing else in the workspace
+but a test-only `aivora-tools`, `aivora-tui` depends on no crate in the
+workspace at all — it draws envelopes and words, never the engine — and
+the binary is the only place that wires everything together.
 
 ## How a turn flows
 
