@@ -149,10 +149,10 @@ messages — so the endpoint's prompt cache serves it instead of charging
 for the conversation a second time. That is why a summary costs a
 fraction of the conversation it replaces.
 
-`/compact` runs the same path on demand, from the REPL or the TUI, and
-reports what it did. The summary is stored with the transcript, so a
-resumed session continues from it and only the system prompt is
-refreshed.
+`/compact` runs the same path on demand — the TUI answers it, and the REPL has
+no arm for it yet — and reports what it did. The summary is stored with the
+transcript, so a resumed session continues from it and only the system prompt
+is refreshed.
 
 ## Turn limits
 
@@ -203,6 +203,45 @@ default: the pin is on unless a file says otherwise, which is the
 behaviour a reader expects without configuring anything. Writing
 `true` is the same as omitting it, and only a written `false` changes
 the page.
+
+## Preferences
+
+Four keys are preferences rather than endpoint settings: `language`,
+`auto_update` and `co_author` at the top of the file, `max_output_tokens` on a
+profile. An absent one is not a missing value but the default — the answer for a
+reader who has never opened the file.
+
+```toml
+language = "en"           # en | vi; absent means English
+auto_update = true        # absent means on
+co_author = true          # absent means the trailer is written
+
+[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+model = "deepseek-chat"
+max_output_tokens = 8192  # absent means the endpoint's own default
+```
+
+| Key | Default | What it decides |
+|---|---|---|
+| `language` | `"en"` | The language every frame and every line is drawn in. `en` and `vi` are the two; an installation that has configured nothing has not chosen a language either, so English is what it speaks. |
+| `auto_update` | on | Whether a start that finds a newer release replaces this installation with it by itself. Off, the start only names the release and installs nothing. The endpoint is asked at most once a day, and the environment is read last and wins: `AIVORA_NO_UPDATE_CHECK` set to anything but an empty string or `0` stops the check itself and installs nothing, whatever the file says. |
+| `co_author` | on | Whether the commits the agent writes carry the co-author trailer, as the last paragraph of the message. Off, the rule is left out of the system prompt entirely, so the model is never told to write one. |
+| `max_output_tokens` | absent | The most tokens one answer may hold, on the profile it is written under. It bounds what comes back, not what goes in — `context_limit` is the other half — and a written value wins over the endpoint. Absent means the endpoint's own default; `0` is refused where it is typed. |
+
+Each of the three interface keys is `Option` in the file and resolved by a
+method beside it, which is why omitting one changes nothing: only a key somebody
+actually wrote can differ from the default.
+
+`/settings` draws the same choices over the composer in the TUI — the three keys
+above and the permission mode — and prints them as four lines in the REPL. A row
+writes the config file first, then applies what the session can take at once; a
+posture the running turn owns lands when that turn ends. `/lang en` / `/lang vi`
+is the shortcut for the first row: it writes `language` and the interface
+changes with the next line. `max_output_tokens` is the one of the four that is
+not in that dock, because it belongs to a profile: `/model` states it in the
+`out:` cell beside the window when a profile is added or edited, and emptying
+that cell is how the cap is dropped.
 
 ## Tool execution
 
