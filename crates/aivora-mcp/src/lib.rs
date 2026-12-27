@@ -8,9 +8,8 @@
 //! are connected. A transport's own details — a child's pipes, a session header,
 //! a stream of events — stop at this crate's boundary.
 //!
-//! Nothing here is wired into the tool set, the gate or the panel: this crate only
-//! answers. A caller hands [`McpManager::tools`] to whatever advertises tools and
-//! routes a call back through [`McpManager::call`], which is why the qualified name
+//! The crate wires nothing itself: it only answers. A caller hands
+//! [`McpManager::tools`] to whatever advertises tools and routes a call back through [`McpManager::call`], which is why the qualified name
 //! [`qualify_tool_name`] builds round-trips through [`parse_tool_name`] back to the
 //! server and the tool it came from.
 //!
