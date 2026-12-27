@@ -55,8 +55,11 @@ without a shell in front of it.
   the conversation, taking the column a wide terminal already had. Too narrow for
   that column and it goes underneath; narrower still and it is not drawn at all.
 - The list a slash opens in the composer takes the pointer: a click runs the row
-  under it, the wheel walks a list longer than the frame. It was the one surface of
-  the frame a reader could move through only with two keys.
+  under it, the wheel walks a list longer than the frame, and a hand crossing a row
+  takes that row's highlight, so the row `Enter` answers is the row the pointer is
+  resting on — in a list scrolled past its first window too, because the row is
+  measured against the box's top rule and its offset. It was the one surface of the
+  frame a reader could move through only with two keys.
 - Two reading tools answer more of the questions that used to cost a loop. `list_dir`
   takes `depth` — the levels below, indented — `dirsOnly`, and `summary`, which puts
   each directory's own file and directory counts beside its name; `find_files` takes
@@ -115,6 +118,10 @@ without a shell in front of it.
 - Closing a server's job object was written as `drop(…take())`, which drops a value
   with nothing to drop: the Windows build accepted it and the Linux one failed on the
   lint that says so.
+- A helper only the Windows half of one process test calls was compiled and never used
+  on Linux, where that half does not exist, so the lint that refuses dead code failed
+  the build on the platform the behaviour is not written for. The helper is gated with
+  the test that calls it, as the two beside it already were.
 - A key pasted into the form's variable-name cell was written through and the file
   then failed to parse on the next start. The rule the loader applies is applied
   before writing, at the layer every writer goes through, and the form reads the
