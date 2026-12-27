@@ -340,6 +340,10 @@ fn fake_config(marker: Option<&Path>, variable: Option<&str>) -> McpServerConfig
 
 /// The same stand-in server, in its launcher role: it starts a second process of
 /// its own and writes that process's pid where the test can read it.
+///
+/// Windows only, because its one caller is: on Unix the job object that takes the
+/// grandchild does not exist, and neither does the test.
+#[cfg(windows)]
 fn launching_config(pid_file: &Path) -> McpServerConfig {
     let mut config = fake_config(None, None);
     config
