@@ -49,13 +49,15 @@ come back to the question itself. `enable_sticky_prompt = false` in the
 config file turns the pin off.
 
 The line at the bottom says where you are and how full the model's window
-is: `← sessions · <path> · nhánh <branch>` on the left, then
+is: `← sessions · <path> · branch <branch>` on the left, then
 `ctx <bar> <used>/<limit>` on the right, narrowing to `ctx ▁ 18%` and then
-`ctx ▁` as the terminal gets smaller. The window comes from the profile's
-`context_limit`, which is also what compaction measures the conversation
-against; a run with no provider profile at all has no window and shows no
-gauge, because a bar over a guessed limit reads like a measurement. The model
-and the approval mode sit on the top edge of the input box.
+`ctx ▁` as the terminal gets smaller. The words are the interface language's,
+English unless `language` in the config file or `/lang` says otherwise — in
+`vi` the same row reads `← phiên · <path> · nhánh <branch>`. The window comes
+from the profile's `context_limit`, which is also what compaction measures the
+conversation against; a run with no provider profile at all has no window and
+shows no gauge, because a bar over a guessed limit reads like a measurement.
+The model and the approval mode sit on the top edge of the input box.
 
 | Key | Effect |
 |---|---|
@@ -161,17 +163,14 @@ copies it on release, the same way a drag over the transcript does.
 | Drag in the preview | Select and copy the conversation |
 | `Esc` | Leave the search field first, then close the page; erasing the search with `Backspace` leaves it too |
 
-Archive, rename, collapse, unread and the full key list are not implemented, and
-the footer only names the keys that work.
-
 **The page never touches the turn.** A reply that is streaming keeps streaming:
 opening the page, searching and reading a preview all leave the turn alone, and
 coming back shows everything it wrote while the page was up. Opening another
 session while a turn runs is refused with a notice rather than by cancelling
 anything, and a session another Aivora process holds open cannot be driven from
-here either. A session switched to starts with an empty page — its stored
-history is loaded, so the next turn continues it, but the earlier conversation
-is not replayed on screen.
+here either. A session switched to comes back with its stored conversation on
+screen — the prompts, the answers and each step with the output it got, exactly
+as described above — and its history is loaded, so the next turn continues it.
 
 ## Interactive REPL
 
@@ -183,10 +182,22 @@ Slash commands:
 |---|---|
 | `/help` | List slash commands |
 | `/model [id]` | Show or switch the model |
-| `/sessions` | List recent sessions |
+| `/lang [en\|vi]` | Show or change the interface language, and write the choice down |
+| `/sessions` | List recent sessions in this directory |
+| `/context` | Where the model's context window went |
 | `/skills` | List discovered skills |
 | `/mcp` | List the configured MCP servers and their state |
+| `/plan` | Toggle the plan posture: investigate read-only and propose a plan, then back |
+| `/settings` | The four settings and the value each holds |
+| `/compact` | Replace the older part of the conversation with a summary |
 | `/quit` | Exit |
+| `/exit` | The same as `/quit` |
+
+`/lang` writes `language` into the config file, so the next run speaks it too;
+`/settings` prints the rows the TUI's settings dock draws — language, update,
+co-author and permission mode. `/compact` is the one command here that the TUI
+answers and the REPL does not: typed at the prompt it comes back as an unknown
+command.
 
 When the permission gate asks about a tool call, answer `y` to allow
 once, `a` to always allow that tool group for this session, or
@@ -247,6 +258,8 @@ aivora setup                   # wizard: write a provider profile, five question
 aivora uninstall               # take the install dir off Path, delete the binary
 aivora uninstall --purge       # ... and %USERPROFILE%\.aivora with it
 aivora version                 # bare version number
+aivora update                  # replace this installation with the latest release
+aivora update --check          # only say whether a newer release exists
 aivora session list            # sessions in this directory, newest first
 aivora session list --all      # sessions from every directory
 aivora session list --json     # JSON array instead of text lines
