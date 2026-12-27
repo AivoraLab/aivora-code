@@ -257,12 +257,56 @@ impl App {
     /// `false` is the answer that matters: the caller can then read the next
     /// event without painting, and a pointer travelling inside one region — or
     /// across the transcript — costs nothing at all.
+    ///
+    /// A move also says something a tint cannot: a hand resting on a row of the
+    /// `/` popup is the reader choosing that row, so the row takes the highlight
+    /// and the frame is worth painting even though the cell is over no target.
     pub(crate) fn hover(&mut self, x: u16, y: u16) -> bool {
         let next = self.hover_target(x, y);
-        if next == self.hovered {
+        let lit = next != self.hovered;
+        self.hovered = next;
+        let row = self.hover_palette_row(x, y);
+        lit || row
+    }
+
+    /// Highlight the row of the `/` popup the pointer is resting on, and report
+    /// whether that moved it.
+    ///
+    /// The rows carry no tint of their own, so `hover_target` has nothing to say
+    /// about them — but the row under the pointer is the row the reader is
+    /// aiming at, and it becomes the one `Enter`, `Tab` and a click would answer,
+    /// the same state `Up`, `Down` and the wheel move. `palette_row` is the same
+    /// geometry a click measures against, so the box's top rule, its scroll
+    /// offset and the blank row a short list leaves are answered once, in one
+    /// place: a rule, a filler row, a cell outside the box, or any cell at all
+    /// while no popup is drawn moves nothing.
+    ///
+    /// A move inside the window never scrolls it — the entry it names is already
+    /// one of the rows in view — so the box cannot shift out from under a
+    /// pointer that is standing still.
+    fn hover_palette_row(&mut self, x: u16, y: u16) -> bool {
+        let Some(area) = self
+            .palette_link
+            .filter(|rect| mouse::contains(*rect, x, y))
+        else {
+            return false;
+        };
+        let Some(at) = self.palette_row(area, y) else {
+            return false;
+        };
+        let Some(open) = self.palette.as_mut() else {
+            return false;
+        };
+        let lit = {
+            let view = open.view();
+            view.offset + view.selected
+        };
+        if lit == at {
+            // The row is already the one the surface would answer, so a pointer
+            // travelling inside it has nothing left to change.
             return false;
         }
-        self.hovered = next;
+        open.select(at);
         true
     }
 
@@ -328,9 +372,10 @@ impl App {
         {
             return Some(Hover::ContextClose);
         }
-        // The `/` popup answers a press, not a hover: its rows carry no tint of
-        // their own, and a cell of the box that reached a link behind it would
-        // light up something the reader cannot see.
+        // The `/` popup paints no tint of its own, so no cell of the box is a
+        // hover target: over a row the move is spent on the highlight instead,
+        // and a cell of the box that reached a link behind it would light up
+        // something the reader cannot see.
         if self
             .palette_link
             .is_some_and(|rect| mouse::contains(rect, x, y))
@@ -517,6 +562,10 @@ impl App {
     /// The entry the box drew on screen row `y`, as an index into the filtered
     /// list: the window stands `offset` rows into the matches, and row zero of
     /// the box is its top rule.
+    ///
+    /// A press and a move both measure their row here, so the box has one
+    /// geometry: a pointer on a cell a click would answer is a pointer on a row
+    /// a move highlights.
     fn palette_row(&self, area: Rect, y: u16) -> Option<usize> {
         let view = self.palette.as_ref()?.view();
         // The top rule is the box's own row zero, and a cell above the box has

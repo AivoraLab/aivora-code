@@ -1,5 +1,5 @@
 use super::*;
-use ratatui::crossterm::event::KeyEvent;
+use ratatui::crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
 
 fn app() -> App {
     App {
@@ -2084,6 +2084,124 @@ fn showing(a: &App) -> (usize, usize, usize) {
     (view.offset + view.selected, view.offset, view.rows.len())
 }
 
+/// The entry a row's label names, as an index into the filtered list: the
+/// highlight holds entries, while the box holds rows of a window that may be
+/// scrolled past some of them.
+fn entry_of(a: &App, label: &str) -> usize {
+    a.palette
+        .as_ref()
+        .expect("the popup is still open")
+        .matches()
+        .iter()
+        .position(|item| item.usage() == label)
+        .expect("the row names an entry the list still holds")
+}
+
+/// A hand moving over the `/` popup chooses a row the way `Up`, `Down` and the
+/// wheel do: the row under the pointer takes the highlight, so `Enter` answers
+/// the row the reader is resting on.
+///
+/// The move is built as the terminal reports it and routed the way the loop
+/// routes it, because a row of the box is over no hover target at all — the
+/// highlight is the whole of what a move can change there.
+#[test]
+fn a_move_over_a_palette_row_highlights_that_row() {
+    let mut a = with_palette("/");
+    let rows = drawn(&mut a, 90, 24);
+    let box_ = a
+        .palette_link
+        .expect("the popup was drawn on the last frame");
+
+    // `/context` is the fifth entry of the registry, so a move that only ever
+    // answered the first row would leave a different entry highlighted.
+    let (column, row) = find(&rows, "/context");
+    assert!(row > box_.y + 1, "not the row at the top of the list");
+    let wanted = entry_of(&a, "/context");
+    let (was, offset, visible) = showing(&a);
+    assert_ne!(wanted, was, "not the row that was already highlighted");
+
+    let ev = MouseEvent {
+        kind: MouseEventKind::Moved,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(a.hover(ev.column, ev.row), "a new row is a frame to paint");
+    assert_eq!(
+        showing(&a),
+        (wanted, offset, visible),
+        "the entry the row draws, with the window left where it stood"
+    );
+
+    // The rule that opens the box is not a row, and the page above it is not
+    // one either: a move onto either leaves the highlight where it was.
+    assert!(!a.hover(box_.x + 2, box_.y), "the top rule is not a row");
+    assert!(
+        !a.hover(box_.x + 2, box_.y - 1),
+        "the page above the box answers nothing"
+    );
+    assert_eq!(
+        showing(&a).0,
+        wanted,
+        "the highlight stays where the pointer left it"
+    );
+}
+
+/// A window scrolled by the wheel draws entries the list counts from further
+/// down, so a move has to add the window's offset back: reading the row's place
+/// in the box as its entry would highlight the first entry instead of the one
+/// under the pointer.
+#[test]
+fn a_move_over_a_scrolled_palette_adds_the_window_offset_back() {
+    let mut a = with_palette("/");
+    let listed = a
+        .palette
+        .as_ref()
+        .expect("the popup is open")
+        .matches()
+        .len();
+    for _ in 0..listed {
+        a.palette_wheel(false);
+    }
+    let (_, offset, visible) = showing(&a);
+    assert!(offset > 0, "the wheel scrolled the window: {offset}");
+
+    let rows = drawn(&mut a, 90, 24);
+    let box_ = a
+        .palette_link
+        .expect("the popup was drawn on the last frame");
+    // The top row of the box, whatever the wheel left there.
+    let label = a
+        .palette
+        .as_ref()
+        .expect("the popup is open")
+        .view()
+        .rows
+        .first()
+        .expect("the box draws at least one row")
+        .name
+        .to_string();
+    let (column, row) = find(&rows, &label);
+    assert_eq!(row, box_.y + 1, "the first row the box draws: {label:?}");
+    let wanted = entry_of(&a, &label);
+    assert_eq!(
+        wanted, offset,
+        "the top row is the entry the window starts at"
+    );
+    assert_ne!(wanted, showing(&a).0, "not the entry the wheel left");
+
+    assert!(a.hover(column, row), "a new row is a frame to paint");
+    assert_eq!(
+        showing(&a),
+        (wanted, offset, visible),
+        "entry {wanted}, scrolled {offset}, rather than row zero of the list"
+    );
+    assert!(
+        !a.hover(column, row),
+        "the row the pointer rests on is the highlighted one now"
+    );
+}
+
 /// A click on a row of the `/` popup takes that row and leaves the way `Enter`
 /// does: the row the reader pointed at is the row that answers, and the command
 /// it names is the one that runs.
@@ -2150,8 +2268,9 @@ fn a_click_on_a_palette_row_types_what_enter_would_type() {
 /// A press anywhere but a row of the list is nothing at all: not a selection over
 /// the text the box covers, not a block folded behind it, not a link.
 ///
-/// The pointer over the box is over nothing that answers a hover either, so
-/// travelling across it does not repaint a frame for a tint nobody can see.
+/// The box paints no tint of its own, so no cell of it is a hover target: a move
+/// over a row is spent on the highlight instead, and the only row that leaves the
+/// frame alone is the one already highlighted.
 #[test]
 fn a_click_outside_the_palette_changes_nothing() {
     let mut a = with_palette("/");
@@ -2185,9 +2304,13 @@ fn a_click_outside_the_palette_changes_nothing() {
     assert_eq!(
         a.hover_target(box_.x + 2, box_.y + 1),
         None,
-        "a row of the box answers a press, not a hover"
+        "a row of the box answers a press, and a move, but no tint"
     );
-    assert!(!a.hover(box_.x + 2, box_.y + 1), "nothing to repaint");
+    assert!(
+        !a.hover(box_.x + 2, box_.y + 1),
+        "the first row is the one already highlighted, so nothing repaints"
+    );
+    assert_eq!(showing(&a).0, 0, "and the highlight did not move");
 }
 
 /// The wheel over an open popup walks the list, scrolls the window once the list
