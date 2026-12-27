@@ -2748,16 +2748,36 @@ const WINDOWS_SHELL_COMMANDS: [&str; 27] = [
 ///
 /// Those go to the shell. Everything else keeps the fast path, which is the point
 /// of the engine: a line it can answer costs no process.
+///
+/// The name is checked in **every** segment of the line, not only the first word
+/// of the whole thing. `echo hi; cd ..` starts with a word the engine answers and
+/// ends with one it does not, and reading only the first was how the second half
+/// reached a runner that has no directory of its own to change: the answer said
+/// `hi` and the session never moved. A segment is what a shell splits a line on —
+/// `;`, `&&`, `||`, `|`, and a newline.
 #[cfg(windows)]
 fn windows_shell_owns(command: &str) -> bool {
     if command.contains('%') || command.contains('$') {
         return true;
     }
-    let first = command.split_whitespace().next().unwrap_or("");
-    let first = first
+    // Splitting on the single characters covers the doubled operators as well:
+    // `&&` is two separators with an empty segment between them, and an empty
+    // segment has no first word to match.
+    command
+        .split([';', '|', '&', '\r', '\n'])
+        .filter_map(first_word)
+        .any(|word| WINDOWS_SHELL_COMMANDS.contains(&word.as_str()))
+}
+
+/// The first word of one command segment, rid of quoting and lowercased, or
+/// nothing when the segment holds no word.
+#[cfg(windows)]
+fn first_word(segment: &str) -> Option<String> {
+    let word = segment.split_whitespace().next()?;
+    let word = word
         .trim_matches(|c| c == '"' || c == '\'')
         .to_ascii_lowercase();
-    WINDOWS_SHELL_COMMANDS.contains(&first.as_str())
+    (!word.is_empty()).then_some(word)
 }
 
 /// Whether the in-process engine should be asked about `command` at all.
@@ -3601,6 +3621,43 @@ mod shell_line {
         for line in ["echo hi | tr a-z A-Z", "seq 1 5", "git --version"] {
             assert!(!windows_shell_owns(line), "{line} keeps the fast path");
             assert!(engine_runs(line), "{line} stays in process");
+        }
+    }
+
+    /// A shell-owned word anywhere in a chained line is the shell's, not only in
+    /// the first segment.
+    ///
+    /// `echo hi; cd ..` starts with a word the engine answers and ends with one
+    /// it does not. Reading the first word alone sent the whole line to a runner
+    /// that has no directory of its own: the answer was `hi`, the `cd` was
+    /// silently a no-op, and the model believed the session had moved. Every
+    /// separator a shell splits on is checked, so the second half is seen.
+    #[test]
+    fn a_chained_line_is_judged_segment_by_segment() {
+        // A newline ends a segment whichever way the line was written. The two
+        // characters are spelled out numerically so the carriage return and the
+        // line feed cannot collapse into one case in this source file.
+        let crlf = format!("echo hi{}{}cd ..", char::from(13), char::from(10));
+        let lf = format!("echo hi{}cd ..", char::from(10));
+        for line in [
+            "echo hi; cd ..",
+            "echo hi && cd ..",
+            "echo hi || dir",
+            "seq 1 5 | findstr 3",
+            crlf.as_str(),
+            lf.as_str(),
+        ] {
+            assert!(windows_shell_owns(line), "{line} holds a shell word");
+            assert!(!engine_runs(line), "{line} must not run in process");
+        }
+        // A line whose every segment the engine answers keeps the fast path: the
+        // check is per segment, not "any separator at all".
+        for line in [
+            "seq 1 5; echo done",
+            "echo a && echo b",
+            "seq 1 5 | tr 1-5 6-0",
+        ] {
+            assert!(!windows_shell_owns(line), "{line} is the engine's");
         }
     }
 
