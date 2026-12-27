@@ -227,6 +227,20 @@ mod tests {
     use super::imp::code_page;
     use super::*;
 
+    /// The pages belong to the console, not to the test that claims them: two of
+    /// these running at once each read the other's claim as the page that was
+    /// there before, and the outer one then hands back UTF-8 to a console that
+    /// started on something else. The lock makes them take turns.
+    ///
+    /// A poisoned lock still hands the console back: the assertion that fails is
+    /// the one below, and a panic here would blame the wrong test.
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        TURN.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Claiming the pages makes the console read UTF-8, and dropping hands back
     /// the pair it found.
     ///
@@ -234,6 +248,7 @@ mod tests {
     /// a runner with no console attached skips rather than inventing an answer.
     #[test]
     fn claiming_utf8_sets_the_page_and_gives_it_back() {
+        let _turn = one_at_a_time();
         let Some(before) = code_page() else {
             return;
         };
@@ -253,6 +268,7 @@ mod tests {
     /// page the second one still needs.
     #[test]
     fn a_nested_claim_restores_what_the_outer_one_found() {
+        let _turn = one_at_a_time();
         let Some(before) = code_page() else {
             return;
         };
