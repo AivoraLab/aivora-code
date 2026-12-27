@@ -90,16 +90,40 @@ pub fn walk_limited(
     max_entries: usize,
     cancel: Option<&AtomicBool>,
 ) -> (Vec<WalkEntry>, Option<Cut>) {
+    walk_depth(root, hidden, max_entries, None, cancel)
+}
+
+/// The same walk, stopped at a depth as well as at a ceiling.
+///
+/// `max_depth` counts levels below the root: `Some(1)` returns the root's own
+/// entries and descends into none of them, `Some(2)` also returns what those
+/// directories hold, and `None` walks the whole tree. It exists because a caller
+/// asking "what is in this project" wants the shape of the tree, not every leaf
+/// of it: without a depth the only way to ask a smaller question is a narrower
+/// root, and the answer to that is a different question.
+///
+/// A directory cut off by the depth is still *listed* — the depth stops the
+/// descent, never the entry — so a shallow walk shows that a directory exists
+/// even when it does not show what is inside it.
+pub fn walk_depth(
+    root: &Path,
+    hidden: bool,
+    max_entries: usize,
+    max_depth: Option<usize>,
+    cancel: Option<&AtomicBool>,
+) -> (Vec<WalkEntry>, Option<Cut>) {
     let mut out = Vec::new();
     let mut rules: Vec<IgnoreRule> = Vec::new();
     let mut cut = None;
     visit(
         root,
         "",
+        0,
         hidden,
         &mut rules,
         &mut out,
         max_entries,
+        max_depth,
         cancel,
         &mut cut,
     );
@@ -110,14 +134,20 @@ pub fn walk_limited(
 fn visit(
     dir: &Path,
     rel_prefix: &str,
+    depth: usize,
     hidden: bool,
     rules: &mut Vec<IgnoreRule>,
     out: &mut Vec<WalkEntry>,
     max_entries: usize,
+    max_depth: Option<usize>,
     cancel: Option<&AtomicBool>,
     cut: &mut Option<Cut>,
 ) -> bool {
     let pushed = load_gitignore(dir, rel_prefix, rules);
+    // `dir` is at `depth`, so its entries are at `depth + 1`. A directory at the
+    // depth ceiling is listed and not entered: the ceiling bounds the descent,
+    // never the entry.
+    let descend = max_depth.is_none_or(|max| depth + 1 < max);
     let mut stop = false;
     if let Ok(read) = std::fs::read_dir(dir) {
         let mut entries: Vec<_> = read.filter_map(Result::ok).collect();
@@ -174,7 +204,21 @@ fn visit(
                 path: path.clone(),
                 is_dir,
             });
-            if is_dir && visit(&path, &rel, hidden, rules, out, max_entries, cancel, cut) {
+            if is_dir
+                && descend
+                && visit(
+                    &path,
+                    &rel,
+                    depth + 1,
+                    hidden,
+                    rules,
+                    out,
+                    max_entries,
+                    max_depth,
+                    cancel,
+                    cut,
+                )
+            {
                 stop = true;
                 break;
             }

@@ -470,8 +470,14 @@ fn shell_description(set: ToolSet) -> String {
         }
     };
     format!(
-        "{head} On Windows the line is PowerShell — quoting, `$env:NAME` and pipelines are \
-         PowerShell's, a cmd.exe spelling such as `%NAME%` is not, and {chaining}. Output is \
+        "{head} Choose the working directory with the cwd argument instead of writing \
+         `cd <path>; ...` in front of the command. In the ask permission mode every shell call \
+         waits for the user to approve it, while the tools above run immediately — so do not use \
+         the shell to list, count or read files: Get-ChildItem, dir, ls, Get-Content, cat and \
+         Select-String do what list_dir, find_files, search_text, read_file and read_lines \
+         already do, with no prompt. On Windows the line is PowerShell — quoting, `$env:NAME` and \
+         pipelines are PowerShell's, a cmd.exe spelling such as `%NAME%` is not, and {chaining}. \
+         Output is \
          capped at about 16 KiB: the head and the tail are kept, the middle is dropped, and the \
          whole output is saved to a file under Aivora's state directory, named in the result. \
          An output that is not text is not shown at all: its size is reported and its bytes are \
@@ -543,11 +549,11 @@ fn build_definitions(set: ToolSet) -> Vec<Value> {
                 "required":["id"]}}}),
         json!({"type":"function","function":{
             "name":"search_text",
-            "description":"Search file contents with a regular expression, one line at a time. Use it instead of a shell grep or a python regex script. Skips binary files, hidden files, gitignored files and the dependency and build directories (target, node_modules, dist, vendor, ...) unless hidden=true. Caps: 500 results, 2000 chars per line, 16 KiB of output with the rest saved to a file named in the result. Content mode prints path:line:text.",
+            "description":"Search file contents with a regular expression, one line at a time. Use it instead of a shell grep or a python regex script. The path may be relative to the working directory or absolute (a file or a directory), and the call needs no approval in the ask permission mode. Skips binary files, hidden files, gitignored files and the dependency and build directories (target, node_modules, dist, vendor, ...) unless hidden=true. Caps: 500 results, 2000 chars per line, 16 KiB of output with the rest saved to a file named in the result. Content mode prints path:line:text.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "pattern":{"type":"string","description":"Regular expression to search for"},
-                    "path":{"type":"string","description":"File or directory to search (default: .)"},
+                    "path":{"type":"string","description":"File or directory to search, relative to the working directory or absolute (default: .)"},
                     "glob":{"type":"string","description":"Only search files matching this glob, e.g. *.rs or src/**/*.ts"},
                     "ignoreCase":{"type":"boolean","description":"Case-insensitive match (default false)"},
                     "outputMode":{"type":"string","enum":["content","files","count"],"description":"content: matching lines; files: matching file paths; count: matches per file (default content)"},
@@ -555,18 +561,24 @@ fn build_definitions(set: ToolSet) -> Vec<Value> {
                 "required":["pattern"]}}}),
         json!({"type":"function","function":{
             "name":"find_files",
-            "description":"List paths matching a glob pattern, e.g. **/*.rs or src/*.ts. Use it instead of a shell find or a python walk. A pattern without / matches the file name at any depth; otherwise it matches the path relative to path. Skips hidden and gitignored paths, and the dependency and build directories (target, node_modules, dist, vendor, ...), unless hidden=true. Directories end with /. At most 500 paths are listed, and at most 200000 entries are walked to find them; the result says so when either ceiling stopped the search, and an answer longer than the 16 KiB output budget is cut with the whole of it saved to a file named in the result.",
+            "description":"List paths matching a glob pattern, e.g. **/*.rs or src/*.ts. Use it instead of a shell find or a python walk. The path may be relative to the working directory or absolute, and the call needs no approval in the ask permission mode. A pattern without / matches the file name at any depth; otherwise it matches the path relative to path. entryType narrows the answer to file or dir (default any); maxDepth stops the walk that many levels below path, which is how you see a tree's shape without reading all of it. Skips hidden and gitignored paths, and the dependency and build directories (target, node_modules, dist, vendor, ...), unless hidden=true. Directories end with /. At most 500 paths are listed, and at most 200000 entries are walked to find them; the result says so when either ceiling stopped the search, and an answer longer than the 16 KiB output budget is cut with the whole of it saved to a file named in the result.",
             "parameters":{"type":"object","additionalProperties":false,
                 "properties":{
                     "pattern":{"type":"string"},
-                    "path":{"type":"string","description":"Directory to search under (default: .)"},
+                    "path":{"type":"string","description":"Directory to search under, relative to the working directory or absolute (default: .)"},
+                    "entryType":{"type":"string","enum":["any","file","dir"],"description":"any: files and directories; file: files only; dir: directories only (default any)"},
+                    "maxDepth":{"type":"integer","minimum":1,"description":"Stop the walk this many levels below path (default: the whole tree)"},
                     "hidden":{"type":"boolean","description":"Include hidden and gitignored paths, never .git/ (default false)"}},
                 "required":["pattern"]}}}),
         json!({"type":"function","function":{
             "name":"list_dir",
-            "description":"List one directory (not recursive): subdirectories first with a trailing /, then files with sizes. Use it instead of a shell dir or ls.",
+            "description":"List a directory: subdirectories first with a trailing /, then files with sizes. Use it instead of a shell dir or ls. The path may be relative to the working directory or absolute, and the call needs no approval in the ask permission mode. dirsOnly lists subdirectories only; depth (1-5, default 1) lists that many levels below path, indented; summary appends each directory's own file and directory counts, so one call describes a project's shape instead of a loop of calls.",
             "parameters":{"type":"object","additionalProperties":false,
-                "properties":{"path":{"type":"string","description":"Directory to list (default: .)"}},
+                "properties":{
+                    "path":{"type":"string","description":"Directory to list, relative to the working directory or absolute (default: .)"},
+                    "dirsOnly":{"type":"boolean","description":"List subdirectories only, no files (default false)"},
+                    "depth":{"type":"integer","minimum":1,"maximum":5,"description":"Levels to list below path (default 1)"},
+                    "summary":{"type":"boolean","description":"Append each directory's file and subdirectory counts (default false)"}},
                 "required":[]}}}),
         json!({"type":"function","function":{
             "name":"update_todos",
@@ -853,8 +865,8 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
             "outputMode",
             "hidden",
         ],
-        "find_files" => &["pattern", "path", "hidden"],
-        "list_dir" => &["path"],
+        "find_files" => &["pattern", "path", "hidden", "entryType", "maxDepth"],
+        "list_dir" => &["path", "dirsOnly", "depth", "summary"],
         "update_todos" => &["todos"],
         "read_lines" => &["path", "ranges"],
         "read_start" => &["path", "lines"],
@@ -1011,9 +1023,34 @@ pub fn validate(name: &str, args: &Value) -> std::result::Result<(), String> {
         "find_files" => check((|| {
             req_str(args, "pattern", true)?;
             opt_str(args, "path")?;
-            opt_bool(args, "hidden")
+            opt_bool(args, "hidden")?;
+            opt_uint(args, "maxDepth")?;
+            if let Some(v) = given(args, "entryType") {
+                match v.as_str() {
+                    Some("any") | Some("file") | Some("dir") => {}
+                    _ => return Err("entryType must be one of: any, file, dir".to_string()),
+                }
+            }
+            Ok(())
         })()),
-        "list_dir" => check(opt_str(args, "path")),
+        "list_dir" => check((|| {
+            opt_str(args, "path")?;
+            opt_bool(args, "dirsOnly")?;
+            opt_bool(args, "summary")?;
+            opt_uint(args, "depth")?;
+            // A depth of zero asks for no level at all, and a depth past the
+            // crate's ceiling is work, not output: the caller is told the range
+            // rather than quietly given a shorter walk than it asked for.
+            if let Some(depth) = uint_arg(args, "depth") {
+                if depth == 0 || depth > search::MAX_LS_DEPTH {
+                    return Err(format!(
+                        "depth must be between 1 and {}",
+                        search::MAX_LS_DEPTH
+                    ));
+                }
+            }
+            Ok(())
+        })()),
         "update_todos" => check(validate_todos(args)),
         "read_lines" => check((|| {
             req_str(args, "path", true)?;
@@ -1426,15 +1463,24 @@ pub fn execute_in_cancel(
                 .unwrap_or(false),
             cancel,
         ),
-        "find_files" => search::glob(
+        "find_files" => search::glob_matching(
             str_arg(args, "pattern"),
             args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
-            args.get("hidden")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            bool_arg(args, "hidden"),
+            search::GlobOptions {
+                entry: search::EntryType::parse(args.get("entryType").and_then(|v| v.as_str())),
+                max_depth: uint_arg(args, "maxDepth"),
+            },
             cancel,
         ),
-        "list_dir" => search::ls(args.get("path").and_then(|v| v.as_str()).unwrap_or(".")),
+        "list_dir" => search::ls_with(
+            args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
+            search::LsOptions {
+                dirs_only: bool_arg(args, "dirsOnly"),
+                depth: uint_arg(args, "depth").unwrap_or(1),
+                summary: bool_arg(args, "summary"),
+            },
+        ),
         "update_todos" => todo(args),
         "read_lines" => lines::read_lines(args, cancel),
         "read_start" => lines::read_start(args),
@@ -3645,5 +3691,203 @@ mod shell_line {
             "only the 7 reads &&, and that is what the prompt is told"
         );
         assert!(crate::shell_kind().name().contains("PowerShell"));
+    }
+}
+
+#[cfg(test)]
+mod guidance {
+    use super::{definitions_for, validate, ToolSet};
+    use serde_json::json;
+
+    /// The description of `name` in `set`.
+    fn description(set: ToolSet, name: &str) -> String {
+        definitions_for(set)
+            .into_iter()
+            .find(|definition| definition["function"]["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is advertised"))["function"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// The three reading tools say the two things that decide whether a model
+    /// reaches for them: the path may be written either way, and using them costs
+    /// the user nothing. A tool that is only described as working is a tool a
+    /// model will replace with a shell line at the first sign of a relative path.
+    #[test]
+    fn the_reading_tools_say_where_a_path_may_point_and_that_they_are_free() {
+        for name in ["list_dir", "find_files", "search_text"] {
+            let text = description(ToolSet::Core, name);
+            assert!(
+                text.contains("relative to the working directory or absolute"),
+                "{name} says which paths it takes: {text}"
+            );
+            assert!(
+                text.contains("no approval in the ask permission mode"),
+                "{name} says it runs without a prompt: {text}"
+            );
+        }
+    }
+
+    /// The shell is the tool that does wait, and it says so — otherwise the one
+    /// description that costs a decision looks exactly like the ones that cost
+    /// nothing. It points at `cwd` instead of a `cd` and names the commands whose
+    /// job the reading tools already do.
+    #[test]
+    fn the_shell_says_it_waits_and_names_the_work_it_should_not_do() {
+        for set in [ToolSet::Core, ToolSet::Full] {
+            let text = description(set, "shell");
+            assert!(
+                text.contains("every shell call waits for the user to approve it"),
+                "the shell says it waits: {text}"
+            );
+            assert!(
+                text.contains("cwd argument instead of writing `cd"),
+                "the working directory is an argument, not a `cd` line: {text}"
+            );
+            for command in [
+                "Get-ChildItem",
+                "dir",
+                "ls",
+                "Get-Content",
+                "cat",
+                "Select-String",
+            ] {
+                assert!(
+                    text.contains(command),
+                    "the shell names {command} among the work it should not be asked for: {text}"
+                );
+            }
+            for tool in [
+                "list_dir",
+                "find_files",
+                "search_text",
+                "read_file",
+                "read_lines",
+            ] {
+                assert!(
+                    text.contains(tool),
+                    "and names {tool} as where that work belongs: {text}"
+                );
+            }
+        }
+    }
+
+    /// The new arguments are advertised with the values they accept, because a
+    /// model writes what the schema shows and nothing else.
+    #[test]
+    fn the_new_arguments_are_in_the_schema() {
+        let dir = description(ToolSet::Core, "list_dir");
+        assert!(dir.contains("dirsOnly"), "{dir}");
+        assert!(dir.contains("depth"), "{dir}");
+        assert!(dir.contains("summary"), "{dir}");
+        let find = description(ToolSet::Core, "find_files");
+        assert!(find.contains("entryType"), "{find}");
+        assert!(find.contains("maxDepth"), "{find}");
+
+        let definitions = definitions_for(ToolSet::Core);
+        let list_dir = definitions
+            .iter()
+            .find(|definition| definition["function"]["name"] == "list_dir")
+            .expect("list_dir is core");
+        let properties = &list_dir["function"]["parameters"]["properties"];
+        for name in ["path", "dirsOnly", "depth", "summary"] {
+            assert!(properties[name].is_object(), "{name} is an argument");
+        }
+        // Nothing became required: an older call with a path and nothing else
+        // still validates.
+        assert_eq!(list_dir["function"]["parameters"]["required"], json!([]));
+    }
+
+    /// The arguments are checked before the tool runs, and refused with the range
+    /// or the words they accept: a depth the crate does not walk is a number to
+    /// correct, not a silently shorter answer.
+    #[test]
+    fn the_new_arguments_are_validated() {
+        assert!(validate("list_dir", &json!({})).is_ok());
+        assert!(validate(
+            "list_dir",
+            &json!({"path": ".", "dirsOnly": true, "depth": 3, "summary": true})
+        )
+        .is_ok());
+        let too_deep = validate("list_dir", &json!({"depth": 6})).unwrap_err();
+        assert!(too_deep.contains("between 1 and"), "{too_deep}");
+        let zero = validate("list_dir", &json!({"depth": 0})).unwrap_err();
+        assert!(zero.contains("between 1 and"), "{zero}");
+        let not_a_bool = validate("list_dir", &json!({"dirsOnly": "yes"})).unwrap_err();
+        assert!(not_a_bool.contains("boolean"), "{not_a_bool}");
+
+        assert!(validate("find_files", &json!({"pattern": "*"})).is_ok());
+        assert!(validate(
+            "find_files",
+            &json!({"pattern": "*", "entryType": "dir", "maxDepth": 2})
+        )
+        .is_ok());
+        let word = validate(
+            "find_files",
+            &json!({"pattern": "*", "entryType": "folders"}),
+        )
+        .unwrap_err();
+        assert!(word.contains("any, file, dir"), "{word}");
+        let depth = validate("find_files", &json!({"pattern": "*", "maxDepth": -1})).unwrap_err();
+        assert!(depth.contains("non-negative integer"), "{depth}");
+    }
+
+    /// The arguments reach the tool: a call that names them is a call that gets
+    /// the narrower answer, which is the only proof that the schema is wired to
+    /// the body.
+    #[test]
+    fn the_new_arguments_reach_the_tool() {
+        let root = std::env::temp_dir().join(format!("aivora-guidance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/inner.txt"), "").unwrap();
+        std::fs::write(root.join("top.txt"), "").unwrap();
+        let path = root.to_string_lossy().to_string();
+
+        let plain =
+            super::execute_in("list_dir", &json!({"path": path}), &root).expect("the listing runs");
+        assert!(plain.contains("sub/"), "{plain}");
+        assert!(plain.contains("top.txt"), "{plain}");
+
+        let dirs = super::execute_in(
+            "list_dir",
+            &json!({"path": path, "dirsOnly": true, "summary": true}),
+            &root,
+        )
+        .expect("the listing runs");
+        assert!(dirs.contains("sub/ [1 file, 0 directories]"), "{dirs}");
+        assert!(!dirs.contains("top.txt"), "{dirs}");
+
+        let deep = super::execute_in("list_dir", &json!({"path": path, "depth": 2}), &root)
+            .expect("the listing runs");
+        assert!(deep.contains("inner.txt"), "{deep}");
+
+        let files = super::execute_in(
+            "find_files",
+            &json!({"pattern": "*.txt", "path": path, "entryType": "file"}),
+            &root,
+        )
+        .expect("the search runs");
+        assert!(files.contains("top.txt"), "{files}");
+        assert!(files.contains("inner.txt"), "{files}");
+        // A directory is the entry that ends with the slash: the parent's own
+        // name appears inside every path below it, so the trailing slash is what
+        // tells the two apart.
+        assert!(
+            !files.lines().any(|line| line.ends_with('/')),
+            "a file-only answer holds no directory: {files}"
+        );
+
+        let shallow = super::execute_in(
+            "find_files",
+            &json!({"pattern": "*.txt", "path": path, "maxDepth": 1}),
+            &root,
+        )
+        .expect("the search runs");
+        assert!(shallow.contains("top.txt"), "{shallow}");
+        assert!(!shallow.contains("inner.txt"), "{shallow}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
