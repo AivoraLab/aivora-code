@@ -148,5 +148,5 @@ gõ hết:
 - Báo cáo tách rõ ba loại: subagent làm gì, cái gì đã kiểm bằng lệnh thật, cái
   gì chưa kiểm được.
 
-Luật này nằm ở `~/.vibe/AGENTS.md` (mọi repo đọc), mục này để đồng nghiệp và
-agent vào sau đọc được mà không cần biết file kia.
+Luật này chép lại ở đây để đồng nghiệp và agent vào sau đọc được ngay trong
+repo, không phải mở thêm tệp cấu hình riêng của từng máy.
