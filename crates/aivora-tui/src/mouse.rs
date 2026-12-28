@@ -4,9 +4,10 @@
 //! last frame's registry. Nothing here knows what the areas contain — it maps a
 //! cell to a name, and the event loop decides what a press on that name means.
 //!
-//! Borrowed from how `mistral-vibe` does it (`mouse::register_region` plus a
-//! reverse-order hit test), minus the fifty-odd target variants a full
-//! application needs: this surface has four.
+//! A frame registers its areas and a hit test walks them in reverse, so the
+//! region drawn last is the one asked first: what sits on top answers. Four
+//! names are all this surface needs — the transcript, the composer, the approval
+//! panel that takes the composer's place, and the `/` list above it.
 
 use ratatui::layout::Rect;
 

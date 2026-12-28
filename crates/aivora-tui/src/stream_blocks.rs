@@ -1040,9 +1040,9 @@ fn a_group_folds_to_one_line() {
     assert_eq!(text(&app, 80).len(), 5, "both items opened");
 }
 
-/// While a turn runs, its block carries a square — Vibe's "this is
-/// happening now" — and it stays one line. Once it settles, the square
-/// turns into the handle a click acts on.
+/// While a turn runs, its block carries a solid square, so a glance down the
+/// transcript finds the row that is still moving, and it stays one line. Once
+/// it settles, the square turns into the handle a click acts on.
 #[test]
 fn a_running_turn_pulses_its_block() {
     let mut app = app();
@@ -1319,8 +1319,9 @@ fn the_turn_tree_matches_the_sketch() {
         }),
     });
 
-    // A settled turn is one line. Opened, it is one line per item hanging
-    // from a single bar — Vibe's shape.
+    // A settled turn is one line. Opened, it is one line per item, each hanging
+    // off the bar the turn draws down its left edge, and only the last of them
+    // turns the corner with `└`.
     assert_eq!(
         text(&app, 100),
         vec!["▸ Ran 2 commands and thought it over"],

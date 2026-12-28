@@ -3,8 +3,8 @@
 //! While the reader is scrolled up, the user message that opens the section
 //! they are reading stays on the first row of the transcript, so the answer in
 //! front of them cannot be mistaken for the answer to another question. It is
-//! drawn *over* the page instead of inserted into it, so nothing below it
-//! moves — the shape `mistral-vibe` uses in `ui/transcript/sticky.rs`.
+//! drawn *over* the page instead of inserted into it, so nothing below it moves
+//! and the only thing it costs is the lines it covers.
 //!
 //! Nothing here knows about terminals or config: it maps the rows a frame drew
 //! to a pin, and a pin to lines. The frame, the flag and the mouse live in

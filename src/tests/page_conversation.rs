@@ -181,10 +181,10 @@ fn a_user_message_inside_a_running_turn_reads_as_a_steer() {
     );
 }
 
-/// A token count is written the way Vibe writes one: three significant digits
-/// and a suffix, so a narrow column stays readable and no digit run overflows.
+/// A token count keeps three significant digits and a unit suffix, so a narrow
+/// column stays readable and no digit run overflows.
 #[test]
-fn a_token_count_is_written_in_vibes_compact_shape() {
+fn a_token_count_keeps_three_significant_digits_and_a_unit() {
     assert_eq!(compact_count(0), "0");
     assert_eq!(compact_count(980), "980");
     assert_eq!(compact_count(1_234), "1.23k");
@@ -200,9 +200,9 @@ fn a_token_count_is_written_in_vibes_compact_shape() {
     assert_eq!(compact_count(1_234_567_890_123), "1.23T");
 }
 
-/// The preview prints `Branch` and `Tokens` from what the store keeps, in
-/// Vibe's order and shape, and leaves `Tokens` out for a session whose turns
-/// never reported any.
+/// The preview prints `Branch` and `Tokens` from what the store keeps, in the
+/// order the page prints its facts and in the compact shape, and leaves `Tokens`
+/// out for a session whose turns never reported any.
 #[test]
 fn the_preview_prints_the_stored_branch_and_token_pair() {
     let dir = TempDir::new("facts-branch");
@@ -233,7 +233,7 @@ fn the_preview_prints_the_stored_branch_and_token_pair() {
     assert_eq!(
         value("branchy", "Tokens").as_deref(),
         Some("12.3k in · 456 out"),
-        "Vibe's compact shape, both directions"
+        "three significant digits and a unit, both directions"
     );
     assert_eq!(
         facts("branchy")

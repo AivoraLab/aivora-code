@@ -1,11 +1,11 @@
 //! The composer's top border: which model answers, how much it thinks, and how
 //! the gate is set.
 //!
-//! `mistral-vibe` spends the right of the box's top edge on the model, its
-//! thinking level and the approval policy (`ui/composer_title.rs`), which frees
-//! the line at the bottom of the screen for where you are. Aivora has the same
-//! three facts, and the name of the model is also the way into the `/model`
-//! panel, so it has to be findable on this line.
+//! The right of the box's top edge carries the three facts that decide what an
+//! answer will cost and what it may do — the model, its thinking level and the
+//! approval policy — which leaves the line at the bottom of the screen free for
+//! where you are. The model's name is also the way into the `/model` panel, so
+//! it has to be findable on this line.
 //!
 //! A title that does not fit is worse than no title: it would eat the border it
 //! sits on, so every form is measured against the width before it is used, and

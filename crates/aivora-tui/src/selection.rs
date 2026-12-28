@@ -6,10 +6,10 @@
 //! covers what was on screen when it was made (a scroll moves the transcript
 //! under it, not the selection).
 //!
-//! `mistral-vibe` does the same job anchored to document rows, which survives
-//! scrolling and needs an off-screen re-render to extract. Screen cells are the
-//! smaller machine: enough to copy what the reader is looking at, and honest
-//! about it.
+//! Anchoring a selection to document rows would survive scrolling, at the price
+//! of an off-screen re-render to extract it. Screen cells are the smaller
+//! machine: enough to copy what the reader is looking at, and honest about it —
+//! the selection covers the cells that were on screen when it was made.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;

@@ -420,7 +420,8 @@ impl Marker {
 /// A turn with one thing to show *is* that thing, so it has no bar. Inside an
 /// open turn every row sits behind one `│ ` at column 0 — the bar lands under
 /// the summary's arrow — and only the turn's very last row closes with `└ `.
-/// This is mistral-vibe's shape (`ui/transcript/entry/bordered.rs:26-29,63-65`).
+/// The rule runs row by row rather than around the group, so a turn stays one
+/// block without a box around it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Frame {
     Bare,
@@ -475,8 +476,9 @@ impl Live {
 ///
 /// A group and every item in it open and close on their own. The turn that is
 /// running wears the pulse instead of a handle, so "working" and "done" never
-/// share a glyph. The duration is the turn's wall clock, shown once the turn is
-/// over, the way Vibe appends it to the summary.
+/// share a glyph. The duration is the turn's wall clock, and once the turn is
+/// over it joins the summary line, so the cost of a turn is written beside what
+/// the turn did.
 #[allow(clippy::too_many_arguments)]
 fn push_group(
     out: &mut Vec<Line<'static>>,
@@ -548,8 +550,9 @@ fn push_group(
     });
 }
 
-/// How long a turn took, in Vibe's three scales. Empty under a second, because
-/// a duration nobody can feel only makes the line longer.
+/// How long a turn took, in three scales: whole seconds below a minute, minutes
+/// and seconds below an hour, then hours, minutes and seconds. Empty under a
+/// second, because a duration nobody can feel only makes the line longer.
 fn format_elapsed(elapsed: std::time::Duration) -> String {
     let seconds = elapsed.as_secs();
     match seconds {
@@ -883,8 +886,9 @@ fn push_markdown(
         // A fence opens a block that is drawn as one frame, so its lines are
         // gathered before anything is emitted.
         if trimmed.starts_with("```") {
-            // The first token of the info string names the language; Vibe puts
-            // it in the top rule rather than inside the block.
+            // The first token of the info string names the language, and it
+            // goes in the top rule rather than inside the block, so the code
+            // itself stays exactly as it was written.
             let lang = trimmed
                 .trim_start_matches('`')
                 .split([',', ' ', '\t'])

@@ -4,8 +4,8 @@
 //! Crossterm's `EnableMouseCapture` writes the whole console input mode, and a
 //! console left in `ENABLE_VIRTUAL_TERMINAL_INPUT` decodes mouse reports itself
 //! instead of handing them over: a click then reaches the app as typed keys, so
-//! nothing on screen reacts. mistral-vibe clears the flag before capturing and
-//! puts it back on the way out; this is that half.
+//! nothing on screen reacts. The flag is cleared before the capture is taken and
+//! put back on the way out; this is that half.
 
 use imp::{claim_utf8, restore_utf8};
 
@@ -96,8 +96,8 @@ mod imp {
     /// tool shell that turns VT input on — they inherit this console — turns
     /// every mouse report into typed keys for everybody, and from then on a
     /// click can never reach the app again. Recording the mode once at startup
-    /// is not enough; it is re-asserted before each read, the way mistral-vibe
-    /// re-clears the flag before every key record.
+    /// is not enough; it is re-asserted before each read, so the flag is cleared
+    /// again and again as the screen runs.
     pub fn keep_mouse_mode() -> bool {
         const MOUSE: u32 = ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS | ENABLE_WINDOW_INPUT;
         let Some(input) = console_input() else {

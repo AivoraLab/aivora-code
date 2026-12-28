@@ -228,7 +228,7 @@ fn preview_branch(info: &SessionInfo) -> Option<String> {
     working_branch(&info.cwd)
 }
 
-/// A token count in Vibe's compact shape: three significant digits behind a
+/// A token count written compactly: three significant digits behind a
 /// `k`/`M`/`B`/`T` suffix, so `1234` reads `1.23k` and `12345` reads `12.3k`.
 ///
 /// The preview column is narrow and a stored total can run to seven digits, so
@@ -266,9 +266,9 @@ fn decimal_digits(value: u128) -> u32 {
 /// of its stored conversation as lines that carry what wrote them.
 ///
 /// The page prints the session's name and its status above these facts, so they
-/// are only what no other column says, in the order Vibe prints them: `First`,
-/// `Folder`, `Branch`, `Model`, `Tokens`, `Id`. A fact the store holds nothing
-/// for is left out rather than filled with a guess.
+/// are only what no other column says, and they are printed in this order:
+/// `First`, `Folder`, `Branch`, `Model`, `Tokens`, `Id`. A fact the store holds
+/// nothing for is left out rather than filled with a guess.
 pub(crate) fn session_preview(
     store: &SessionStore,
     id: &str,
@@ -294,8 +294,8 @@ pub(crate) fn session_preview(
     {
         facts.push((fact(lang::page::Fact::Model), model.to_string()));
     }
-    // Vibe's compact shape, `12.3k in · 456 out`, and only when the store has
-    // numbers: a session whose turns never reported leaves the line out. A
+    // Compact in both directions, `12.3k in · 456 out`, and only when the store
+    // has numbers: a session whose turns never reported leaves the line out. A
     // stored zero is a report and prints as `0`, which is why the pair is
     // printed as it is stored rather than filtered on its total.
     if let Some((input, output)) = info.tokens_in.zip(info.tokens_out) {

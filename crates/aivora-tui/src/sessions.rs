@@ -76,9 +76,9 @@ pub struct Row {
 
 /// How much attention a session is asking for, most first.
 ///
-/// The variants are declared in Vibe's order and the derived `Ord` is what
-/// ranks them, so the order of the lines below *is* the rule: the first variant
-/// is the loudest. Every place that needs the worst of several marks takes the
+/// The variants are declared loudest first and the derived `Ord` is what ranks
+/// them, so the order of the lines below *is* the rule: the first variant is
+/// the loudest. Every place that needs the worst of several marks takes the
 /// minimum, and the derived order is what makes `.min()` mean "the loudest".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Attention {
@@ -274,10 +274,9 @@ pub const UNTITLED: &str = "Untitled session";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Filters {
     pub sort: Sort,
-    /// Show the archived sessions and only them, the way Vibe's `. archived`
-    /// does: the list is either the work in front of the reader or the drawer
-    /// they filed things into, never a mixture where a stale session hides
-    /// among the live ones.
+    /// Show the archived sessions and only them: the list is either the work in
+    /// front of the reader or the drawer they filed things into, never a
+    /// mixture where a stale session hides among the live ones.
     pub archived: bool,
     /// Only the sessions of the folder this process runs in.
     pub this_folder: bool,
@@ -605,11 +604,10 @@ impl Page {
     /// page knows on top: while the surface is waiting on the reader, the
     /// current session is the one being waited for, and `◎` says so.
     ///
-    /// The ladder is Vibe's, and it is applied here rather than in [`Row`]
-    /// because the store cannot record it: an approval or a question lives in
-    /// this process and dies with it. A session another process holds still
-    /// outranks it — nobody here can answer for a session this process does not
-    /// drive.
+    /// That ladder is applied here rather than in [`Row`] because the store
+    /// cannot record it: an approval or a question lives in this process and
+    /// dies with it. A session another process holds still outranks it — nobody
+    /// here can answer for a session this process does not drive.
     pub fn attention(&self, row: &Row) -> Attention {
         if row.open_elsewhere.is_some() {
             return Attention::OpenElsewhere;
@@ -658,11 +656,10 @@ impl Page {
     /// filter, then whether gone folders are wanted, then the archived drawer,
     /// then the search, then the sort.
     ///
-    /// The archived flag cuts both ways, as it does in Vibe: off, the list is
-    /// the work in front of the reader and nothing filed away; on, it is the
-    /// drawer and nothing else. The current session can therefore be absent
-    /// from the list while the drawer is open, which is the honest answer —
-    /// it is not in the drawer.
+    /// The archived flag cuts both ways: off, the list is the work in front of
+    /// the reader and nothing filed away; on, it is the drawer and nothing else.
+    /// The current session can therefore be absent from the list while the
+    /// drawer is open, which is the honest answer — it is not in the drawer.
     pub fn visible(&self) -> Vec<&Row> {
         let query = self.query.trim().to_lowercase();
         let mine = self
@@ -1171,7 +1168,7 @@ impl Page {
     ///   says so, because that is the moment they are least likely to mean it.
     /// - A session another live process holds. This page cannot act on it at all:
     ///   it cannot drive it, and it must not move it out from under the process
-    ///   that has it open. Vibe refuses both, for the same reasons.
+    ///   that has it open. The page refuses both, for the same reasons.
     ///
     /// Unarchiving is refused on the same two, so the rule is one rule: a session
     /// this process cannot act on is not acted on. The page does not flip the bit
@@ -1615,11 +1612,11 @@ mod tests {
         assert_eq!(row.glyph(), '●');
     }
 
-    /// The attention ladder is Vibe's, and the derived `Ord` is what ranks it:
-    /// the declaration order is the ranking, so every `.min()` in the page takes
-    /// the loudest mark in the group it is given.
+    /// The attention ladder is the declaration order, and the derived `Ord` is
+    /// what ranks it: the first variant is the loudest, so every `.min()` in the
+    /// page takes the loudest mark in the group it is given.
     #[test]
-    fn the_attention_order_is_vibes_and_the_derive_is_what_ranks_it() {
+    fn the_attention_ladder_ranks_by_its_declaration_order() {
         let order = [
             Attention::OpenElsewhere,
             Attention::Waiting,
@@ -1637,7 +1634,7 @@ mod tests {
             );
         }
         let glyphs: String = order.iter().map(|mark| mark.glyph()).collect();
-        assert_eq!(glyphs, "◐◎◉⊗●○", "Vibe's marks, in Vibe's order");
+        assert_eq!(glyphs, "◐◎◉⊗●○", "the marks run loudest first");
         assert_eq!(
             order.iter().copied().min(),
             Some(Attention::OpenElsewhere),

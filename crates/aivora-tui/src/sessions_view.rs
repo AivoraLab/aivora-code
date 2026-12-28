@@ -29,12 +29,16 @@ use crate::{
 /// The page keeps one blank column on either side, so no glyph of it touches
 /// the edge of the terminal.
 const MARGIN: u16 = 1;
-/// The fewest columns the preview is drawn in — Vibe's `WITH_PREVIEW`. Below
-/// this the list needs the room more than the reader needs the preview.
+/// The fewest columns the page is drawn with a preview: 80. The preview carries
+/// the stored conversation of the chosen session and takes two fifths of the
+/// width, so below this it would crowd out the names and times the list is there
+/// to show, and the list needs the room more than the reader needs the preview.
 const WITH_PREVIEW: u16 = 80;
-/// The fewest columns the folder column is drawn in. It goes before the
-/// preview, the way Vibe's page does: a narrow window keeps the facts about the
-/// session it is showing and loses the way to filter between them.
+/// The fewest columns the page is drawn with a folder column: 100. The folders
+/// go before the preview, because the column is only how a reader filters the
+/// list while the preview is the session itself, so a narrow window keeps the
+/// facts about the session it is showing and loses the way to filter between
+/// them.
 const WITH_FOLDERS: u16 = 100;
 /// The least room a session name keeps for itself before the muted folder and
 /// time earn their space on the same row.
@@ -618,8 +622,8 @@ fn draw_folders(
         }
 
         // The count is right-aligned against the rule, so a reader can run down
-        // the column of numbers, and the mark sits one blank cell before it:
-        // `aivora-code ◐ 4`, the way Vibe's folder column reads.
+        // the column of numbers, and the mark sits one blank cell before it, so
+        // every folder row ends in the same shape: `aivora-code ◐ 4`.
         let count = folder.count.to_string();
         let count_w = count.width();
         if width <= count_w {
@@ -3227,8 +3231,9 @@ mod tests {
     }
 
     /// The page gives up the folder column first, at 99 columns, then the
-    /// preview at 79 — Vibe's order, so a page that is merely narrow keeps the
-    /// facts and loses the way to filter — and never panics on what is left.
+    /// preview at 79. That order keeps the facts about each session on a page
+    /// that is merely narrow and drops only the way to filter between them, and
+    /// whatever room is left never panics.
     #[test]
     fn the_page_drops_the_folders_before_the_preview_as_the_window_narrows() {
         for (width, with_preview, with_folders) in [

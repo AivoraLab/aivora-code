@@ -510,8 +510,9 @@ impl App {
         else {
             return false;
         };
-        // A click selects the row; a second click on the row that is already
-        // selected goes in, the way it does in Vibe.
+        // A click selects the row and asks for its preview; a click on the row
+        // that is already selected opens the session, so one click never both
+        // chooses a session and commits to it.
         let again = self
             .page
             .as_mut()
