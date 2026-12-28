@@ -269,6 +269,27 @@ mod tests {
         root
     }
 
+    /// The same directory as the file system spells it, for comparing against the
+    /// path a child prints.
+    ///
+    /// A temp directory can be named two ways at once: the short 8.3 form a runner
+    /// hands out (`RUNNER~1`) and the full form a shell prints are one place, and
+    /// only the file system knows the second spelling. `canonicalize` answers with
+    /// it, carrying the `\\?\` prefix a canonical Windows path has and no shell
+    /// prints, so that comes off. A path that cannot be canonicalised — one already
+    /// removed, say — is its own answer rather than an error, because the point
+    /// here is to compare a working directory, not to depend on one existing.
+    fn spelled(path: &Path) -> String {
+        let Ok(full) = std::fs::canonicalize(path) else {
+            return path.to_string_lossy().into_owned();
+        };
+        let text = full.to_string_lossy().into_owned();
+        match text.strip_prefix(r"\\?\") {
+            Some(rest) => rest.to_string(),
+            None => text,
+        }
+    }
+
     /// The platform's quoting rules, not the POSIX ones: backslashes are
     /// ordinary, a quoted run keeps its spaces, and a backslash before a quote
     /// escapes that quote instead of the pair becoming a separator.
@@ -475,13 +496,16 @@ mod tests {
         .expect("the command runs");
         // It ran, it exited, and it ran where it was told: the path it printed is
         // the working directory this call was given, not the one the process
-        // happens to be in.
+        // happens to be in. The two are the same directory written by two hands —
+        // the temp directory a runner hands out can be a short 8.3 name while the
+        // shell prints the full one — so the directory is asked how the file system
+        // spells it before the two are held against each other.
         assert!(out.contains("[exit 0]"), "{out}");
         let printed = out.to_ascii_lowercase();
-        let wanted = cwd.to_string_lossy().to_ascii_lowercase();
+        let wanted = spelled(&cwd).to_ascii_lowercase();
         assert!(
             printed.contains(wanted.trim_end_matches('\\')),
-            "the child's working directory is the one it was given: {out}"
+            "the child's working directory is the one it was given: wanted {wanted:?}, printed {out}"
         );
 
         // The environment it saw: the ordinary name is there, the secret one is
