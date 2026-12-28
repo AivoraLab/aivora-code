@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Dropping an MCP manager now lets a stdio child observe end-of-file and exit
+  on its own, and still kills one that stays. Closing stdin and killing in the
+  same breath could terminate the child before it saw the end of the pipe.
+
 ## [0.3.3] - 2026-12-26
 
 Three rounds, in one release. The interface learns a second language and stops

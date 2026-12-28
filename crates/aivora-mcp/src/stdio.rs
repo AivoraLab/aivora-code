@@ -24,7 +24,7 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -232,15 +232,61 @@ impl Drop for StdioTransport {
     /// `Drop` cannot wait — it is not async, and blocking a worker thread on a child
     /// that may never exit is the stall this crate is written to avoid — so the
     /// graceful half lives in `shutdown` and the manager always calls it first. What
-    /// is left here is the same order with no wait: close stdin, which gives a
-    /// cooperative server its own way out, then kill, which stops one that has not
-    /// taken it. `kill_on_drop` on the command is the third line of defence and
-    /// says nothing about stdin, which is why it is not the only one.
+    /// is left here is the same order: close stdin, which gives a cooperative server
+    /// its own way out, then kill one that has not taken it. The wait between those
+    /// two cannot happen on this thread, so the child and the job move to a thread
+    /// of their own and this returns at once. That wait is what lets a well-behaved
+    /// server observe end-of-file and leave; a kill delivered as soon as stdin is
+    /// closed can land before the child has seen it. `kill_on_drop` on the command
+    /// is the last line of defence if that thread cannot be started, and says
+    /// nothing about stdin, which is why it is not the only one.
     fn drop(&mut self) {
         drop(self.stdin.take());
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
+        reap_after_drop(self.child.take(), self.job.take());
+    }
+}
+
+/// Finish a drop without waiting on the thread that dropped the transport.
+///
+/// The child has already been given end-of-file. A cooperative one exits during
+/// [`EXIT_GRACE`]; one that stays is killed, then reaped, the same bounds
+/// [`StdioTransport::shutdown`] uses. The job is closed last, so a tree is not
+/// torn down before the process this crate can talk to has had its chance to
+/// leave. If the thread cannot be started, dropping the closure kills the child
+/// and closes the job, which is the immediate stop this path used to take.
+fn reap_after_drop(child: Option<Child>, job: Option<Job>) {
+    let Some(child) = child else {
+        // Bound so the tree is closed here: a `drop` call on the `Option` is a
+        // warning on the platform that has no job.
+        let _tree = job;
+        return;
+    };
+    let _ = std::thread::Builder::new().spawn(move || {
+        wait_or_kill(child);
+        // Held until the child has left: closing the tree first would end a
+        // cooperative server before it observed end-of-file.
+        let _tree = job;
+    });
+}
+
+/// Wait for `child` to exit, then kill and reap one that did not.
+fn wait_or_kill(mut child: Child) {
+    if exited_within(&mut child, EXIT_GRACE) {
+        return;
+    }
+    let _ = child.start_kill();
+    let _ = exited_within(&mut child, REAP_GRACE);
+}
+
+/// Whether `child` ends within `budget`, polling rather than blocking so the
+/// wait stays bounded even when the process never leaves.
+fn exited_within(child: &mut Child, budget: Duration) -> bool {
+    let deadline = Instant::now() + budget;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return true,
+            Ok(None) if Instant::now() >= deadline => return false,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
         }
-        self.close_tree();
     }
 }
