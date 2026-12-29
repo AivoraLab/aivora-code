@@ -67,6 +67,9 @@ pub mod model_panel;
 mod mouse;
 pub mod palette;
 mod palette_view;
+// The plan panel: what a plan the agent offered is answered on — its words, its
+// steps, and the three choices that run it, revise it or drop it.
+pub mod plan_panel;
 mod queue;
 mod selection;
 pub mod sessions;
@@ -119,7 +122,7 @@ pub(crate) use text::*;
 pub(crate) use theme::*;
 
 pub use event_loop::run;
-pub use events::{ApprovalChoice, UiEvent, UiRequest};
+pub use events::{ApprovalChoice, Decision, UiEvent, UiRequest};
 pub use state::{Activity, HeaderInfo, Options, TodoItem, TodoStatus};
 
 use bottom_bar::{FooterInput, Window};

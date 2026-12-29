@@ -14,6 +14,15 @@ impl App {
                 mouse::contains(self.page_preview_text, x, y).then(|| Selection::new(x, y));
             return;
         }
+        // The plan panel covers the composer, and the three answers on its foot
+        // are its own cells: a press there is a click waiting for its release, and
+        // a press on the plan itself is a click on nothing — never the start of a
+        // selection over text the reader cannot move.
+        if self.plan_offer.is_some() {
+            self.pressed = Some((x, y));
+            self.selection = None;
+            return;
+        }
         // The panel and the popup are painted over the page, so a press there
         // must not start a selection or reach the block underneath them. The
         // `/context` dock answers on one button and nowhere else, so a press
@@ -103,6 +112,16 @@ impl App {
         let pressed = self.pressed.take();
         let moved = pressed.is_some_and(|(px, py)| px.abs_diff(x) > 2 || py != y);
         let selection = self.selection.take();
+        if self.plan_offer.is_some() {
+            // The panel covers the composer: a click there is one of the three
+            // answers, and a drag over it selects nothing.
+            if !moved {
+                if let Some((px, py)) = pressed {
+                    self.plan_click(px, py);
+                }
+            }
+            return;
+        }
         if self.models.is_some() {
             // The dock covers the composer: a click there is the model list, a
             // button of its foot or a cell of its form, and a drag over it
@@ -333,6 +352,16 @@ impl App {
                     .map(|(row, _)| Hover::Session(*row));
             }
             return None;
+        }
+        // The plan panel is drawn over the composer's row, so it is asked before
+        // anything behind it, and it answers only about what it drew: the three
+        // answers on its foot, and nothing on the plan itself.
+        if let Some(at) = self
+            .plan_hits
+            .iter()
+            .position(|(rect, _)| mouse::contains(*rect, x, y))
+        {
+            return Some(Hover::PlanKey(u8::try_from(at).unwrap_or(u8::MAX)));
         }
         // The docks are drawn over the composer's row, so they are asked before
         // anything behind them — and they answer only about what they drew: a

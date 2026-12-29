@@ -1,5 +1,8 @@
 use super::*;
 
+use aivora_backend::TurnHandle;
+use aivora_protocol::PlanDecision;
+
 // ---------------------------------------------------------------------
 // Turn running and the print-mode contract
 // ---------------------------------------------------------------------
@@ -47,14 +50,76 @@ pub(crate) async fn drive_turn(
     content: String,
     auto_approve: bool,
     ask: Approver,
-    mut on_event: impl FnMut(&Envelope),
+    on_event: impl FnMut(&Envelope),
 ) -> Result<TurnOutcome, BackendError> {
-    let mut updates = backend.subscribe();
+    let updates = backend.subscribe();
     let request = PromptRequest {
         session: session.to_string(),
         content,
     };
     let handle = backend.prompt(request).await?;
+    Ok(attend(
+        backend,
+        session,
+        updates,
+        handle,
+        auto_approve,
+        ask,
+        on_event,
+    )
+    .await)
+}
+
+/// Answer the plan the agent offered, and watch the turn the answer starts.
+///
+/// `None` is the answer to a decision that runs nothing — `Cancel` leaves the
+/// posture and the checklist as they are — so the caller has no turn to await.
+/// The opposite case is the one that matters for a plan nobody answers: a surface
+/// with no way to ask never calls this at all, so an offer that arrives in print
+/// mode or in the line REPL ends the turn where it arrived. Nothing here waits
+/// for an answer there is no door to give, which is why a headless run cannot hang
+/// on a plan.
+pub(crate) async fn drive_decision(
+    backend: Arc<InProcessBackend>,
+    session: &str,
+    decision: PlanDecision,
+    auto_approve: bool,
+    ask: Approver,
+    on_event: impl FnMut(&Envelope),
+) -> Result<Option<TurnOutcome>, BackendError> {
+    let updates = backend.subscribe();
+    let Some(handle) = backend.plan_decision(session, decision).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        attend(
+            backend,
+            session,
+            updates,
+            handle,
+            auto_approve,
+            ask,
+            on_event,
+        )
+        .await,
+    ))
+}
+
+/// Watch a turn that has already started: render its events, answer the gate's
+/// questions, and wait for the outcome.
+///
+/// The stream is handed in rather than subscribed here, because it must be
+/// subscribed before the turn is asked for: an event that landed in the gap would
+/// be an answer on screen the surface never saw.
+async fn attend(
+    backend: Arc<InProcessBackend>,
+    session: &str,
+    mut updates: tokio::sync::broadcast::Receiver<Envelope>,
+    handle: TurnHandle,
+    auto_approve: bool,
+    ask: Approver,
+    mut on_event: impl FnMut(&Envelope),
+) -> TurnOutcome {
     let mut settled = Box::pin(handle.outcome());
     let mut prompts: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
@@ -74,7 +139,7 @@ pub(crate) async fn drive_turn(
                 for prompt in prompts.drain(..) {
                     let _ = prompt.await;
                 }
-                return Ok(outcome);
+                return outcome;
             }
             received = updates.recv() => match received {
                 Ok(envelope) => {
@@ -102,7 +167,7 @@ pub(crate) async fn drive_turn(
                     eprintln!("warning: dropped {missed} update(s) while rendering");
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    return Ok(TurnOutcome::Uncertain);
+                    return TurnOutcome::Uncertain;
                 }
             },
         }

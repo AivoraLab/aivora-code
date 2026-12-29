@@ -3,7 +3,8 @@
 //!
 //! Surfaces never touch the agent. They call `prompt`, read the update
 //! stream from `subscribe`, answer approvals through
-//! `resolve_interaction`, and stop a turn through `cancel`.
+//! `resolve_interaction`, answer a plan through `plan_decision`, and stop a
+//! turn through `cancel`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -19,7 +20,7 @@ use aivora_backend::{
     TurnOutcome,
 };
 use aivora_config::{run_hooks_cancellable, Hook, HookEventKind};
-use aivora_protocol::{ApprovalOutcome, Envelope, Event, Origin, PromptRequest};
+use aivora_protocol::{ApprovalOutcome, Envelope, Event, Origin, PlanDecision, PromptRequest};
 use aivora_provider::{Endpoint, Message};
 use aivora_telemetry::TelemetrySink;
 use tokio::sync::{broadcast, oneshot};
@@ -29,6 +30,51 @@ use crate::SessionStore;
 /// Events kept per subscriber before it lags. Wide enough that a fast
 /// streaming turn does not drop frames for a surface rendering them.
 const UPDATE_BUFFER: usize = 1024;
+
+/// The posture a planning turn runs in, spelled the way the config file spells
+/// it. `Revise` keeps the session there: the reader asked for another plan, not
+/// for work.
+const PLAN_MODE: &str = "plan";
+
+/// The posture a session starts in, for a plan whose pre-plan posture nobody
+/// recorded: a session configured to open in plan never left a posture behind,
+/// and the gate's own default is the one answer that widens nothing.
+const DEFAULT_MODE: &str = "ask";
+
+/// The words `Run` puts in front of the model: the plan is the one it wrote, so
+/// this says what to do with it rather than repeating it.
+///
+/// A harness line in the language the system prompt is written in, not in the
+/// language the surface speaks: the reader's own words travel unchanged through
+/// `Revise`, and this is the one message here that is nobody's own.
+const PLAN_APPROVED: &str = "The plan is approved: execute it step by step now, and keep the \
+                             checklist current as you go — mark each step `in_progress` when you \
+                             start it and `completed` when it is done, with `update_todos`.";
+
+/// Read the posture in `word` and set it through the agent, which is the one
+/// place the posture changes and the one place that says so. Answers whether the
+/// word was one this build knows.
+///
+/// The word is parsed here rather than carried as the gate's own type: this
+/// module speaks the config file's words, and a surface that names a posture
+/// never learns what the gate is made of. A word nobody here knows changes
+/// nothing — the callers have already read the posture back from the gate they
+/// meant to move.
+fn announce_mode(shared: &Shared, state: &mut State, word: &str) -> bool {
+    let Ok(mode) = word.parse() else {
+        return false;
+    };
+    let State {
+        agent, recorder, ..
+    } = state;
+    let updates = shared.updates.clone();
+    let mut emit = move |event: Event| {
+        let envelope = recorder.record(event);
+        let _ = updates.send(envelope);
+    };
+    agent.set_mode(mode, &mut emit);
+    true
+}
 
 /// Records one session: assigns sequence numbers, stores each envelope,
 /// mirrors it to telemetry, and holds the session lease.
@@ -273,8 +319,42 @@ struct Shared {
     /// The queue a follow-up lands in: it starts the next turn, once the
     /// running one has ended.
     follow_up: aivora_agent::SteeringQueue,
+    /// The word of the posture this session held before it entered plan, while it
+    /// is in plan: what `Run` puts back before executing.
+    ///
+    /// Kept here rather than asked of the surface because the runtime is what set
+    /// the mode, so it is the only thing that knows where the session came from.
+    /// The word rather than the gate's own type, for the reason
+    /// [`InProcessBackend::set_permission_mode`] gives.
+    pre_plan: Mutex<Option<String>>,
     hooks: Vec<Hook>,
     pending_hook_context: Arc<Mutex<Vec<String>>>,
+}
+
+impl Shared {
+    /// Note the posture a session is leaving as it enters plan, because that is
+    /// what `Run` puts back.
+    ///
+    /// Nothing else is remembered. A move that is not into plan says nothing about
+    /// where a plan would be run from, and asking for the posture already in force
+    /// is not a move at all; a later trip into plan replaces the word, so the
+    /// memory is never older than the offer it answers.
+    fn remember_plan(&self, from: &str, to: &str) {
+        if from == to || to != PLAN_MODE {
+            return;
+        }
+        *self.pre_plan.lock().unwrap() = Some(from.to_string());
+    }
+
+    /// The word `Run` puts the session back under. The memory is spent: one plan
+    /// is run once, and a second decision answers a plan that has not arrived yet.
+    fn take_pre_plan(&self) -> String {
+        self.pre_plan
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| DEFAULT_MODE.to_string())
+    }
 }
 
 /// Where one window stands, in the parts a surface shows for `/context`.
@@ -376,6 +456,7 @@ impl InProcessBackend {
                 cancel: Mutex::new(None),
                 steering,
                 follow_up,
+                pre_plan: Mutex::new(None),
                 hooks,
                 pending_hook_context,
             }),
@@ -546,18 +627,26 @@ impl InProcessBackend {
     /// never inspects. The one thing that does have to be a gate concept, the
     /// parse, stays here: an unknown word changes nothing and says so.
     ///
+    /// The move goes through the agent, so the posture change and its
+    /// `mode_changed` event are one fact told once: a label that named a posture
+    /// the gate never took is the drift the event exists to prevent. Entering plan
+    /// also remembers the posture it left, because that is what `plan_decision`
+    /// puts back when the reader runs the plan.
+    ///
     /// Returns false while a turn runs, like the setters above: the agent
     /// belongs to that turn, and its gate is deciding calls the user already
     /// saw the posture for. Returns false for a word this build does not know.
     pub fn set_permission_mode(&self, word: &str) -> bool {
-        let Ok(mode) = word.trim().parse() else {
-            return false;
-        };
         let mut guard = self.shared.state.lock().unwrap();
         let Some(state) = guard.as_mut() else {
             return false;
         };
-        state.agent.gate.set_mode(mode);
+        let from = state.agent.gate.mode().as_str().to_string();
+        if !announce_mode(&self.shared, state, word.trim()) {
+            return false;
+        }
+        let to = state.agent.gate.mode().as_str().to_string();
+        self.shared.remember_plan(&from, &to);
         true
     }
 
@@ -827,6 +916,34 @@ async fn execute_turn(shared: Arc<Shared>, state: State, content: String) -> (St
     )
 }
 
+impl InProcessBackend {
+    /// Take the state a turn is about to own, or say why it cannot have it.
+    ///
+    /// One turn at a time is the whole of this: the agent is out of the lock for
+    /// as long as a turn runs, so a second caller finds nothing to take.
+    fn take_state(&self) -> Result<State, BackendError> {
+        let mut guard = self.shared.state.lock().unwrap();
+        match guard.take() {
+            Some(state) => Ok(state),
+            None => Err(BackendError::Busy(self.shared.session.clone())),
+        }
+    }
+
+    /// Hand `state` to a spawned turn over `content` and return the handle the
+    /// surface awaits. The state comes back into the lock when the turn ends,
+    /// whether or not it reported an outcome of its own.
+    fn start_turn(&self, state: State, content: String) -> TurnHandle {
+        let (completion, handle) = TurnHandle::channel();
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            let (state, outcome) = execute_turn(shared.clone(), state, content).await;
+            *shared.state.lock().unwrap() = Some(state);
+            completion.complete(outcome);
+        });
+        handle
+    }
+}
+
 impl AgentBackend for InProcessBackend {
     fn subscribe(&self) -> broadcast::Receiver<Envelope> {
         self.shared.updates.subscribe()
@@ -837,22 +954,52 @@ impl AgentBackend for InProcessBackend {
         request: PromptRequest,
     ) -> BackendFuture<'a, Result<TurnHandle, BackendError>> {
         Box::pin(async move {
-            let state = {
-                let mut guard = self.shared.state.lock().unwrap();
-                match guard.take() {
-                    Some(state) => state,
-                    None => return Err(BackendError::Busy(self.shared.session.clone())),
-                }
+            let state = self.take_state()?;
+            Ok(self.start_turn(state, request.content))
+        })
+    }
+
+    /// Answer the plan the agent offered: run it, revise it, or drop it.
+    ///
+    /// `Run` puts the session back under the posture it held before it entered
+    /// plan — the word this backend remembered when it set the mode, because it is
+    /// what set it — and then starts a turn telling the model the plan is approved.
+    /// `Revise` starts a planning turn with the reader's words in front of it, and
+    /// remembers the posture it left so a later `Run` still has somewhere to go.
+    /// `Cancel` starts nothing and writes nothing: the posture stands, the checklist
+    /// stands, and the answer is `None` rather than a turn that never was.
+    ///
+    /// Both postures are changed through [`announce_mode`] before the turn opens,
+    /// so the `mode_changed` a surface draws travels ahead of the first event of
+    /// the turn that posture decides.
+    fn plan_decision<'a>(
+        &'a self,
+        session: &'a str,
+        decision: PlanDecision,
+    ) -> BackendFuture<'a, Result<Option<TurnHandle>, BackendError>> {
+        Box::pin(async move {
+            if session != self.shared.session {
+                return Err(BackendError::NoSession(session.to_string()));
+            }
+            // Nothing to take and nothing to write, so this answers before the
+            // lock is reached at all.
+            if matches!(decision, PlanDecision::Cancel) {
+                return Ok(None);
+            }
+            let mut state = self.take_state()?;
+            let (word, content) = match decision {
+                PlanDecision::Run => (self.shared.take_pre_plan(), PLAN_APPROVED.to_string()),
+                // A revision with no words behind it is still a planning turn:
+                // the surface guards the empty case, and refusing here would drop
+                // an answer the reader gave.
+                PlanDecision::Revise { feedback } => (PLAN_MODE.to_string(), feedback),
+                PlanDecision::Cancel => return Ok(None),
             };
-            let (completion, handle) = TurnHandle::channel();
-            let shared = self.shared.clone();
-            let content = request.content;
-            tokio::spawn(async move {
-                let (state, outcome) = execute_turn(shared.clone(), state, content).await;
-                *shared.state.lock().unwrap() = Some(state);
-                completion.complete(outcome);
-            });
-            Ok(handle)
+            let from = state.agent.gate.mode().as_str().to_string();
+            announce_mode(&self.shared, &mut state, &word);
+            let to = state.agent.gate.mode().as_str().to_string();
+            self.shared.remember_plan(&from, &to);
+            Ok(Some(self.start_turn(state, content)))
         })
     }
 
@@ -1315,5 +1462,134 @@ mod tests {
         assert!(!backend.has_extra_tools());
         *backend.shared.state.lock().unwrap() = running;
         assert!(!backend.has_extra_tools());
+    }
+
+    /// The next posture the stream reports, or `None` when it reports none.
+    ///
+    /// Read without yielding, so a test can say what an answer said before the
+    /// turn it started has run: the events are queued the moment the posture
+    /// moves, and the turn only touches the provider afterwards.
+    fn said_mode(updates: &mut broadcast::Receiver<Envelope>) -> Option<String> {
+        loop {
+            match updates.try_recv() {
+                Ok(envelope) => {
+                    if let Event::ModeChanged { mode } = envelope.event {
+                        return Some(mode);
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// The fallback a plan with no remembered posture goes back to is the gate's
+    /// own default, not a word this module invented: a fresh session reports it.
+    #[test]
+    fn the_fallback_posture_is_the_gates_own_default() {
+        let backend = backend_with(vec![Message::system("one")]);
+        assert_eq!(backend.permission_mode().as_deref(), Some(DEFAULT_MODE));
+    }
+
+    /// A posture change is said, not just made: the event a label is drawn from
+    /// travels on the stream the surface reads, which is what keeps the word over
+    /// the composer and the gate the next call meets one fact.
+    #[test]
+    fn a_new_posture_is_announced_on_the_stream() {
+        let backend = backend_with(vec![Message::system("one")]);
+        let mut updates = backend.subscribe();
+        assert!(backend.set_permission_mode("plan"));
+        assert_eq!(said_mode(&mut updates).as_deref(), Some("plan"));
+        assert!(backend.set_permission_mode("read-only"));
+        assert_eq!(said_mode(&mut updates).as_deref(), Some("read-only"));
+    }
+
+    /// `Run` puts the session back where it was before plan and opens a turn
+    /// there, and the posture the turn opens under is said before the turn's own
+    /// first event — a frame that drew `plan` while the gate was already `ask`
+    /// would be the drift the event exists to stop.
+    #[tokio::test]
+    async fn running_the_plan_restores_the_pre_plan_posture_and_starts_a_turn() {
+        let backend = backend_with(vec![Message::system("one")]);
+        assert!(backend.set_permission_mode("full-access"));
+        assert!(backend.set_permission_mode("plan"));
+        let mut updates = backend.subscribe();
+
+        let started = backend
+            .plan_decision(backend.shared.session.as_str(), PlanDecision::Run)
+            .await
+            .expect("a session with no turn running takes the decision");
+        assert!(started.is_some(), "running a plan is a turn");
+        assert!(
+            backend.is_busy(backend.shared.session.as_str()),
+            "and the turn owns the agent from here"
+        );
+        assert_eq!(
+            said_mode(&mut updates).as_deref(),
+            Some("full-access"),
+            "the posture the session held before plan, said out loud"
+        );
+
+        // And it is the posture the session held *before* plan that comes back,
+        // not the one it moved to afterwards: the reader approved the plan under
+        // the first, and a move made while it was on screen does not rewrite what
+        // it was approved under.
+        let moved = backend_with(vec![Message::system("one")]);
+        assert!(moved.set_permission_mode("full-access"));
+        assert!(moved.set_permission_mode("plan"));
+        assert!(moved.set_permission_mode("read-only"));
+        let mut updates = moved.subscribe();
+        let started = moved
+            .plan_decision(moved.shared.session.as_str(), PlanDecision::Run)
+            .await
+            .expect("a session with no turn running takes the decision");
+        assert!(started.is_some());
+        assert_eq!(said_mode(&mut updates).as_deref(), Some("full-access"));
+    }
+
+    /// `Revise` starts a planning turn carrying the reader's words: the posture it
+    /// opens under is plan whatever the session had moved to, and where it moved
+    /// from is remembered for the `Run` that may follow.
+    #[tokio::test]
+    async fn revising_the_plan_starts_a_turn_in_plan_mode() {
+        let backend = backend_with(vec![Message::system("one")]);
+        assert!(backend.set_permission_mode("accept-edits"));
+        let mut updates = backend.subscribe();
+
+        let started = backend
+            .plan_decision(
+                backend.shared.session.as_str(),
+                PlanDecision::Revise {
+                    feedback: "read the tests before you plan".to_string(),
+                },
+            )
+            .await
+            .expect("a session with no turn running takes the decision");
+        assert!(started.is_some(), "a revision is a turn");
+        assert_eq!(said_mode(&mut updates).as_deref(), Some("plan"));
+    }
+
+    /// `Cancel` runs nothing at all and writes nothing: no turn, no event, the
+    /// posture stands and the checklist with it.
+    #[tokio::test]
+    async fn cancelling_the_plan_starts_no_turn_and_moves_nothing() {
+        let backend = backend_with(vec![Message::system("one")]);
+        assert!(backend.set_permission_mode("plan"));
+        let mut updates = backend.subscribe();
+
+        let started = backend
+            .plan_decision(backend.shared.session.as_str(), PlanDecision::Cancel)
+            .await
+            .expect("a session with no turn running takes the decision");
+        assert!(started.is_none(), "nothing runs");
+        assert!(
+            !backend.is_busy(backend.shared.session.as_str()),
+            "so the agent never leaves the session"
+        );
+        assert_eq!(
+            backend.permission_mode().as_deref(),
+            Some("plan"),
+            "and the posture stands as it was"
+        );
+        assert!(said_mode(&mut updates).is_none(), "and nothing was said");
     }
 }

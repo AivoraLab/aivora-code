@@ -11,6 +11,23 @@ pub enum ApprovalChoice {
     Deny,
 }
 
+/// What the reader decided about the plan the agent offered.
+///
+/// Three answers rather than an approval, because they lead to three different
+/// turns: running a plan executes it, revising it plans again with these words, and
+/// cancelling runs nothing at all. The surface names the decision in its own
+/// vocabulary and the binary spells it in the protocol's, so this crate learns
+/// neither the wire's names nor what starting a turn costs.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Decision {
+    /// Execute the plan the agent offered.
+    Run,
+    /// Plan again, with the reader's own words in front of the model.
+    Revise { feedback: String },
+    /// Drop it: nothing runs, and the posture the session is in stands.
+    Cancel,
+}
+
 /// What the surface asks the binary for while the Sessions page is open.
 ///
 /// The TUI is the last crate in the chain and reads no store, so everything the
@@ -256,6 +273,17 @@ pub enum UiEvent {
     /// one that empties it: an empty list is how a session says it has no plan,
     /// and the surface draws no bar at all for one.
     Todos(Vec<TodoItem>),
+    /// A plan the agent finished writing and is offering: its words, and the steps
+    /// it recorded, so the panel drawn from this has both halves of what the agent
+    /// proposed rather than an answer it has to pair with a tool call.
+    ///
+    /// The plan waits for an answer — run it, revise it, drop it — and the surface
+    /// asks nobody: a surface with no way to ask never receives this, and its turn
+    /// ends where the offer would have arrived.
+    Plan {
+        plan: String,
+        todos: Vec<TodoItem>,
+    },
     /// A line the page says back, such as why an open was refused.
     PageNotice(String),
     /// One session's name, read after the list was sent: the page opens
@@ -277,9 +305,13 @@ pub enum UiEvent {
     /// named no profile: there is no table for a list to read it back from, so
     /// the binary says what the session's next request will send.
     Thinking(String),
-    /// The posture the gate is really in, after [`UiRequest::SetMode`] — which
-    /// is not always the one asked for: a turn that owns the gate keeps the
-    /// posture it started with, and the title has to say so.
+    /// The posture the agent says it is running under, which is not always the one
+    /// asked for: a turn that owns the gate keeps the posture it started with, and
+    /// the title has to say so.
+    ///
+    /// The label over the composer draws this word and nothing else: no keystroke
+    /// of this surface's own may name a posture, because the only thing that knows
+    /// what the gate will let through is the agent that changed it.
     Mode(String),
     /// The language the interface speaks, after `/lang`. The binary owns the
     /// config file the choice is written to; this is the half that says the

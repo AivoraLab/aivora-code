@@ -1,5 +1,7 @@
 use super::*;
 
+use aivora_protocol::PlanDecision;
+
 pub(crate) fn forward_ui_event(tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>, event: &Event) {
     use aivora_tui::UiEvent;
     let ev = match event {
@@ -34,6 +36,34 @@ pub(crate) fn forward_ui_event(tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>
         // steered message lands: the surface draws one block, not two.
         Event::UserMessage { text } => Some(UiEvent::User(text.clone())),
         Event::Notice { text, .. } => Some(UiEvent::Line(text.clone())),
+        // A plan the reader may answer: the panel is the surface's, so both
+        // halves travel — the words the model used and the steps it recorded —
+        // because the panel draws the plan whole rather than pairing an event
+        // with a tool call that has already gone by.
+        Event::PlanReady { plan, todos } => Some(UiEvent::Plan {
+            plan: plan.clone(),
+            todos: todos
+                .iter()
+                .map(|entry| aivora_tui::TodoItem {
+                    content: entry.content.clone(),
+                    status: match entry.status {
+                        aivora_protocol::PlanStatus::Completed => aivora_tui::TodoStatus::Completed,
+                        aivora_protocol::PlanStatus::InProgress => {
+                            aivora_tui::TodoStatus::InProgress
+                        }
+                        // A state this build does not know claims nothing: a
+                        // step guessed into `completed` would tick a box the run
+                        // never closed, which is the same reading the checklist
+                        // makes of a word no schema offers.
+                        _ => aivora_tui::TodoStatus::Pending,
+                    },
+                })
+                .collect(),
+        }),
+        // The posture the agent is running under: the label over the composer
+        // draws the word it is told rather than one of its own, so a keystroke
+        // that asked for a posture cannot name one the gate never took.
+        Event::ModeChanged { mode } => Some(UiEvent::Mode(mode.clone())),
         // A turn that ran out of rounds stopped short of finishing: say
         // so, or the last thing it wrote reads like a complete answer.
         // Both spellings mean that one reason (see `StopReason::parse`).
@@ -215,6 +245,10 @@ pub(crate) async fn run_tui(
     let (input_tx, input_rx) = std::sync::mpsc::channel::<String>();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<aivora_tui::UiEvent>();
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+    // The reader's answer to a plan the agent offered. It leaves the surface the
+    // way a typed line does — one channel the loop selects on — because running a
+    // plan opens a turn and dropping one starts nothing.
+    let (answers_tx, answers_rx) = std::sync::mpsc::channel::<aivora_tui::Decision>();
     // The release check runs beside the app, never in front of it: the frame
     // opens on the first draw either way, and the one line this may produce
     // arrives when it lands. That line is the banner's rather than the page's —
@@ -253,7 +287,7 @@ pub(crate) async fn run_tui(
     let commands = palette_items(skills, &setup.cwd, lang);
     let ui = std::thread::spawn(move || {
         aivora_tui::run(
-            header, options, request_tx, input_tx, event_rx, cancel_tx, commands,
+            header, options, request_tx, input_tx, event_rx, cancel_tx, answers_tx, commands,
         )
     });
     // Ctrl+C in the app asks the backend to stop the running turn; the app only
@@ -315,6 +349,16 @@ pub(crate) async fn run_tui(
             }
         }
     });
+    // And the answer to a plan, on the same terms: the surface sends it from a
+    // keypress, and the loop that owns the turn is waiting on the other end.
+    let (answer_tx, mut answer_rx) = tokio::sync::mpsc::unbounded_channel::<aivora_tui::Decision>();
+    let answer_pump = tokio::task::spawn_blocking(move || {
+        while let Ok(decision) = answers_rx.recv() {
+            if answer_tx.send(decision).is_err() {
+                break;
+            }
+        }
+    });
     let mut running: Option<
         tokio::task::JoinHandle<(Result<TurnOutcome, aivora_backend::BackendError>, String)>,
     > = None;
@@ -346,6 +390,10 @@ pub(crate) async fn run_tui(
                     request = page_rx.recv() => {
                         still_running = Some(handle);
                         Wake::Page(request)
+                    }
+                    answer = answer_rx.recv() => {
+                        still_running = Some(handle);
+                        Wake::Answer(answer)
                     }
                     finished = &mut handle => {
                         report_turn(&event_tx, stats, finished);
@@ -394,12 +442,61 @@ pub(crate) async fn run_tui(
                 tokio::select! {
                     line = line_rx.recv() => Wake::Line(line),
                     request = page_rx.recv() => Wake::Page(request),
+                    answer = answer_rx.recv() => Wake::Answer(answer),
                 }
             }
         };
         running = still_running;
         let line = match wake {
             Wake::Line(line) => line,
+            // A closed answer channel means the surface is gone, which is the same
+            // news as a closed input channel.
+            Wake::Answer(None) => break,
+            // What the reader decided about the plan the agent offered. `Run` and
+            // `Revise` open a turn, so they are handed the same door a typed line
+            // uses: one clock, one set of tallies, one route back to the surface.
+            // `Cancel` starts nothing at all, which is the whole reason the three
+            // cannot share a path.
+            Wake::Answer(Some(decision)) => {
+                if running.is_some() {
+                    // A turn owns the agent, so nothing here can be answered under
+                    // it: the offer belongs to a turn that has already ended, and
+                    // the surface is told so rather than dropped.
+                    let _ = event_tx.send(aivora_tui::UiEvent::Line(
+                        lang::plan::busy(lang).to_string(),
+                    ));
+                    continue;
+                }
+                let decision = match decision {
+                    aivora_tui::Decision::Run => PlanDecision::Run,
+                    aivora_tui::Decision::Revise { feedback } => PlanDecision::Revise { feedback },
+                    aivora_tui::Decision::Cancel => PlanDecision::Cancel,
+                };
+                if matches!(decision, PlanDecision::Cancel) {
+                    // The answer leaves for the backend and nothing comes back: no
+                    // turn, no posture moved, no checklist touched. One line says
+                    // so, because a plan that stopped being on screen is the only
+                    // news there is.
+                    let _ = backend.plan_decision(session.as_str(), decision).await;
+                    let _ = event_tx.send(aivora_tui::UiEvent::Line(
+                        lang::plan::cancelled(lang).to_string(),
+                    ));
+                    continue;
+                }
+                turn_started = std::time::Instant::now();
+                running = Some(start_turn(
+                    backend.clone(),
+                    session.clone(),
+                    Start::Plan(decision),
+                    setup.yes,
+                    ask.clone(),
+                    &event_tx,
+                    stats,
+                    &session_spend,
+                    &todos,
+                ));
+                continue;
+            }
             // A closed request channel means the surface is gone, which is the
             // same news as a closed input channel.
             Wake::Page(None) => break,
@@ -679,71 +776,21 @@ pub(crate) async fn run_tui(
         } else {
             format!("[hook context]\n{}\n\n{}", queued.join("\n"), input)
         };
-        *stats.lock().unwrap() = TurnStats::default();
-        let text = Arc::new(Mutex::new(String::new()));
-        let text_emit = text.clone();
-        let text_done = text.clone();
-        let stats_emit = stats.clone();
-        let spend_emit = session_spend.clone();
-        let todos_emit = todos.clone();
         // The clock starts here, on the turn's own side of the channel.
         turn_started = std::time::Instant::now();
-        let ui_tx = event_tx.clone();
-        let backend_turn = backend.clone();
-        let ask_turn = ask.clone();
-        let session_turn = session.to_string();
         // The turn outlives this scope, so what it needs from the setup is
         // copied out of it first.
-        let yes = setup.yes;
-        running = Some(tokio::spawn(async move {
-            let outcome = drive_turn(
-                backend_turn,
-                &session_turn,
-                prompt,
-                yes,
-                ask_turn,
-                move |envelope| {
-                    match &envelope.event {
-                        Event::Usage { usage } => {
-                            {
-                                let mut s = stats_emit.lock().unwrap();
-                                s.input_tokens += usage.input_tokens;
-                                s.output_tokens += usage.output_tokens;
-                                s.usage_reported = true;
-                            }
-                            let mut total = spend_emit.lock().unwrap();
-                            total.0 += usage.input_tokens;
-                            total.1 += usage.output_tokens;
-                        }
-                        Event::MessageChunk { text, .. } if !text.is_empty() => {
-                            stats_emit.lock().unwrap().streamed_text = true;
-                        }
-                        Event::ToolCall { .. } => {
-                            stats_emit.lock().unwrap().tool_calls += 1;
-                        }
-                        Event::ToolResult { .. } => {
-                            stats_emit.lock().unwrap().tool_results += 1;
-                        }
-                        Event::AssistantMessage { text } => {
-                            *text_emit.lock().unwrap() = text.clone();
-                        }
-                        _ => {}
-                    }
-                    forward_ui_event(&ui_tx, &envelope.event);
-                    // The count goes to the status row, and the list itself to
-                    // the bar above the composer: the two are one write of the
-                    // plan, so the call that moves one moves the other.
-                    if let Some(plan) =
-                        forward_activity(&ui_tx, &envelope.event, &mut todos_emit.lock().unwrap())
-                    {
-                        let _ = ui_tx.send(aivora_tui::UiEvent::Todos(plan));
-                    }
-                },
-            )
-            .await;
-            let final_text = text_done.lock().unwrap().clone();
-            (outcome, final_text)
-        }));
+        running = Some(start_turn(
+            backend.clone(),
+            session.clone(),
+            Start::Line(prompt),
+            setup.yes,
+            ask.clone(),
+            &event_tx,
+            stats,
+            &session_spend,
+            &todos,
+        ));
     }
 
     drop(event_tx);
@@ -751,6 +798,7 @@ pub(crate) async fn run_tui(
     // the blocking channels from outliving the thread that reads them.
     let _ = pump.await;
     let _ = page_pump.await;
+    let _ = answer_pump.await;
     let joined = ui.join();
     let _ = canceller.await;
     match joined {
@@ -760,9 +808,109 @@ pub(crate) async fn run_tui(
     }
 }
 
-/// What the event loop woke up for: something to send as a turn, or a question
-/// from the page.
+/// What the event loop woke up for: something to send as a turn, a question from
+/// the page, or the reader's answer to the plan the agent offered.
 enum Wake {
     Line(Option<String>),
     Page(Option<aivora_tui::UiRequest>),
+    Answer(Option<aivora_tui::Decision>),
+}
+
+/// What opened the turn a task is about to drive.
+///
+/// Two ways in, one turn loop: a line the reader sent — typed, or taken from the
+/// queue — and the answer to the plan the agent offered. The door is shared
+/// because the two are the same thing to the surface: a turn that starts now,
+/// with a clock, a set of tallies, and the page told about it as it happens.
+enum Start {
+    /// The reader's own words, hook context included.
+    Line(String),
+    /// `Run` or `Revise`: the two decisions that execute something.
+    Plan(PlanDecision),
+}
+
+/// Start a turn in its own task and hand back the handle the loop selects on.
+///
+/// Everything a turn touches is cloned out of the caller's scope first, because
+/// the task outlives the round it was started in. The tallies are reset here
+/// rather than by whoever asked, so a turn per result object and a turn per
+/// answer both begin from zero.
+#[allow(clippy::too_many_arguments)]
+fn start_turn(
+    backend: Arc<InProcessBackend>,
+    session: String,
+    start: Start,
+    auto_approve: bool,
+    ask: Approver,
+    event_tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>,
+    stats: &Arc<Mutex<TurnStats>>,
+    session_spend: &Arc<Mutex<(u64, u64)>>,
+    todos: &Arc<Mutex<Option<(usize, usize)>>>,
+) -> tokio::task::JoinHandle<(Result<TurnOutcome, aivora_backend::BackendError>, String)> {
+    *stats.lock().unwrap() = TurnStats::default();
+    let text = Arc::new(Mutex::new(String::new()));
+    let text_emit = text.clone();
+    let text_done = text.clone();
+    let stats_emit = stats.clone();
+    let spend_emit = session_spend.clone();
+    let todos_emit = todos.clone();
+    let ui_tx = event_tx.clone();
+    let ask_turn = ask.clone();
+    tokio::spawn(async move {
+        // What the turn is worth, gathered where the events arrive: the numbers
+        // the result object and the line a finished turn closes with are both
+        // read from these, so neither can name a figure the page was not shown.
+        let tell = move |envelope: &Envelope| {
+            match &envelope.event {
+                Event::Usage { usage } => {
+                    {
+                        let mut s = stats_emit.lock().unwrap();
+                        s.input_tokens += usage.input_tokens;
+                        s.output_tokens += usage.output_tokens;
+                        s.usage_reported = true;
+                    }
+                    let mut total = spend_emit.lock().unwrap();
+                    total.0 += usage.input_tokens;
+                    total.1 += usage.output_tokens;
+                }
+                Event::MessageChunk { text, .. } if !text.is_empty() => {
+                    stats_emit.lock().unwrap().streamed_text = true;
+                }
+                Event::ToolCall { .. } => {
+                    stats_emit.lock().unwrap().tool_calls += 1;
+                }
+                Event::ToolResult { .. } => {
+                    stats_emit.lock().unwrap().tool_results += 1;
+                }
+                Event::AssistantMessage { text } => {
+                    *text_emit.lock().unwrap() = text.clone();
+                }
+                _ => {}
+            }
+            forward_ui_event(&ui_tx, &envelope.event);
+            // The count goes to the status row, and the list itself to the bar
+            // above the composer: the two are one write of the plan, so the call
+            // that moves one moves the other.
+            if let Some(plan) =
+                forward_activity(&ui_tx, &envelope.event, &mut todos_emit.lock().unwrap())
+            {
+                let _ = ui_tx.send(aivora_tui::UiEvent::Todos(plan));
+            }
+        };
+        let outcome = match start {
+            Start::Line(prompt) => {
+                drive_turn(backend, &session, prompt, auto_approve, ask_turn, tell).await
+            }
+            // An answer that runs nothing reports nothing: `Cancel` is answered
+            // where it arrives and never reaches here. Cancelled is the honest
+            // word for a turn nobody started, and one nothing prints for.
+            Start::Plan(decision) => {
+                drive_decision(backend, &session, decision, auto_approve, ask_turn, tell)
+                    .await
+                    .map(|ran| ran.unwrap_or(TurnOutcome::Cancelled))
+            }
+        };
+        let final_text = text_done.lock().unwrap().clone();
+        (outcome, final_text)
+    })
 }

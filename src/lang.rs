@@ -1124,6 +1124,37 @@ pub(crate) mod mcp {
     }
 }
 
+/// What the binary says about a plan the agent offered.
+///
+/// The plan itself, its steps and the three answers are drawn by the surface,
+/// whose words live in its own table for the reason the module note gives; what
+/// is here is the two lines the binary says on its own — an answer that arrived
+/// when there was nothing to answer, and a plan the reader dropped.
+pub(crate) mod plan {
+    use super::Lang;
+
+    /// The answer came while a turn held the agent: the plan belongs to a turn
+    /// that has already ended, and a second turn cannot be opened under the
+    /// first.
+    pub(crate) fn busy(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => {
+                "a turn is running, so the plan cannot be answered until it ends — answer then."
+            }
+            Lang::Vi => "lượt đang chạy nên chưa trả lời được kế hoạch — trả lời khi lượt xong.",
+        }
+    }
+
+    /// The plan was dropped: nothing ran, and the posture the session was in
+    /// stays where it is.
+    pub(crate) fn cancelled(lang: Lang) -> &'static str {
+        match lang {
+            Lang::En => "plan dropped — nothing was run, and the mode is unchanged.",
+            Lang::Vi => "đã bỏ kế hoạch — không chạy gì, và chế độ giữ nguyên.",
+        }
+    }
+}
+
 /// The lines a turn's own bookkeeping says when it cannot finish.
 pub(crate) mod report {
     use super::Lang;

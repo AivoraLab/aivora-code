@@ -337,6 +337,64 @@ pub mod todo {
     };
 }
 
+/// The panel a plan the agent offered is answered on: its name, the three
+/// choices, and the keys that reach them.
+///
+/// The choices are numbered in the order they are drawn, so the number is the key
+/// and the words are what the reader is choosing between.
+pub mod plan {
+    use super::Words;
+
+    /// What the panel calls the plan when it recorded no steps: the words alone.
+    pub const TITLE: Words = Words {
+        en: "Plan ready — run it, revise it or drop it",
+        vi: "Kế hoạch đã sẵn sàng — chạy, sửa lại hoặc bỏ",
+    };
+    /// The same, with how many steps the plan came with.
+    pub const TITLE_STEPS: Words = Words {
+        en: "Plan ready · {steps} steps — run it, revise it or drop it",
+        vi: "Kế hoạch đã sẵn sàng · {steps} bước — chạy, sửa lại hoặc bỏ",
+    };
+    /// The three answers, in the order they are drawn and numbered.
+    pub const CHOICES: [Words; 3] = [
+        Words {
+            en: "Run the plan",
+            vi: "Chạy kế hoạch",
+        },
+        Words {
+            en: "Revise it",
+            vi: "Sửa lại",
+        },
+        Words {
+            en: "Cancel",
+            vi: "Bỏ",
+        },
+    ];
+    /// The keys under them, while the three choices are what the reader is
+    /// choosing between.
+    pub const KEYS: Words = Words {
+        en: "  ↑↓ choose · Enter confirm · Esc cancel",
+        vi: "  ↑↓ chọn · Enter xác nhận · Esc bỏ",
+    };
+    /// The same keys while the middle answer's composer is open: the words typed
+    /// there are sent by `Enter`, and `Esc` goes back to the choices rather than
+    /// dropping the plan.
+    pub const KEYS_TYPING: Words = Words {
+        en: "  Enter send · Esc back to the choices",
+        vi: "  Enter gửi · Esc quay lại các lựa chọn",
+    };
+    /// The lead of that composer, before the reader's words.
+    pub const DRAFT: Words = Words {
+        en: "  › ",
+        vi: "  › ",
+    };
+    /// What a reading that was cut says about the rest: `… {n} more rows`.
+    pub const MORE: Words = Words {
+        en: "… {n} more rows",
+        vi: "… {n} dòng nữa",
+    };
+}
+
 /// The permission gate's question, in the slot the composer would have used.
 pub mod gate {
     use super::Words;

@@ -1,6 +1,79 @@
 use super::*;
 
 impl App {
+    /// Take the plan the agent offered, and open the panel that answers it.
+    ///
+    /// The offer replaces whatever panel was open in the same slot, because one
+    /// slot holds one thing asking for it, and a plan is the thing that has to be
+    /// answered before anything else on this surface can be.
+    pub(crate) fn open_plan(&mut self, plan: String, steps: Vec<TodoItem>) {
+        self.plan_offer = Some(plan_panel::Panel::new(plan, steps, self.lang()));
+        self.plan_hits.clear();
+        self.hovered = None;
+    }
+
+    /// Close the plan panel and forget the cells it answered on: the decision is
+    /// made, and a target left behind would point at a frame that is gone.
+    fn close_plan(&mut self) {
+        self.plan_offer = None;
+        self.plan_hits.clear();
+        self.hovered = None;
+    }
+
+    /// One key for the plan panel.
+    ///
+    /// The panel turns a key into the one thing it wants done — run the plan,
+    /// open the composer for the reader's words, or drop it — and this carries it
+    /// out as a decision for the binary, which owns the gate the run goes back to.
+    pub(crate) fn plan_key(&mut self, code: KeyCode, ctrl: bool) {
+        let Some(action) = self
+            .plan_offer
+            .as_mut()
+            .and_then(|panel| panel.key(code, ctrl))
+        else {
+            return;
+        };
+        self.plan_action(action);
+    }
+
+    /// A click inside the panel: a press on one of the three answer areas is that
+    /// answer, and a press anywhere else in it — its title, the plan's words, a
+    /// row of its keys — is nothing at all.
+    pub(crate) fn plan_click(&mut self, x: u16, y: u16) {
+        let pushed = self
+            .plan_hits
+            .iter()
+            .find(|(rect, _)| mouse::contains(*rect, x, y))
+            .map(|(_, act)| *act);
+        if let Some(act) = pushed {
+            let action = self.plan_offer.as_mut().and_then(|panel| panel.press(act));
+            if let Some(action) = action {
+                self.plan_action(action);
+            }
+        }
+    }
+
+    /// The one thing the panel asked for, carried out.
+    ///
+    /// A key and a press are two ways to say the same thing, so they leave by one
+    /// door. `Run` and `Revise` start a turn, which is why the surface's own clock
+    /// starts here: the next thing the frame says about this run is a spinner, and
+    /// `TurnDone` is what stops it. `Cancel` starts nothing, so nothing is begun.
+    fn plan_action(&mut self, action: plan_panel::Action) {
+        let decision = match action {
+            plan_panel::Action::Run => Decision::Run,
+            plan_panel::Action::Revise { feedback } => Decision::Revise { feedback },
+            plan_panel::Action::Cancel => Decision::Cancel,
+        };
+        self.close_plan();
+        if !matches!(decision, Decision::Cancel) {
+            self.begin_turn();
+        }
+        if let Some(answers) = &self.answers {
+            let _ = answers.send(decision);
+        }
+    }
+
     /// Open the Sessions page over the conversation.
     ///
     /// Nothing about the turn in progress is touched: the page is another view

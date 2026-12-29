@@ -67,6 +67,7 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
         // place a press can land on any more.
         app.palette_link = None;
         app.queue_hits.clear();
+        app.plan_hits.clear();
         app.sticky = None;
         return;
     }
@@ -146,6 +147,13 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
             app.settings
                 .as_ref()
                 .map(|panel| settings_dock_rows(panel, area.width, area.height))
+        })
+        // The plan the agent offered asks for the slot too, and asks last: a dock
+        // the reader opened is still theirs to close, and an offer waits.
+        .or_else(|| {
+            app.plan_offer
+                .as_ref()
+                .map(|panel| plan_dock_rows(panel, area.width, area.height))
         });
     let input_rows = if approval.is_some() {
         layout::APPROVAL_ROWS
@@ -465,6 +473,11 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     app.model_link = None;
     app.thinking_link = None;
     app.mode_link = None;
+    // A gate question takes the slot from the plan panel, so the panel's answer
+    // areas are not on screen this frame and no press may land on them.
+    if approval.is_some() {
+        app.plan_hits.clear();
+    }
     if let Some((tool, arguments, selected)) = &approval {
         let panel = Paragraph::new(approval_lines(
             tool,
@@ -502,6 +515,10 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     } else if app.settings.is_some() {
         // And the settings dock, which is four rows of the same table.
         draw_settings_dock(frame, tiers.input, app);
+    } else if app.plan_offer.is_some() {
+        // And the plan the agent offered, which is the one thing in this slot that
+        // is asking the reader a question rather than showing them an answer.
+        draw_plan_dock(frame, tiers.input, app);
     } else {
         let links = draw_composer(frame, app, tiers.input, t);
         app.model_link = links.model;

@@ -65,6 +65,11 @@ pub(crate) enum Hover {
     /// answers a press by choosing and then by changing rather than by taking a tint
     /// the way a button does — the same bargain the other two docks make.
     SettingsKey(u8),
+    /// One of the three answers to the plan the agent offered, by index into the
+    /// panel's own choice order. The plan itself, its steps and its keys are a
+    /// reading: only the three buttons take a tint, so a pointer crossing the plan
+    /// cannot light up a word that answers nothing.
+    PlanKey(u8),
     /// A folder row of the Sessions page.
     Folder(u16),
     /// A session row of it.

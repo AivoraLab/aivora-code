@@ -341,6 +341,14 @@ pub(crate) struct App {
     /// there opens the checklist, and a second press folds it again — the trip
     /// `Ctrl+T` makes. `None` when there is no plan, where no row is spent.
     pub(crate) todo_link: Option<Rect>,
+    /// The plan the agent offered, while it is waiting for an answer: the words it
+    /// used, the steps it recorded and the three choices. `None` when there is no
+    /// offer, where the composer keeps the slot.
+    pub(crate) plan_offer: Option<plan_panel::Panel>,
+    /// The three answer areas of that panel on the last frame, so a press lands on
+    /// the cells the reader pointed at: the panel says where they are and what
+    /// they mean, and this module only turns a pointer into one of them.
+    pub(crate) plan_hits: Vec<(Rect, plan_panel::Act)>,
     /// What the pointer is over, if it is over something that answers a click.
     /// Only a change here asks for a frame: a mouse crossing the screen would
     /// otherwise repaint the whole page for every cell it passed.
@@ -363,6 +371,11 @@ pub(crate) struct App {
     /// The way back to the binary: the page's questions travel this channel,
     /// because the surface reads no store.
     pub(crate) requests: Option<Sender<UiRequest>>,
+    /// The other way back: the answer to a plan the agent offered. It has a
+    /// channel of its own because a decision is not a question about the store —
+    /// it is an answer to the turn that just ended, and the loop that owns the
+    /// turn waits on it the way it waits on a typed line.
+    pub(crate) answers: Option<Sender<Decision>>,
     /// The preview the surface last asked for, so a held key on one row cannot
     /// queue the same question twice.
     pub(crate) preview_asked: Option<String>,

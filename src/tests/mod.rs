@@ -12,6 +12,7 @@ mod page_conversation;
 mod page_rows;
 mod page_store;
 mod page_switch;
+mod plan_offer;
 mod prompt;
 mod settings_cmd;
 mod setup;

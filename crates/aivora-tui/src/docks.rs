@@ -151,6 +151,15 @@ pub(crate) fn settings_dock_rows(panel: &settings_panel::Panel, width: u16, heig
     })
 }
 
+/// How many rows the plan panel asks for, on the same terms again: the plan is a
+/// reading of unknown length, so it says how many rows it would draw into the room
+/// it would earn and takes the smaller of that and the dock's ceiling.
+pub(crate) fn plan_dock_rows(panel: &plan_panel::Panel, width: u16, height: u16) -> u16 {
+    dock_rows(width, height, |inside, content| {
+        plan_panel::lines(&panel.view(), inside, content).len()
+    })
+}
+
 /// The model dock: the row above the footer, the full width of the terminal,
 /// where the composer would otherwise be.
 ///
@@ -510,4 +519,41 @@ pub(crate) fn draw_settings_dock(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     app.settings_rows = rows;
     app.settings_hits = hits;
+}
+
+/// The plan panel: the row above the footer, the full width of the terminal, where
+/// the composer would otherwise be.
+///
+/// It wears the same thin frame the other docks wear, for the same reason: one slot,
+/// one thing asking for it, and the panel says its own name once at the top rather
+/// than the border saying it again. The plan's words and its steps are a reading;
+/// the three answers on the foot are the only cells that answer a press.
+///
+/// Landing, drawing and the answer areas are one function — [`plan_panel::drawn`] —
+/// so the cells a press lands on are the cells the words were painted in, whatever
+/// the plan's length or the width of the frame did to the columns.
+pub(crate) fn draw_plan_dock(frame: &mut Frame, area: Rect, app: &mut App) {
+    if area.height < 3 || area.width < 8 {
+        app.plan_hits.clear();
+        return;
+    }
+    let body = dock_frame(frame, area);
+    if body.width == 0 || body.height == 0 {
+        app.plan_hits.clear();
+        return;
+    }
+    let hovered = match app.hovered {
+        Some(Hover::PlanKey(at)) => Some(at as usize),
+        _ => None,
+    };
+    let mut cells: Vec<(Rect, plan_panel::Act)> = Vec::new();
+    if let Some(panel) = app.plan_offer.as_ref() {
+        let drawn = plan_panel::drawn(&panel.view(), body, hovered);
+        cells = drawn.cells;
+        frame.render_widget(
+            Paragraph::new(drawn.lines).style(Style::default().bg(Color::Reset)),
+            body,
+        );
+    }
+    app.plan_hits = cells;
 }

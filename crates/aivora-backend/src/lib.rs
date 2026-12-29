@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use aivora_protocol::{ApprovalOutcome, Envelope, PromptRequest, StopReason};
+use aivora_protocol::{ApprovalOutcome, Envelope, PlanDecision, PromptRequest, StopReason};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot, Notify};
 
@@ -203,6 +203,28 @@ pub trait AgentBackend: Send + Sync {
     /// Ask the running turn to stop. Returns immediately; the turn's
     /// handle still resolves.
     fn cancel(&self, session: &str);
+
+    /// Answer the plan the agent offered in `Event::PlanReady`: run it, revise
+    /// it with the reader's words, or drop it.
+    ///
+    /// Declared beside [`AgentBackend::prompt`] rather than beside the
+    /// approvals because the three answers are three different turns, not one
+    /// tool call going ahead or not. `Run` goes back to the posture the session
+    /// held before it entered plan and starts a turn that executes the plan;
+    /// `Revise` starts a planning turn with the feedback in front of the model;
+    /// `Cancel` starts nothing and leaves the posture and the checklist exactly
+    /// as they are.
+    ///
+    /// The answer is the handle of the turn that started, and `None` when none
+    /// did. Nothing here waits: a surface that has no way to ask — a print run,
+    /// a terminal with no key for it — simply never calls this, and its turn
+    /// ends where the offer arrived instead of blocking on an answer nobody can
+    /// give.
+    fn plan_decision<'a>(
+        &'a self,
+        session: &'a str,
+        decision: PlanDecision,
+    ) -> BackendFuture<'a, Result<Option<TurnHandle>, BackendError>>;
 
     /// Answer a pending `InteractionRequested`.
     fn resolve_interaction(&self, id: &str, outcome: ApprovalOutcome);

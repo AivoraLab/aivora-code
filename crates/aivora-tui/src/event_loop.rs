@@ -2,9 +2,17 @@ use super::*;
 use ratatui::crossterm::event::KeyEvent;
 
 /// Run the TUI on the calling thread. User submissions go out on
-/// `input_tx`; agent events arrive on `event_rx`. Approval requests
-/// carry their own reply channel, so the gate in the agent remains
-/// the only path a tool call can take.
+/// `input_tx`; agent events arrive on `event_rx`, and the answer to a plan the
+/// agent offered leaves on `answers_tx`. Approval requests carry their own reply
+/// channel, so the gate in the agent remains the only path a tool call can take.
+///
+/// The plan's answer has a channel of its own because it is not a question about
+/// the store the page reads: it is the answer to the turn that just ended, and the
+/// loop on the other side waits for it the way it waits for a typed line.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the surface is handed its channels once, at start-up"
+)]
 pub fn run(
     header: HeaderInfo,
     options: Options,
@@ -12,6 +20,7 @@ pub fn run(
     input_tx: Sender<String>,
     event_rx: Receiver<UiEvent>,
     cancel_tx: Sender<()>,
+    answers_tx: Sender<Decision>,
     commands: Vec<palette::Item>,
 ) -> io::Result<()> {
     let mut terminal = ratatui::init();
@@ -58,6 +67,7 @@ pub fn run(
         input_tx,
         event_rx,
         cancel_tx,
+        answers_tx,
         commands,
     );
     let _ = ratatui::crossterm::execute!(io::stdout(), DisableMouseCapture);
@@ -177,6 +187,7 @@ fn run_inner(
     input_tx: Sender<String>,
     event_rx: Receiver<UiEvent>,
     cancel_tx: Sender<()>,
+    answers_tx: Sender<Decision>,
     commands: Vec<palette::Item>,
 ) -> io::Result<()> {
     let start = Instant::now();
@@ -255,6 +266,8 @@ fn run_inner(
         activity: Activity::default(),
         plan: todo_bar::Plan::default(),
         todo_link: None,
+        plan_offer: None,
+        plan_hits: Vec::new(),
         hovered: None,
         pending_line: None,
         page: None,
@@ -265,6 +278,7 @@ fn run_inner(
         page_preview: Rect::default(),
         page_preview_text: Rect::default(),
         requests: Some(request_tx),
+        answers: Some(answers_tx),
         preview_asked: None,
     };
 
@@ -432,14 +446,19 @@ fn run_inner(
                 // names the step in hand, and the checklist it opens prints
                 // every one of them.
                 UiEvent::Todos(items) => app.plan.set(items),
+                // The plan the agent finished writing: the panel opens over the
+                // composer with the words and the steps the offer arrived with.
+                // It stays open when `TurnDone` follows, because the answer is
+                // the reader's and a turn ending is not one.
+                UiEvent::Plan { plan, todos } => app.open_plan(plan, todos),
                 UiEvent::Thinking(level) => app.header.thinking = level,
                 UiEvent::Mode(mode) => {
-                    // The posture the gate is really in, which is not always the
-                    // one asked for: a turn that owns the gate keeps the posture
-                    // it started with. The title carries the answer, so a press
-                    // that changed nothing leaves the label alone instead of
-                    // naming a gate the next call is not decided under.
-                    app.header.mode = mode;
+                    // The posture the agent says it is in, which is not always the
+                    // one asked for: a turn that owns the gate keeps the posture it
+                    // started with. The title carries the answer, so a press that
+                    // changed nothing leaves the label alone instead of naming a
+                    // gate the next call is not decided under.
+                    app.mode_changed(&mode);
                 }
                 UiEvent::Language(lang) => {
                     // `/lang` answered: every frame from this one on speaks it,
@@ -461,6 +480,11 @@ fn run_inner(
                     // the words it draws them with: a language changed on its own
                     // first row reads back on the next frame.
                     if let Some(panel) = app.settings.as_mut() {
+                        panel.set_lang(lang);
+                    }
+                    // The plan panel is asking a question in the surface's words,
+                    // so it moves with the frame like every other dock.
+                    if let Some(panel) = app.plan_offer.as_mut() {
                         panel.set_lang(lang);
                     }
                     // The page is up or it is not; if it is, its labels were built
@@ -516,6 +540,11 @@ fn run_inner(
                     // wrote in this one.
                     app.plan.set(Vec::new());
                     app.activity.todos = None;
+                    // The offer went with the turn that wrote it, and the turn
+                    // went with the conversation: a plan nobody answered in the
+                    // session just left is not this session's to run.
+                    app.plan_offer = None;
+                    app.plan_hits.clear();
                     app.top = 0;
                     app.scroll_to_end();
                 }
@@ -740,6 +769,14 @@ fn run_inner(
                     app.page_key(key);
                     continue;
                 }
+                // The plan panel owns the keyboard while it is up: its three
+                // choices, the letters of the revision it asks for, and the way
+                // out. Nothing typed there may reach the composer underneath,
+                // which is not even on screen.
+                if app.plan_offer.is_some() {
+                    app.plan_key(key.code, ctrl);
+                    continue;
+                }
                 // The settings dock owns the keyboard while it is up, and every
                 // key it answers — Space, Enter, `left` and `right` — changes the
                 // chosen row, so none of them may reach the composer underneath.
@@ -834,6 +871,7 @@ pub(crate) fn composer_takes(app: &App, intro_done: bool) -> bool {
     intro_done
         && app.page.is_none()
         && app.approval.is_none()
+        && app.plan_offer.is_none()
         && app.context.is_none()
         && app.models.is_none()
         && app.skills.is_none()

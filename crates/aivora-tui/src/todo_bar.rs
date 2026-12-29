@@ -22,9 +22,9 @@ use super::*;
 /// The mark the bar opens with: three stacked lines, the usual sign for a list.
 const MARK: &str = "≡";
 /// The marks of the three states, in the column left of every step's words.
-const COMPLETED_MARK: &str = "✓";
-const IN_PROGRESS_MARK: &str = "▸";
-const PENDING_MARK: &str = "·";
+pub(crate) const COMPLETED_MARK: &str = "✓";
+pub(crate) const IN_PROGRESS_MARK: &str = "▸";
+pub(crate) const PENDING_MARK: &str = "·";
 /// One cell of air on each side of the separator between the count and the step.
 const SEPARATOR: &str = " · ";
 /// The air in front of every step's mark in the checklist: two cells, so the

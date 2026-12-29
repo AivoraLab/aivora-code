@@ -1,7 +1,7 @@
 use super::*;
 use ratatui::crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
 
-fn app() -> App {
+pub(crate) fn app() -> App {
     App {
         header: HeaderInfo::default(),
         options: Options::default(),
@@ -71,6 +71,8 @@ fn app() -> App {
         activity: Activity::default(),
         plan: todo_bar::Plan::default(),
         todo_link: None,
+        plan_offer: None,
+        plan_hits: Vec::new(),
         hovered: None,
         pending_line: None,
         page: None,
@@ -81,13 +83,14 @@ fn app() -> App {
         page_preview: Rect::default(),
         page_preview_text: Rect::default(),
         requests: None,
+        answers: None,
         preview_asked: None,
     }
 }
 
 /// A test terminal and the screen it last drew, so assertions read the
 /// frame back instead of the model that produced it.
-fn drawn(a: &mut App, width: u16, height: u16) -> Vec<String> {
+pub(crate) fn drawn(a: &mut App, width: u16, height: u16) -> Vec<String> {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
         .expect("test terminal");
     terminal

@@ -30,6 +30,19 @@ impl App {
         }
     }
 
+    /// Take the posture the agent reported, which is the only thing that may move
+    /// the word on the composer's border.
+    ///
+    /// The label is drawn from this field and from nothing else, so no keystroke of
+    /// this surface's own writes it: `Shift+Tab`, a press on the label and `/plan`
+    /// all ask the binary and then wait, and a turn that keeps the posture it
+    /// started with answers with that posture rather than the one that was asked
+    /// for. A keyboard that renamed the title first would claim a gate the next
+    /// tool call was not decided under.
+    pub(crate) fn mode_changed(&mut self, mode: &str) {
+        self.header.mode = mode.to_string();
+    }
+
     /// Handle the profile the binary reported as running, and the level that
     /// profile thinks at.
     ///
@@ -394,5 +407,63 @@ impl App {
         } else {
             SharkState::Idle
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream_blocks::{app, drawn};
+
+    /// Called for the frame the surface would paint, so the assertion reads the
+    /// word on the composer's border rather than the field behind it.
+    fn label(a: &mut App) -> String {
+        drawn(a, 96, 24).join("\n")
+    }
+
+    /// A surface that has just started: a model named on the border, and the
+    /// posture the binary reported.
+    fn started(mode: &str) -> App {
+        let mut a = app();
+        a.header.model = "agnes-3.0-flash".into();
+        a.header.mode = mode.to_string();
+        a
+    }
+
+    /// The mode word on the composer's border is the agent's, not this surface's:
+    /// a keystroke asks the binary and leaves the label alone, and the event the
+    /// agent answers with is what moves it. A session that never hears keeps the
+    /// word it started with.
+    #[test]
+    fn the_label_follows_the_event_and_only_the_event() {
+        let mut a = started("ask");
+        assert!(
+            label(&mut a).contains("ask"),
+            "the word it started with: {}",
+            label(&mut a)
+        );
+        // `Shift+Tab` and a press on the label both arrive here: a request, and
+        // nothing else. A title that renamed itself first would claim a gate the
+        // next tool call was not decided under.
+        a.turn_mode();
+        let after_key = label(&mut a);
+        assert!(
+            after_key.contains("ask") && !after_key.contains("plan"),
+            "a key names no posture of its own: {after_key}"
+        );
+        // The event is what moves it, and it moves it to the word it carries.
+        a.mode_changed("plan");
+        let after_event = label(&mut a);
+        assert!(
+            after_event.contains("plan"),
+            "the label follows the event: {after_event}"
+        );
+        // A session that never receives one is drawn in the word it was handed.
+        let mut quiet = started("full-access");
+        let untouched = label(&mut quiet);
+        assert!(
+            untouched.contains("full-access"),
+            "no event, no change: {untouched}"
+        );
     }
 }
