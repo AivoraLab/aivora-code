@@ -51,9 +51,10 @@
 //! ran after the last write and exited zero — `ls` is not a check, and neither is
 //! `cargo test || true` — and a run whose unverified-work budget is spent ends
 //! with a notice saying the work was left unverified rather than passing silently
-//! for finished. The question is only a stall where it cannot be answered: a run
-//! with a reader at the keyboard ends a turn on a question by design, so
-//! [`Agent::interactive`] is what a surface sets to say so.
+//! for finished. A turn whose writes are all documentation is not asked at all:
+//! there is no test to run for a README. The question is only a stall where it
+//! cannot be answered: a run with a reader at the keyboard ends a turn on a
+//! question by design, so [`Agent::interactive`] is what a surface sets to say so.
 //!
 //! Repeated reads: the same read of the same unchanged file is answered from
 //! what the turn already holds, with a note saying so, instead of reading the
@@ -1695,6 +1696,42 @@ fn shell_command(call: &ToolCall) -> Option<&str> {
         .filter(|command| !command.is_empty())
 }
 
+/// The files a `write` call names, or `None` for a call that writes nothing.
+///
+/// The stall gate reads this to tell a turn that only wrote documentation from
+/// one that changed code: there is no test to run for a README, so a turn that
+/// only wrote one is not asked for a check. The exit status used to be all this
+/// loop knew about a write, and a status cannot say what was written.
+///
+/// Two keys name the files of every write tool that carries them — `path` for
+/// `write_file` and `edit_file`, `paths` for `write_many_files` — and a call
+/// that names neither answers `None`: a patch carries its diff, a copy or a move
+/// names its two ends, and neither names a file this gate could call prose.
+/// `None` is read as "not documentation", which asks for a check rather than
+/// excusing one.
+fn written_paths(call: &ToolCall) -> Option<Vec<String>> {
+    if !matches!(classify_tool(&call.name), GateToolKind::Write) {
+        return None;
+    }
+    let mut paths: Vec<String> = Vec::new();
+    if let Some(path) = call.arguments.get("path").and_then(|value| value.as_str()) {
+        paths.push(path.trim().to_string());
+    }
+    if let Some(list) = call
+        .arguments
+        .get("paths")
+        .and_then(|value| value.as_array())
+    {
+        paths.extend(
+            list.iter()
+                .filter_map(|value| value.as_str())
+                .map(|path| path.trim().to_string()),
+        );
+    }
+    paths.retain(|path| !path.is_empty());
+    (!paths.is_empty()).then_some(paths)
+}
+
 impl Agent {
     /// Answer one allowed call: from the read the turn already holds when the
     /// file has not changed, otherwise by running the tool.
@@ -1731,9 +1768,16 @@ impl Agent {
         // The raw answer, before any note is appended: a command's own status is
         // the last line of what it printed, and a hint after it would hide it.
         // The command line goes with it, because the status is not enough to say
-        // whether what ran was a check.
-        self.signals
-            .note_call(&call.name, outcome.ok, &outcome.output, shell_command(call));
+        // whether what ran was a check, and so do the files a write named,
+        // because the status is not enough to say whether there was anything to
+        // check.
+        self.signals.note_call(
+            &call.name,
+            outcome.ok,
+            &outcome.output,
+            shell_command(call),
+            written_paths(call).as_deref(),
+        );
         self.forget_what_changed(call);
         // A repeat that keeps failing is exactly the loop the note is for, so a
         // failed call counts like any other.
@@ -1747,8 +1791,13 @@ impl Agent {
     fn held_read(&mut self, call: &ToolCall) -> Option<ToolCallOutcome> {
         let key = read_cache::key_for(&call.name, &call.arguments, &self.cwd)?;
         let cached = self.read_cache.get(&key)?;
-        self.signals
-            .note_call(&call.name, true, &cached, shell_command(call));
+        self.signals.note_call(
+            &call.name,
+            true,
+            &cached,
+            shell_command(call),
+            written_paths(call).as_deref(),
+        );
         let mut outcome = outcome_of(&call.id, &call.name, true, cached);
         self.note_repeat(call, &mut outcome);
         outcome.output.push_str("\n\n");
@@ -1924,6 +1973,7 @@ impl Agent {
                     outcome.ok,
                     &outcome.output,
                     shell_command(call),
+                    written_paths(call).as_deref(),
                 );
                 if outcome.ok {
                     if let Some(key) = read_cache::key_for(&call.name, &call.arguments, &self.cwd) {

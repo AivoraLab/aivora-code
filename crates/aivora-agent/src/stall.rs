@@ -28,7 +28,7 @@
 //! driver that keeps a nudge loop of its own on top of this one spends the
 //! budget twice, so the loop here is meant to be the only one.
 //!
-//! Three rules keep a turn that did its job from being nudged at all, because an
+//! Four rules keep a turn that did its job from being nudged at all, because an
 //! extra model call for finished work spends the user's tokens on nothing:
 //!
 //! * only a call that actually ran counts. A write the gate refused, or one a
@@ -41,9 +41,14 @@
 //!   `shell` call happens to run, and it only counts when it ran after the last
 //!   write and its own exit was zero. `ls`, `cat` and `git status` prove nothing
 //!   about an edit, `cargo test || true` reports the `true`, and a check from
-//!   before the edit is a fact about the old file.
+//!   before the edit is a fact about the old file;
+//! * a turn whose writes are all documentation is not asked for a check at all
+//!   (`is_documentation`). There is no test for a README: `.md`, `.txt` and
+//!   `.rst` files, and anything under a `docs` directory, are read rather than
+//!   run. The reading is per file — one file that is not documentation in the
+//!   same turn puts this rule back for that turn.
 //!
-//! A fourth rule is not about the turn but about who is reading it. A question at
+//! A fifth rule is not about the turn but about who is reading it. A question at
 //! the end of an answer is a stall only when nobody can answer it: in a run
 //! somebody is typing into, the model asking before it deletes a branch is the
 //! turn working, and nudging it says the opposite. So the nudge is told which
@@ -183,6 +188,17 @@ struct CallRecord {
     /// The status alone cannot say whether what ran was a check: `ls` and
     /// `cargo test` both exit zero.
     command: Option<String>,
+    /// The files a write call named, when the caller had them to give. The
+    /// status alone cannot say what a write changed, and a README is not a file
+    /// a command can prove: see `is_documentation`.
+    ///
+    /// A call that wrote nothing has none, and so does a write whose arguments
+    /// do not name its files — a patch, a copy or a move. A file nobody named is
+    /// not
+    /// documentation, because calling it prose would exempt work nobody looked
+    /// at, so [`TurnSignals::wrote_without_verifying`] falls back to asking for a
+    /// check.
+    paths: Option<Vec<String>>,
 }
 
 impl CallRecord {
@@ -190,6 +206,14 @@ impl CallRecord {
     /// thing a turn can show that a change works.
     fn check_passed(&self) -> bool {
         self.outcome == CallOutcome::Passed && self.command.as_deref().is_some_and(is_check_command)
+    }
+
+    /// Whether every file this call wrote is documentation: prose, which no
+    /// command proves.
+    fn wrote_only_documentation(&self) -> bool {
+        self.paths.as_deref().is_some_and(|paths| {
+            !paths.is_empty() && paths.iter().all(|path| is_documentation(path))
+        })
     }
 }
 
@@ -250,11 +274,24 @@ impl TurnSignals {
     /// else. A command nobody recorded is not a check: the gate reads it to
     /// decide whether the work was proved at all, and guessing from the exit
     /// code is the mistake this module exists to stop making.
-    pub fn note_call(&mut self, name: &str, ok: bool, output: &str, command: Option<&str>) {
+    ///
+    /// `paths` is the same for a write: the files it named, and `None` for
+    /// everything else. A write nobody recorded that way is not documentation,
+    /// so the turn is asked for a check like any other — the safe direction, and
+    /// the one a caller that knows nothing about writes gets.
+    pub fn note_call(
+        &mut self,
+        name: &str,
+        ok: bool,
+        output: &str,
+        command: Option<&str>,
+        paths: Option<&[String]>,
+    ) {
         self.calls.push(CallRecord {
             name: name.to_string(),
             outcome: outcome_of_result(name, ok, output),
             command: command.map(str::to_string),
+            paths: paths.map(<[String]>::to_vec),
         });
     }
 
@@ -332,7 +369,7 @@ impl TurnSignals {
     /// change works: no check ran after the last write that succeeded, or none
     /// of the checks that ran exited zero.
     ///
-    /// Three things are what makes this mean something:
+    /// Four things are what makes this mean something:
     ///
     /// * only a write that actually happened starts the clock. A refused or
     ///   failed write left nothing to check, and [`Self::last_write_failed`]
@@ -341,8 +378,14 @@ impl TurnSignals {
     ///   `cat`, `git status` and `curl` read; they do not prove;
     /// * the check has to be later than the write and has to have exited zero,
     ///   so a green run from before the edit and a `cargo test || true` after it
-    ///   are both silence.
+    ///   are both silence;
+    /// * a turn whose writes are all documentation never reaches this question:
+    ///   there is no test for a README, so `wrote_only_documentation`
+    ///   settles it first.
     pub fn wrote_without_verifying(&self) -> bool {
+        if self.wrote_only_documentation() {
+            return false;
+        }
         let Some(last_write) = self
             .calls
             .iter()
@@ -354,6 +397,28 @@ impl TurnSignals {
             Some(last_check) => last_check < last_write,
             None => true,
         }
+    }
+
+    /// Whether every file the turn wrote is documentation, so that a check is a
+    /// question nobody asked: there is no test for a README.
+    ///
+    /// The reading is per file and not per turn. One file that is not
+    /// documentation puts the ordinary rule back for the whole turn, so a turn
+    /// that wrote a guide beside a module is asked for a check like any other;
+    /// and a write whose files nobody recorded is not documentation either, so
+    /// the answer fails towards asking rather than towards silence.
+    fn wrote_only_documentation(&self) -> bool {
+        let mut wrote = false;
+        for call in &self.calls {
+            if !is_write_tool(&call.name) || call.outcome != CallOutcome::Passed {
+                continue;
+            }
+            if !call.wrote_only_documentation() {
+                return false;
+            }
+            wrote = true;
+        }
+        wrote
     }
 
     /// Why this turn is worth one more, or `None` when it finished.
@@ -437,6 +502,53 @@ fn is_write_tool(name: &str) -> bool {
 /// check is [`is_check_command`]'s question, not this one's.
 fn is_verification_call(name: &str) -> bool {
     matches!(classify_tool(name), ToolKind::Bash)
+}
+
+// ---------------------------------------------------------------------------
+// What counts as documentation
+// ---------------------------------------------------------------------------
+
+/// Whether `path` is documentation: a `.md`, `.txt` or `.rst` file, or a file
+/// under a `docs` directory.
+///
+/// Documentation is the one kind of work no command proves. A README is read,
+/// `cargo test` says nothing about it, and a turn that was asked to run a check
+/// and only wrote one finished where it stopped.
+///
+/// Three readings are deliberate:
+///
+/// * the extension is matched without case, because `README.MD` is the same file
+///   as `README.md` on the file system that wrote it;
+/// * the directory is read per component, so `docs/guide.md` and
+///   `crates/aivora-agent/docs/notes.rs` are both documentation while `doc` and
+///   `documentation` are neither — a word is not a directory name;
+/// * a file *named* `docs` has no directory component called `docs`, so the path
+///   `docs` is code as far as this rule reads, and so is `src/docs`.
+fn is_documentation(path: &str) -> bool {
+    // Both separators: a path from a Windows tool and one from a POSIX one name
+    // the same file here, and the gate runs on both.
+    let normalised = path.trim().replace('\\', "/");
+    let mut parts: Vec<&str> = normalised
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    // A path that ends in a separator names a directory, so every component of it
+    // is a directory and there is no file name to read an extension from.
+    let file = if normalised.ends_with('/') {
+        None
+    } else {
+        parts.pop()
+    };
+    if parts.iter().any(|part| part.eq_ignore_ascii_case("docs")) {
+        return true;
+    }
+    let Some(file) = file else {
+        return false;
+    };
+    let Some((_, extension)) = file.rsplit_once('.') else {
+        return false;
+    };
+    matches!(extension.to_lowercase().as_str(), "md" | "txt" | "rst")
 }
 
 // ---------------------------------------------------------------------------
@@ -896,7 +1008,7 @@ mod tests {
     /// A turn that ends by asking, with one call that ran.
     fn asking_turn() -> TurnSignals {
         let mut signals = TurnSignals::for_request("add the flag");
-        signals.note_call("read_file", true, "the file", None);
+        signals.note_call("read_file", true, "the file", None, None);
         signals.note_text("Would you like me to run the tests?");
         signals
     }
@@ -904,12 +1016,19 @@ mod tests {
     /// A turn that changed a file and ran the command that proves it.
     fn verified_turn() -> TurnSignals {
         let mut signals = TurnSignals::for_request("add the flag and run the tests");
-        signals.note_call("write_file", true, "wrote 12 bytes to src/lib.rs", None);
+        signals.note_call(
+            "write_file",
+            true,
+            "wrote 12 bytes to src/lib.rs",
+            None,
+            None,
+        );
         signals.note_call(
             "shell",
             true,
             "test result: ok\n[exit 0]\n",
             Some("cargo test"),
+            None,
         );
         signals.note_text("Added the flag; `cargo test` printed 'test result: ok'.");
         signals
@@ -954,6 +1073,7 @@ mod tests {
 [exit 101]
 ",
             Some("cargo test"),
+            None,
         );
         failed.note_text("The build printed an error.");
         assert!(
@@ -977,7 +1097,7 @@ mod tests {
         // A request that asked for nothing to be checked, satisfied by writing
         // a file and saying so, is a finished turn too.
         let mut quiet = TurnSignals::for_request("rename the module");
-        quiet.note_call("edit_file", true, "patched", None);
+        quiet.note_call("edit_file", true, "patched", None, None);
         quiet.note_text("Renamed it.");
         let mut nudge = StallNudge::new(MAX_STALL_NUDGES);
         assert!(nudge.next_message(&quiet).is_none());
@@ -1024,7 +1144,7 @@ mod tests {
         // The turn ran the check it was asked for and answered: a `?` in the
         // middle of that is prose, and only the end of an answer is a question.
         let mut signals = TurnSignals::for_request("rename it and run the tests");
-        signals.note_call("edit_file", true, "edited", None);
+        signals.note_call("edit_file", true, "edited", None, None);
         signals.note_call(
             "shell",
             true,
@@ -1032,6 +1152,7 @@ mod tests {
 [exit 0]
 ",
             Some("cargo test"),
+            None,
         );
         signals.note_text("Renamed `is_ok?` to `is_ok` and the tests pass.");
         assert!(StallNudge::new(MAX_STALL_NUDGES)
@@ -1061,12 +1182,13 @@ mod tests {
     #[test]
     fn a_command_that_exited_non_zero_at_the_end_asks_for_another_turn() {
         let mut signals = TurnSignals::for_request("run the tests");
-        signals.note_call("write_file", true, "wrote 4 bytes", None);
+        signals.note_call("write_file", true, "wrote 4 bytes", None, None);
         signals.note_call(
             "shell",
             true,
             "error[E0308]: mismatched types\n[exit 101]\n",
             Some("cargo test"),
+            None,
         );
         signals.note_text("The build printed an error.");
         assert!(signals.last_command_failed());
@@ -1074,12 +1196,13 @@ mod tests {
 
         // The same command, one that passed, is an answer.
         let mut passing = TurnSignals::for_request("run the tests");
-        passing.note_call("write_file", true, "wrote 4 bytes", None);
+        passing.note_call("write_file", true, "wrote 4 bytes", None, None);
         passing.note_call(
             "shell",
             true,
             "test result: ok\n[exit 0]\n",
             Some("cargo test"),
+            None,
         );
         passing.note_text("The tests pass.");
         assert!(passing.needs_another_turn(false).is_none());
@@ -1093,6 +1216,7 @@ mod tests {
 [exit 101]
 ",
             Some("cargo test"),
+            None,
         );
         fixed.note_call(
             "shell",
@@ -1101,6 +1225,7 @@ mod tests {
 [exit 0]
 ",
             Some("cargo test"),
+            None,
         );
         fixed.note_text("Fixed the type and the tests pass.");
         assert!(
@@ -1118,6 +1243,7 @@ mod tests {
             true,
             "[timeout after 120s] the command is still running as job 3",
             Some("cargo test"),
+            None,
         );
         signals.note_text("Started the tests.");
         assert!(signals.last_command_failed());
@@ -1126,13 +1252,13 @@ mod tests {
     #[test]
     fn a_write_and_stop_is_a_stall_only_when_the_request_asked_for_a_check() {
         let mut checked = TurnSignals::for_request("fix the parser and run the tests");
-        checked.note_call("write_file", true, "wrote 9 bytes", None);
+        checked.note_call("write_file", true, "wrote 9 bytes", None, None);
         checked.note_text("Fixed it.");
         assert!(checked.wrote_without_verifying());
         assert!(checked.needs_another_turn(false).is_some());
 
         let mut unchecked = TurnSignals::for_request("fix the parser");
-        unchecked.note_call("write_file", true, "wrote 9 bytes", None);
+        unchecked.note_call("write_file", true, "wrote 9 bytes", None, None);
         unchecked.note_text("Fixed it.");
         assert!(unchecked.wrote_without_verifying());
         assert!(
@@ -1144,13 +1270,25 @@ mod tests {
     #[test]
     fn a_write_that_failed_last_is_a_stall_until_something_is_written_after_it() {
         let mut failed = TurnSignals::for_request("change the header");
-        failed.note_call("write_file", false, "tool error: permission denied", None);
+        failed.note_call(
+            "write_file",
+            false,
+            "tool error: permission denied",
+            None,
+            None,
+        );
         failed.note_text("I could not write the file.");
         assert!(failed.last_write_failed());
 
         let mut fixed = TurnSignals::for_request("change the header");
-        fixed.note_call("write_file", false, "tool error: permission denied", None);
-        fixed.note_call("write_file", true, "wrote 20 bytes", None);
+        fixed.note_call(
+            "write_file",
+            false,
+            "tool error: permission denied",
+            None,
+            None,
+        );
+        fixed.note_call("write_file", true, "wrote 20 bytes", None, None);
         fixed.note_text("Wrote it with the other tool.");
         assert!(!fixed.last_write_failed(), "the last write is what counts");
     }
@@ -1226,7 +1364,7 @@ mod tests {
         // the check, and stopped: nobody can answer that one, and the work is
         // open where the write left it.
         let mut signals = TurnSignals::for_request("fix the parser and run the tests");
-        signals.note_call("write_file", true, "wrote 9 bytes", None);
+        signals.note_call("write_file", true, "wrote 9 bytes", None, None);
         signals.note_text("Fixed it.");
         assert!(!signals.asks_the_reader(), "no question in it");
         let mut nudge = StallNudge::new(MAX_STALL_NUDGES).with_interactive(true);
@@ -1241,6 +1379,7 @@ mod tests {
             false,
             "error[E0308]\n[exit 101]\n",
             Some("cargo test"),
+            None,
         );
         failed.note_text("The build printed an error.");
         let mut nudge = StallNudge::new(MAX_STALL_NUDGES).with_interactive(true);
@@ -1315,7 +1454,7 @@ mod tests {
     /// A turn with one edit in it, for the request that asked for a check.
     fn edited() -> TurnSignals {
         let mut signals = TurnSignals::for_request("fix the parser and run the tests");
-        signals.note_call("edit_file", true, "patched src/parser.rs", None);
+        signals.note_call("edit_file", true, "patched src/parser.rs", None, None);
         signals
     }
 
@@ -1328,6 +1467,7 @@ mod tests {
             true,
             &format!("some output\n[exit {exit}]\n"),
             Some(command),
+            None,
         );
         signals.note_text("Fixed it.");
         signals
@@ -1457,8 +1597,9 @@ mod tests {
             true,
             "test result: ok\n[exit 0]\n",
             Some("cargo test"),
+            None,
         );
-        stale.note_call("edit_file", true, "patched", None);
+        stale.note_call("edit_file", true, "patched", None, None);
         stale.note_text("Fixed it.");
         assert!(
             stale.wrote_without_verifying(),
@@ -1474,20 +1615,22 @@ mod tests {
             true,
             "test result: ok\n[exit 0]\n",
             Some("cargo test"),
+            None,
         );
-        listed.note_call("edit_file", true, "patched", None);
-        listed.note_call("shell", true, "src\n[exit 0]\n", Some("ls"));
+        listed.note_call("edit_file", true, "patched", None, None);
+        listed.note_call("shell", true, "src\n[exit 0]\n", Some("ls"), None);
         listed.note_text("Fixed it.");
         assert!(listed.wrote_without_verifying());
 
         // A check that ran after the edit closes it out, in the same order.
         let mut fresh = TurnSignals::for_request("fix the parser and run the tests");
-        fresh.note_call("edit_file", true, "patched", None);
+        fresh.note_call("edit_file", true, "patched", None, None);
         fresh.note_call(
             "shell",
             true,
             "test result: ok\n[exit 0]\n",
             Some("cargo test"),
+            None,
         );
         fresh.note_text("Fixed it.");
         assert!(!fresh.wrote_without_verifying());
@@ -1499,9 +1642,15 @@ mod tests {
     #[test]
     fn a_turn_that_changed_nothing_is_never_nudged_for_verification() {
         let mut signals = TurnSignals::for_request("run the tests and tell me what fails");
-        signals.note_call("read_file", true, "the file", None);
-        signals.note_call("shell", true, "src\n[exit 0]\n", Some("ls"));
-        signals.note_call("shell", true, "3 passed\n[exit 0]\n", Some("pytest -q"));
+        signals.note_call("read_file", true, "the file", None, None);
+        signals.note_call("shell", true, "src\n[exit 0]\n", Some("ls"), None);
+        signals.note_call(
+            "shell",
+            true,
+            "3 passed\n[exit 0]\n",
+            Some("pytest -q"),
+            None,
+        );
         signals.note_text("The tests live in src/tests.");
         assert!(!signals.wrote_without_verifying(), "nothing was written");
         assert_eq!(signals.needs_another_turn(false), None);
@@ -1515,7 +1664,13 @@ mod tests {
         // reason's business: it must not spend the verification budget, or three
         // refusals would use up what a real edit needs.
         let mut refused = TurnSignals::for_request("fix the parser and run the tests");
-        refused.note_call("write_file", false, "tool error: permission denied", None);
+        refused.note_call(
+            "write_file",
+            false,
+            "tool error: permission denied",
+            None,
+            None,
+        );
         refused.note_text("I could not write the file.");
         assert!(!refused.wrote_without_verifying());
         let mut nudge = StallNudge::new(MAX_STALL_NUDGES);
@@ -1573,12 +1728,136 @@ mod tests {
         // finds it spent, so a model that never checks cannot outlast the cap by
         // waiting for the user to type.
         let mut later = TurnSignals::for_request("now fix the other parser test and run the tests");
-        later.note_call("edit_file", true, "patched", None);
-        later.note_call("shell", true, "src\n[exit 0]\n", Some("ls"));
+        later.note_call("edit_file", true, "patched", None, None);
+        later.note_call("shell", true, "src\n[exit 0]\n", Some("ls"), None);
         later.note_text("Fixed the other one.");
         assert_eq!(later.needs_another_turn(false), Some(UNVERIFIED));
         assert_eq!(nudge.next_message(&later), None, "the session is spent");
         assert_eq!(nudge.unverified_notice(&later), None, "and it was said");
+    }
+
+    // -----------------------------------------------------------------
+    // A turn that only wrote documentation
+    // -----------------------------------------------------------------
+
+    /// A turn that wrote each of `paths`, in that order, and then stopped: a
+    /// request that asked for a check, and nothing run after the writes.
+    fn wrote_paths(paths: &[&str]) -> TurnSignals {
+        let mut signals = TurnSignals::for_request("write the guide and run the tests");
+        for path in paths {
+            signals.note_call(
+                "write_file",
+                true,
+                "wrote the file",
+                None,
+                Some(&[path.to_string()]),
+            );
+        }
+        signals.note_text("Wrote it.");
+        signals
+    }
+
+    /// A turn that wrote a README has no test to run, so it is not asked for one,
+    /// and it spends none of the asks kept for a turn that changed code.
+    #[test]
+    fn a_turn_that_wrote_only_a_readme_is_not_nudged_for_a_check() {
+        let signals = wrote_paths(&["README.md"]);
+        assert!(
+            !signals.wrote_without_verifying(),
+            "there is no test for a README"
+        );
+        assert_eq!(signals.needs_another_turn(false), None);
+
+        let mut nudge = StallNudge::new(MAX_STALL_NUDGES);
+        assert_eq!(
+            nudge.next_message(&signals),
+            None,
+            "prose is not asked for a check"
+        );
+        assert_eq!(nudge.used(), 0, "and it spends no budget");
+        assert_eq!(nudge.unverified_notice(&signals), None);
+
+        // Two of them are the same turn twice: still not asked.
+        assert_eq!(
+            wrote_paths(&["README.md", "CONTRIBUTING.txt"]).needs_another_turn(false),
+            None
+        );
+    }
+
+    /// The rule is read per file and not per turn: a README beside a module is a
+    /// turn that changed code, so the old rule is back for it.
+    #[test]
+    fn a_turn_that_wrote_a_readme_and_then_code_is_nudged() {
+        let signals = wrote_paths(&["README.md", "src/lib.rs"]);
+        assert!(
+            signals.wrote_without_verifying(),
+            "the module has a test, and none ran"
+        );
+        assert_eq!(signals.needs_another_turn(false), Some(UNVERIFIED));
+
+        let mut nudge = StallNudge::new(MAX_STALL_NUDGES);
+        assert_eq!(nudge.next_message(&signals), Some(STALL_NUDGE));
+        assert_eq!(nudge.reason(), UNVERIFIED);
+
+        // A check after the last write closes it out, README and all.
+        let mut checked = wrote_paths(&["README.md", "src/lib.rs"]);
+        checked.note_call(
+            "shell",
+            true,
+            "test result: ok\n[exit 0]\n",
+            Some("cargo test"),
+            None,
+        );
+        checked
+            .note_text("Wrote the guide and the module; `cargo test` printed 'test result: ok'.");
+        assert!(!checked.wrote_without_verifying());
+    }
+
+    /// What documentation is, read from the path: `docs/x.md` counts twice over,
+    /// by its directory and by its extension, while a file *named* `docs` counts
+    /// by neither.
+    #[test]
+    fn documentation_is_read_per_file_from_its_path() {
+        for path in [
+            "README.md",
+            "README.MD",
+            "docs/x.md",
+            "crates/aivora-agent/docs/notes.rs",
+            "../docs/guide.rst",
+            "notes.txt",
+            "manual.RST",
+            "docs/",
+            "crates\\aivora-agent\\README.md",
+        ] {
+            assert!(is_documentation(path), "`{path}` is documentation");
+            assert!(
+                !wrote_paths(&[path]).wrote_without_verifying(),
+                "`{path}` is documentation"
+            );
+            assert_eq!(
+                wrote_paths(&[path]).needs_another_turn(false),
+                None,
+                "`{path}` is documentation"
+            );
+        }
+        for path in [
+            "src/lib.rs",
+            // A file named `docs` has no directory component, so nothing about it
+            // is documentation. The same goes for a word that only starts with
+            // one: a `doc` directory is not a `docs` one.
+            "docs",
+            "src/docs",
+            "doc/notes.rs",
+            "documentation/notes.rs",
+            "README",
+            "notes.markdown",
+        ] {
+            assert!(!is_documentation(path), "`{path}` is not documentation");
+            assert!(
+                wrote_paths(&[path]).wrote_without_verifying(),
+                "`{path}` is not documentation"
+            );
+        }
     }
 
     /// The list is a reading of the line, not of its status: a command that
