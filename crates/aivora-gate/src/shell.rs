@@ -12,6 +12,15 @@
 //!
 //! So `echo a \& del file.txt` is one harmless `echo` to `sh` but
 //! two commands to `cmd`, and `echo ' & del file.txt` likewise.
+//!
+//! A Windows `shell` call is run by PowerShell, which brings a third
+//! set of rules: single quotes are literal text, double quotes are a
+//! value except that `$(...)`, `${...}` and a backtick escape still
+//! run or re-parse, and `$var = value` assigns a variable instead of
+//! running a program. So `$root='D:\My Folder\app'` is one assignment
+//! that runs nothing, whichever of the three shells reads it, and its
+//! quoted value must not be mistaken for a command word.
+//!
 //! Every function here therefore takes an explicit [`ShellKind`]
 //! (the `*_for` forms), and the plain forms are conservative:
 //! [`check_read_only_bash`] and [`has_substitution`] only pass
@@ -352,8 +361,8 @@ const READ_ONLY_GIT: &[&str] = &["status", "log", "diff", "show", "branch"];
 
 /// Decide whether a whole command line is read-only under *both*
 /// dialects: every segment must be an allowlisted inspector (or
-/// read-only git), with no redirection, no assignment, no
-/// substitution, and no unknown program. Returns the refusal
+/// read-only git), with no redirection, no environment assignment,
+/// no substitution, and no unknown program. Returns the refusal
 /// reason on `Err`. This is the check the gate uses, so a command
 /// cannot hide a second command behind the other shell's quoting
 /// (`echo a \& del file.txt`, `echo ' & del file.txt`).
@@ -409,6 +418,14 @@ fn check_read_only_segment(
         Some(w) => w,
         None => return Err("empty command segment".to_string()),
     };
+    // A PowerShell assignment is not a command: `$root = 'D:\x'` sets
+    // a variable and runs nothing, while `$x = Get-ChildItem ...` runs
+    // its right side and is checked as the command that is. Read
+    // before the program check, which would otherwise take the last
+    // path component of the value for a program name.
+    if let Some(decision) = check_ps_assignment(segment, kind, cwd) {
+        return decision;
+    }
     // `NAME=value cmd ...` and a bare `NAME=value`: assignments can
     // arm later commands (e.g. a pager/editor variable), refuse.
     if is_assignment(first) {
@@ -520,6 +537,141 @@ fn is_assignment(word: &str) -> bool {
     false
 }
 
+/// Decide a segment that is a PowerShell variable assignment:
+/// `$var = value`, `$env:NAME = value` or `${name} = value`.
+/// Returns `None` when the segment is not one, so the caller keeps
+/// its ordinary program check.
+///
+/// A value runs nothing, so an assignment of a literal value is
+/// read-only — which is what makes `$root='D:\x\my-app'` a line the
+/// gate can allow instead of reading `my-app` as a program name.
+/// A command call on the right is a command: it is checked as one,
+/// and so refused unless it is an allowlisted inspector.
+///
+/// The braced spelling reaches here as a target but never passes from
+/// a whole line: `${...}` is variable expansion under the `sh`
+/// reading, which [`has_substitution_for`] refuses first, because
+/// there the expansion in command position is what runs.
+fn check_ps_assignment(
+    segment: &str,
+    kind: ShellKind,
+    cwd: Option<&Path>,
+) -> Option<Result<(), String>> {
+    let (name, rest) = ps_assignment(segment)?;
+    let value = rest.trim();
+    if value.is_empty() {
+        return Some(Err(format!("assignment to `{name}` has no value to check")));
+    }
+    if is_ps_literal_value(value) {
+        // Only quoted text on the right: nothing runs to produce it.
+        return Some(Ok(()));
+    }
+    // Anything else — a cmdlet, a bare word, an expression — is
+    // checked by the same rules a segment of its own would meet.
+    Some(check_read_only_segment(rest, kind, cwd))
+}
+
+/// The two halves of a PowerShell variable assignment, if the
+/// segment is one: the target as written (`$root`, `$env:NAME`,
+/// `${name}`) and the text to the right of the `=`.
+///
+/// All three spellings assign a variable; `${name}` is also how a
+/// name with a `.` or a space in it is written, so the braces are
+/// read to their closing brace. The `=` must follow the target,
+/// because `-eq`/`-ne` are comparisons and a segment holding one is
+/// left to the ordinary program check. A bare `$` is not a variable
+/// name, so `$(...)` and `${...}` are not assignments either —
+/// substitution, refused before this is reached.
+fn ps_assignment(segment: &str) -> Option<(&str, &str)> {
+    let mut chars = segment.char_indices();
+    match chars.next() {
+        Some((_, '$')) => {}
+        _ => return None,
+    }
+    let mut target_end = 1;
+    match chars.clone().next() {
+        Some((_, '{')) => {
+            for (i, c) in chars {
+                if c == '}' {
+                    target_end = i + c.len_utf8();
+                    break;
+                }
+            }
+        }
+        _ => {
+            for (i, c) in chars {
+                if !(c.is_ascii_alphanumeric() || c == '_' || c == ':') {
+                    break;
+                }
+                target_end = i + c.len_utf8();
+            }
+        }
+    }
+    if target_end == 1 {
+        return None;
+    }
+    let rest = segment[target_end..].trim_start();
+    let rest = rest.strip_prefix('=')?;
+    // `==` compares in some dialects and assigns in none.
+    if rest.starts_with('=') {
+        return None;
+    }
+    Some((&segment[..target_end], rest.trim_start()))
+}
+
+/// True when the right side of a PowerShell assignment is only a
+/// literal value: quoted text, joined by `+` or by nothing at all.
+/// Producing such a value runs nothing, which is what makes the
+/// assignment inert.
+///
+/// The quoting read here is PowerShell's own, whichever dialect is
+/// inspecting the line, because the meaning of the assignment does
+/// not depend on the shell in front of it. `$(...)`, `${...}` and a
+/// backtick escape go on to run or to re-parse inside double quotes,
+/// so a value holding one is not literal; a plain `$name` there is
+/// only a value read.
+fn is_ps_literal_value(value: &str) -> bool {
+    let mut chars = value.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '+' => {}
+            '\'' => {
+                quoted = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        // An unterminated string is not a value the
+                        // gate can vouch for.
+                        None => return false,
+                        Some(_) => {}
+                    }
+                }
+            }
+            '"' => {
+                quoted = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('`') => return false,
+                        Some('$') => {
+                            if matches!(chars.peek(), Some('(') | Some('{')) {
+                                return false;
+                            }
+                        }
+                        None => return false,
+                        Some(_) => {}
+                    }
+                }
+            }
+            // Bare text outside quotes can name a command, a variable
+            // or an expression, and none of those is a literal value.
+            _ => return false,
+        }
+    }
+    quoted
+}
+
 fn check_git(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     // Global options: only `-C <dir>` and `--no-pager` are inert.
@@ -583,4 +735,100 @@ fn check_git(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The decision has to hold under every reading, so a read-only
+    /// assertion names both dialects instead of the one the gate
+    /// happens to run on.
+    fn read_only_in_both(cmd: &str) {
+        for kind in [ShellKind::Sh, ShellKind::Cmd] {
+            assert!(
+                check_read_only_bash_for(cmd, kind).is_ok(),
+                "{kind:?} refused {cmd:?}: {:?}",
+                check_read_only_bash_for(cmd, kind)
+            );
+        }
+    }
+
+    fn refused_in_both(cmd: &str) {
+        for kind in [ShellKind::Sh, ShellKind::Cmd] {
+            assert!(
+                check_read_only_bash_for(cmd, kind).is_err(),
+                "{kind:?} accepted {cmd:?}"
+            );
+        }
+    }
+
+    /// A path in single quotes is literal text: not a separator, not a
+    /// substitution, and — the bug this covers — not a program name.
+    #[test]
+    fn ps_assignment_with_quoted_path_is_read_only() {
+        let cmd = r"$root='D:\Kaiyo\Project\aivora-code'";
+        read_only_in_both(cmd);
+        // The gate's own entry point still runs both readings.
+        assert!(check_read_only_bash(cmd).is_ok(), "{cmd}");
+    }
+
+    #[test]
+    fn ps_assignment_with_quoted_path_containing_spaces_is_read_only() {
+        read_only_in_both(r"$root = 'D:\My Folder\aivora-code'");
+    }
+
+    #[test]
+    fn ps_assignment_with_hyphen_in_quoted_path_is_read_only() {
+        read_only_in_both(r"$root = 'D:\Kaiyo\Project\aivora-code-v2'");
+    }
+
+    /// Double quotes are a value too, as long as nothing in them runs.
+    #[test]
+    fn ps_assignment_with_double_quoted_path_is_read_only() {
+        read_only_in_both(r#"$root = "D:\Kaiyo\Project\aivora-code""#);
+    }
+
+    /// `$env:NAME` names the same assignment as `$var`, and is learnt
+    /// the same way. `${name}` is the spelling that cannot be: see
+    /// [`check_ps_assignment`].
+    #[test]
+    fn ps_assignment_spellings_of_the_target_are_read_only() {
+        read_only_in_both(r"$env:ROOT = 'D:\Kaiyo\Project\aivora-code'");
+        // `${name}` is an assignment target, but a line using it is
+        // refused before the segment check: under `sh` `${...}` is
+        // variable expansion, and in command position it runs
+        // whatever the variable holds.
+        assert!(check_read_only_bash(r"${root} = 'D:\Kaiyo\Project\aivora-code'").is_err());
+        refused_in_both(r"$env:ROOT = 'D:\x'; Remove-Item $env:ROOT");
+    }
+
+    #[test]
+    fn ps_assignment_does_not_hide_a_following_delete() {
+        // Only the assignment alone runs nothing; the delete after the
+        // separator is a command of its own and is refused as one.
+        read_only_in_both(r"$root='D:\x'");
+        refused_in_both(r"$root='D:\x'; Remove-Item $root");
+        refused_in_both(r"$root='D:\x' && Remove-Item $root");
+        refused_in_both(r"$root='D:\x' || Remove-Item $root");
+    }
+
+    /// The right side of an assignment is checked as a command: an
+    /// allowlisted inspector passes, a cmdlet does not.
+    #[test]
+    fn ps_assignment_with_command_call_on_the_right_is_refused() {
+        read_only_in_both(r"$x = ls");
+        refused_in_both(r"$x = Get-ChildItem 'D:\x'");
+        refused_in_both(r"$x = Remove-Item $root");
+    }
+
+    #[test]
+    fn ps_assignment_does_not_hide_a_pipeline_or_a_double_quoted_substitution() {
+        read_only_in_both(r"$root = 'D:\x'");
+        refused_in_both(r"$root = 'D:\x'; $root | Remove-Item");
+        // The `sh` reading refuses the substitution inside the double
+        // quotes, so the line is refused whole; that reading is the
+        // decision and not the one this test picks.
+        assert!(check_read_only_bash(r#"echo "$(Remove-Item x)""#).is_err());
+    }
 }
