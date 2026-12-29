@@ -47,6 +47,49 @@ pub(crate) fn forward_ui_event(tx: &std::sync::mpsc::Sender<aivora_tui::UiEvent>
     }
 }
 
+/// Hand the model the numbers a finished turn is closed with, for the turn after.
+///
+/// The one place a turn's spend becomes a note, and it is built from the same
+/// [`aivora_tui::spend::Spend`] the page draws its line from — the two readings
+/// come out of one value, so the note cannot name a figure the reader was never
+/// shown. What arrives at the agent is a sentence, not a tally: the turn loop has
+/// only to put it in the conversation, and it is put there as one more user
+/// message that no surface is told about (see `InProcessBackend::set_turn_note`).
+///
+/// Nothing is handed over when the reader turned the line off, and nothing when
+/// the provider reported no usage: the note is the same news as the line, so a
+/// turn that draws no line has nothing to say either. A turn that reported
+/// nothing also takes an older note away, so a session that went quiet is not
+/// described by the numbers of the turn before the last.
+fn note_turn_end(
+    backend: &InProcessBackend,
+    stats: &Arc<Mutex<TurnStats>>,
+    session_spend: &Arc<Mutex<(u64, u64)>>,
+    elapsed: std::time::Duration,
+    wanted: bool,
+) {
+    let (reported, turn_in, turn_out, tools) = {
+        let stats = stats.lock().unwrap();
+        (
+            stats.usage_reported,
+            stats.input_tokens,
+            stats.output_tokens,
+            stats.tool_calls,
+        )
+    };
+    let (session_in, session_out) = *session_spend.lock().unwrap();
+    let spend = aivora_tui::spend::Spend {
+        reported: wanted && reported,
+        turn_in,
+        turn_out,
+        session_in,
+        session_out,
+        tools,
+        elapsed,
+    };
+    backend.set_turn_note(spend.note());
+}
+
 pub(crate) fn git_out(cwd: &Path, args: &[&str]) -> String {
     std::process::Command::new("git")
         .args(args)
@@ -199,6 +242,11 @@ pub(crate) async fn run_tui(
     // The todo list the agent last wrote, for the status row. It outlives the
     // turn that set it: a session's plan is the session's, not the turn's.
     let todos: Arc<Mutex<Option<(usize, usize)>>> = Arc::new(Mutex::new(None));
+    // The tokens this session has spent in and out, summed from the same usage
+    // events the page sums: the note a finished turn is handed over by names the
+    // session total the line showed, and two sums of one stream are the only way
+    // the two can be the same number.
+    let session_spend: Arc<Mutex<(u64, u64)>> = Arc::new(Mutex::new((0, 0)));
     // The page reads no store, so its questions — the list, a preview, an open
     // — come out on their own channel and are answered here.
     let (request_tx, request_rx) = std::sync::mpsc::channel::<aivora_tui::UiRequest>();
@@ -277,6 +325,10 @@ pub(crate) async fn run_tui(
     // runs. One word is the whole state: the last ask wins, exactly as the ring
     // and `/plan` mean it, and it is applied and answered when the turn ends.
     let mut pending_mode: Option<String> = None;
+    // When the turn in flight started, for the note its end is handed over by.
+    // The page keeps its own clock for the line it draws; this is the same wall
+    // clock measured on the side that composes the sentence.
+    let mut turn_started = std::time::Instant::now();
 
     loop {
         // Wait for the next line, or for the running turn to finish, whichever
@@ -321,6 +373,18 @@ pub(crate) async fn run_tui(
                         // queue's next line opens a turn, so no request is sent with
                         // a surface the reader has already changed.
                         flush_pending_mcp(&event_tx, setup, &backend).await;
+                        // The numbers this turn closes with, handed to the model
+                        // for the next one: the same value the page draws its line
+                        // from, so the two cannot name different figures. Before
+                        // `TurnDone`, so a queued line that opens the next turn the
+                        // moment this one ends already finds the note in place.
+                        note_turn_end(
+                            &backend,
+                            stats,
+                            &session_spend,
+                            turn_started.elapsed(),
+                            setup.cfg.turn_line(),
+                        );
                         let _ = event_tx.send(aivora_tui::UiEvent::TurnDone);
                         continue;
                     }
@@ -620,7 +684,10 @@ pub(crate) async fn run_tui(
         let text_emit = text.clone();
         let text_done = text.clone();
         let stats_emit = stats.clone();
+        let spend_emit = session_spend.clone();
         let todos_emit = todos.clone();
+        // The clock starts here, on the turn's own side of the channel.
+        turn_started = std::time::Instant::now();
         let ui_tx = event_tx.clone();
         let backend_turn = backend.clone();
         let ask_turn = ask.clone();
@@ -638,13 +705,21 @@ pub(crate) async fn run_tui(
                 move |envelope| {
                     match &envelope.event {
                         Event::Usage { usage } => {
-                            let mut s = stats_emit.lock().unwrap();
-                            s.input_tokens += usage.input_tokens;
-                            s.output_tokens += usage.output_tokens;
-                            s.usage_reported = true;
+                            {
+                                let mut s = stats_emit.lock().unwrap();
+                                s.input_tokens += usage.input_tokens;
+                                s.output_tokens += usage.output_tokens;
+                                s.usage_reported = true;
+                            }
+                            let mut total = spend_emit.lock().unwrap();
+                            total.0 += usage.input_tokens;
+                            total.1 += usage.output_tokens;
                         }
                         Event::MessageChunk { text, .. } if !text.is_empty() => {
                             stats_emit.lock().unwrap().streamed_text = true;
+                        }
+                        Event::ToolCall { .. } => {
+                            stats_emit.lock().unwrap().tool_calls += 1;
                         }
                         Event::ToolResult { .. } => {
                             stats_emit.lock().unwrap().tool_results += 1;

@@ -29,6 +29,10 @@ pub(crate) struct TurnStats {
     pub(crate) streamed_text: bool,
     /// Tool results observed this turn, for the empty-response rule.
     pub(crate) tool_results: usize,
+    /// Tool calls the turn made, counted from the calls themselves rather than
+    /// from their results: a call the gate refused is a call the page drew, and
+    /// the line a turn closes with counts exactly what the page counts.
+    pub(crate) tool_calls: usize,
 }
 
 /// Drive one turn for any surface.

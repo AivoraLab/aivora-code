@@ -554,3 +554,79 @@ fn the_commit_rule_is_about_commits_and_rides_in_both_modes() {
         "and in the headless one, unchanged: {headless}"
     );
 }
+
+// -----------------------------------------------------------------
+// The line a finished turn is closed with (turn_line)
+// -----------------------------------------------------------------
+
+/// The config of a directory that asks for the line, written through the same
+/// setter the settings panel uses: the key the surface reads is the key a reader's
+/// choice goes to.
+fn dir_with_turn_line(tag: &str, on: bool) -> (TempDir, PathBuf) {
+    let dir = TempDir::new(tag);
+    let path = dir.0.join("aivora.toml");
+    aivora_config::set_turn_line(&path, on).expect("write turn_line");
+    (dir, path)
+}
+
+/// The numbers a finished turn is closed with do not reach the system prompt, in
+/// either state of the switch, and not after turns have run.
+///
+/// This is the test that would fail the day the note is moved into the prompt to
+/// save a message: the prefix is cached as one static block, and a figure that
+/// changes with every turn would cost the whole of that cache on every turn. The
+/// three prompts are compared byte for byte — the switch on, the switch off, and
+/// the switch never written — and the note a turn really produces is checked
+/// against them word by word.
+#[test]
+fn a_turns_numbers_never_reach_the_static_prompt() {
+    // One directory, three states of the file: the prompt names the directory it
+    // stands in, so the only way to compare the two prompts is to change the key
+    // and nothing else.
+    let (dir, path) = dir_with_turn_line("turnline", true);
+    let with_line = prompt_at(&dir.0);
+
+    aivora_config::set_turn_line(&path, false).expect("write turn_line");
+    assert_eq!(
+        with_line,
+        prompt_at(&dir.0),
+        "the prompt is byte-identical with the line off"
+    );
+
+    // And with the key never written at all, which is the state nearly every
+    // installation is in.
+    std::fs::write(&path, "").expect("an empty config");
+    assert_eq!(
+        with_line,
+        prompt_at(&dir.0),
+        "and byte-identical with the key never written"
+    );
+
+    // A turn that really ran, measured the way the page measures one, and the note
+    // the next turn is handed: the words and the figures are both checked, because
+    // a prompt that grew a sentence without numbers would be the same mistake.
+    let spend = aivora_tui::spend::Spend {
+        reported: true,
+        turn_in: 12_000,
+        turn_out: 4_000,
+        session_in: 80_000,
+        session_out: 6_000,
+        tools: 3,
+        elapsed: std::time::Duration::from_secs(12),
+    };
+    let note = spend.note().expect("the turn reported usage");
+    for word in ["Numbers from the harness", "12k", "86k", "tool call", "12s"] {
+        assert!(note.contains(word), "the note names {word}: {note}");
+        assert!(
+            !with_line.contains(word),
+            "and the prompt does not: {word} in {with_line}"
+        );
+    }
+    // Turns having run is not a state the prompt can be built in differently: the
+    // same build, after that turn, is the same bytes.
+    assert_eq!(
+        with_line,
+        prompt_at(&dir.0),
+        "a prompt built after a turn is the prompt built before it"
+    );
+}

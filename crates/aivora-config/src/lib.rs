@@ -45,8 +45,9 @@ pub use models::{
     ModelEntry, DEFAULT_PROFILE_ID,
 };
 pub use settings::{
-    set_auto_update, set_co_author, set_language, set_permission_mode, Language, AUTO_UPDATE_KEY,
-    CO_AUTHOR_KEY, LANGUAGE_KEY, PERMISSIONS_TABLE, PERMISSION_MODES, PERMISSION_MODE_KEY,
+    set_auto_update, set_co_author, set_language, set_permission_mode, set_turn_line, Language,
+    AUTO_UPDATE_KEY, CO_AUTHOR_KEY, LANGUAGE_KEY, PERMISSIONS_TABLE, PERMISSION_MODES,
+    PERMISSION_MODE_KEY, TURN_LINE_KEY,
 };
 pub use skills::{
     discover_skills, enabled_skills, format_skills_for_prompt, format_skills_for_prompt_for,
@@ -356,6 +357,11 @@ pub struct AivoraConfig {
     /// (`co_author = true | false`). Absent means yes.
     #[serde(default)]
     pub co_author: Option<bool>,
+    /// Whether a finished turn is closed with the one line that says what it
+    /// cost — its tokens, the session's, the tool calls it ran and how long it
+    /// took (`turn_line = true | false`). Absent means yes.
+    #[serde(default)]
+    pub turn_line: Option<bool>,
     /// File this config was read from, for `--debug` / `aivora config`.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
@@ -590,6 +596,19 @@ impl AivoraConfig {
     /// Whether a commit the agent writes should name it as a co-author.
     pub fn co_author(&self) -> bool {
         self.co_author.unwrap_or(true)
+    }
+
+    /// Whether a finished turn is closed with the line that says what it cost.
+    ///
+    /// On unless `turn_line = false` was written, for the same reason the two
+    /// switches above are on: what a read costs is a fact about the run rather
+    /// than an opinion, and a reader has to be told to stop reading it. The one
+    /// key turns off both halves of it — the line under the turn and the note the
+    /// model is handed on the next one — because they are the same five numbers,
+    /// and a reader who hides them from the page has not asked for the model to be
+    /// told them instead.
+    pub fn turn_line(&self) -> bool {
+        self.turn_line.unwrap_or(true)
     }
 }
 

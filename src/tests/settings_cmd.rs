@@ -84,11 +84,11 @@ fn refusing_backend(cwd: &Path) -> InProcessBackend {
     )
 }
 
-/// The four rows are the file's and the gate's: the language and the two switches as
+/// The five rows are the file's and the gate's: the language and the three switches as
 /// the config crate resolves them, and the posture the session is really in. The five
 /// words the panel walks are the config crate's own, in its own order.
 #[test]
-fn the_four_rows_are_the_file_and_the_gate() {
+fn the_five_rows_are_the_file_and_the_gate() {
     assert_eq!(
         settings_panel::MODES,
         aivora_config::PERMISSION_MODES,
@@ -101,6 +101,10 @@ fn the_four_rows_are_the_file_and_the_gate() {
     assert_eq!(values.language, Lang::Vi, "the file's language");
     assert!(!values.auto_update, "the file's update switch");
     assert!(!values.co_author, "the file's trailer switch");
+    assert!(
+        values.turn_line,
+        "and the line a turn closes with, which the file never mentions"
+    );
     assert_eq!(values.mode, "plan", "and the posture the gate is in");
 
     // An installation that configured nothing holds the documented defaults.
@@ -112,6 +116,7 @@ fn the_four_rows_are_the_file_and_the_gate() {
         "a run looks for a release unless told not to"
     );
     assert!(values.co_author, "and a commit carries the trailer");
+    assert!(values.turn_line, "and a turn is closed with what it cost");
     assert_eq!(values.mode, "ask");
 }
 
@@ -300,6 +305,69 @@ fn a_prompt_the_session_refuses_is_kept_for_the_next_turn() {
     );
 }
 
+/// The turn-line row writes `turn_line` and stops there: the surface reads the key it is
+/// handed each frame and the note the model gets is read from the file at the end of a
+/// turn, so nothing about the prompt moves — which is the whole point of the note going
+/// into the conversation rather than into the cached prefix.
+#[test]
+fn the_turn_line_row_writes_the_key_and_leaves_the_prompt_alone() {
+    let dir = TempDir::new("settings-turn-line");
+    let mut setup = written_setup(&dir.0, STARTING_POINT);
+    let backend = prompt_backend(&dir.0, "prompt");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let args = Args::parse_from(["aivora", "--no-context-files"]);
+    // The file never mentions the key, so the row opens on the default.
+    assert!(setup.cfg.turn_line(), "the line is on unless asked off");
+    let before = setup.system_prompt.clone();
+
+    answer_settings(
+        &tx,
+        &mut setup,
+        &backend,
+        &[],
+        &args,
+        aivora_tui::UiRequest::SetSetting {
+            key: "turn_line".to_string(),
+            value: OFF.to_string(),
+        },
+    );
+    let said = answer(&rx);
+    assert!(said.note.is_none(), "the write landed");
+    assert_eq!(
+        said.values.map(|values| values.turn_line),
+        Some(false),
+        "the row reads the file back"
+    );
+    assert!(!read(&dir.0).turn_line(), "`turn_line` is written");
+    assert!(
+        !read(&dir.0).co_author(),
+        "and the switch beside it was not touched"
+    );
+    assert_eq!(
+        setup.system_prompt, before,
+        "the prompt is byte-identical: the numbers ride in the conversation, not in it"
+    );
+    assert!(
+        setup.pending_system_prompt.is_none(),
+        "and no prompt was kept waiting either"
+    );
+
+    // And back on, which is one more write and still not a prompt.
+    answer_settings(
+        &tx,
+        &mut setup,
+        &backend,
+        &[],
+        &args,
+        aivora_tui::UiRequest::SetSetting {
+            key: "turn_line".to_string(),
+            value: ON.to_string(),
+        },
+    );
+    assert!(read(&dir.0).turn_line(), "`turn_line` is on again");
+    assert_eq!(setup.system_prompt, before, "still the same prompt");
+}
+
 /// The posture row writes `[permissions] mode` and hands the gate the same word by the
 /// door every other posture change uses: the session is moved, and the surface is told
 /// what is really in force.
@@ -413,9 +481,9 @@ fn a_write_that_fails_says_why_and_changes_nothing() {
 }
 
 /// `/settings` is answered on both surfaces, and the listing a surface without a frame
-/// prints is the panel's four rows: the same names, the same values, in both languages.
+/// prints is the panel's five rows: the same names, the same values, in both languages.
 #[test]
-fn the_listing_prints_the_four_rows_on_both_surfaces() {
+fn the_listing_prints_the_five_rows_on_both_surfaces() {
     assert!(REPL_COMMANDS.contains(&"settings"), "the REPL has no arm");
     assert!(TUI_COMMANDS.contains(&"settings"), "the TUI has no arm");
     let help = aivora_tui::commands::help(Lang::En);
@@ -426,7 +494,7 @@ fn the_listing_prints_the_four_rows_on_both_surfaces() {
     let english = settings_listing(&setup.cfg, PermissionMode::Plan, Lang::En);
     let vietnamese = settings_listing(&setup.cfg, PermissionMode::Plan, Lang::Vi);
     let rows: Vec<&str> = english.lines().collect();
-    assert_eq!(rows.len(), 4, "one row per setting: {english}");
+    assert_eq!(rows.len(), 5, "one row per setting: {english}");
     for (at, item) in settings_panel::Item::ALL.iter().enumerate() {
         let name = item.name(Lang::En);
         assert!(
@@ -442,14 +510,19 @@ fn the_listing_prints_the_four_rows_on_both_surfaces() {
     );
     assert!(rows[1].ends_with("off"), "the file's switch: {:?}", rows[1]);
     assert!(
-        rows[3].ends_with("plan"),
-        "the gate's posture: {:?}",
+        rows[3].ends_with("on"),
+        "the line a turn closes with, which the file left alone: {:?}",
         rows[3]
+    );
+    assert!(
+        rows[4].ends_with("plan"),
+        "the gate's posture: {:?}",
+        rows[4]
     );
     // The same four rows in the other language: the names move, the two keys and the
     // posture do not.
     assert_ne!(english, vietnamese, "both listings are written");
-    assert_eq!(vietnamese.lines().count(), 4);
+    assert_eq!(vietnamese.lines().count(), 5);
     assert!(
         vietnamese
             .lines()

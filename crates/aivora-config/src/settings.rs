@@ -1,6 +1,7 @@
 //! Settings that describe the tool rather than a provider: what language the
-//! interface speaks, whether it keeps itself current, and whether a commit it
-//! writes is signed as partly its own.
+//! interface speaks, whether it keeps itself current, whether a commit it writes
+//! is signed as partly its own, and whether a finished turn is closed with the
+//! line that says what it cost.
 //!
 //! They live in one module because they are one kind of thing — a preference with
 //! a defensible default, written only when somebody decides otherwise. An absent
@@ -70,6 +71,8 @@ pub const LANGUAGE_KEY: &str = "language";
 pub const AUTO_UPDATE_KEY: &str = "auto_update";
 /// Key of the commit co-author setting.
 pub const CO_AUTHOR_KEY: &str = "co_author";
+/// Key of the setting that closes a finished turn with what it cost.
+pub const TURN_LINE_KEY: &str = "turn_line";
 
 /// Write `language` as the config's `language` key.
 pub fn set_language(config_path: &Path, language: Language) -> Result<()> {
@@ -84,6 +87,11 @@ pub fn set_auto_update(config_path: &Path, on: bool) -> Result<()> {
 /// Write `co_author` as the config's `co_author` key.
 pub fn set_co_author(config_path: &Path, on: bool) -> Result<()> {
     set_scalar(config_path, CO_AUTHOR_KEY, Value::from(on))
+}
+
+/// Write `turn_line` as the config's `turn_line` key.
+pub fn set_turn_line(config_path: &Path, on: bool) -> Result<()> {
+    set_scalar(config_path, TURN_LINE_KEY, Value::from(on))
 }
 
 /// Put `value` at `key`, keeping everything else in the file exactly as it is.

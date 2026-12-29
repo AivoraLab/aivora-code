@@ -579,6 +579,28 @@ impl InProcessBackend {
         true
     }
 
+    /// Hand the session what the turn that just ended cost, in the words the
+    /// surface drew its line with, or `None` for nothing at all.
+    ///
+    /// The numbers are the surface's, not this crate's: a turn is measured where it
+    /// is drawn — the usage events and the clock are both there — so this carries a
+    /// sentence and adds no second arithmetic. It reaches the model as one more
+    /// user message at the start of the next turn, never as part of the system
+    /// prompt: that prefix is cached, and a number that changes with every turn
+    /// would throw the whole of it away each time.
+    ///
+    /// Returns false while a turn runs, for the reason the setters around it
+    /// refuse: the agent belongs to that turn, and a turn already under way is
+    /// answered with the note it started with.
+    pub fn set_turn_note(&self, note: Option<String>) -> bool {
+        let mut guard = self.shared.state.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        state.agent.set_turn_note(note);
+        true
+    }
+
     /// Hand the session the tools that are not part of this build: an MCP
     /// server's table, which exists only once a server has answered.
     ///

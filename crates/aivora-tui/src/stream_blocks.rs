@@ -10,6 +10,9 @@ fn app() -> App {
         busy: false,
         tokens_in: 0,
         tokens_out: 0,
+        turn_in: 0,
+        turn_out: 0,
+        turn_reported: false,
         status: "ready".into(),
         approval: None,
         shark_error_until: None,
@@ -6121,12 +6124,13 @@ fn next_settings_request(rx: &std::sync::mpsc::Receiver<UiRequest>) -> (String, 
     }
 }
 
-/// The four values a test's answer carries, drawn in `lang`.
-fn four_values(lang: Lang) -> settings_panel::Settings {
+/// The five values a test's answer carries, drawn in `lang`.
+fn five_values(lang: Lang) -> settings_panel::Settings {
     settings_panel::Settings {
         language: lang,
         auto_update: false,
         co_author: true,
+        turn_line: true,
         mode: "plan".to_string(),
     }
 }
@@ -6150,7 +6154,7 @@ fn the_settings_dock_opens_with_a_question_and_draws_its_four_rows() {
 
     // The answer is the four values, and the frame says them in the language the
     // dock speaks.
-    a.take_settings(four_values(Lang::Vi));
+    a.take_settings(five_values(Lang::Vi));
     let rows = drawn(&mut a, 100, 30).join("\n");
     assert!(rows.contains("Cài đặt"), "the title: {rows}");
     for name in [
@@ -6189,7 +6193,7 @@ fn the_settings_dock_opens_with_a_question_and_draws_its_four_rows() {
 }
 
 /// `Space` on a row asks the binary to write that setting, and the value it asks for
-/// is the one the row was moved to: the language, the two switches, and a posture
+/// is the one the row was moved to: the language, the three switches, and a posture
 /// that steps rather than turning over.
 #[test]
 fn a_change_on_a_settings_row_asks_the_binary_to_write_it() {
@@ -6197,7 +6201,7 @@ fn a_change_on_a_settings_row_asks_the_binary_to_write_it() {
     let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
     a.requests = Some(tx);
     a.open_settings();
-    a.take_settings(four_values(Lang::En));
+    a.take_settings(five_values(Lang::En));
 
     // The language first: `en` steps to `vi`, and the request names the row by the
     // key the config file keeps it under.
@@ -6219,6 +6223,14 @@ fn a_change_on_a_settings_row_asks_the_binary_to_write_it() {
     assert_eq!(
         next_settings_request(&rx),
         ("co_author".to_string(), "off".to_string())
+    );
+    // The turn line, which opened on too: one press takes the line away, and the
+    // key the request names is the one the config file keeps it under.
+    a.settings_key(KeyCode::Down);
+    a.settings_key(KeyCode::Char(' '));
+    assert_eq!(
+        next_settings_request(&rx),
+        ("turn_line".to_string(), "off".to_string())
     );
     // The posture steps to the next word in the ring, and `right` is the same press.
     a.settings_key(KeyCode::Down);
@@ -6244,7 +6256,7 @@ fn a_press_on_a_settings_row_chooses_and_then_changes_it() {
     let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
     a.requests = Some(tx);
     a.open_settings();
-    a.take_settings(four_values(Lang::En));
+    a.take_settings(five_values(Lang::En));
     let _ = rx.try_recv();
     drawn(&mut a, 100, 30);
 
@@ -6294,7 +6306,7 @@ fn a_press_on_a_settings_row_chooses_and_then_changes_it() {
     let (tx, rx) = std::sync::mpsc::channel::<UiRequest>();
     b.requests = Some(tx);
     b.open_settings();
-    b.take_settings(four_values(Lang::En));
+    b.take_settings(five_values(Lang::En));
     let _ = rx.try_recv();
     drawn(&mut b, 100, 30);
     b.press(10, 0);
@@ -6311,7 +6323,7 @@ fn a_refused_write_lands_in_the_dock_or_in_the_transcript() {
     let (tx, _rx) = std::sync::mpsc::channel::<UiRequest>();
     a.requests = Some(tx);
     a.open_settings();
-    a.take_settings(four_values(Lang::En));
+    a.take_settings(five_values(Lang::En));
     a.take_settings_applied(Some("could not write language".to_string()));
     let rows = drawn(&mut a, 100, 30).join("\n");
     assert!(rows.contains("could not write language"), "{rows}");
@@ -6613,4 +6625,118 @@ fn the_notice_is_drawn_in_the_language_the_run_speaks() {
             "the same shape in either language: {row:?}"
         );
     }
+}
+
+/// A turn one tool call, so the line under it has a count to name.
+fn turn_with_one_call(a: &mut App, session: (u64, u64), turn: (u64, u64)) {
+    a.begin_turn();
+    a.push_entry(Entry::user("quét dự án"));
+    a.push_entry(Entry::Tool {
+        name: "read_file".into(),
+        detail: "src/main.rs".into(),
+        result: Some(ToolResult {
+            ok: true,
+            text: "fn main() {}".into(),
+        }),
+    });
+    a.push_entry(Entry::Assistant("xong".into()));
+    a.tokens_in = session.0;
+    a.tokens_out = session.1;
+    a.turn_in = turn.0;
+    a.turn_out = turn.1;
+    a.turn_reported = true;
+    a.busy_since = Some(Instant::now() - Duration::from_secs(12));
+}
+
+/// A finished turn is closed with one dim line: what this turn spent, what the
+/// session has spent, how many calls it ran, and how long it took — the last row
+/// of the turn it belongs to rather than a row of the frame.
+#[test]
+fn a_finished_turn_is_closed_with_what_it_cost() {
+    let mut a = app();
+    turn_with_one_call(&mut a, (80_000, 6_000), (12_000, 4_000));
+    a.close_turn();
+
+    let lines = text(&a, 80);
+    assert_eq!(
+        lines.last().unwrap(),
+        "12k in · 4k out · session 86k · 1 tool call · 12s",
+        "the turn's numbers, the session's, the calls and the clock: {lines:?}"
+    );
+    // One row and no frame around it: it closes the answer above it.
+    let above = &lines[lines.len() - 2];
+    assert_eq!(above, "xong", "the answer is the row above it: {lines:?}");
+    // Dim, which is the note colour the summary's own `· 12s` wears: a number a
+    // reader can look at without being spoken to.
+    let drawn = a.transcript(80, transcript::PULSE_SOLID);
+    let colspan = drawn.lines.last().expect("a row for the turn");
+    assert!(
+        colspan
+            .spans
+            .iter()
+            .all(|span| span.style.fg == Some(NOTE.color())),
+        "the whole row is one quiet colour: {colspan:?}"
+    );
+}
+
+/// A turn whose provider reported nothing has nothing to draw: silence is not a
+/// zero, and a line of zeros would say the run was free.
+#[test]
+fn a_turn_that_reported_no_usage_is_closed_with_nothing() {
+    let mut a = app();
+    a.begin_turn();
+    a.push_entry(Entry::user("chào"));
+    a.push_entry(Entry::Assistant("chào cậu".into()));
+    // The clock ran and the session has numbers from turns before this one, and
+    // still there is nothing to say about this turn.
+    a.busy_since = Some(Instant::now() - Duration::from_secs(9));
+    a.tokens_in = 40_000;
+    a.tokens_out = 2_000;
+    a.close_turn();
+
+    assert!(
+        !a.entries
+            .iter()
+            .any(|entry| matches!(entry, Entry::Spend(_))),
+        "no row was added"
+    );
+    let lines = text(&a, 80);
+    assert_eq!(lines.last().unwrap(), "chào cậu", "{lines:?}");
+    assert!(
+        !lines.iter().any(|line| line.contains("session")),
+        "nothing was drawn: {lines:?}"
+    );
+}
+
+/// The one preference is off in the file, so the page draws no line; and a run
+/// that was handed no preference at all has it on, which is what an installation
+/// that configured nothing reads.
+#[test]
+fn a_turn_line_the_reader_turned_off_is_not_drawn() {
+    assert!(
+        Options::default().turn_line,
+        "a surface handed nothing closes a turn with what it cost"
+    );
+
+    let mut a = app();
+    a.options.turn_line = false;
+    turn_with_one_call(&mut a, (80_000, 6_000), (12_000, 4_000));
+    a.close_turn();
+    let lines = text(&a, 80);
+    assert_eq!(
+        lines.last().unwrap(),
+        "xong",
+        "no line under the turn: {lines:?}"
+    );
+
+    // And the same turn with the line wanted does draw it: the switch is the only
+    // difference between the two frames.
+    a.options.turn_line = true;
+    a.busy_since = Some(Instant::now() - Duration::from_secs(12));
+    a.close_turn();
+    let lines = text(&a, 80);
+    assert!(
+        lines.last().unwrap().starts_with("12k in"),
+        "the line is back: {lines:?}"
+    );
 }

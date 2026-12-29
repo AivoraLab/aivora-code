@@ -14,6 +14,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::lang::{self, Lang};
+use crate::spend;
 use crate::{
     ASSIST_TEXT, CODE_TEXT, CYAN, ERR, GROUP, GROUP_BAR, NOTE, OK, PROMPT, RULE, THOUGHT_TEXT,
     TOOL_DETAIL, TOOL_NAME, USER_TEXT,
@@ -43,6 +44,14 @@ pub enum Entry {
     },
     /// A line from the harness: notices, slash-command output.
     Note(String),
+    /// What the turn above it cost, drawn as the last row of that turn: the dim
+    /// line a finished turn is closed with.
+    ///
+    /// It carries the numbers rather than the finished text, so a page told to
+    /// speak another language redraws the row in it like every other row — and it
+    /// is an entry rather than a row of the frame, because it belongs to the turn
+    /// it closes and has to scroll away with it.
+    Spend(spend::Spend),
 }
 
 /// What a tool call produced.
@@ -89,7 +98,11 @@ impl Entry {
     }
 
     /// The block's visual lines, wrapped to `width` columns.
-    pub fn lines(&self, width: usize) -> Vec<Line<'static>> {
+    ///
+    /// `lang` is the page's, not the block's: every word a block draws comes from
+    /// the tables at draw time, so a language changed mid-session reaches the rows
+    /// that were already on screen.
+    pub fn lines(&self, width: usize, lang: Lang) -> Vec<Line<'static>> {
         let mut out = Vec::new();
         match self {
             Entry::User { text, steered } => {
@@ -124,6 +137,14 @@ impl Entry {
             }
             Entry::Note(text) => {
                 push_wrapped(&mut out, "", Style::default(), 2, text, note_style(), width)
+            }
+            // No marker and no indent: the row closes the turn above it, and the
+            // sentence it writes is one line however wide the page is, because a
+            // wrapped count reads as two facts.
+            Entry::Spend(cost) => {
+                if let Some(line) = cost.line(lang) {
+                    out.push(line);
+                }
             }
         }
         out
@@ -198,8 +219,9 @@ pub fn transcript_lines(
                     Entry::Thought(_) | Entry::Tool { .. } => items.push((at, &entries[at])),
                     // The answer, and any note that landed during the turn —
                     // such as why it stopped — belongs below the tree, not
-                    // inside it, and must not vanish.
-                    Entry::Assistant(_) | Entry::Note(_) => after.push(at),
+                    // inside it, and must not vanish. So does the line the turn
+                    // is closed with, which is the last thing a turn has to say.
+                    Entry::Assistant(_) | Entry::Note(_) | Entry::Spend(_) => after.push(at),
                     _ => {}
                 }
                 at += 1;
@@ -262,8 +284,12 @@ pub fn transcript_lines(
             // What the model said in between follows, so the page reads as
             // "what it did" then "what it said".
             for index in after {
-                out.push(Line::default());
-                out.extend(entries[index].lines(width));
+                // No air above the spend line: it closes the answer it sits
+                // under rather than opening a paragraph of its own.
+                if !matches!(entries[index], Entry::Spend(_)) {
+                    out.push(Line::default());
+                }
+                out.extend(entries[index].lines(width, lang));
             }
             continue;
         }
@@ -276,7 +302,7 @@ pub fn transcript_lines(
         let steered = matches!(entry, Entry::User { steered: true, .. });
         let opening = matches!(entry, Entry::User { .. });
         let first = out.len();
-        out.extend(entry.lines(width));
+        out.extend(entry.lines(width, lang));
         if opening {
             prompts.push(Prompt {
                 first,
@@ -509,7 +535,9 @@ fn push_group(
         Span::styled(label, Style::default().fg(GROUP.color())),
     ];
     if let Some(elapsed) = durations.get(group_key) {
-        let span = format_elapsed(*elapsed);
+        // The same spelling the line under the turn and the note the model reads
+        // use, from one place: three durations in one page must not disagree.
+        let span = spend::elapsed_text(*elapsed);
         if !span.is_empty() {
             head.push(Span::styled(
                 format!(" · {span}"),
@@ -548,24 +576,6 @@ fn push_group(
             group: true,
         },
     });
-}
-
-/// How long a turn took, in three scales: whole seconds below a minute, minutes
-/// and seconds below an hour, then hours, minutes and seconds. Empty under a
-/// second, because a duration nobody can feel only makes the line longer.
-fn format_elapsed(elapsed: std::time::Duration) -> String {
-    let seconds = elapsed.as_secs();
-    match seconds {
-        0 => String::new(),
-        1..=59 => format!("{seconds}s"),
-        60..=3599 => format!("{}m {}s", seconds / 60, seconds % 60),
-        _ => format!(
-            "{}h {}m {}s",
-            seconds / 3600,
-            (seconds % 3600) / 60,
-            seconds % 60
-        ),
-    }
 }
 
 /// The marker one item wears, from whether it is open and whether it is the one

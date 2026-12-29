@@ -71,6 +71,10 @@ mod queue;
 mod selection;
 pub mod sessions;
 mod sessions_view;
+// What a finished turn cost: the dim line under it and the note the model is
+// handed on the next one. Public because the binary composes that note from the
+// same value the page draws, which is the only way the two can agree.
+pub mod spend;
 // The "Settings" dock: the panel the composer opens with `/settings`, where the
 // language, the two switches a run keeps in its config file and the gate's posture
 // are each one row away from their next value.

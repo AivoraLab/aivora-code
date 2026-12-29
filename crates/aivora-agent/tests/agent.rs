@@ -1868,3 +1868,121 @@ fn a_turn_that_finished_is_left_alone() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What the turn before this one cost reaches the model as one more user message
+/// at the end of this turn's context: after the reader's own words, never in the
+/// system prompt, and never announced.
+///
+/// The two halves are one property. A note announced as a user message would be
+/// drawn as a prompt bubble carrying words nobody typed, and a note written into
+/// the system prompt would change the cached prefix of every request — the one
+/// block a provider can charge for once — on every turn.
+#[test]
+fn the_note_of_a_finished_turn_reaches_the_model_without_a_bubble() {
+    const NOTE: &str = "Numbers from the harness, not from the user: the turn before this one \
+                        spent 12k input and 4k output tokens, and this session has spent 86k in \
+                        all, ran 3 tool calls, and took 12s. Nothing here asks for an answer.";
+
+    let stub = stub(vec![text_reply("done"), text_reply("again")]);
+    let mut h = Harness::new(&stub, Some(3));
+    let prefix = h.history[0].content.clone().unwrap_or_default();
+    h.agent.set_turn_note(Some(NOTE.to_string()));
+    h.turn("go", &mut |_, _| Approval::Deny);
+
+    // The request the model was sent: the prefix exactly as it was, the reader's
+    // own message, then the numbers at the end of the context.
+    let sent = stub.requests.lock().unwrap()[0].clone();
+    let messages = sent["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a message list: {sent}"));
+    let roles: Vec<&str> = messages
+        .iter()
+        .filter_map(|message| message["role"].as_str())
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["system", "user", "user"],
+        "the note is one message, after the question: {sent}"
+    );
+    assert_eq!(
+        messages[0]["content"].as_str(),
+        Some(prefix.as_str()),
+        "the cached prefix is byte-identical: {sent}"
+    );
+    assert_eq!(messages[1]["content"].as_str(), Some("go"));
+    assert!(
+        messages[2]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Numbers from the harness"),
+        "and the note is the last thing the model reads: {sent}"
+    );
+
+    // Nothing announced it to a surface: one user message was emitted, and it is
+    // the one the reader typed.
+    {
+        let events = h.events.lock().unwrap();
+        let said: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::UserMessage { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            said,
+            vec!["go"],
+            "a note is not a prompt bubble: no second user message was emitted"
+        );
+    }
+    // It is in the conversation, though, which is where the next turn reads it.
+    assert!(
+        h.history.iter().any(|message| message.role == "user"
+            && message
+                .content
+                .as_deref()
+                .is_some_and(|text| text.contains("Numbers from the harness"))),
+        "the note joined the history"
+    );
+    // And it is read once: the surface hands over nothing a second time, so the
+    // turn after this one finds the note in the conversation it already had and
+    // no second copy of it.
+    h.turn("again", &mut |_, _| Approval::Deny);
+    let next = stub.requests.lock().unwrap()[1].clone();
+    let copies = next["messages"]
+        .as_array()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|message| {
+                    message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("Numbers from the harness"))
+                })
+                .count()
+        })
+        .unwrap_or_default();
+    assert_eq!(copies, 1, "the note is not repeated: {next}");
+}
+
+/// A turn that was handed no note sends no note: the switch that turns the line
+/// off leaves the conversation exactly as it was.
+#[test]
+fn a_turn_with_no_note_adds_no_message() {
+    let stub = stub(vec![text_reply("done")]);
+    let mut h = Harness::new(&stub, Some(3));
+    h.agent.set_turn_note(None);
+    h.turn("go", &mut |_, _| Approval::Deny);
+
+    let sent = stub.requests.lock().unwrap()[0].clone();
+    let roles: Vec<&str> = sent["messages"]
+        .as_array()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter_map(|message| message["role"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(roles, vec!["system", "user"], "{sent}");
+}

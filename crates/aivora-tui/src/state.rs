@@ -106,16 +106,22 @@ pub struct Options {
     /// file. [`Lang::En`] when nobody chose: an installation that has configured
     /// nothing has not chosen a language either.
     pub language: Lang,
+    /// Whether a finished turn is closed with the line that says what it cost.
+    /// On unless the config file says `turn_line = false`: the numbers are a fact
+    /// about the run, and a reader has to be told to stop reading them.
+    pub turn_line: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
         // A surface that was handed nothing still pins, still says nothing
-        // about a window it was not told about, and speaks English.
+        // about a window it was not told about, speaks English, and closes a turn
+        // with what it cost.
         Options {
             sticky_prompt: true,
             context_limit: 0,
             language: Lang::default(),
+            turn_line: true,
         }
     }
 }
@@ -154,6 +160,13 @@ pub(crate) struct App {
     pub(crate) busy: bool,
     pub(crate) tokens_in: u64,
     pub(crate) tokens_out: u64,
+    /// What the turn in progress has spent so far, and whether the provider said
+    /// anything at all: the session totals above cannot be read back out of a
+    /// part of them, and a turn that reported nothing must not be drawn as a row
+    /// of zeros. Both are cleared when a turn opens.
+    pub(crate) turn_in: u64,
+    pub(crate) turn_out: u64,
+    pub(crate) turn_reported: bool,
     pub(crate) status: String,
     pub(crate) approval: Option<(String, String, Sender<ApprovalChoice>, usize)>,
     pub(crate) shark_error_until: Option<Instant>,

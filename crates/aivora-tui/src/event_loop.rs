@@ -194,6 +194,9 @@ fn run_inner(
         busy: false,
         tokens_in: 0,
         tokens_out: 0,
+        turn_in: 0,
+        turn_out: 0,
+        turn_reported: false,
         status: "ready".into(),
         approval: None,
         shark_error_until: None,
@@ -363,6 +366,12 @@ fn run_inner(
                 UiEvent::Usage { input, output } => {
                     app.tokens_in += input;
                     app.tokens_out += output;
+                    // The turn's own share, and the fact that there was one: the
+                    // line the turn closes with is drawn from these three, and a
+                    // turn whose provider said nothing must draw nothing.
+                    app.turn_in += input;
+                    app.turn_out += output;
+                    app.turn_reported = true;
                     // The window is filled by the last request, not by the
                     // session: summing every turn would report a context
                     // several times the size of the one being sent.
@@ -495,6 +504,9 @@ fn run_inner(
                     app.busy_since = None;
                     app.tokens_in = 0;
                     app.tokens_out = 0;
+                    app.turn_in = 0;
+                    app.turn_out = 0;
+                    app.turn_reported = false;
                     app.last_usage = None;
                     app.turn_opened = false;
                     // The plan goes with the conversation it was written in,
@@ -515,6 +527,11 @@ fn run_inner(
                     app.approval = Some((tool, arguments, reply, 0));
                 }
                 UiEvent::TurnDone => {
+                    // The last thing a finished turn says is what it cost: one dim
+                    // row under it, drawn from the numbers this surface summed as
+                    // they arrived. Nothing is asked of the binary, and nothing is
+                    // invented — see [`App::close_turn`].
+                    app.close_turn();
                     if let (Some(since), Some(start)) = (app.busy_since, app.turn_start()) {
                         app.durations.insert(start, since.elapsed());
                     }

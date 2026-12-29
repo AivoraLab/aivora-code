@@ -411,6 +411,18 @@ pub struct Agent {
     /// Reads the run already has, so a second identical one costs nothing; see
     /// [`read_cache`].
     read_cache: read_cache::ReadCache,
+    /// What the turn before this one cost, in the words the model is handed it:
+    /// one more user message, added when the next turn opens.
+    ///
+    /// A sentence rather than five numbers because the surface that measured them
+    /// is the one that owns the wording — the same value it drew its line from —
+    /// and this crate has no business inventing a second spelling of `1.2k`. What
+    /// arrives here is put in the conversation and nowhere else: it is not part of
+    /// the system prompt, which is the cached prefix of every request and would be
+    /// billed again in full if a number that changes were written into it, and it
+    /// is not announced to the surface, which would draw a prompt bubble carrying
+    /// words the reader never typed.
+    turn_note: Option<String>,
 }
 
 impl Agent {
@@ -448,7 +460,20 @@ impl Agent {
             signals: stall::TurnSignals::default(),
             stall_nudge: stall::StallNudge::new(stall::MAX_STALL_NUDGES),
             read_cache: read_cache::ReadCache::new(),
+            turn_note: None,
         }
+    }
+
+    /// Hand over what the turn that just ended cost, or `None` to hand over
+    /// nothing, for the next turn to read.
+    ///
+    /// The words are the surface's: it measured the turn and it wrote the line the
+    /// reader saw, so a note written here instead would be a second sentence
+    /// saying the same numbers a second way. It is read once and dropped, so a
+    /// turn that runs while the next one is starting cannot be described by
+    /// numbers from two turns back.
+    pub fn set_turn_note(&mut self, note: Option<String>) {
+        self.turn_note = note;
     }
 
     /// Install a fresh cancellation token for the turn about to run and
@@ -781,6 +806,20 @@ impl Agent {
         // user message too, so recomputing this from the history would drift
         // onto the steering and let a compaction summarise the real request.
         let mut turn_start = history.len() - 1;
+        // What the turn before this one cost, as the surface last measured it:
+        // one more user message, at the end of this turn's context, so the model
+        // reads the numbers of the turn it just finished rather than of the one it
+        // is answering.
+        //
+        // Nothing is emitted for it. A stall nudge goes into the same conversation
+        // the same way, but a nudge is a request the model must act on and this is
+        // a fact about the run — a prompt bubble carrying it would read as
+        // something the reader typed, and the page already said these numbers in
+        // the line under the turn they belong to. It is added after `turn_start`
+        // is taken, so the anchor of this turn stays the user's own message.
+        if let Some(note) = self.turn_note.take() {
+            history.push(Message::user(&note));
+        }
 
         let mut tools_run = 0usize;
         let mut tools_denied = 0usize;

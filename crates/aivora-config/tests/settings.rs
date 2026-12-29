@@ -1,11 +1,11 @@
-//! The three settings that describe the tool rather than a provider.
+//! The four settings that describe the tool rather than a provider.
 //!
 //! Every test here works in a directory of its own: nothing in this file may read
 //! or write the state directory of the account running the suite.
 
 use aivora_config::{
-    set_auto_update, set_co_author, set_language, set_permission_mode, AivoraConfig, Language,
-    AUTO_UPDATE_KEY, CO_AUTHOR_KEY, LANGUAGE_KEY,
+    set_auto_update, set_co_author, set_language, set_permission_mode, set_turn_line, AivoraConfig,
+    Language, AUTO_UPDATE_KEY, CO_AUTHOR_KEY, LANGUAGE_KEY, TURN_LINE_KEY,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -59,6 +59,11 @@ fn an_absent_key_is_the_documented_default() {
     assert_eq!(cfg.auto_update, None);
     assert!(cfg.co_author(), "the co-author line is the default");
     assert_eq!(cfg.co_author, None);
+    assert!(
+        cfg.turn_line(),
+        "a finished turn is closed with what it cost unless asked not to"
+    );
+    assert_eq!(cfg.turn_line, None);
 
     match saved {
         Some(value) => std::env::set_var("AIVORA_NO_UPDATE_CHECK", value),
@@ -77,11 +82,14 @@ fn every_setting_is_written_and_reads_back() {
     set_language(&path, Language::Vi).expect("language");
     set_auto_update(&path, false).expect("auto_update");
     set_co_author(&path, false).expect("co_author");
+    set_turn_line(&path, false).expect("turn_line");
 
     let cfg = load(&dir);
     assert_eq!(cfg.language(), Language::Vi);
     assert_eq!(cfg.auto_update, Some(false));
     assert_eq!(cfg.co_author, Some(false));
+    assert_eq!(cfg.turn_line, Some(false));
+    assert!(!cfg.turn_line(), "the line is off because the file says so");
 
     let text = std::fs::read_to_string(&path).expect("the file");
     assert!(text.contains("# what this installation is for"), "{text}");
@@ -96,6 +104,7 @@ fn every_setting_is_written_and_reads_back() {
         "{text}"
     );
     assert!(text.contains(&format!("{CO_AUTHOR_KEY} = false")), "{text}");
+    assert!(text.contains(&format!("{TURN_LINE_KEY} = false")), "{text}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

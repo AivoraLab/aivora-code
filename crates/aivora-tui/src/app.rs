@@ -236,13 +236,57 @@ impl App {
 
     /// Start the clock of a turn the queue is opening.
     ///
-    /// The three fields `submit` sets for a typed prompt, kept apart so a message
-    /// that leaves the queue opens its turn the same way a typed one does — the
-    /// line has to say how long this turn has been going, not the one before it.
+    /// The fields `submit` sets for a typed prompt, kept apart so a message that
+    /// leaves the queue opens its turn the same way a typed one does — the line
+    /// has to say how long this turn has been going, not the one before it. The
+    /// turn's own spend starts at nothing here for the same reason: the session's
+    /// totals are a running sum, and the turn's are not.
     pub(crate) fn begin_turn(&mut self) {
         self.busy = true;
         self.busy_since = Some(Instant::now());
         self.status = "working".into();
+        self.turn_in = 0;
+        self.turn_out = 0;
+        self.turn_reported = false;
+    }
+
+    /// Close a finished turn with the one line that says what it cost.
+    ///
+    /// Everything here is a reading of what the surface already holds: the usage
+    /// events it summed for the turn, the session totals beside them, the tool
+    /// calls of the turn in its own transcript, and the clock it opened with. No
+    /// new event carries any of it, and nothing is asked of the binary — a surface
+    /// that had to be told would be a second place for the same arithmetic.
+    ///
+    /// Two things must both hold before a row is spent: the reader has to want the
+    /// line (see [`Options::turn_line`]), and the provider has to have reported
+    /// something. A turn that said nothing gets no row — a line of zeros would
+    /// claim the run was free, which is not what silence means.
+    pub(crate) fn close_turn(&mut self) {
+        let cost = spend::Spend {
+            reported: self.turn_reported,
+            turn_in: self.turn_in,
+            turn_out: self.turn_out,
+            session_in: self.tokens_in,
+            session_out: self.tokens_out,
+            tools: self.turn_tools(),
+            elapsed: self.busy_elapsed().unwrap_or_default(),
+        };
+        if !self.options.turn_line || cost.text(self.lang()).is_none() {
+            return;
+        }
+        self.push_entry(Entry::Spend(cost));
+    }
+
+    /// The tool calls of the turn in progress: counted where the page counts them
+    /// for the summary it folds the turn to, so the two rows of a turn cannot
+    /// report two different numbers of calls.
+    fn turn_tools(&self) -> usize {
+        let from = self.turn_start().unwrap_or(0);
+        self.entries[from..]
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Tool { .. }))
+            .count()
     }
 
     /// Fold every group: the page becomes one line per thing the agent did.

@@ -163,6 +163,68 @@ pub mod footer {
     };
 }
 
+/// The line a finished turn is closed with: what it spent, what the session has
+/// spent, what it ran and how long it took.
+///
+/// A module of its own because the words are a row's rather than a sentence's:
+/// each one is the same few letters in both languages, and what varies is where
+/// the count goes around them.
+pub mod spend {
+    use super::{Lang, Words};
+
+    /// The turn's own two counts. The count comes first, as in the footer's
+    /// `23k`, because these two are read as a pair and compared with each other.
+    const IN: Words = Words {
+        en: "{count} in",
+        vi: "{count} vào",
+    };
+    const OUT: Words = Words {
+        en: "{count} out",
+        vi: "{count} ra",
+    };
+    /// The session's running total, which both of the above are a part of: one
+    /// figure, so a reader watches one number grow rather than four.
+    const SESSION: Words = Words {
+        en: "session {count}",
+        vi: "cả phiên {count}",
+    };
+    /// The tool calls the turn ran, for a count of exactly one and for every
+    /// other count: English inflects the noun, Vietnamese does not.
+    const ONE_TOOL: Words = Words {
+        en: "1 tool call",
+        vi: "1 lần gọi công cụ",
+    };
+    const MANY_TOOLS: Words = Words {
+        en: "{count} tool calls",
+        vi: "{count} lần gọi công cụ",
+    };
+
+    /// The turn's input, as the line writes it: `1.2k in`.
+    pub fn counted_in(lang: Lang, count: &str) -> String {
+        IN.of(lang).replace("{count}", count)
+    }
+
+    /// The turn's output, as the line writes it: `340 out`.
+    pub fn counted_out(lang: Lang, count: &str) -> String {
+        OUT.of(lang).replace("{count}", count)
+    }
+
+    /// The session's total, as the line writes it: `session 5.6k`.
+    pub fn session(lang: Lang, count: &str) -> String {
+        SESSION.of(lang).replace("{count}", count)
+    }
+
+    /// The tool calls of the turn, or nothing for a turn that ran none: a part of
+    /// the line that has nothing in it is left out rather than written as a zero.
+    pub fn tools(lang: Lang, count: usize) -> Option<String> {
+        match count {
+            0 => None,
+            1 => Some(ONE_TOOL.of(lang).to_string()),
+            count => Some(MANY_TOOLS.of(lang).replace("{count}", &count.to_string())),
+        }
+    }
+}
+
 /// The transcript: what a finished turn did, in one line, and the two labels its
 /// items carry.
 pub mod transcript {
@@ -766,7 +828,7 @@ pub mod settings {
         en: "Settings",
         vi: "Cài đặt",
     };
-    /// The four rows, by the name of the setting each one holds.
+    /// The five rows, by the name of the setting each one holds.
     pub const LANGUAGE: Words = Words {
         en: "Language",
         vi: "Ngôn ngữ",
@@ -778,6 +840,11 @@ pub mod settings {
     pub const CO_AUTHOR: Words = Words {
         en: "Commit co-author",
         vi: "Co-author commit",
+    };
+    /// The row that decides whether a finished turn is closed with what it cost.
+    pub const TURN_LINE: Words = Words {
+        en: "Turn line",
+        vi: "Dòng cuối lượt",
     };
     pub const MODE: Words = Words {
         en: "Permission mode",
@@ -795,6 +862,10 @@ pub mod settings {
     pub const CO_AUTHOR_HINT: Words = Words {
         en: "the commits a run writes carry the co-author trailer",
         vi: "commit do phiên này viết mang dòng co-author",
+    };
+    pub const TURN_LINE_HINT: Words = Words {
+        en: "close a finished turn with its tokens, the session's, its tool calls and its clock",
+        vi: "khép mỗi lượt bằng token của lượt, của phiên, số lần gọi công cụ và thời gian chạy",
     };
     pub const MODE_HINT: Words = Words {
         en: "what the gate lets through without asking",

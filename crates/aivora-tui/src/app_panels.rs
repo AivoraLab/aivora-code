@@ -616,6 +616,11 @@ impl App {
     /// both described the state this answer just replaced. Every change ends here,
     /// so a row can only ever show a value the file really holds.
     pub(crate) fn take_settings(&mut self, values: settings_panel::Settings) {
+        // The turn line is read from the page's own options rather than from the
+        // dock, because the dock may be closed when a turn ends: the value the
+        // file answered with is what the next finished turn is closed by, so it is
+        // kept where that frame will look for it.
+        self.options.turn_line = values.turn_line;
         if let Some(panel) = self.settings.as_mut() {
             panel.set_settings(values);
         }
@@ -676,6 +681,10 @@ impl App {
             ),
             settings_panel::Action::CoAuthor(on) => self.set_setting(
                 settings_panel::Item::CoAuthor,
+                settings_panel::switch_word(on).to_string(),
+            ),
+            settings_panel::Action::TurnLine(on) => self.set_setting(
+                settings_panel::Item::TurnLine,
                 settings_panel::switch_word(on).to_string(),
             ),
             settings_panel::Action::Mode(mode) => {

@@ -210,6 +210,9 @@ pub(crate) async fn run_repl(
                             let _ = std::io::stdout().flush();
                         }
                     }
+                    Event::ToolCall { .. } => {
+                        stats_emit.lock().unwrap().tool_calls += 1;
+                    }
                     Event::ToolResult { .. } => {
                         stats_emit.lock().unwrap().tool_results += 1;
                     }

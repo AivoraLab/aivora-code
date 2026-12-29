@@ -94,6 +94,7 @@ pub(crate) fn panel_settings(
         language: lang_of(cfg),
         auto_update: cfg.auto_update(),
         co_author: cfg.co_author(),
+        turn_line: cfg.turn_line(),
         mode: mode.as_str().to_string(),
     }
 }
@@ -133,6 +134,14 @@ pub(crate) fn answer_settings(
                     if note.is_none() {
                         rebuild_prompt(setup, backend, skills, args);
                     }
+                }
+                // The turn line is the one row with nothing left to do here: the
+                // page reads the key from the config it was handed each frame, and
+                // the note the model gets is read from the file at the end of the
+                // turn — so a write that landed is the whole change, and the
+                // prompt is deliberately not rebuilt for it.
+                Some(aivora_tui::settings_panel::Item::TurnLine) => {
+                    note = set_switch(setup, &path, &key, &value, aivora_config::set_turn_line);
                 }
                 Some(aivora_tui::settings_panel::Item::Mode) => {
                     match aivora_config::set_permission_mode(&path, &value) {

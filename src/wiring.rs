@@ -406,6 +406,9 @@ pub(crate) async fn run(args: Args, trace: &mut StartupTrace, mcp: &McpRuntime) 
                     Event::MessageChunk { text, .. } if !text.is_empty() => {
                         stats_emit.lock().unwrap().streamed_text = true;
                     }
+                    Event::ToolCall { .. } => {
+                        stats_emit.lock().unwrap().tool_calls += 1;
+                    }
                     Event::ToolResult { .. } => {
                         stats_emit.lock().unwrap().tool_results += 1;
                     }
@@ -449,6 +452,11 @@ pub(crate) async fn run(args: Args, trace: &mut StartupTrace, mcp: &McpRuntime) 
             // here, from the config the run already loaded, so nothing below has
             // to look at the file again.
             language: lang_of(&setup.cfg),
+            // The line a finished turn is closed with, which `/settings` moves
+            // while the run goes on: the note the model is handed hangs off the
+            // same key, and `src/host.rs` reads it from the config each turn end
+            // rather than from this copy.
+            turn_line: setup.cfg.turn_line(),
         };
         return run_tui(
             backend, &mut setup, &stats, &skills, &args, session, header, options,

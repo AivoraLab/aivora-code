@@ -1,13 +1,13 @@
-//! The "Settings" dock: the four choices this run keeps in its config file, each
+//! The "Settings" dock: the five choices this run keeps in its config file, each
 //! on a row of its own with the value it holds, and a keypress away from the next.
 //!
-//! Two halves, in this order. [`Panel`] is the state machine: it holds the four
+//! Two halves, in this order. [`Panel`] is the state machine: it holds the five
 //! values the caller sent, the chosen row and the row the pointer last pressed,
 //! and turns one key at a time into an [`Action`] the caller carries out. Nothing
 //! here reads a config file or moves a gate — this is the last crate in the chain,
 //! so "write this down" is a request for the caller, never something this file
 //! performs. A change lands in the copy held here first, so the value on the row
-//! moves as the reader watches, and [`Panel::set_settings`] replaces all four when
+//! moves as the reader watches, and [`Panel::set_settings`] replaces all five when
 //! the caller answers with what the file and the gate really hold.
 //!
 //! The rows are a table in the shape the `/mcp` and `/skills` docks use: the name
@@ -53,7 +53,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub const MODES: [&str; 5] = ["read-only", "ask", "accept-edits", "full-access", "plan"];
 
 /// The rows the dock draws, in the order it draws them.
-pub const ROWS: usize = 4;
+pub const ROWS: usize = 5;
 
 /// The column the name of a setting starts on, counted from the dock's first
 /// column: the gutter, the arrow and the cell after it.
@@ -117,14 +117,22 @@ pub enum Item {
     AutoUpdate,
     /// Whether the commits a run writes carry the co-author trailer.
     CoAuthor,
+    /// Whether a finished turn is closed with the line that says what it cost.
+    TurnLine,
     /// What the gate lets through without asking.
     Mode,
 }
 
 impl Item {
-    /// The four, in the order the panel draws them and in the order a walk down the
+    /// The five, in the order the panel draws them and in the order a walk down the
     /// list visits them.
-    pub const ALL: [Item; ROWS] = [Item::Language, Item::AutoUpdate, Item::CoAuthor, Item::Mode];
+    pub const ALL: [Item; ROWS] = [
+        Item::Language,
+        Item::AutoUpdate,
+        Item::CoAuthor,
+        Item::TurnLine,
+        Item::Mode,
+    ];
 
     /// The key this row is asked about by, which is the name the config file keeps
     /// the choice under.
@@ -133,6 +141,7 @@ impl Item {
             Item::Language => "language",
             Item::AutoUpdate => "auto_update",
             Item::CoAuthor => "co_author",
+            Item::TurnLine => "turn_line",
             Item::Mode => "mode",
         }
     }
@@ -159,6 +168,7 @@ impl Item {
             Item::Language => lang::settings::LANGUAGE.of(lang),
             Item::AutoUpdate => lang::settings::AUTO_UPDATE.of(lang),
             Item::CoAuthor => lang::settings::CO_AUTHOR.of(lang),
+            Item::TurnLine => lang::settings::TURN_LINE.of(lang),
             Item::Mode => lang::settings::MODE.of(lang),
         }
     }
@@ -169,12 +179,13 @@ impl Item {
             Item::Language => lang::settings::LANGUAGE_HINT.of(lang),
             Item::AutoUpdate => lang::settings::AUTO_UPDATE_HINT.of(lang),
             Item::CoAuthor => lang::settings::CO_AUTHOR_HINT.of(lang),
+            Item::TurnLine => lang::settings::TURN_LINE_HINT.of(lang),
             Item::Mode => lang::settings::MODE_HINT.of(lang),
         }
     }
 }
 
-/// The four values the panel draws, as the config file and the gate hold them.
+/// The five values the panel draws, as the config file and the gate hold them.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Settings {
     /// The language the interface speaks.
@@ -183,6 +194,8 @@ pub struct Settings {
     pub auto_update: bool,
     /// Whether the commits a run writes carry the co-author trailer.
     pub co_author: bool,
+    /// Whether a finished turn is closed with the line that says what it cost.
+    pub turn_line: bool,
     /// The posture the gate decides the next tool call under, in the words
     /// [`MODES`] lists.
     pub mode: String,
@@ -190,12 +203,14 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        // What an installation that has configured nothing holds: English, both
-        // switches on — the documented defaults — and the gate's default posture.
+        // What an installation that has configured nothing holds: English, the
+        // three switches on — the documented defaults — and the gate's default
+        // posture.
         Settings {
             language: Lang::default(),
             auto_update: true,
             co_author: true,
+            turn_line: true,
             mode: MODES[1].to_string(),
         }
     }
@@ -212,6 +227,7 @@ impl Settings {
             Item::Language => self.language.as_str().to_string(),
             Item::AutoUpdate => lang::settings::on_off(lang, self.auto_update).to_string(),
             Item::CoAuthor => lang::settings::on_off(lang, self.co_author).to_string(),
+            Item::TurnLine => lang::settings::on_off(lang, self.turn_line).to_string(),
             Item::Mode => self.mode.clone(),
         }
     }
@@ -231,6 +247,8 @@ pub enum Action {
     AutoUpdate(bool),
     /// The commit trailer switch moved.
     CoAuthor(bool),
+    /// The turn line's switch moved.
+    TurnLine(bool),
     /// The gate's posture moved. The word is one of [`MODES`].
     Mode(String),
     /// `Esc`: the dock goes away.
@@ -527,6 +545,11 @@ impl Panel {
                 let next = !self.settings.co_author;
                 self.settings.co_author = next;
                 Action::CoAuthor(next)
+            }
+            Item::TurnLine => {
+                let next = !self.settings.turn_line;
+                self.settings.turn_line = next;
+                Action::TurnLine(next)
             }
             Item::Mode => {
                 let next = step_mode(&self.settings.mode, forward);
@@ -1201,6 +1224,7 @@ mod tests {
                 language: Lang::En,
                 auto_update: true,
                 co_author: false,
+                turn_line: true,
                 mode: "accept-edits".to_string(),
             },
             Lang::Vi,
@@ -1309,13 +1333,14 @@ mod tests {
     /// carries the value it holds, the four values ending on one column whatever the
     /// lengths of the words above and below.
     #[test]
-    fn the_table_draws_four_rows_with_their_values() {
+    fn the_table_draws_five_rows_with_their_values() {
         let view = panel().view();
-        assert_eq!(view.rows.len(), ROWS, "four settings, one row each");
+        assert_eq!(view.rows.len(), ROWS, "five settings, one row each");
         let names: Vec<&str> = [
             lang::settings::LANGUAGE.of(Lang::Vi),
             lang::settings::AUTO_UPDATE.of(Lang::Vi),
             lang::settings::CO_AUTHOR.of(Lang::Vi),
+            lang::settings::TURN_LINE.of(Lang::Vi),
             lang::settings::MODE.of(Lang::Vi),
         ]
         .to_vec();
@@ -1325,14 +1350,14 @@ mod tests {
                 .map(|row| row.name.as_str())
                 .collect::<Vec<_>>(),
             names,
-            "the rows are the four, in the order the dock lists them"
+            "the rows are the five, in the order the dock lists them"
         );
         assert_eq!(
             view.rows
                 .iter()
                 .map(|row| row.value.as_str())
                 .collect::<Vec<_>>(),
-            vec!["en", "bật", "tắt", "accept-edits"],
+            vec!["en", "bật", "tắt", "bật", "accept-edits"],
             "and each says what it holds"
         );
 
@@ -1409,10 +1434,10 @@ mod tests {
         }
     }
 
-    /// (3) `↑`/`↓` and `k`/`j` walk the four rows and stop at both ends: the row under
+    /// (3) `↑`/`↓` and `k`/`j` walk the five rows and stop at both ends: the row under
     /// the marker is the row every other key acts on.
     #[test]
-    fn the_arrows_and_jk_walk_the_four_rows() {
+    fn the_arrows_and_jk_walk_the_five_rows() {
         let mut panel = panel();
         assert_eq!(panel.view().selected, 0, "the dock opens on the first row");
         panel.key(KeyCode::Down);
@@ -1421,9 +1446,10 @@ mod tests {
         assert_eq!(panel.view().selected, 2);
         panel.key(KeyCode::Char('j'));
         panel.key(KeyCode::Down);
-        assert_eq!(panel.view().selected, 3, "and stops at the last row");
+        assert_eq!(panel.view().selected, 4, "and stops at the last row");
         panel.key(KeyCode::Up);
-        assert_eq!(panel.view().selected, 2);
+        assert_eq!(panel.view().selected, 3);
+        panel.key(KeyCode::Char('k'));
         panel.key(KeyCode::Char('k'));
         panel.key(KeyCode::Char('k'));
         panel.key(KeyCode::Up);
@@ -1460,13 +1486,22 @@ mod tests {
         assert_eq!(panel.key(KeyCode::Enter), Some(Action::CoAuthor(true)));
         assert_eq!(panel.view().rows[2].value, "bật");
 
+        // The turn line, which opened on: one press takes it away, and the second
+        // brings it back — the news a finished turn is closed with is a switch like
+        // the other two.
+        panel.key(KeyCode::Down);
+        assert_eq!(panel.key(KeyCode::Char(' ')), Some(Action::TurnLine(false)));
+        assert_eq!(panel.view().rows[3].value, "tắt");
+        assert_eq!(panel.key(KeyCode::Enter), Some(Action::TurnLine(true)));
+        assert_eq!(panel.view().rows[3].value, "bật");
+
         // The posture walks the ring rather than turning over.
         panel.key(KeyCode::Down);
         assert_eq!(
             panel.key(KeyCode::Char(' ')),
             Some(Action::Mode("full-access".to_string()))
         );
-        assert_eq!(panel.view().rows[3].value, "full-access");
+        assert_eq!(panel.view().rows[4].value, "full-access");
 
         // A key that only looks is not an action.
         assert_eq!(panel.key(KeyCode::Char('z')), None);
@@ -1497,6 +1532,7 @@ mod tests {
         ring.key(KeyCode::Down);
         ring.key(KeyCode::Down);
         ring.key(KeyCode::Down);
+        ring.key(KeyCode::Down);
         assert_eq!(
             ring.key(KeyCode::Right),
             Some(Action::Mode("full-access".to_string()))
@@ -1523,6 +1559,7 @@ mod tests {
             },
             Lang::En,
         );
+        unknown.key(KeyCode::Down);
         unknown.key(KeyCode::Down);
         unknown.key(KeyCode::Down);
         unknown.key(KeyCode::Down);
@@ -1610,6 +1647,7 @@ mod tests {
             language: Lang::En,
             auto_update: true,
             co_author: false,
+            turn_line: true,
             mode: "ask".to_string(),
         };
         let english = Panel::new(values.clone(), Lang::En).view();
@@ -1651,7 +1689,7 @@ mod tests {
             "`en` is `en` in both"
         );
         assert_eq!(
-            english.rows[3].value, vietnamese.rows[3].value,
+            english.rows[4].value, vietnamese.rows[4].value,
             "`ask` is `ask` in both"
         );
         // The sentence under the list moved with them.
@@ -1704,15 +1742,16 @@ mod tests {
         assert!(hits(&view, 0, 12, 0).is_empty());
         assert!(lines(&view, 40, 0).is_empty());
         assert!(hits(&view, 40, 0, 0).is_empty());
-        // A dock taller than its four rows draws no bar; one shorter does, and the thumb
+        // A dock taller than its five rows draws no bar; one shorter does, and the thumb
         // is the row the walk stopped on.
-        assert!(scroll(&view, 64, 10).is_none(), "four rows fit");
+        assert!(scroll(&view, 64, 10).is_none(), "five rows fit");
         let tight = scroll(&view, 30, 5).expect("the list is taller than its room");
         assert_eq!(tight.content, ROWS);
-        assert!(tight.viewport < ROWS, "not all four rows fit");
+        assert!(tight.viewport < ROWS, "not all five rows fit");
         assert_eq!(tight.column, 29, "the bar takes the last column");
         // The row the walk stopped on is the row the list scrolled to.
         let mut walked = panel();
+        walked.key(KeyCode::Down);
         walked.key(KeyCode::Down);
         walked.key(KeyCode::Down);
         walked.key(KeyCode::Down);
@@ -1804,6 +1843,7 @@ mod tests {
                 language: Lang::En,
                 auto_update: true,
                 co_author: true,
+                turn_line: true,
                 mode: "ask".to_string(),
             },
             "an installation that configured nothing holds the documented defaults"
