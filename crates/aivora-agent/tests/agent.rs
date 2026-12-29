@@ -7,7 +7,7 @@
 
 use aivora_agent::{Agent, Approval, PreToolVerdict};
 use aivora_gate::{Decision, Gate, Mode};
-use aivora_protocol::{Event, StopReason};
+use aivora_protocol::{Event, PlanStatus, StopReason};
 use aivora_provider::{Message, OpenAiCompatibleProvider};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -1985,4 +1985,261 @@ fn a_turn_with_no_note_adds_no_message() {
         })
         .unwrap_or_default();
     assert_eq!(roles, vec!["system", "user"], "{sent}");
+}
+
+// ---------------------------------------------------------------------
+// Planning: the reminder, and the plan a planning turn offers
+// ---------------------------------------------------------------------
+
+/// Ids for the calls of one batch, so a multi-call reply pairs every result.
+const IDS: [&str; 6] = ["c1", "c2", "c3", "c4", "c5", "c6"];
+
+/// A directory holding `files` one-line notes, so a batch of reads has distinct
+/// arguments and earns no repeat hint.
+fn notes(tag: &str, files: usize) -> PathBuf {
+    let dir = temp_dir(tag);
+    for index in 0..files {
+        std::fs::write(
+            dir.join(format!("note{index}.txt")),
+            format!("note {index}"),
+        )
+        .unwrap();
+    }
+    dir
+}
+
+/// One read per note, as the calls of a single assistant message.
+fn read_each(dir: &std::path::Path, files: usize) -> Vec<(&'static str, &'static str, Value)> {
+    (0..files)
+        .map(|index| {
+            (
+                IDS[index],
+                "read_file",
+                json!({"path": dir.join(format!("note{index}.txt")).to_string_lossy()}),
+            )
+        })
+        .collect()
+}
+
+/// The reminder sentences in the history: one entry per push.
+fn reminders(history: &[Message]) -> Vec<String> {
+    history
+        .iter()
+        .filter(|message| message.role == "user")
+        .filter_map(|message| message.content.clone())
+        .filter(|text| text == aivora_agent::plan::TODO_REMINDER)
+        .collect()
+}
+
+/// The reminder is a planning turn's alone, it waits until the turn has spent
+/// enough calls to have a plan in mind, and it comes once: a second one would
+/// spend the window nagging a model that has already been told.
+#[test]
+fn the_todo_reminder_waits_for_the_threshold_and_is_pushed_once() {
+    // Three reads is a turn still looking at the project, so nothing is said.
+    let quiet = notes("reminder-quiet", 3);
+    let quiet_stub = stub(vec![
+        tool_reply_many(&read_each(&quiet, 3)),
+        text_reply("I would change the parser in one place"),
+    ]);
+    let mut h = Harness::new(&quiet_stub, Some(4));
+    h.agent.gate = Gate::default().with_mode(Mode::Plan);
+    h.turn("plan the parser change", &mut |_, _| Approval::Deny);
+    assert!(
+        reminders(&h.history).is_empty(),
+        "three calls is before the threshold"
+    );
+    let _ = std::fs::remove_dir_all(&quiet);
+
+    // Six is past it, and the line closes the turn it is about, pushed without
+    // being announced: it is an instruction to the model, not a prompt the reader
+    // typed, and a bubble carrying it would read as a request nobody made.
+    let loud = notes("reminder-loud", 6);
+    let loud_stub = stub(vec![
+        tool_reply_many(&read_each(&loud, 6)),
+        text_reply("I would change the parser in one place"),
+    ]);
+    let mut h = Harness::new(&loud_stub, Some(4));
+    h.agent.gate = Gate::default().with_mode(Mode::Plan);
+    h.turn("plan the parser change", &mut |_, _| Approval::Deny);
+    assert_eq!(
+        reminders(&h.history).len(),
+        1,
+        "one reminder, however many calls the turn went on to spend"
+    );
+    assert_eq!(
+        h.history.last().unwrap().content.as_deref(),
+        Some(aivora_agent::plan::TODO_REMINDER),
+        "it is the last thing in the conversation"
+    );
+    let announced = h.events.lock().unwrap().iter().any(|event| {
+        matches!(event, Event::UserMessage { text } if text == aivora_agent::plan::TODO_REMINDER)
+    });
+    assert!(!announced, "the reminder draws no prompt bubble");
+    let _ = std::fs::remove_dir_all(&loud);
+}
+
+/// A planning turn that wrote its steps down offers the reader both halves of it:
+/// the words the model ended with, and the steps it recorded.
+#[test]
+fn a_plan_turn_that_recorded_todos_offers_the_plan_with_its_steps() {
+    let stub = stub(vec![
+        tool_reply(
+            "c1",
+            "update_todos",
+            json!({"todos": [
+                {"content": "read the parser", "status": "in_progress"},
+                {"content": "add the branch", "status": "pending"},
+            ]}),
+        ),
+        text_reply("First I read the parser, then I add the branch."),
+    ]);
+    let mut h = Harness::new(&stub, Some(3));
+    h.agent.gate = Gate::default().with_mode(Mode::Plan);
+    h.turn("plan the parser change", &mut |_, _| Approval::Deny);
+
+    let events = h.events.lock().unwrap();
+    let at = |tag: &str| {
+        events
+            .iter()
+            .position(|event| event.type_tag() == tag)
+            .unwrap_or_else(|| panic!("no {tag} in the stream"))
+    };
+    let offered = events
+        .iter()
+        .find(|event| matches!(event, Event::PlanReady { .. }))
+        .expect("the plan was offered");
+    let Event::PlanReady { plan, todos } = offered else {
+        unreachable!("found by its own shape")
+    };
+    assert_eq!(plan, "First I read the parser, then I add the branch.");
+    assert_eq!(todos.len(), 2);
+    assert_eq!(todos[0].content, "read the parser");
+    assert_eq!(todos[0].status, PlanStatus::InProgress);
+    assert_eq!(todos[1].content, "add the branch");
+    assert_eq!(todos[1].status, PlanStatus::Pending);
+    // The offer reads under the words it was made with, inside the turn: a
+    // surface draws it beside the answer, not after the turn has closed.
+    assert!(
+        at("assistant_message") < at("plan_ready"),
+        "the words come first"
+    );
+    assert!(
+        at("plan_ready") < at("turn_ended"),
+        "and the turn closes after the offer"
+    );
+}
+
+/// A planning turn that wrote nothing down offers nothing: there would be no
+/// steps to approve, and an offer with none would put an approve button under
+/// prose.
+#[test]
+fn a_plan_turn_that_recorded_nothing_offers_no_plan() {
+    let dir = notes("plan-none", 2);
+    let stub = stub(vec![
+        tool_reply_many(&read_each(&dir, 2)),
+        text_reply("Here is what I would do: change the parser."),
+    ]);
+    let mut h = Harness::new(&stub, Some(4));
+    h.agent.gate = Gate::default().with_mode(Mode::Plan);
+    h.turn("plan the parser change", &mut |_, _| Approval::Deny);
+    assert!(
+        !h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, Event::PlanReady { .. })),
+        "no update_todos, no plan_ready"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The offer is a planning turn's, because `plan` is the posture a plan is
+/// approved out of: a turn that keeps a checklist elsewhere is working, not
+/// proposing, and nothing waits on its approval.
+#[test]
+fn a_turn_that_is_not_a_planning_turn_offers_no_plan() {
+    let stub = stub(vec![
+        tool_reply(
+            "c1",
+            "update_todos",
+            json!({"todos": [{"content": "read the parser", "status": "in_progress"}]}),
+        ),
+        text_reply("reading the parser now"),
+    ]);
+    let mut h = Harness::new(&stub, Some(3));
+    h.agent.gate = Gate::default().with_mode(Mode::AcceptEdits);
+    h.turn("change the parser", &mut |_, _| Approval::Deny);
+    assert!(
+        !h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, Event::PlanReady { .. })),
+        "a checklist written while working is not a plan to approve"
+    );
+}
+
+/// One posture setter for a surface to call between turns: it changes what the
+/// gate decides, and it says the word the label is drawn from.
+#[test]
+fn set_mode_changes_what_the_gate_lets_through_and_says_the_word() {
+    let dir = temp_dir("set-mode");
+    let target = dir.join("out.txt").to_string_lossy().to_string();
+    // The same write twice: refused under read-only, allowed under full-access.
+    let stub = stub(vec![
+        tool_reply(
+            "c1",
+            "write_file",
+            json!({"path": target, "content": "data"}),
+        ),
+        text_reply("cannot write in this mode"),
+        tool_reply(
+            "c2",
+            "write_file",
+            json!({"path": target, "content": "data"}),
+        ),
+        text_reply("wrote it"),
+    ]);
+    let mut h = Harness::new(&stub, Some(3));
+    h.agent.gate = Gate::default().with_mode(Mode::ReadOnly);
+    let refused = h.turn("write it", &mut |_, _| Approval::Once);
+    assert_eq!(refused.stats.tools_denied, 1);
+    assert_eq!(h.agent.gate.log().last().unwrap().decision, Decision::Deny);
+    assert!(!dir.join("out.txt").exists(), "read-only keeps the tree");
+
+    let said = Arc::new(Mutex::new(Vec::new()));
+    {
+        let sink = said.clone();
+        let mut emit = move |event: Event| sink.lock().unwrap().push(event);
+        h.agent.set_mode(Mode::FullAccess, &mut emit);
+    }
+    assert_eq!(h.agent.gate.mode(), Mode::FullAccess);
+    {
+        let said = said.lock().unwrap();
+        assert_eq!(said.len(), 1, "one change, one event");
+        match &said[0] {
+            Event::ModeChanged { mode } => assert_eq!(mode, "full-access"),
+            other => panic!("expected mode_changed, got {}", other.type_tag()),
+        }
+    }
+
+    let allowed = h.turn("write it", &mut |_, _| Approval::Once);
+    assert_eq!(allowed.stats.tools_denied, 0);
+    assert_eq!(h.agent.gate.log().last().unwrap().decision, Decision::Allow);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out.txt")).unwrap(),
+        "data"
+    );
+    // A change between turns is not a turn of its own: no turn says anything
+    // about the posture, which is why the surface needs the event.
+    assert!(
+        !h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, Event::ModeChanged { .. })),
+        "the posture is announced by the setter, not by a turn"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

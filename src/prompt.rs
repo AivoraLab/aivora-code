@@ -183,8 +183,12 @@ pub(crate) fn build_system_prompt(
         parts.push(
             "Plan mode is on: investigate with read-only tools only, do not modify \
              anything, and finish with a concrete step-by-step plan for the user \
-             to approve. Record those steps in update_todos as you go, so the plan \
-             you end with is one the user watched being built."
+             to approve. Open the turn by restating the goal in one to three \
+             sentences — what you take the request to be, what you will read to \
+             settle it, and what has to be true for the work to count as done — \
+             before you plan, so the reader can correct the terms instead of the \
+             plan built on them. Record those steps in update_todos as you go, so \
+             the plan you end with is one the user watched being built."
                 .to_string(),
         );
     }

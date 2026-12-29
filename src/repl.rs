@@ -189,6 +189,10 @@ pub(crate) async fn run_repl(
             *stats.lock().unwrap() = TurnStats::default();
             let text = Arc::new(Mutex::new(String::new()));
             let text_emit = text.clone();
+            // A plan the turn offered is held rather than printed here: it belongs
+            // under the words it was written with, and those are still streaming.
+            let plan = Arc::new(Mutex::new(None));
+            let plan_emit = plan.clone();
             let stats_emit = stats.clone();
             let outcome = drive_turn(
                 backend.clone(),
@@ -219,23 +223,27 @@ pub(crate) async fn run_repl(
                     Event::AssistantMessage { text } => {
                         *text_emit.lock().unwrap() = text.clone();
                     }
+                    Event::PlanReady { plan, todos } => {
+                        *plan_emit.lock().unwrap() = Some((plan.clone(), todos.clone()));
+                    }
                     _ => {}
                 },
             )
             .await;
             let final_text = text.lock().unwrap().clone();
-            (outcome, final_text)
+            let plan = plan.lock().unwrap().clone();
+            (outcome, final_text, plan)
         };
         // The turn is over, so what only it knows goes into the store now: the
         // REPL is a surface like the TUI, only without a page, and a session
         // driven here must record the same real numbers a TUI turn does.
         record_unwatched_turn_end(&backend.store(), session, stats);
         match outcome {
-            (Ok(TurnOutcome::Cancelled), _) => {
+            (Ok(TurnOutcome::Cancelled), _, _) => {
                 eprintln!("cancelled");
                 return Ok(130);
             }
-            (Ok(outcome), final_text) => {
+            (Ok(outcome), final_text, plan) => {
                 if let TurnOutcome::Failed(info) = &outcome {
                     eprintln!("error: {}", info.message);
                 }
@@ -247,8 +255,16 @@ pub(crate) async fn run_repl(
                 } else {
                     println!("\n{final_text}\n");
                 }
+                // A plan is an offer, not work: it is printed and then left as one.
+                // There is no key to press in a surface that reads a line at a time,
+                // so the offer is `cancel` in the protocol's words — the posture
+                // stays `plan` and nothing it proposed runs until the reader asks
+                // for it again.
+                if let Some((plan, todos)) = plan {
+                    print_plan(&plan, &todos);
+                }
             }
-            (Err(e), _) => {
+            (Err(e), _, _) => {
                 if stats.lock().unwrap().streamed_text {
                     println!();
                 }
@@ -257,6 +273,29 @@ pub(crate) async fn run_repl(
         }
     }
     Ok(0)
+}
+
+/// A plan the turn offered, under the words it offered it with: the steps as the
+/// model recorded them, and then the one line saying nothing of it has run.
+///
+/// The marks are the ones the tool's own output uses (`[x]`, `[~]`, `[ ]`), so the
+/// reader reads the list the model read. The last line exists because a terminal
+/// has no approve button: the plan is the turn's whole output here, and a reader
+/// who did not know the posture stayed `plan` would wait for work that was never
+/// started.
+fn print_plan(plan: &str, todos: &[aivora_protocol::PlanEntry]) {
+    if !plan.trim().is_empty() {
+        println!("\n{plan}");
+    }
+    for todo in todos {
+        let mark = match &todo.status {
+            aivora_protocol::PlanStatus::Completed => "[x]",
+            aivora_protocol::PlanStatus::InProgress => "[~]",
+            _ => "[ ]",
+        };
+        println!("{mark} {}", todo.content);
+    }
+    println!("\nnothing was run: the mode is still plan (/plan leaves it)\n");
 }
 
 // ---------------------------------------------------------------------

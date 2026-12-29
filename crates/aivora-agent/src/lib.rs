@@ -61,10 +61,22 @@
 //! file again (see [`read_cache`]). Anything that can change a file — a write,
 //! an edit, a delete, a move, or a `shell` command, which can change any file —
 //! drops what the cache held, because a stale answer is worse than a read.
+//!
+//! Planning: a turn that opens in `plan` mode ends in something to approve
+//! rather than in work done, and the loop owes that turn two things. One reminder
+//! line, pushed once, when the turn has spent [`plan::TODO_REMINDER_AFTER_CALLS`]
+//! calls without writing its steps down, so the plan never arrives as prose
+//! nobody can approve. One `plan_ready` event at the end when it did write them,
+//! carrying the text it finished with and the steps it recorded, so a surface has
+//! the offer whole rather than an answer it has to pair with a tool call (see
+//! [`plan`]). The posture is [`Agent::set_mode`]'s: the gate is the only thing
+//! that decides under it, and the event it emits is the only thing a label is
+//! drawn from.
 
 use aivora_backend::{BackendFuture, CancellationToken, Host, TurnOutcome};
 use aivora_gate::{
-    classify_tool, CallContext, CallRequest, Decision, Gate, GrantGroup, ToolKind as GateToolKind,
+    classify_tool, CallContext, CallRequest, Decision, Gate, GrantGroup, Mode,
+    ToolKind as GateToolKind,
 };
 use aivora_protocol::{ApprovalOutcome, Event, Role, StopReason, Usage};
 use aivora_provider::{
@@ -75,6 +87,7 @@ use aivora_tools as tools;
 use anyhow::Result;
 
 pub mod compaction;
+pub mod plan;
 pub mod read_cache;
 pub mod repeat;
 pub mod stall;
@@ -400,6 +413,11 @@ pub struct Agent {
     message_seq: u64,
     /// Identical calls in a row within the current turn; see [`repeat`].
     repeat: repeat::RepeatCounter,
+    /// The turn as a planning turn sees it: how many calls it has spent, and the
+    /// plan it wrote down; see [`plan`]. Opened when the turn opens, because the
+    /// posture that decides whether there is a plan at all is the one the turn
+    /// started under.
+    plan: plan::PlanTurn,
     /// What the turn that just ran left behind, for the stall nudge.
     signals: stall::TurnSignals,
     /// The nudge budgets of this session, which is the whole of it and not one
@@ -458,6 +476,7 @@ impl Agent {
             turn: 0,
             message_seq: 0,
             repeat: repeat::RepeatCounter::new(),
+            plan: plan::PlanTurn::default(),
             signals: stall::TurnSignals::default(),
             stall_nudge: stall::StallNudge::new(stall::MAX_STALL_NUDGES),
             read_cache: read_cache::ReadCache::new(),
@@ -475,6 +494,29 @@ impl Agent {
     /// numbers from two turns back.
     pub fn set_turn_note(&mut self, note: Option<String>) {
         self.turn_note = note;
+    }
+
+    /// Change the posture the gate decides every following tool call under, and
+    /// say so, so the label that reads `full-access` and the gate that allows a
+    /// write are one fact told once.
+    ///
+    /// Callable between turns, and meant for exactly that: the gate belongs to
+    /// the turn it is deciding, so whoever changes it changes the terms of calls
+    /// the reader has not seen decided yet. A surface reacting to a plan calls
+    /// this on the boundary the plan arrived on, which is why the sink is an
+    /// argument rather than something the turn hands back later.
+    ///
+    /// The event is the whole of the change. Its word is the gate's own spelling
+    /// of the posture ([`Mode::as_str`]), so the five names are written down in
+    /// one place and a surface draws what it is told instead of keeping a copy
+    /// that can disagree with the gate. It is emitted even when the mode is the
+    /// one already set: a reader asking for the posture they are in gets the same
+    /// line back, and a surface that missed an event has a way to be told again.
+    pub fn set_mode(&mut self, mode: Mode, emit: &mut (dyn FnMut(Event) + Send)) {
+        self.gate.set_mode(mode);
+        emit(Event::ModeChanged {
+            mode: mode.as_str().to_string(),
+        });
     }
 
     /// Install a fresh cancellation token for the turn about to run and
@@ -798,6 +840,11 @@ impl Agent {
         // A repeat is a repeat within this run: the previous turn's last call
         // may have been identical without anything looping.
         self.repeat.reset();
+        // Whether this turn is a planning turn, and how far it has got, is read
+        // from the posture it opens under. A posture changed between turns is a
+        // fact about this one; a change while it runs is one its calls were not
+        // decided under, and `set_mode` cannot reach the gate of a turn anyway.
+        self.plan = plan::PlanTurn::open(self.gate.mode());
         emit(Event::TurnStarted { turn });
         emit(Event::UserMessage {
             text: user_input.to_string(),
@@ -1591,6 +1638,29 @@ impl Agent {
                 "assistant returned an empty final message ({tools_run} tool call(s) ran)"
             )));
         }
+        // A planning turn states its terms on the way out: the plan it wrote,
+        // with the words it ended with, and — when it did the work and wrote none
+        // — one line asking it to, in the conversation only.
+        //
+        // The plan goes out before the turn closes, so a surface has the words and
+        // the steps as one thing to draw and does not have to pair an event with a
+        // turn that is already over. The reminder goes into the history and
+        // nowhere else: it is an instruction to the model, and a prompt bubble
+        // carrying it would read as a request nobody typed — the same reason
+        // `turn_note` is pushed without being emitted.
+        //
+        // Neither is owed by a turn that failed, was cancelled or was stopped by a
+        // call, all of which end elsewhere: a plan these could offer would be one
+        // no model finished proposing.
+        if let Some(todos) = self.plan.recorded() {
+            emit(Event::PlanReady {
+                plan: text.clone(),
+                todos: todos.to_vec(),
+            });
+        }
+        if let Some(line) = self.plan.reminder() {
+            history.push(Message::user(line));
+        }
         self.steering.clear();
         emit(Event::TurnEnded {
             turn,
@@ -1864,6 +1934,11 @@ impl Agent {
         // Set when a call asks for the turn to end; the batch runs nothing more.
         let mut stop: Option<(StopReason, String)> = None;
 
+        // Every call this batch was given is one the turn spent, whether the gate
+        // let it run or refused it: what the planning turn counts is how much it
+        // has asked for without writing down what it is doing.
+        self.plan.note_calls(calls.len());
+
         // Parallel only when the mode allows it, every call is read-only and
         // no tool in the batch declares itself sequential: one effectful or
         // self-declared-sequential call anywhere in the batch settles it.
@@ -2015,7 +2090,7 @@ impl Agent {
                     } => {
                         tool_errors += 1;
                         stop = Some((repeat::stop_reason(), notice));
-                        self.report(&mut outcome, history, emit);
+                        self.report(call, &mut outcome, history, emit);
                         ordered.push(outcome);
                         reported += 1;
                         break;
@@ -2025,7 +2100,7 @@ impl Agent {
                         self.serve_or_run(call, &mut tool_errors).await
                     }
                 };
-                self.report(&mut outcome, history, emit);
+                self.report(call, &mut outcome, history, emit);
                 ordered.push(outcome);
                 reported += 1;
             }
@@ -2046,11 +2121,11 @@ impl Agent {
                 *slot = Some(outcome_of(&call.id, &call.name, false, why));
             }
         }
-        for slot in outcomes.iter_mut().skip(reported) {
+        for (call, slot) in calls.iter().zip(outcomes.iter_mut()).skip(reported) {
             let mut outcome = slot
                 .take()
                 .expect("every call is answered before it is reported");
-            self.report(&mut outcome, history, emit);
+            self.report(call, &mut outcome, history, emit);
             ordered.push(outcome);
         }
 
@@ -2086,8 +2161,15 @@ impl Agent {
 
     /// Emit one call's result and record it, after the after-tool hook has had
     /// its say. Results are reported one at a time, in call order.
+    ///
+    /// The call comes with the answer because one of the readers needs both: the
+    /// plan a planning turn offers is the arguments of the `update_todos` that
+    /// succeeded, and an outcome carries only its name and its output text. What
+    /// counts as success is the answer the hook settled on, so a hook that turned
+    /// a write into a failure does not leave a plan behind it.
     fn report(
         &mut self,
+        call: &ToolCall,
         outcome: &mut ToolCallOutcome,
         history: &mut Vec<Message>,
         emit: &mut (dyn FnMut(Event) + Send),
@@ -2095,6 +2177,7 @@ impl Agent {
         if let Some(hook) = self.after_tool_call.as_mut() {
             hook(outcome);
         }
+        self.plan.note_result(call, outcome.ok);
         emit(Event::ToolResult {
             id: outcome.id.clone(),
             name: outcome.name.clone(),
