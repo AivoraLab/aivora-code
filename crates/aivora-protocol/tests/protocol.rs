@@ -357,6 +357,34 @@ fn notice_and_plan_defaults_on_read() {
 }
 
 #[test]
+fn a_plan_offered_for_approval_carries_its_words_and_its_steps() {
+    let event = ev(
+        r#"{"type":"plan_ready","plan":"add a settings row","todos":[{"content":"write it","status":"in_progress"}]}"#,
+    );
+    assert_eq!(
+        event,
+        Event::PlanReady {
+            plan: "add a settings row".to_string(),
+            todos: vec![PlanEntry::new("write it", PlanStatus::InProgress)],
+        }
+    );
+    // An older surface's reading of a plan_ready it does not know, and a plan
+    // with nothing recorded yet, are both readable rather than refused.
+    assert_eq!(
+        ev(r#"{"type":"plan_ready"}"#),
+        Event::PlanReady {
+            plan: String::new(),
+            todos: vec![],
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(ev(r#"{"type":"mode_changed","mode":"plan"}"#))
+            .expect("re-serializes"),
+        json!({"type": "mode_changed", "mode": "plan"})
+    );
+}
+
+#[test]
 fn stop_reason_parsing_table() {
     for (s, want) in [
         ("end_turn", StopReason::EndTurn),
@@ -564,6 +592,33 @@ fn client_command_wire_shapes() {
                 content: "and then the changelog".to_string(),
             },
             json!({"type": "follow_up", "session": "s1", "content": "and then the changelog"}),
+        ),
+        (
+            ClientCommand::PlanDecision {
+                session: "s1".to_string(),
+                decision: PlanDecision::Run,
+            },
+            json!({"type": "plan_decision", "session": "s1", "decision": "run"}),
+        ),
+        (
+            ClientCommand::PlanDecision {
+                session: "s1".to_string(),
+                decision: PlanDecision::Revise {
+                    feedback: "one step per crate".to_string(),
+                },
+            },
+            json!({
+                "type": "plan_decision",
+                "session": "s1",
+                "decision": {"revise": {"feedback": "one step per crate"}}
+            }),
+        ),
+        (
+            ClientCommand::PlanDecision {
+                session: "s1".to_string(),
+                decision: PlanDecision::Cancel,
+            },
+            json!({"type": "plan_decision", "session": "s1", "decision": "cancel"}),
         ),
     ];
     for (command, wire_value) in cases {

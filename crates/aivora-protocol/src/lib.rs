@@ -678,6 +678,26 @@ pub enum Event {
     Plan {
         entries: Vec<PlanEntry>,
     },
+    /// A plan the reader may approve, revise or cancel.
+    ///
+    /// Sent when a planning turn ends with a plan the agent wrote down, so the
+    /// surface has both the words the model used and the steps it recorded. It is
+    /// its own event rather than an approval interaction because the answer is
+    /// three-valued: run it, revise it, or drop it — and an approval can only say
+    /// yes, yes-always or no.
+    PlanReady {
+        /// The plan as the model stated it, in its own words.
+        plan: String,
+        todos: Vec<PlanEntry>,
+    },
+    /// The posture the agent is now running under, so the agent stays the one
+    /// source of truth about it and a surface only draws the label.
+    ///
+    /// `mode` is one of the words the surfaces already name the five postures by:
+    /// `ask`, `plan`, `accept-edits`, `full-access`, `read-only`.
+    ModeChanged {
+        mode: String,
+    },
     /// Agent-crate turn end: turn number + raw stop string.
     TurnEnded {
         turn: u64,
@@ -719,6 +739,8 @@ impl Event {
             Event::Usage { .. } => "usage",
             Event::Notice { .. } => "notice",
             Event::Plan { .. } => "plan",
+            Event::PlanReady { .. } => "plan_ready",
+            Event::ModeChanged { .. } => "mode_changed",
             Event::TurnEnded { .. } | Event::TurnFinished { .. } => "turn_ended",
             Event::Unknown { raw } => raw.get("type").and_then(Value::as_str).unwrap_or("unknown"),
         }
@@ -870,6 +892,13 @@ impl Serialize for Event {
             }
             Event::Plan { entries } => {
                 map.serialize_entry("entries", entries)?;
+            }
+            Event::PlanReady { plan, todos } => {
+                map.serialize_entry("plan", plan)?;
+                map.serialize_entry("todos", todos)?;
+            }
+            Event::ModeChanged { mode } => {
+                map.serialize_entry("mode", mode)?;
             }
             Event::TurnEnded { turn, stop } => {
                 map.serialize_entry("turn", turn)?;
@@ -1052,6 +1081,19 @@ impl<'de> Deserialize<'de> for Event {
                     .unwrap_or_default();
                 Event::Plan { entries }
             }
+            "plan_ready" => {
+                let todos = map
+                    .get("todos")
+                    .and_then(|v| serde_json::from_value::<Vec<PlanEntry>>(v.clone()).ok())
+                    .unwrap_or_default();
+                Event::PlanReady {
+                    plan: str_field(&map, "plan"),
+                    todos,
+                }
+            }
+            "mode_changed" => Event::ModeChanged {
+                mode: str_field(&map, "mode"),
+            },
             "turn_ended" => {
                 let error = opt_str_field(&map, "error");
                 if error.is_some() || !map.contains_key("turn") {
@@ -1386,8 +1428,35 @@ pub enum ClientCommand {
         session: String,
         content: String,
     },
+    /// What the reader decided about a plan the agent offered in
+    /// [`Event::PlanReady`].
+    ///
+    /// Its own command rather than an [`ClientCommand::ApprovalResponse`] because
+    /// the three answers lead to three different turns, not to one tool call going
+    /// ahead or not: running a plan changes the posture and starts executing,
+    /// revising it keeps planning with the reader's words folded in, and canceling
+    /// runs nothing at all.
+    PlanDecision {
+        session: String,
+        decision: PlanDecision,
+    },
 }
 
+/// The three answers to [`Event::PlanReady`].
+///
+/// `Revise` carries the reader's own words, because the next planning turn is
+/// asked to fold them in rather than to guess what was wrong.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanDecision {
+    /// Change the posture to the one execution runs under and start doing the
+    /// work, keeping the plan as the reader approved it.
+    Run,
+    /// Keep planning, with this feedback in front of the model.
+    Revise { feedback: String },
+    /// Stop here: the plan stands as a plan and nothing is executed.
+    Cancel,
+}
 // The `AgentBackend` and `Host` traits, and the boxed future they
 // return, live in `aivora-backend`: they need tokio's sync primitives,
 // and this crate stays wire types only.
