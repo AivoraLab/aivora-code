@@ -386,6 +386,130 @@ fn stream_ending_mid_generation_is_an_error() {
     assert!(matches!(events.last(), Some(StreamEvent::Error { .. })));
 }
 
+// ------------------------------------------------------------ wrong answer
+
+/// A `base_url` missing its `/v1`, or a proxy serving its own site, answers
+/// `200` with a page. That has to be reported as a page rather than as an
+/// empty stream, and the report carries neither the page's text nor the key
+/// the request sent.
+#[test]
+fn html_page_answer_is_reported_as_a_page() {
+    let page = "<!DOCTYPE html>\n<html lang=\"en\"><body>\
+                <h1>Acme API portal</h1>\
+                <p>Create a key, then call /v1/chat/completions.</p>\
+                </body></html>";
+    for (content_type, body) in [
+        ("text/html; charset=utf-8", page.to_string()),
+        // A header that does not admit to being a page, and whitespace
+        // ahead of the marker: the opening bytes already said it.
+        ("text/plain", format!("  \n\t{page}")),
+    ] {
+        let stub = stub(vec![(200, content_type, body)]);
+        let p = provider(&stub);
+        let mut events = Vec::new();
+        let err = block_on(async {
+            p.chat_stream(&[Message::user("hi")], &[], &mut |e| events.push(e))
+                .await
+        })
+        .expect_err("a page is not an answer");
+        let shown = format!("{err:#}");
+        assert!(
+            shown.contains("HTML page rather than an API stream"),
+            "{content_type}: {shown}"
+        );
+        assert!(
+            shown.contains(&format!("{}/chat/completions", stub.base_url)),
+            "{content_type} must name the URL it asked: {shown}"
+        );
+        assert!(
+            shown.contains("base_url is probably missing /v1"),
+            "{content_type}: {shown}"
+        );
+        assert!(
+            !shown.contains("Acme API portal"),
+            "the page itself must not be quoted: {shown}"
+        );
+        assert!(!shown.contains("sk-test-key-123"), "key leaked: {shown}");
+        match events.last() {
+            Some(StreamEvent::Error { message }) => {
+                assert!(!message.contains("sk-test-key-123"), "{message}")
+            }
+            other => panic!("expected Error event, got {other:?}"),
+        }
+    }
+}
+
+/// The case the check sits beside still belongs to the stream: a well-formed
+/// event stream ending with neither a finish reason nor `[DONE]` says
+/// exactly what it said before, and the bytes read to look at the body still
+/// reach the caller as the stream's first deltas.
+#[test]
+fn unfinished_event_stream_still_blames_the_stream() {
+    let body = format!("data: {}\n\n", delta(json!({"content": "partial answer"})));
+    let stub = stub(vec![(200, "text/event-stream; charset=utf-8", body)]);
+    let p = provider(&stub);
+    let mut events = Vec::new();
+    let err = block_on(async {
+        p.chat_stream(&[Message::user("hi")], &[], &mut |e| events.push(e))
+            .await
+    })
+    .expect_err("an unfinished stream is still an error");
+    assert_eq!(
+        format!("{err:#}"),
+        "provider stream ended without a finish reason"
+    );
+    assert!(
+        events.contains(&StreamEvent::TextDelta {
+            text: "partial answer".into()
+        }),
+        "{events:?}"
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Error { .. })));
+}
+
+/// Neither an event stream nor a completion body: the report says which
+/// `Content-Type` arrived and the start of what it carried, so a moved
+/// endpoint is visible here instead of as an empty stream later.
+#[test]
+fn unexpected_content_type_is_named_with_a_short_body_start() {
+    // Long enough to be cut, and multi-byte, so a cut on a byte boundary
+    // would show: one é split in half stops the run from matching.
+    let long = stub(vec![(200, "application/x-unknown-page", "é".repeat(400))]);
+    let p = provider(&long);
+    let err = block_on(async {
+        p.chat_stream(&[Message::user("hi")], &[], &mut |_| {})
+            .await
+    })
+    .expect_err("an unknown body shape must fail");
+    let shown = format!("{err:#}");
+    assert!(shown.contains("application/x-unknown-page"), "{shown}");
+    assert!(
+        shown.contains(&"é".repeat(200)),
+        "the first two hundred characters are quoted whole: {shown}"
+    );
+    assert!(
+        !shown.contains(&"é".repeat(201)),
+        "and no more than two hundred: {shown}"
+    );
+
+    // Whatever the body holds, the key stays out of the message.
+    let echoing = stub(vec![(
+        200,
+        "text/x-unknown",
+        "sk-test-key-123 served a plain-text notice".to_string(),
+    )]);
+    let p = provider(&echoing);
+    let err = block_on(async {
+        p.chat_stream(&[Message::user("hi")], &[], &mut |_| {})
+            .await
+    })
+    .expect_err("an unknown body shape must fail");
+    let shown = format!("{err:#}");
+    assert!(shown.contains("text/x-unknown"), "{shown}");
+    assert!(shown.contains("plain-text notice"), "{shown}");
+    assert!(!shown.contains("sk-test-key-123"), "key leaked: {shown}");
+}
+
 #[test]
 fn mid_stream_error_object_fails() {
     let body = sse(&[

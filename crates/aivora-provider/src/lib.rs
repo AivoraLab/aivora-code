@@ -874,17 +874,65 @@ impl OpenAiCompatibleProvider {
             }
         };
 
-        // A few endpoints ignore `stream: true` and answer with a
-        // plain JSON body. Parse that shape too instead of
-        // reporting an empty stream.
-        let is_json = resp
+        // Headers are in hand and nothing has been decoded yet, so first
+        // settle what actually answered. A proxy in front of the endpoint,
+        // or a `base_url` missing its `/v1`, replies `200` with a web
+        // page; decoding that as events reports the empty stream it
+        // produced and never mentions the page that caused it.
+        let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(|v| v.contains("application/json"))
-            .unwrap_or(false);
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let ctype = content_type.to_ascii_lowercase();
+        // A few endpoints ignore `stream: true` and answer with a
+        // plain JSON body. Parse that shape too instead of
+        // reporting an empty stream.
+        let is_json = ctype.contains("application/json");
+        let is_event_stream = ctype.contains("text/event-stream");
+
+        // The opening bytes can confess to a page even when the header
+        // does not, and a page is only recognisable at its start, so they
+        // are read once here and kept: when they turn out to begin a
+        // stream they still have to reach the decoder below.
+        let mut head: Vec<u8> = Vec::new();
+        while head.len() < HTML_PROBE_BYTES && could_still_open_html(&head) {
+            match resp.chunk().await.context("read provider body failed")? {
+                Some(chunk) => head.extend_from_slice(&chunk),
+                None => break,
+            }
+        }
+
+        let opens_page = opens_like_html(&head);
+        if opens_page || ctype.contains("text/html") {
+            return Err(self.html_page_error(&url, &content_type, opens_page));
+        }
+        if !is_json && !is_event_stream {
+            // Neither shape this layer speaks. Name what arrived and the
+            // start of it, so a moved endpoint or a proxy is visible here
+            // rather than as an empty stream much later.
+            let mut body = head;
+            while body.len() < UNEXPECTED_BODY_BYTES {
+                match resp.chunk().await.context("read provider body failed")? {
+                    Some(chunk) => body.extend_from_slice(&chunk),
+                    None => break,
+                }
+            }
+            let start = self.redact(&truncate(&String::from_utf8_lossy(&body), 200));
+            let named = non_empty(content_type).unwrap_or_else(|| "none".to_string());
+            anyhow::bail!(
+                "provider answered with an unexpected Content-Type ({named}): neither an \
+                 event stream nor a JSON completion, and its body starts: {start}"
+            );
+        }
         if is_json {
-            let text = resp.text().await.context("read provider body failed")?;
+            let mut body = head;
+            while let Some(chunk) = resp.chunk().await.context("read provider body failed")? {
+                body.extend_from_slice(&chunk);
+            }
+            let text = String::from_utf8_lossy(&body);
             let v: serde_json::Value =
                 serde_json::from_str(&text).context("provider JSON parse failed")?;
             let mut acc = StreamAccumulator::default();
@@ -894,12 +942,18 @@ impl OpenAiCompatibleProvider {
 
         let mut decoder = SseDecoder::default();
         let mut acc = StreamAccumulator::default();
-        while let Some(chunk) = resp.chunk().await.context("read provider stream failed")? {
+        // What was read to look at the body is the stream's beginning:
+        // decode it as if it had just arrived, or the caller never sees
+        // its first deltas.
+        for payload in decoder.push(&head) {
+            acc.apply_payload(&payload, on_event)?;
+        }
+        while !acc.saw_done {
+            let Some(chunk) = resp.chunk().await.context("read provider stream failed")? else {
+                break;
+            };
             for payload in decoder.push(&chunk) {
                 acc.apply_payload(&payload, on_event)?;
-            }
-            if acc.saw_done {
-                break;
             }
         }
         if !acc.saw_done {
@@ -913,6 +967,31 @@ impl OpenAiCompatibleProvider {
             anyhow::bail!("provider stream ended without a finish reason");
         }
         Ok(acc.finish(on_event))
+    }
+
+    /// What to say when a web page answers a chat request: the URL that
+    /// was asked, the evidence that the answer is a page rather than an
+    /// API stream, and the mistake that usually produces it. The page
+    /// itself is never quoted — the caller needs to know why the stream
+    /// was empty, not to read the site.
+    fn html_page_error(
+        &self,
+        url: &str,
+        content_type: &str,
+        body_opens_page: bool,
+    ) -> anyhow::Error {
+        let named = non_empty(content_type.to_string());
+        let evidence = match (body_opens_page, named) {
+            (true, Some(named)) => format!("its body begins a page ({named})"),
+            (true, None) => "its body begins a page".to_string(),
+            (false, Some(named)) => format!("it answered {named}"),
+            (false, None) => "it answered with no Content-Type at all".to_string(),
+        };
+        anyhow::anyhow!(
+            "provider endpoint answered with an HTML page rather than an API stream: \
+             {} {evidence}; base_url is probably missing /v1",
+            self.redact(url)
+        )
     }
 
     /// Strip the API key out of provider-supplied text before it
@@ -1101,6 +1180,62 @@ fn truncate(text: &str, max_chars: usize) -> String {
         let cut: String = text.chars().take(max_chars).collect();
         format!("{cut}...")
     }
+}
+
+/// Bytes read before the body is judged: enough for a document marker to
+/// arrive whole behind leading whitespace, and few enough that a real
+/// stream is not read ahead of the decoder.
+const HTML_PROBE_BYTES: usize = 64;
+
+/// How much of an answer this layer does not speak is kept before its
+/// start is quoted. Sized for the two hundred characters the message
+/// shows even when they are multi-byte.
+const UNEXPECTED_BODY_BYTES: usize = 4096;
+
+/// The markers that open an HTML document. Lowercase, because the body is
+/// folded to lowercase as it is compared, never the other way round.
+const HTML_MARKERS: [&str; 2] = ["<!doctype", "<html"];
+
+/// The body with the whitespace a page may open with taken off.
+fn trim_leading_space(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
+/// The body begins like an HTML document, whatever `Content-Type` claimed:
+/// this is a page being served where an API answer was expected.
+fn opens_like_html(bytes: &[u8]) -> bool {
+    let head = trim_leading_space(bytes);
+    HTML_MARKERS
+        .iter()
+        .any(|marker| matches_prefix(head, marker.as_bytes()))
+}
+
+/// Whether `bytes` are still too short — or still only whitespace — to
+/// rule out an HTML opening, so one more chunk is worth reading.
+fn could_still_open_html(bytes: &[u8]) -> bool {
+    let head = trim_leading_space(bytes);
+    if head.is_empty() {
+        return true;
+    }
+    HTML_MARKERS.iter().any(|marker| {
+        let marker = marker.as_bytes();
+        head.len() < marker.len() && matches_prefix(head, &marker[..head.len()])
+    })
+}
+
+/// Case-insensitive prefix test done on bytes: the markers are ASCII, and
+/// a body under suspicion may hold anything at all, so nothing here may
+/// assume it is text.
+fn matches_prefix(bytes: &[u8], prefix: &[u8]) -> bool {
+    bytes.len() >= prefix.len()
+        && bytes
+            .iter()
+            .zip(prefix)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 /// Incremental server-sent-events decoder. Feed raw body bytes in
