@@ -448,17 +448,14 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App, t: f32) {
     // as a line of the page. The row is only painted when nothing else was drawn
     // on it — a frame too short for its own tiers gives rows back to the
     // transcript first, and the chip is the one thing here that can wait a frame.
+    // Where its cells are is `jump::chip`'s to say: one answer is painted and
+    // stored, so a press lands on the words the reader was shown.
     app.jump_link = None;
     if jump {
         let row = tiers.loading.bottom().saturating_sub(1);
         if row >= top + loading.len() as u16 + strip_rows {
-            let (line, width) = jump::pill(app.hovered == Some(Hover::JumpToBottom));
-            // A frame narrower than the words is a smaller chip, not a wider
-            // frame: the line is cut by the cells it is painted in, which is the
-            // rule every other row of the frame follows.
-            let width = width.min(tiers.loading.width);
-            if width > 0 {
-                let area = Rect::new(tiers.loading.x, row, width, 1);
+            let hovered = app.hovered == Some(Hover::JumpToBottom);
+            if let Some((area, line)) = jump::chip(tiers.loading, row, hovered) {
                 frame.render_widget(Paragraph::new(line), area);
                 app.jump_link = Some(area);
             }

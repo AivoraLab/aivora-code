@@ -2,8 +2,8 @@
 //!
 //! Scrollback is somewhere a reader goes on purpose and then has to come back
 //! from. `End` is the key, and this is the same request with a pointer:
-//! `↓ Jump to bottom End`, on the last row of the loading tier, directly above
-//! the composer's own top rule.
+//! `↓ Jump to bottom End`, centred on the last row of the loading tier, directly
+//! above the composer's own top rule.
 //!
 //! It lives beside the running line rather than inside the page, because a
 //! reader who has scrolled up must not have the answer under the pointer move
@@ -25,17 +25,50 @@ const KEY: &str = "End";
 /// edge of the fill.
 const PAD: &str = " ";
 
-/// The chip as it is drawn, and the cells it covers.
+/// The chip's cells on a frame: where it is painted and where a press answers,
+/// decided in one place.
 ///
-/// The width comes back with the line for the reason the queue's strip reports
-/// its slots: the cells a press answers in and the cells the words were drawn on
-/// have to be one answer, and measuring the words a second time beside the
-/// drawing is how the two drift apart. The chip is as wide as its words and no
-/// wider — the rest of the row belongs to the frame, not to it.
+/// `tier` is the loading tier, `row` the row of it the chip belongs on, and the
+/// answer covers that row only — the chip is one row high wherever it lands. What
+/// is left of the row once the chip has its cells is split evenly, so the chip
+/// sits in the middle of the tier and reads as a control for the composer box
+/// below it rather than as a line of the page above it.
+///
+/// The drawing and the hit test both come from what this returns, for the reason
+/// the queue's strip reports its slots: the cells a press answers in and the
+/// cells the words were drawn on have to be one answer, and working out the
+/// centring a second time beside the drawing is how the two drift apart.
+///
+/// A tier narrower than the words gets a chip as wide as the tier rather than an
+/// overflowing one, so the chip stays inside the frame. The words are not
+/// re-laid for a narrow row: the frame cuts the line at the cells it was given,
+/// the same way it cuts every other row, so a short terminal loses the right end
+/// of the chip and keeps the arrow and the start of the trip that names it. A
+/// tier with no width at all is nothing to paint and nothing to press, which is
+/// the one case that answers `None`.
 ///
 /// `hovered` lifts the fill and the two tones instead of adding a glyph, so the
 /// chip cannot move under the pointer that is about to press it.
-pub(crate) fn pill(hovered: bool) -> (Line<'static>, u16) {
+pub(crate) fn chip(tier: Rect, row: u16, hovered: bool) -> Option<(Rect, Line<'static>)> {
+    let (line, width) = pill(hovered);
+    let width = width.min(tier.width);
+    if width == 0 {
+        return None;
+    }
+    let x = tier.x + (tier.width - width) / 2;
+    Some((Rect::new(x, row, width, 1), line))
+}
+
+/// The words on the chip and how many cells they take.
+///
+/// The width comes back with the line so nothing downstream measures the words a
+/// second time: `chip` places them with this number and never counts the glyphs
+/// again. The chip is as wide as its words and no wider — the rest of the row
+/// belongs to the frame, not to it.
+///
+/// `hovered` picks the fill and the two tones, and touches nothing else: the
+/// width is the same either way.
+fn pill(hovered: bool) -> (Line<'static>, u16) {
     let (fill, key) = if hovered {
         (PILL_BG_HOVER, CYAN)
     } else {

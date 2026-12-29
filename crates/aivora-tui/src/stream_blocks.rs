@@ -5037,8 +5037,8 @@ fn the_chip_back_to_the_tail_appears_only_while_the_reader_is_away() {
     let away = drawn(&mut a, 80, 30);
     let row = chip_row(&away);
     assert_eq!(
-        away[row].trim_end(),
-        " ↓ Jump to bottom End",
+        away[row].trim(),
+        "↓ Jump to bottom End",
         "the chip names the trip and the key: {away:#?}"
     );
     assert_eq!(
@@ -5182,7 +5182,7 @@ fn the_chip_and_the_running_line_keep_a_row_each() {
         rows[status as usize]
     );
     assert!(
-        rows[row as usize].starts_with(" ↓ Jump to bottom"),
+        rows[row as usize].trim() == "↓ Jump to bottom End",
         "and the way back is under it: {:?}",
         rows[row as usize]
     );
@@ -5208,6 +5208,116 @@ fn the_chip_survives_a_narrow_terminal() {
             assert!(area.right() <= width, "{width}x{height}: {area:?}");
         }
     }
+}
+
+/// The chip is centred on the tier: the room to the left of it and the room to
+/// the right of it are the same, so it belongs to the box below rather than to
+/// the page above.
+#[test]
+fn the_chip_is_centred_on_the_tier() {
+    let mut a = scrolled_app();
+    a.scroll_to_top();
+    let rows = drawn(&mut a, 80, 30);
+    let chip = a.jump_link.expect("the frame drew the chip");
+    let y = chip.y as usize;
+    assert_eq!(y, chip_row(&rows), "on the tier's last row: {rows:#?}");
+
+    let left = usize::from(chip.x);
+    let right = 80 - usize::from(chip.right());
+    assert!(left > 0, "the chip does not open the row: {rows:#?}");
+    assert_eq!(left, right, "the same room each side: {rows:#?}");
+    assert_eq!(
+        left,
+        (80 - usize::from(chip.width)) / 2,
+        "which is half of what the words leave: {rows:#?}"
+    );
+
+    // And the words are painted where the chip says its cells are: one cell of
+    // air and the arrow sit before them, inside the chip's own left edge.
+    assert_eq!(
+        column_of(&rows[y], "Jump to bottom"),
+        chip.x + 3,
+        "the words start on the chip's own cells: {rows:#?}"
+    );
+    assert_eq!(
+        column_of(&rows[y], "End"),
+        chip.right() - 4,
+        "and the key ends on them: {rows:#?}"
+    );
+}
+
+/// A press in the middle of the chip is a press on the chip, which is the trip
+/// `End` makes.
+#[test]
+fn a_press_in_the_middle_of_the_chip_goes_back_to_the_tail() {
+    let mut a = scrolled_app();
+    a.scroll_to_top();
+    drawn(&mut a, 80, 30);
+    let chip = a.jump_link.expect("the frame drew the chip");
+    let middle = chip.x + chip.width / 2;
+    a.press(middle, chip.y);
+    a.release(middle, chip.y);
+    assert!(a.follow, "the press turned follow back on");
+    assert_eq!(a.top, a.max_top(), "and the last line is in view");
+}
+
+/// One cell outside the chip is outside it: the room the centring leaves on
+/// either side is the frame's, not the chip's, so a press there is a press on
+/// nothing at all.
+#[test]
+fn a_press_one_cell_left_of_the_chip_moves_nothing() {
+    let mut a = scrolled_app();
+    a.scroll_to_top();
+    let rows = drawn(&mut a, 80, 30);
+    let chip = a.jump_link.expect("the frame drew the chip");
+    assert!(chip.x > 0, "there is a cell to the left of it: {rows:#?}");
+
+    let beside = chip.x - 1;
+    a.press(beside, chip.y);
+    a.release(beside, chip.y);
+    assert!(!a.follow, "the trip was not made");
+    assert_eq!(a.top, 0, "and the page did not move");
+    assert!(a.selection.is_none(), "nor was anything selected");
+}
+
+/// A frame narrower than the chip is a narrower chip, not a broken frame: it is
+/// clamped to the tier, still drawn, and the cells it answers in stay inside the
+/// tier the frame gave it.
+#[test]
+fn a_frame_narrower_than_the_chip_clamps_it_to_the_tier() {
+    let mut a = scrolled_app();
+    a.scroll_to_top();
+    // Sixteen cells against a chip of twenty-two: the words do not fit, and the
+    // frame cuts them at the edge instead of the chip running past it.
+    let rows = drawn(&mut a, 16, 12);
+    let chip = a.jump_link.expect("the chip is still drawn, and cut");
+    let tier = a.chat_area;
+    assert_eq!(chip.width, tier.width, "as wide as the tier: {chip:?}");
+    assert_eq!(
+        chip.x, tier.x,
+        "and it starts where the tier does: {chip:?}"
+    );
+    assert!(
+        chip.right() <= tier.right(),
+        "inside the tier: {chip:?} against {tier:?}"
+    );
+
+    let y = chip.y as usize;
+    assert_eq!(
+        y,
+        chip_row(&rows),
+        "still on the tier's last row: {rows:#?}"
+    );
+    assert_eq!(
+        rows[y], " ↓ Jump to botto",
+        "the arrow and the start of the trip are drawn, and the frame cuts the \
+         rest at the tier's edge: {rows:#?}"
+    );
+    assert_eq!(
+        rows[y].chars().count(),
+        usize::from(chip.width),
+        "and no cell of the row is outside the chip: {rows:#?}"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -5897,8 +6007,9 @@ fn the_chip_is_drawn_while_a_plan_is_the_only_thing_the_tier_says() {
         "on the tier's last row: {rows:#?}"
     );
     assert_eq!(
-        rows[usize::from(chip.y)].trim_end(),
-        " ↓ Jump to bottom End"
+        rows[usize::from(chip.y)].trim(),
+        "↓ Jump to bottom End",
+        "centred on that row, so the words are read off its middle: {rows:#?}"
     );
     // Above it, the counts on a row of their own, and the bar over them.
     let (_, summary) = find(&rows, "todos 1/3");
