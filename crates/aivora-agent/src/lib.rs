@@ -1086,6 +1086,15 @@ impl Agent {
                     continuations,
                 ));
             }
+            // A planning turn that has spent its opening calls reading and written
+            // nothing down is told once, here, while the turn still has calls
+            // left: the reminder is worth nothing if it only arrives with the
+            // answer, because a turn nobody answers again never reads it. It is a
+            // bare message rather than an emitted user turn, so it reaches the
+            // model without drawing a prompt nobody typed.
+            if let Some(line) = self.plan.reminder() {
+                history.push(Message::user(line));
+            }
             // Every call in the batch asked for the turn to stop: do not ask
             // the model again. loop reports this as an ordinary turn end.
             if should_terminate_tool_batch(&batch.outcomes) {

@@ -2067,10 +2067,24 @@ fn the_todo_reminder_waits_for_the_threshold_and_is_pushed_once() {
         1,
         "one reminder, however many calls the turn went on to spend"
     );
-    assert_eq!(
-        h.history.last().unwrap().content.as_deref(),
-        Some(aivora_agent::plan::TODO_REMINDER),
-        "it is the last thing in the conversation"
+    // It arrives while the turn still has a model call left, not with the answer:
+    // a reminder pushed as the turn closes is one a single-turn run never reads.
+    let at = h
+        .history
+        .iter()
+        .position(|message| message.content.as_deref() == Some(aivora_agent::plan::TODO_REMINDER))
+        .expect("the reminder is in the conversation");
+    let last_tool = h
+        .history
+        .iter()
+        .rposition(|message| message.role == "tool")
+        .expect("the turn ran tools");
+    assert!(at > last_tool, "it comes after the calls it is about");
+    assert!(
+        h.history[at + 1..]
+            .iter()
+            .any(|message| message.role == "assistant"),
+        "and the model reads it before it answers"
     );
     let announced = h.events.lock().unwrap().iter().any(|event| {
         matches!(event, Event::UserMessage { text } if text == aivora_agent::plan::TODO_REMINDER)
