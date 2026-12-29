@@ -42,13 +42,18 @@
 //! skipped, and an earlier result is never rewritten.
 //!
 //! Stopping short: a turn that ends with a question, a failed command, a failed
-//! write, or a write nobody checked gets one more turn carrying
-//! [`stall::STALL_NUDGE`], at most [`stall::MAX_STALL_NUDGES`] times (see
-//! [`stall`]). It lives in this loop rather than in a surface so every surface
-//! has it, and the cap is what keeps it a nudge instead of a loop: past it the
-//! run keeps the answer it has. The question is only a stall where it cannot be
-//! answered: a run with a reader at the keyboard ends a turn on a question by
-//! design, so [`Agent::interactive`] is what a surface sets to say so.
+//! write, or a change nothing checked gets one more turn carrying
+//! [`stall::STALL_NUDGE`], at most [`stall::MAX_STALL_NUDGES`] times for the
+//! first three and [`stall::MAX_UNVERIFIED_NUDGES`] for the last (see [`stall`]).
+//! It lives in this loop rather than in a surface so every surface has it, and
+//! the caps are what keep it a nudge instead of a loop: past them the run keeps
+//! the answer it has. A change counts as checked only when a command that checks
+//! ran after the last write and exited zero — `ls` is not a check, and neither is
+//! `cargo test || true` — and a run whose unverified-work budget is spent ends
+//! with a notice saying the work was left unverified rather than passing silently
+//! for finished. The question is only a stall where it cannot be answered: a run
+//! with a reader at the keyboard ends a turn on a question by design, so
+//! [`Agent::interactive`] is what a surface sets to say so.
 //!
 //! Repeated reads: the same read of the same unchanged file is answered from
 //! what the turn already holds, with a note saying so, instead of reading the
@@ -307,9 +312,15 @@ pub struct Agent {
     /// Wall-clock budget for one user turn, tools included. `None` (default)
     /// means no budget; on elapse the turn stops and reports a timeout.
     pub run_budget: Option<std::time::Duration>,
-    /// How many times one run may be nudged on after it stopped short; see
-    /// [`stall`]. Defaults to [`stall::MAX_STALL_NUDGES`], and 0 ends every run
-    /// where the model ended it.
+    /// How many times one session is nudged on after it stopped short for the
+    /// reasons that are about what it said; see [`stall`]. Defaults to
+    /// [`stall::MAX_STALL_NUDGES`], and 0 ends every session where the model
+    /// ended it.
+    ///
+    /// A turn that changed a file and proved nothing has its own budget, three
+    /// per session ([`stall::MAX_UNVERIFIED_NUDGES`]), because it is a different
+    /// question: this one asks whether the turn stopped where it should have,
+    /// that one whether the work was ever checked.
     pub stall_nudges: usize,
     /// Whether a person is at the other end of this run: reading as it answers,
     /// able to type back. False by default, which is the reading a run nobody is
@@ -390,6 +401,13 @@ pub struct Agent {
     repeat: repeat::RepeatCounter,
     /// What the turn that just ran left behind, for the stall nudge.
     signals: stall::TurnSignals,
+    /// The nudge budgets of this session, which is the whole of it and not one
+    /// request: built per request it would start again at zero every time the
+    /// user typed, and a model that never checks its work would be nudged for as
+    /// long as somebody kept typing. So the one object lives here and
+    /// [`Self::run_turn_then_follow_ups`] only retunes it from the policy fields
+    /// a surface may have set since.
+    stall_nudge: stall::StallNudge,
     /// Reads the run already has, so a second identical one costs nothing; see
     /// [`read_cache`].
     read_cache: read_cache::ReadCache,
@@ -428,6 +446,7 @@ impl Agent {
             message_seq: 0,
             repeat: repeat::RepeatCounter::new(),
             signals: stall::TurnSignals::default(),
+            stall_nudge: stall::StallNudge::new(stall::MAX_STALL_NUDGES),
             read_cache: read_cache::ReadCache::new(),
         }
     }
@@ -632,8 +651,11 @@ impl Agent {
         emit: &mut (dyn FnMut(Event) + Send),
         host: &dyn Host,
     ) -> Result<TurnReport> {
-        let mut nudge =
-            stall::StallNudge::new(self.stall_nudges).with_interactive(self.interactive);
+        // The budgets are the session's, not this request's: retune them from the
+        // policy fields rather than building a fresh nudge, which would hand out
+        // a second budget for the same session.
+        self.stall_nudge.set_max(self.stall_nudges);
+        self.stall_nudge.set_interactive(self.interactive);
         // The request the run was started with decides one of the stall rules:
         // a nudge asks for a check in its own words, and once it has replaced the
         // request, judging the nudge would make every turn look like it was asked
@@ -662,14 +684,20 @@ impl Agent {
                 if !self.nudgeable(&report) {
                     return Ok(report);
                 }
-                let Some(message) = nudge.next_message(&self.signals) else {
+                let Some(message) = self.stall_nudge.next_message(&self.signals) else {
+                    // At the cap the run keeps the answer it has — but a run that
+                    // ran out of asks for a passing check has to say so, or the
+                    // answer reads as finished when nothing was ever checked.
+                    if let Some(text) = self.stall_nudge.unverified_notice(&self.signals) {
+                        emit(Event::notice(text));
+                    }
                     return Ok(report);
                 };
                 emit(Event::notice(format!(
                     "continuing the run ({}/{}): {}",
-                    nudge.used(),
-                    nudge.max(),
-                    nudge.reason()
+                    self.stall_nudge.used(),
+                    self.stall_nudge.max(),
+                    self.stall_nudge.reason()
                 )));
                 self.signals = self.signals.next_turn();
                 report = match self.run_turn_inner(history, message, emit, host).await {
@@ -1610,6 +1638,24 @@ fn outcome_failed(call: &ToolCall, error: &anyhow::Error) -> ToolCallOutcome {
     )
 }
 
+/// The command line a `shell` call runs, or `None` for a call that runs nothing.
+///
+/// The stall gate reads this to tell a check from a command: `ls` and `cargo
+/// test` both exit zero, and the exit code alone is what used to make the first
+/// one look like proof that a change works. Nothing else reads it, and nothing
+/// here interprets the command — [`stall`] does the reading, through the gate's
+/// own splitter.
+fn shell_command(call: &ToolCall) -> Option<&str> {
+    if !matches!(classify_tool(&call.name), GateToolKind::Bash) {
+        return None;
+    }
+    call.arguments
+        .get("command")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+}
+
 impl Agent {
     /// Answer one allowed call: from the read the turn already holds when the
     /// file has not changed, otherwise by running the tool.
@@ -1645,8 +1691,10 @@ impl Agent {
         };
         // The raw answer, before any note is appended: a command's own status is
         // the last line of what it printed, and a hint after it would hide it.
+        // The command line goes with it, because the status is not enough to say
+        // whether what ran was a check.
         self.signals
-            .note_call(&call.name, outcome.ok, &outcome.output);
+            .note_call(&call.name, outcome.ok, &outcome.output, shell_command(call));
         self.forget_what_changed(call);
         // A repeat that keeps failing is exactly the loop the note is for, so a
         // failed call counts like any other.
@@ -1660,7 +1708,8 @@ impl Agent {
     fn held_read(&mut self, call: &ToolCall) -> Option<ToolCallOutcome> {
         let key = read_cache::key_for(&call.name, &call.arguments, &self.cwd)?;
         let cached = self.read_cache.get(&key)?;
-        self.signals.note_call(&call.name, true, &cached);
+        self.signals
+            .note_call(&call.name, true, &cached, shell_command(call));
         let mut outcome = outcome_of(&call.id, &call.name, true, cached);
         self.note_repeat(call, &mut outcome);
         outcome.output.push_str("\n\n");
@@ -1831,8 +1880,12 @@ impl Agent {
                 let Some(outcome) = outcomes[index].as_mut() else {
                     continue;
                 };
-                self.signals
-                    .note_call(&call.name, outcome.ok, &outcome.output);
+                self.signals.note_call(
+                    &call.name,
+                    outcome.ok,
+                    &outcome.output,
+                    shell_command(call),
+                );
                 if outcome.ok {
                     if let Some(key) = read_cache::key_for(&call.name, &call.arguments, &self.cwd) {
                         self.read_cache.insert(key, &outcome.output);

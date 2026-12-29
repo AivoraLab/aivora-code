@@ -9,13 +9,26 @@
 //! loop is what every surface shares: print mode, the line REPL and the full
 //! screen get the same answer without three copies of it.
 //!
-//! A nudge is one more user turn carrying [`STALL_NUDGE`], and it is capped by
-//! [`MAX_STALL_NUDGES`]. At the cap the run ends with the answer it has: that
-//! cap is the whole difference between a nudge and a loop. A surface driver that
-//! keeps a nudge loop of its own on top of this one spends the cap twice, so the
-//! loop here is meant to be the only one.
+//! A nudge is one more user turn carrying [`STALL_NUDGE`]. Two budgets cap it,
+//! and between them they are the whole difference between a nudge and a loop:
 //!
-//! Two rules keep a turn that did its job from being nudged at all, because an
+//! * [`MAX_STALL_NUDGES`] for a turn that asked, gave up, or ended on a failed
+//!   command or write, and [`MAX_STALL_NUDGES_CEILING`] as the most any caller
+//!   may ask for;
+//! * [`MAX_UNVERIFIED_NUDGES`] for the one reason that is about proof rather
+//!   than about words: a turn that changed a file and ran no check afterwards.
+//!   When those are spent the run ends as it stands, with a notice saying the
+//!   work was left unverified — a reader who is told that can judge the answer,
+//!   and a model asked a fourth time is not going to check anything.
+//!
+//! Both budgets belong to the session and not to the request: built per request
+//! they would start again at zero every time the user typed, which is how a
+//! model that never checks its work gets nudged for ever. So [`StallNudge`] is
+//! built once, by the session, and retuned when the request changes. A surface
+//! driver that keeps a nudge loop of its own on top of this one spends the
+//! budget twice, so the loop here is meant to be the only one.
+//!
+//! Three rules keep a turn that did its job from being nudged at all, because an
 //! extra model call for finished work spends the user's tokens on nothing:
 //!
 //! * only a call that actually ran counts. A write the gate refused, or one a
@@ -23,9 +36,14 @@
 //!   it would be worse than the early stop this module exists to fix;
 //! * a write followed by "done" is a stall only when the request asked for the
 //!   work to be checked ([`asks_for_verification`]), because a request to change
-//!   something and stop was never a request to run anything.
+//!   something and stop was never a request to run anything;
+//! * a check is a command that checks ([`is_check_command`]), not any command a
+//!   `shell` call happens to run, and it only counts when it ran after the last
+//!   write and its own exit was zero. `ls`, `cat` and `git status` prove nothing
+//!   about an edit, `cargo test || true` reports the `true`, and a check from
+//!   before the edit is a fact about the old file.
 //!
-//! A third rule is not about the turn but about who is reading it. A question at
+//! A fourth rule is not about the turn but about who is reading it. A question at
 //! the end of an answer is a stall only when nobody can answer it: in a run
 //! somebody is typing into, the model asking before it deletes a branch is the
 //! turn working, and nudging it says the opposite. So the nudge is told which
@@ -33,7 +51,7 @@
 //! question half of a turn's closing words is excused — a turn that gives up, or
 //! changes a file and stops without checking it, is nudged in both kinds of run.
 
-use aivora_gate::{classify_tool, ToolKind};
+use aivora_gate::{classify_tool, split_segments_for, ShellKind, ToolKind};
 
 /// How many times one run is nudged on. Two: enough to pick up a turn that
 /// stopped to ask and the one after it that stopped without checking, not enough
@@ -45,6 +63,21 @@ pub const MAX_STALL_NUDGES: usize = 2;
 /// a caller asking for more than this is asking for a loop. The request is
 /// clamped rather than obeyed, so no setting can turn this into one.
 pub const MAX_STALL_NUDGES_CEILING: usize = 4;
+
+/// How many times one session is nudged on for a turn that changed a file and
+/// never ran a check after it. Three, on its own budget and not folded into
+/// [`MAX_STALL_NUDGES`], because it answers a different question: that one asks
+/// whether the turn said something it should not have stopped at, this one
+/// whether the work was ever proved. Three tries is enough for a model to run
+/// the check the nudge names; a fourth is a loop with a bill attached, so the
+/// run ends there and a notice says the work is unverified.
+pub const MAX_UNVERIFIED_NUDGES: usize = 3;
+
+/// Why a turn that changed a file and ran no check afterwards is worth one more.
+/// A constant because [`StallNudge`] has to recognise it to spend the right
+/// budget: it is the one reason that can run out before the run does.
+const UNVERIFIED: &str =
+    "the request asked for a check, and no check has passed since the last write";
 
 /// What a nudged turn is started with: one user message saying what a turn that
 /// stopped short left open, and that the decision belongs to the model.
@@ -146,6 +179,18 @@ fn contains_word(text: &str, word: &str) -> bool {
 struct CallRecord {
     name: String,
     outcome: CallOutcome,
+    /// The command line a `shell` call ran, when the caller had one to give.
+    /// The status alone cannot say whether what ran was a check: `ls` and
+    /// `cargo test` both exit zero.
+    command: Option<String>,
+}
+
+impl CallRecord {
+    /// Whether this call was a real check and its own exit was zero: the only
+    /// thing a turn can show that a change works.
+    fn check_passed(&self) -> bool {
+        self.outcome == CallOutcome::Passed && self.command.as_deref().is_some_and(is_check_command)
+    }
 }
 
 /// How a call ended, as far as a nudge is concerned.
@@ -200,10 +245,16 @@ impl TurnSignals {
     }
 
     /// Note one call the turn actually ran, with what it answered.
-    pub fn note_call(&mut self, name: &str, ok: bool, output: &str) {
+    ///
+    /// `command` is the line a `shell` call ran, and `None` for everything
+    /// else. A command nobody recorded is not a check: the gate reads it to
+    /// decide whether the work was proved at all, and guessing from the exit
+    /// code is the mistake this module exists to stop making.
+    pub fn note_call(&mut self, name: &str, ok: bool, output: &str, command: Option<&str>) {
         self.calls.push(CallRecord {
             name: name.to_string(),
             outcome: outcome_of_result(name, ok, output),
+            command: command.map(str::to_string),
         });
     }
 
@@ -277,21 +328,29 @@ impl TurnSignals {
         self.calls[index].outcome == CallOutcome::Failed
     }
 
-    /// Whether the turn changed something on disk and then ran nothing that
-    /// could show the change works: no command after the last write.
+    /// Whether the turn changed something on disk and never showed that the
+    /// change works: no check ran after the last write that succeeded, or none
+    /// of the checks that ran exited zero.
+    ///
+    /// Three things are what makes this mean something:
+    ///
+    /// * only a write that actually happened starts the clock. A refused or
+    ///   failed write left nothing to check, and [`Self::last_write_failed`]
+    ///   is the reason that covers it;
+    /// * only a command that checks counts — see [`is_check_command`]. `ls`,
+    ///   `cat`, `git status` and `curl` read; they do not prove;
+    /// * the check has to be later than the write and has to have exited zero,
+    ///   so a green run from before the edit and a `cargo test || true` after it
+    ///   are both silence.
     pub fn wrote_without_verifying(&self) -> bool {
         let Some(last_write) = self
             .calls
             .iter()
-            .rposition(|call| is_write_tool(&call.name))
+            .rposition(|call| is_write_tool(&call.name) && call.outcome == CallOutcome::Passed)
         else {
             return false;
         };
-        match self
-            .calls
-            .iter()
-            .rposition(|call| is_verification_call(&call.name))
-        {
+        match self.calls.iter().rposition(CallRecord::check_passed) {
             Some(last_check) => last_check < last_write,
             None => true,
         }
@@ -320,9 +379,7 @@ impl TurnSignals {
             return Some("the turn's last write failed, and nothing was written after it");
         }
         if self.asked_for_verification && self.wrote_without_verifying() {
-            return Some(
-                "the request asked for a check, and no command has run since the last write",
-            );
+            return Some(UNVERIFIED);
         }
         None
     }
@@ -375,27 +432,346 @@ fn is_write_tool(name: &str) -> bool {
     )
 }
 
-/// Whether a call can show that a change works. `shell` is the only tool that
-/// runs a command, so it is the only verification a turn has.
+/// Whether a call runs a command at all. `shell` is the only tool that does, so
+/// it is the only call whose status is a command's — whether that command was a
+/// check is [`is_check_command`]'s question, not this one's.
 fn is_verification_call(name: &str) -> bool {
     matches!(classify_tool(name), ToolKind::Bash)
 }
 
-/// The nudge budget of one run, why the last nudge was spent, and whether the run
-/// has somebody reading it.
+// ---------------------------------------------------------------------------
+// What counts as a check
+// ---------------------------------------------------------------------------
+
+/// The commands that prove the work works: a program and the argument prefix
+/// that makes it a check. Adding one is one line.
+///
+/// The list is deliberately short and about checking, not about running. A
+/// command that *changes* something is not on it even when it exits zero —
+/// `cargo fmt` rewrites the files, `cargo run` runs the app, `make` builds
+/// whatever the first target is — and neither is a command that only reads.
+/// An empty prefix is a checker with no subcommand, so `pytest` and `eslint` are
+/// the program alone while `cargo` needs `test` beside it.
+const CHECKS: &[(&str, &[&str])] = &[
+    ("cargo", &["test"]),
+    ("cargo", &["nextest", "run"]),
+    ("cargo", &["check"]),
+    ("cargo", &["clippy"]),
+    ("cargo", &["build"]),
+    // `cargo fmt` rewrites the files; only the check form is proof.
+    ("cargo", &["fmt", "--check"]),
+    ("pytest", &[]),
+    ("python", &["-m", "pytest"]),
+    ("python", &["-m", "mypy"]),
+    ("python", &["-m", "ruff"]),
+    ("python", &["-m", "unittest"]),
+    ("python3", &["-m", "pytest"]),
+    ("python3", &["-m", "mypy"]),
+    ("npm", &["test"]),
+    // A project script: whatever the repository decided is its check, and `*` is
+    // "one more word", so a bare `npm run` — which prints the list and exits zero
+    // — is not one.
+    ("npm", &["run", "*"]),
+    ("npx", &["tsc"]),
+    ("tsc", &[]),
+    ("go", &["test"]),
+    ("go", &["build"]),
+    ("go", &["vet"]),
+    ("dotnet", &["test"]),
+    ("dotnet", &["build"]),
+    ("mvn", &["test"]),
+    ("gradle", &["test"]),
+    ("gradlew", &["test"]),
+    ("make", &["test"]),
+    ("ruff", &["check"]),
+    ("ruff", &["format", "--check"]),
+    ("eslint", &[]),
+    ("mypy", &[]),
+];
+
+/// Whether `line` is a check whose own exit status the tool's `[exit N]` is.
+///
+/// Two things have to be true, and neither is about the exit code, which is the
+/// reason a green `ls` and a green `cargo test || true` used to look alike:
+///
+/// * the last command the line runs has to be a known checker in a known form,
+///   because that is the status the shell reports. Everything the separated
+///   forms do — `cargo test || true`, `cargo test; echo done`, `cargo test;
+///   exit 0` — puts something that cannot check at the end of the line, and
+///   `cargo test | tail -20` puts a pipeline there whose status is `tail`'s;
+/// * the exception is a pipeline under `pipefail`, where the shell does report
+///   the first stage's failure. Then the first stage may be the checker: the
+///   line said plainly that it wanted every stage's status.
+///
+/// The line is read as both shells read it, so a command that is a check under
+/// one dialect and not the other is not proof under either.
+fn is_check_command(line: &str) -> bool {
+    let line = without_descriptor_redirects(line);
+    check_under(&line, ShellKind::Sh) && check_under(&line, ShellKind::Cmd)
+}
+
+/// `line` with the `&` of a file-descriptor redirection taken out: `2>&1` reads
+/// as `2>1`, and `&>log` as `>log`.
+///
+/// The gate's splitter splits on `&` because a `&` ends a command, and a
+/// descriptor is the one place the two are different things: `cargo test 2>&1`
+/// is one command whose status is the tests', not a `cargo test` followed by a
+/// `1`. Only an `&` beside a `>` goes, so `&&`, a background `&` and everything
+/// a pipeline is made of are left exactly as they were.
+fn without_descriptor_redirects(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        let descriptor = c == '&'
+            && !matches!(chars.peek(), Some('&'))
+            && (out.ends_with('>') || matches!(chars.peek(), Some('>')));
+        if !descriptor {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// [`is_check_command`] for one dialect.
+fn check_under(line: &str, kind: ShellKind) -> bool {
+    let (start, group) = last_group(line, kind);
+    match group.as_slice() {
+        // Nothing to run, or a line that could not be read back out of itself.
+        [] => false,
+        // One command: its own status is the line's.
+        [only] => segment_is_check(only),
+        // A pipeline: `tail`'s status is the line's, unless pipefail was turned
+        // on before it, in which case the check's own failure still shows.
+        [first, ..] => sets_pipefail_before(line, start, kind) && segment_is_check(first),
+    }
+}
+
+/// How two segments of one line are joined, or how the last one is left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Break {
+    /// `|`: the statuses of the two are one pipeline, reported by the last.
+    Pipe,
+    /// `;`, `&&`, `||`, `&` or a newline: the second command's status replaces
+    /// the first one's, and a trailing `&` or `|` leaves no status at all.
+    Chain,
+    /// Nothing follows: the segment's own status is the line's.
+    End,
+}
+
+/// The segments of `line` for `kind`, each with the break after it.
+///
+/// The gate owns the hard half — where a separator is hidden by quoting — so
+/// nothing here parses a command line a second time: this asks the gate's own
+/// splitter for the segments and then finds each one in the line to see what
+/// separated it from the next. The splitter only trims and drops empty
+/// segments, so every one of them is a slice of the line, in order.
+fn segments_with_breaks(line: &str, kind: ShellKind) -> Vec<(String, Break)> {
+    let segments = split_segments_for(line, kind);
+    let mut spans: Vec<(usize, usize, String)> = Vec::with_capacity(segments.len());
+    let mut cursor = 0;
+    for segment in segments {
+        let Some(offset) = line[cursor..].find(segment.as_str()) else {
+            // Unreachable for a splitter that only trims; an unreadable line is
+            // not proof of anything.
+            return Vec::new();
+        };
+        let start = cursor + offset;
+        let end = start + segment.len();
+        spans.push((start, end, segment));
+        cursor = end;
+    }
+    let mut parts = Vec::with_capacity(spans.len());
+    for (index, (_, end, segment)) in spans.iter().enumerate() {
+        let brk = match spans.get(index + 1) {
+            Some((next_start, _, _)) => break_between(&line[*end..*next_start]),
+            None => trailing_break(&line[*end..]),
+        };
+        parts.push((segment.clone(), brk));
+    }
+    parts
+}
+
+/// How two segments are joined, read from what the splitter left between them:
+/// separators and whitespace, nothing else.
+fn break_between(gap: &str) -> Break {
+    if gap.contains('|') && !gap.contains("||") {
+        Break::Pipe
+    } else {
+        Break::Chain
+    }
+}
+
+/// What follows the last segment. `;` and a newline leave the status alone —
+/// nothing ran after the command — while a bare `&` or an unfinished `|` hands
+/// the line to the background, and what the shell reports then is not the
+/// command's.
+fn trailing_break(tail: &str) -> Break {
+    let backgrounded = (tail.contains('&') && !tail.contains("&&"))
+        || (tail.contains('|') && !tail.contains("||"));
+    if backgrounded {
+        Break::Chain
+    } else {
+        Break::End
+    }
+}
+
+/// The last group of pipe-joined segments of `line`, with the index of the first
+/// of them: the commands whose status the line's own exit code ends up being.
+fn last_group(line: &str, kind: ShellKind) -> (usize, Vec<String>) {
+    let parts = segments_with_breaks(line, kind);
+    let mut start = 0;
+    for (index, (_, brk)) in parts.iter().enumerate() {
+        if *brk == Break::Chain {
+            start = index + 1;
+        }
+    }
+    let group = parts[start..].iter().map(|(one, _)| one.clone()).collect();
+    (start, group)
+}
+
+/// Whether the line turned on `pipefail` before the segment at `before`.
+fn sets_pipefail_before(line: &str, before: usize, kind: ShellKind) -> bool {
+    split_segments_for(line, kind)
+        .iter()
+        .take(before)
+        .any(|segment| sets_pipefail(segment))
+}
+
+/// Whether one segment is the shell being told to report a pipeline's first
+/// stage too: `set -o pipefail`, `set -euo pipefail`, `bash -o pipefail -c ...`.
+fn sets_pipefail(segment: &str) -> bool {
+    let words = words_of(segment);
+    let Some(program) = words.first() else {
+        return false;
+    };
+    let program = program_name(program);
+    let shell = ["set", "bash", "sh", "zsh", "dash"].contains(&program.as_str());
+    shell && words.iter().any(|word| word == "pipefail")
+}
+
+/// Whether one segment runs a check: a known checker and a known form, after any
+/// `NAME=value` the shell was handed for it.
+fn segment_is_check(segment: &str) -> bool {
+    let words = words_of(segment);
+    let mut words = words.iter().skip_while(|word| is_env_assignment(word));
+    let Some(program) = words.next() else {
+        return false;
+    };
+    let program = program_name(program);
+    let mut arguments: Vec<String> = words.map(|word| word.to_lowercase()).collect();
+    // A rustup toolchain override sits between the program and its subcommand:
+    // `cargo +stable test` runs the check with the toolchain the lockfile says.
+    if let Some((first, rest)) = arguments.split_first() {
+        if first.starts_with('+') {
+            arguments = rest.to_vec();
+        }
+    }
+    CHECKS
+        .iter()
+        .any(|(name, prefix)| *name == program && matches_prefix(prefix, &arguments))
+}
+
+/// Whether `arguments` begins with `prefix`, where a `*` in the prefix means the
+/// form needs at least one more word there (`npm run <script>`) and then accepts
+/// anything.
+fn matches_prefix(prefix: &[&str], arguments: &[String]) -> bool {
+    for (index, want) in prefix.iter().enumerate() {
+        if *want == "*" {
+            return arguments.len() > index;
+        }
+        match arguments.get(index) {
+            Some(got) if got == want => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The words of one segment, with the quotes around a word dropped: enough to
+/// name a program and the first of its arguments, which is all a check is read
+/// for. Quoting inside a segment is the gate's business, not this one's.
+fn words_of(segment: &str) -> Vec<String> {
+    segment
+        .split_whitespace()
+        .map(|word| {
+            word.trim_matches(|c| c == '"' || c == '\'' || c == '`')
+                .to_string()
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// The program a word names: the bare name a `PATH` lookup would use, so
+/// `./node_modules/.bin/tsc` and `tsc` are one checker, and so is the `cargo.exe`
+/// a Windows shell would run.
+fn program_name(word: &str) -> String {
+    let name = word
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_lowercase();
+    for suffix in [".exe", ".cmd", ".bat", ".ps1"] {
+        if let Some(stem) = name.strip_suffix(suffix) {
+            return stem.to_string();
+        }
+    }
+    name
+}
+
+/// Whether `word` is `NAME=value` in front of the program: a variable set for one
+/// command, not the command itself.
+fn is_env_assignment(word: &str) -> bool {
+    match word.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
+                && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        None => false,
+    }
+}
+
+/// The nudge budgets of one session, why the last nudge was spent, and whether
+/// the session has somebody reading it.
+///
+/// It is built once by the session and not once per request: a budget that
+/// restarted every time the user typed is a budget that never runs out, and a
+/// model that keeps ending turns without checking its work would be nudged for
+/// as long as somebody kept typing. Two counters, because the two questions are
+/// different — see [`MAX_STALL_NUDGES`] and [`MAX_UNVERIFIED_NUDGES`].
 #[derive(Debug)]
 pub struct StallNudge {
-    /// How many nudges this run may spend at all.
+    /// How many nudges this session may spend on the reasons that are about what
+    /// the turn said.
     max: usize,
     used: usize,
+    /// The nudges spent asking for a check that proves the work, and how many
+    /// there are.
+    unverified_used: usize,
+    unverified_max: usize,
+    /// Whether the notice that the unverified-work budget is spent has been
+    /// shown. It is shown once: a reader told once that the answer is unchecked
+    /// has been told, and repeating it every turn is noise.
+    notified: bool,
     reason: Option<&'static str>,
-    /// Whether a person is reading this run as it goes and can type back, which
-    /// is what makes a question at the end of a turn an answer rather than a
-    /// stop. False by default: a caller that says nothing gets the behaviour a
-    /// run nobody is watching needs, because a nudge spent on a finished
+    /// Whether a person is reading this session as it goes and can type back,
+    /// which is what makes a question at the end of a turn an answer rather than
+    /// a stop. False by default: a caller that says nothing gets the behaviour a
+    /// session nobody is watching needs, because a nudge spent on a finished
     /// interactive turn costs a model call, while a nudge withheld from a
     /// headless one leaves the work unfinished for good.
     interactive: bool,
+}
+
+/// How many nudges for an unproved change `max` allows: none when the caller
+/// turned the mechanism off with `0`, [`MAX_UNVERIFIED_NUDGES`] otherwise, and
+/// never more than the ceiling.
+fn unverified_cap(max: usize) -> usize {
+    if max == 0 {
+        0
+    } else {
+        MAX_UNVERIFIED_NUDGES.min(MAX_STALL_NUDGES_CEILING)
+    }
 }
 
 impl StallNudge {
@@ -403,19 +779,37 @@ impl StallNudge {
     /// the mechanism off, which is what a surface that would rather end a turn
     /// where the model ended it passes.
     pub fn new(max: usize) -> Self {
+        let max = max.min(MAX_STALL_NUDGES_CEILING);
         Self {
-            max: max.min(MAX_STALL_NUDGES_CEILING),
+            max,
             used: 0,
+            unverified_used: 0,
+            unverified_max: unverified_cap(max),
+            notified: false,
             reason: None,
             interactive: false,
         }
     }
 
-    /// Say whether this run has a reader, for the one rule that depends on it: a
-    /// turn that ends by asking the reader is not nudged.
+    /// Retune the budget for a session that already exists, keeping what it has
+    /// spent: a surface sets [`Agent::stall_nudges`](crate::Agent::stall_nudges)
+    /// after the agent is built, and a reset here would hand out a second budget
+    /// for the same session.
+    pub fn set_max(&mut self, max: usize) {
+        self.max = max.min(MAX_STALL_NUDGES_CEILING);
+        self.unverified_max = unverified_cap(self.max);
+    }
+
+    /// Say whether this session has a reader, for the one rule that depends on
+    /// it: a turn that ends by asking the reader is not nudged.
     pub fn with_interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
         self
+    }
+
+    /// [`Self::with_interactive`] for a session that already exists.
+    pub fn set_interactive(&mut self, interactive: bool) {
+        self.interactive = interactive;
     }
 
     /// Whether this run has somebody reading it.
@@ -423,20 +817,55 @@ impl StallNudge {
         self.interactive
     }
 
-    /// The message for the next turn, or `None` when this run is done.
+    /// The message for the next turn, or `None` when this session is done.
     ///
     /// Only an ordinarily finished turn is worth continuing; the caller checks
     /// that before asking, so a failed, cancelled or capped turn never spends a
-    /// nudge.
+    /// nudge. Which budget the nudge comes out of is the reason's business: a
+    /// turn that changed a file and proved nothing draws on the unverified-work
+    /// budget, which is its own number and cannot be refilled by the user typing.
     pub fn next_message(&mut self, signals: &TurnSignals) -> Option<&'static str> {
         self.reason = None;
-        if self.used >= self.max {
-            return None;
-        }
         let reason = signals.needs_another_turn(self.interactive)?;
-        self.used += 1;
+        if reason == UNVERIFIED {
+            if self.unverified_used >= self.unverified_max {
+                return None;
+            }
+            self.unverified_used += 1;
+        } else {
+            if self.used >= self.max {
+                return None;
+            }
+            self.used += 1;
+        }
         self.reason = Some(reason);
         Some(STALL_NUDGE)
+    }
+
+    /// What a surface shows when the run ends because the nudges for a passing
+    /// check are spent and the work is still unproved, or `None` when there is
+    /// nothing to say.
+    ///
+    /// It is said once per session and it names the count, because the reader of
+    /// an answer that was never checked is owed the fact rather than a turn that
+    /// only looks finished. Nothing else ends a session this way: a turn that
+    /// asked, gave up or failed is a different reason with a different budget.
+    pub fn unverified_notice(&mut self, signals: &TurnSignals) -> Option<String> {
+        if self.notified || self.unverified_max == 0 {
+            return None;
+        }
+        if signals.needs_another_turn(self.interactive) != Some(UNVERIFIED) {
+            return None;
+        }
+        if self.unverified_used < self.unverified_max {
+            return None;
+        }
+        self.notified = true;
+        Some(format!(
+            "ending the run with the work unverified: {} of {} nudges asking for a check are \
+             spent, so this turn ends without a passing check of anything it changed",
+            self.unverified_used, self.unverified_max
+        ))
     }
 
     /// Why the run is continuing, for the notice a surface shows.
@@ -444,14 +873,19 @@ impl StallNudge {
         self.reason.unwrap_or("")
     }
 
-    /// How many nudges this run has spent.
+    /// How many nudges this session has spent, of either kind.
     pub fn used(&self) -> usize {
-        self.used
+        self.used + self.unverified_used
     }
 
-    /// How many nudges this run may spend.
+    /// How many nudges of the kind that is running this session may spend: the
+    /// budget [`Self::reason`] draws on, and the run's own before a reason is
+    /// known.
     pub fn max(&self) -> usize {
-        self.max
+        match self.reason {
+            Some(reason) if reason == UNVERIFIED => self.unverified_max,
+            _ => self.max,
+        }
     }
 }
 
@@ -462,7 +896,7 @@ mod tests {
     /// A turn that ends by asking, with one call that ran.
     fn asking_turn() -> TurnSignals {
         let mut signals = TurnSignals::for_request("add the flag");
-        signals.note_call("read_file", true, "the file");
+        signals.note_call("read_file", true, "the file", None);
         signals.note_text("Would you like me to run the tests?");
         signals
     }
@@ -470,8 +904,13 @@ mod tests {
     /// A turn that changed a file and ran the command that proves it.
     fn verified_turn() -> TurnSignals {
         let mut signals = TurnSignals::for_request("add the flag and run the tests");
-        signals.note_call("write_file", true, "wrote 12 bytes to src/lib.rs");
-        signals.note_call("shell", true, "test result: ok\n[exit 0]\n");
+        signals.note_call("write_file", true, "wrote 12 bytes to src/lib.rs", None);
+        signals.note_call(
+            "shell",
+            true,
+            "test result: ok\n[exit 0]\n",
+            Some("cargo test"),
+        );
         signals.note_text("Added the flag; `cargo test` printed 'test result: ok'.");
         signals
     }
@@ -514,6 +953,7 @@ mod tests {
             "error[E0308]
 [exit 101]
 ",
+            Some("cargo test"),
         );
         failed.note_text("The build printed an error.");
         assert!(
@@ -537,7 +977,7 @@ mod tests {
         // A request that asked for nothing to be checked, satisfied by writing
         // a file and saying so, is a finished turn too.
         let mut quiet = TurnSignals::for_request("rename the module");
-        quiet.note_call("edit_file", true, "patched");
+        quiet.note_call("edit_file", true, "patched", None);
         quiet.note_text("Renamed it.");
         let mut nudge = StallNudge::new(MAX_STALL_NUDGES);
         assert!(nudge.next_message(&quiet).is_none());
@@ -584,13 +1024,14 @@ mod tests {
         // The turn ran the check it was asked for and answered: a `?` in the
         // middle of that is prose, and only the end of an answer is a question.
         let mut signals = TurnSignals::for_request("rename it and run the tests");
-        signals.note_call("edit_file", true, "edited");
+        signals.note_call("edit_file", true, "edited", None);
         signals.note_call(
             "shell",
             true,
             "test result: ok
 [exit 0]
 ",
+            Some("cargo test"),
         );
         signals.note_text("Renamed `is_ok?` to `is_ok` and the tests pass.");
         assert!(StallNudge::new(MAX_STALL_NUDGES)
@@ -620,11 +1061,12 @@ mod tests {
     #[test]
     fn a_command_that_exited_non_zero_at_the_end_asks_for_another_turn() {
         let mut signals = TurnSignals::for_request("run the tests");
-        signals.note_call("write_file", true, "wrote 4 bytes");
+        signals.note_call("write_file", true, "wrote 4 bytes", None);
         signals.note_call(
             "shell",
             true,
             "error[E0308]: mismatched types\n[exit 101]\n",
+            Some("cargo test"),
         );
         signals.note_text("The build printed an error.");
         assert!(signals.last_command_failed());
@@ -632,8 +1074,13 @@ mod tests {
 
         // The same command, one that passed, is an answer.
         let mut passing = TurnSignals::for_request("run the tests");
-        passing.note_call("write_file", true, "wrote 4 bytes");
-        passing.note_call("shell", true, "test result: ok\n[exit 0]\n");
+        passing.note_call("write_file", true, "wrote 4 bytes", None);
+        passing.note_call(
+            "shell",
+            true,
+            "test result: ok\n[exit 0]\n",
+            Some("cargo test"),
+        );
         passing.note_text("The tests pass.");
         assert!(passing.needs_another_turn(false).is_none());
 
@@ -645,6 +1092,7 @@ mod tests {
             "error[E0308]
 [exit 101]
 ",
+            Some("cargo test"),
         );
         fixed.note_call(
             "shell",
@@ -652,6 +1100,7 @@ mod tests {
             "test result: ok
 [exit 0]
 ",
+            Some("cargo test"),
         );
         fixed.note_text("Fixed the type and the tests pass.");
         assert!(
@@ -668,6 +1117,7 @@ mod tests {
             "shell",
             true,
             "[timeout after 120s] the command is still running as job 3",
+            Some("cargo test"),
         );
         signals.note_text("Started the tests.");
         assert!(signals.last_command_failed());
@@ -676,13 +1126,13 @@ mod tests {
     #[test]
     fn a_write_and_stop_is_a_stall_only_when_the_request_asked_for_a_check() {
         let mut checked = TurnSignals::for_request("fix the parser and run the tests");
-        checked.note_call("write_file", true, "wrote 9 bytes");
+        checked.note_call("write_file", true, "wrote 9 bytes", None);
         checked.note_text("Fixed it.");
         assert!(checked.wrote_without_verifying());
         assert!(checked.needs_another_turn(false).is_some());
 
         let mut unchecked = TurnSignals::for_request("fix the parser");
-        unchecked.note_call("write_file", true, "wrote 9 bytes");
+        unchecked.note_call("write_file", true, "wrote 9 bytes", None);
         unchecked.note_text("Fixed it.");
         assert!(unchecked.wrote_without_verifying());
         assert!(
@@ -694,13 +1144,13 @@ mod tests {
     #[test]
     fn a_write_that_failed_last_is_a_stall_until_something_is_written_after_it() {
         let mut failed = TurnSignals::for_request("change the header");
-        failed.note_call("write_file", false, "tool error: permission denied");
+        failed.note_call("write_file", false, "tool error: permission denied", None);
         failed.note_text("I could not write the file.");
         assert!(failed.last_write_failed());
 
         let mut fixed = TurnSignals::for_request("change the header");
-        fixed.note_call("write_file", false, "tool error: permission denied");
-        fixed.note_call("write_file", true, "wrote 20 bytes");
+        fixed.note_call("write_file", false, "tool error: permission denied", None);
+        fixed.note_call("write_file", true, "wrote 20 bytes", None);
         fixed.note_text("Wrote it with the other tool.");
         assert!(!fixed.last_write_failed(), "the last write is what counts");
     }
@@ -776,7 +1226,7 @@ mod tests {
         // the check, and stopped: nobody can answer that one, and the work is
         // open where the write left it.
         let mut signals = TurnSignals::for_request("fix the parser and run the tests");
-        signals.note_call("write_file", true, "wrote 9 bytes");
+        signals.note_call("write_file", true, "wrote 9 bytes", None);
         signals.note_text("Fixed it.");
         assert!(!signals.asks_the_reader(), "no question in it");
         let mut nudge = StallNudge::new(MAX_STALL_NUDGES).with_interactive(true);
@@ -786,7 +1236,12 @@ mod tests {
         // A command that failed and nothing ran after it is the same: an answer
         // the model already has, and did not act on.
         let mut failed = TurnSignals::for_request("run the tests");
-        failed.note_call("shell", false, "error[E0308]\n[exit 101]\n");
+        failed.note_call(
+            "shell",
+            false,
+            "error[E0308]\n[exit 101]\n",
+            Some("cargo test"),
+        );
         failed.note_text("The build printed an error.");
         let mut nudge = StallNudge::new(MAX_STALL_NUDGES).with_interactive(true);
         assert_eq!(nudge.next_message(&failed), Some(STALL_NUDGE));
@@ -851,5 +1306,318 @@ mod tests {
         // Both are the old union, which is what a headless run is judged by.
         assert!(asked.asks_or_gives_up());
         assert!(refused.asks_or_gives_up());
+    }
+
+    // -----------------------------------------------------------------
+    // A check proves the work; a command does not
+    // -----------------------------------------------------------------
+
+    /// A turn with one edit in it, for the request that asked for a check.
+    fn edited() -> TurnSignals {
+        let mut signals = TurnSignals::for_request("fix the parser and run the tests");
+        signals.note_call("edit_file", true, "patched src/parser.rs", None);
+        signals
+    }
+
+    /// A turn that edited a file and then ran `command`, reading the status the
+    /// shell tool would have printed.
+    fn edited_then(command: &str, exit: i32) -> TurnSignals {
+        let mut signals = edited();
+        signals.note_call(
+            "shell",
+            true,
+            &format!("some output\n[exit {exit}]\n"),
+            Some(command),
+        );
+        signals.note_text("Fixed it.");
+        signals
+    }
+
+    /// Case 1, the one that was wrong: `ls` is a command that ran, and it
+    /// proved nothing about the edit.
+    #[test]
+    fn an_edit_then_a_read_only_command_is_still_unverified() {
+        for command in [
+            "ls",
+            "ls -la src",
+            "dir",
+            "cat src/parser.rs",
+            "type Cargo.toml",
+            "git status",
+            "git diff",
+            "echo done",
+            "grep -rn todo src",
+            "curl -s https://example.invalid/health",
+        ] {
+            let signals = edited_then(command, 0);
+            assert!(
+                signals.wrote_without_verifying(),
+                "`{command}` proves nothing about the edit"
+            );
+            assert_eq!(
+                signals.needs_another_turn(false),
+                Some(UNVERIFIED),
+                "`{command}` is not a check, so the work is unproven"
+            );
+        }
+    }
+
+    /// Case 2: a real checker, in a form that checks, run after the edit and
+    /// exiting zero. The work is verified.
+    #[test]
+    fn an_edit_then_a_passing_check_is_verified() {
+        for command in [
+            "cargo test",
+            "cargo test --workspace --all-features",
+            "cargo nextest run",
+            "cargo check",
+            "cargo clippy -- -D warnings",
+            "cargo build --release",
+            "cargo fmt --check",
+            "cargo +stable test --quiet",
+            "RUST_LOG=debug cargo test",
+            "./target/debug/cargo test",
+            "pytest -q",
+            "pytest",
+            "python -m pytest tests/ -x",
+            "npm test",
+            "npm run build",
+            "npx tsc --noEmit",
+            "tsc --noEmit",
+            "go test ./...",
+            "go build ./cmd/aivora",
+            "go vet ./...",
+            "dotnet test",
+            "dotnet build -c Release",
+            "mvn test",
+            "gradle test",
+            "./gradlew test",
+            "make test",
+            "ruff check .",
+            "eslint src",
+            "mypy aivora",
+            // A descriptor is not a second command: `2>&1` is one `cargo test`.
+            "cargo test 2>&1",
+            "cargo clippy &> clippy.log",
+            "cargo check 2>build.log",
+            // A check run from the crate it belongs to, after a `cd`.
+            "cd crates/aivora-agent && cargo test",
+            // A pipeline is the checker's status only when the line asked for
+            // every stage's.
+            "set -o pipefail; cargo test | tail -20",
+            "set -euo pipefail; cargo clippy | tail -5",
+        ] {
+            let signals = edited_then(command, 0);
+            assert!(
+                !signals.wrote_without_verifying(),
+                "`{command}` is a check that passed"
+            );
+            assert_eq!(signals.needs_another_turn(false), None, "`{command}`");
+        }
+
+        // The same line with a non-zero status is not proof either.
+        assert!(edited_then("cargo test", 101).wrote_without_verifying());
+    }
+
+    /// Case 3: a check whose status the line threw away proves nothing, because
+    /// what exited zero was `true`, `echo`, `exit` or `tail`, not the checker.
+    #[test]
+    fn an_edit_then_a_check_whose_status_was_swallowed_is_unverified() {
+        for command in [
+            "cargo test || true",
+            "cargo test || :",
+            "cargo test || exit 0",
+            "cargo test; echo done",
+            "cargo test; exit 0",
+            "cargo test && echo ok",
+            "cargo test | tail -20",
+            "cargo test | tee /tmp/test.log",
+            "cargo test | grep -q 'test result: ok'",
+            "cargo test 2>&1 | tail -20",
+            "pytest || echo failed",
+            "npm test &",
+            // `set -o pipefail` after the pipeline cannot rescue it: it was not
+            // on when the pipeline ran.
+            "cargo test | tail -20; set -o pipefail",
+        ] {
+            let signals = edited_then(command, 0);
+            assert!(
+                signals.wrote_without_verifying(),
+                "`{command}` reports a status that is not the checker's"
+            );
+        }
+    }
+
+    /// Case 4: a check from before the last edit is a fact about the old file.
+    #[test]
+    fn a_check_that_ran_before_the_last_edit_does_not_count() {
+        let mut stale = TurnSignals::for_request("fix the parser and run the tests");
+        stale.note_call(
+            "shell",
+            true,
+            "test result: ok\n[exit 0]\n",
+            Some("cargo test"),
+        );
+        stale.note_call("edit_file", true, "patched", None);
+        stale.note_text("Fixed it.");
+        assert!(
+            stale.wrote_without_verifying(),
+            "the check is older than the edit"
+        );
+        assert_eq!(stale.needs_another_turn(false), Some(UNVERIFIED));
+
+        // A command that reads the tree after the edit is still not a check: the
+        // edit is what needs proving, not the file listing.
+        let mut listed = TurnSignals::for_request("fix the parser and run the tests");
+        listed.note_call(
+            "shell",
+            true,
+            "test result: ok\n[exit 0]\n",
+            Some("cargo test"),
+        );
+        listed.note_call("edit_file", true, "patched", None);
+        listed.note_call("shell", true, "src\n[exit 0]\n", Some("ls"));
+        listed.note_text("Fixed it.");
+        assert!(listed.wrote_without_verifying());
+
+        // A check that ran after the edit closes it out, in the same order.
+        let mut fresh = TurnSignals::for_request("fix the parser and run the tests");
+        fresh.note_call("edit_file", true, "patched", None);
+        fresh.note_call(
+            "shell",
+            true,
+            "test result: ok\n[exit 0]\n",
+            Some("cargo test"),
+        );
+        fresh.note_text("Fixed it.");
+        assert!(!fresh.wrote_without_verifying());
+    }
+
+    /// Case 5: a turn that changed no file has nothing to prove, whatever it ran
+    /// and whatever it left out. It is never nudged for a check, and never spends
+    /// the budget kept for one.
+    #[test]
+    fn a_turn_that_changed_nothing_is_never_nudged_for_verification() {
+        let mut signals = TurnSignals::for_request("run the tests and tell me what fails");
+        signals.note_call("read_file", true, "the file", None);
+        signals.note_call("shell", true, "src\n[exit 0]\n", Some("ls"));
+        signals.note_call("shell", true, "3 passed\n[exit 0]\n", Some("pytest -q"));
+        signals.note_text("The tests live in src/tests.");
+        assert!(!signals.wrote_without_verifying(), "nothing was written");
+        assert_eq!(signals.needs_another_turn(false), None);
+
+        let mut nudge = StallNudge::new(MAX_STALL_NUDGES);
+        assert_eq!(nudge.next_message(&signals), None);
+        assert_eq!(nudge.used(), 0, "no budget is spent on a turn with no edit");
+        assert_eq!(nudge.unverified_notice(&signals), None);
+
+        // A write the gate refused changed nothing either, and is the other
+        // reason's business: it must not spend the verification budget, or three
+        // refusals would use up what a real edit needs.
+        let mut refused = TurnSignals::for_request("fix the parser and run the tests");
+        refused.note_call("write_file", false, "tool error: permission denied", None);
+        refused.note_text("I could not write the file.");
+        assert!(!refused.wrote_without_verifying());
+        let mut nudge = StallNudge::new(MAX_STALL_NUDGES);
+        assert_eq!(
+            nudge.next_message(&refused),
+            Some(STALL_NUDGE),
+            "a failed write is still a nudge"
+        );
+        assert_ne!(nudge.reason(), UNVERIFIED, "and it is not this reason");
+        assert_eq!(nudge.unverified_notice(&refused), None);
+    }
+
+    /// Case 6: three asks for a check, then the run is allowed to end, and the
+    /// reader is told once that the work was never checked.
+    #[test]
+    fn a_session_is_nudged_three_times_for_an_unchecked_edit_and_then_says_so() {
+        assert_eq!(
+            MAX_UNVERIFIED_NUDGES, 3,
+            "a session gets three asks, not one and not thirty"
+        );
+        let unverified = edited_then("ls", 0);
+        let mut nudge = StallNudge::new(MAX_STALL_NUDGES);
+        for round in 1..=MAX_UNVERIFIED_NUDGES {
+            assert_eq!(
+                nudge.next_message(&unverified),
+                Some(STALL_NUDGE),
+                "nudge {round}"
+            );
+            assert_eq!(nudge.reason(), UNVERIFIED);
+            assert_eq!(nudge.max(), MAX_UNVERIFIED_NUDGES, "the count it names");
+        }
+        assert_eq!(nudge.used(), MAX_UNVERIFIED_NUDGES);
+        assert_eq!(
+            nudge.next_message(&unverified),
+            None,
+            "the fourth stop is allowed"
+        );
+
+        let notice = nudge
+            .unverified_notice(&unverified)
+            .expect("the reader is told the work was unchecked");
+        assert!(notice.contains("unverified"), "{notice}");
+        assert!(notice.contains("3 of 3"), "the count is named: {notice}");
+        assert!(
+            notice.contains("without a passing check"),
+            "it says plainly what happened: {notice}"
+        );
+        assert_eq!(
+            nudge.unverified_notice(&unverified),
+            None,
+            "and it is said once, not once a turn"
+        );
+
+        // The budget belongs to the session: a later request in the same one
+        // finds it spent, so a model that never checks cannot outlast the cap by
+        // waiting for the user to type.
+        let mut later = TurnSignals::for_request("now fix the other parser test and run the tests");
+        later.note_call("edit_file", true, "patched", None);
+        later.note_call("shell", true, "src\n[exit 0]\n", Some("ls"));
+        later.note_text("Fixed the other one.");
+        assert_eq!(later.needs_another_turn(false), Some(UNVERIFIED));
+        assert_eq!(nudge.next_message(&later), None, "the session is spent");
+        assert_eq!(nudge.unverified_notice(&later), None, "and it was said");
+    }
+
+    /// The list is a reading of the line, not of its status: a command that
+    /// rewrites files or runs the program is not on it, and a name that only
+    /// looks like a checker is not one.
+    #[test]
+    fn only_a_checked_form_counts_as_a_check() {
+        for command in [
+            "cargo fmt",
+            "cargo run",
+            "cargo doc",
+            "cargo publish",
+            "make",
+            "make deploy",
+            "npm install",
+            "npm run",
+            "python -m pip install -e .",
+            "go run ./cmd/aivora",
+            "ruff format .",
+        ] {
+            assert!(!is_check_command(command), "{command}");
+        }
+        for command in [
+            "pytest --co",
+            "cargo test --no-run",
+            "C:\\tools\\cargo.exe test",
+        ] {
+            assert!(is_check_command(command), "{command}");
+        }
+        for command in [
+            "lss",
+            "cargo-tests",
+            "echo cargo test",
+            "git show cargo test",
+        ] {
+            assert!(!is_check_command(command), "{command}");
+        }
+        // A command hidden inside a string is not read: `sh -c 'cargo test'` is
+        // the `sh`, and unquoting it would be guessing what the other shell runs.
+        assert!(!is_check_command("sh -c 'cargo test'"));
     }
 }
